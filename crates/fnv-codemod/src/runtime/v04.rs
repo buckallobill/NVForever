@@ -24,7 +24,7 @@ use fnv_sim::{forms::ItemKind, FormId};
 
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
+    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04, crosshair,
     dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels,
     motion_types, movement_control, physical_rig, pose_control, procedural_gfx, radio_audio,
     vehicle_motion, vehicle_shot_boxes, vfx_render_v04, world_builder_v04, world_destruct,
@@ -1178,6 +1178,54 @@ impl Data {
             .release_handle(&self.scope.owner, token, kind)
             .map_err(handle_error)?;
         Ok(Some(token))
+    }
+}
+
+impl crosshair::Host for Data {
+    fn discard_prompt(&mut self) {
+        self.scope.state().discard_prompt(&self.scope.owner);
+    }
+
+    fn prompt(&mut self, spec: crosshair::PromptSpec) -> Result<(), types::Error> {
+        use crate::phase2b::{Phase2bCommand, PromptLine, PromptSpec};
+        self.v04_claim_stage("crosshair", "ui.overlay")?;
+        if self.in_audio_decide || self.phase2b_host().is_some_and(|host| !host.accepts_prompts()) {
+            return Err(wrong_stage("request a crosshair prompt before the HUD update"));
+        }
+        if spec.lines.len() > 4 {
+            return Err(invalid_arg("prompt allows at most four extra lines"));
+        }
+        let spec = PromptSpec {
+            action: spec.action,
+            name: spec.name.unwrap_or_default(),
+            key: spec.key,
+            form: spec.form,
+            weight: spec.weight,
+            value: spec.value,
+            note: spec.note.filter(|s| !s.is_empty()),
+            grey: spec.grey,
+            lines: spec
+                .lines
+                .into_iter()
+                .map(|l| PromptLine {
+                    key: l.key,
+                    hold: l.hold,
+                    action: l.action,
+                })
+                .collect(),
+        };
+        spec.validate().map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let load_ordinal = self.load_ordinal();
+        self.scope.state().record_phase2b_command(
+            &owner,
+            Phase2bCommand::Prompt {
+                owner: owner.clone(),
+                load_ordinal,
+                spec: Box::new(spec),
+            },
+        );
+        Ok(())
     }
 }
 

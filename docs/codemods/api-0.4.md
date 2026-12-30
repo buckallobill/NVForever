@@ -113,6 +113,7 @@ checks.
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
 | `game.read` *(0.1+)* | `water` | Read the swimming surface height at a point |
 | `net.sync` *(0.3+)* | `coop-players` | Read the host's friendly fire policy |
+| `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -196,6 +197,7 @@ permissions = ["events", "audio.radio"]
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
 | `water` | `spatial.water_height` | `v04::water` |
 | `coop-players` | `coop_net.friendly_fire` | `v04::coop_players` |
+| `crosshair` | `nvf.hud_overlay.prompt` | `v04::crosshair` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -563,3 +565,37 @@ policy. It returns true outside co-op. While a guest waits for the host's rules
 on a new or restarted stream, it returns `nil, err` with code `not-loaded`.
 Audio callbacks get `wrong-stage`. Apply a scripted hit to a teammate only
 when `allowed == true`.
+
+## Replacing the activation prompt for one frame
+
+In 0.4, `nvf.hud_overlay.prompt(spec)` (`ui.overlay`) returns `true` or
+`nil, err`. Call it each tick while the interaction is available.
+Request the prompt during gameplay before the UI pass. Audio callbacks
+and requests after the HUD collects this frame's prompts return
+`wrong-stage`. Renew the request from the next tick if needed.
+
+```luau
+nvf.hud_overlay.prompt({
+    action = "Take", name = "Coolant Pump", weight = 1.5, value = 7,
+    note = "Auxiliary unit", lines = {{key = "inspect", hold = true, action = "Inspect"}},
+})
+```
+
+Only `action` is required (1–64 UTF-8 bytes). `name` allows 0–96 bytes
+and `note` up to 64 bytes below the name. Text cannot contain control
+characters. `key` names your registered input action. Its current binding
+follows the input device, with `?` for an unavailable binding. Omit it to
+show Activate. `lines` accepts up to four more rows, each with `action`
+under the same limit, optional `key` and optional `hold` (default false).
+
+Supply an item base `form` for the game's WG/VAL figures. These take priority
+over optional finite, nonnegative `weight` and `value`. Omit all three for
+a prompt without the divider. Set `grey = true` to dim the text.
+
+This only changes what the player sees. Handle input and hold timing separately.
+A replacement hides the world prompt, including any secondary action on it.
+Use `second_action_v04` to register a real second action. The first mod in load
+order wins, with its last request for the frame. Requests expire on the next
+frame or unload. The normal HUD and Quick Loot visibility rules still apply.
+The prompt stays hidden while the enemy bar names the current target.
+A hidden replacement does not change the crosshair.

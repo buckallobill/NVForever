@@ -643,5 +643,6 @@ implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motio
 
 - `water` (`game.read`) exposes `spatial.water_height`.
 - `coop-players` (`net.sync`) exposes `coop_net.friendly_fire`.
+- `crosshair` (`ui.overlay`) exposes `nvf.hud_overlay.prompt`.
 
 Motion-tier interfaces remain Wasm-only.

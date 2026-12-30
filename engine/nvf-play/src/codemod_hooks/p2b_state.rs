@@ -1568,6 +1568,7 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
+    prompts: BTreeMap<(u32, String), crate::reticle::Prompt>,
     /// Persistent game-controls.set-blocked requests survive frame and menu changes.
     blocked: Vec<(String, Control)>,
     prompt: Vec<String>,
@@ -1587,9 +1588,23 @@ impl ControlConsumeState {
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
             && !self.wheel.contains(&true)
+            && self.prompts.is_empty()
             && self.prompt.is_empty()
             && self.pause.asked.is_empty()
             && self.pause.held.is_empty()
+    }
+
+    pub fn request_prompt(
+        &mut self,
+        order: u32,
+        owner: String,
+        prompt: crate::reticle::Prompt,
+    ) {
+        self.prompts.insert((order, owner), prompt);
+    }
+
+    pub fn requested_prompt(&self) -> Option<&crate::reticle::Prompt> {
+        self.prompts.first_key_value().map(|(_, prompt)| prompt)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
@@ -1683,18 +1698,20 @@ impl ControlConsumeState {
     /// even when the mod closes its menu on this press and stops asking.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
+        self.prompts.clear();
         self.entries.clear();
         self.prompt.clear();
         std::mem::swap(&mut self.pause.held, &mut self.pause.asked);
         self.pause.asked.clear();
     }
 
-    /// Retire all suppressions owned by `owner`.
+    /// Retire all requests and blocks owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
-        let before = self.entries.len() + self.blocked.len();
+        let before = self.entries.len() + self.blocked.len() + self.prompts.len();
         self.entries.retain(|(o, _)| o != owner);
+        self.prompts.retain(|(_, o), _| o != owner);
         self.blocked.retain(|(o, _)| o != owner);
-        let mut removed = before - self.entries.len() - self.blocked.len();
+        let mut removed = before - self.entries.len() - self.blocked.len() - self.prompts.len();
         for holders in [
             &mut self.prompt,
             &mut self.pause.asked,
