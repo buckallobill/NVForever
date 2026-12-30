@@ -265,6 +265,9 @@ File edits of a loaded mod reload as above. Everything else done outside the run
   not suppressed), the window has focus and the controller is the device in use, the
   same rule as the 0.2 axes. The bridge publishes it with the actions and axes, and
   `pad-input` reads that copy. [design]
+- [design] Luau exposes `input.pad_active()` and `input.pad_axis(name)` from
+  this snapshot. From 0.3.1, `input.control_state(name)` reads a named game
+  control through the player's bindings across keyboard, mouse and pad.
 - **Why a new interface.** Adding cases to 0.2's `axis-kind` enum would change the
   type every compiled 0.2 guest imports (code-mods.md §11); a new 0.3 interface adds
   imports only mods that use it link. It takes no new token: reading the controller

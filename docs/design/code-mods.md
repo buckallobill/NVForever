@@ -553,6 +553,7 @@ the code]:
 | Family | Functions |
 | --- | --- |
 | Pip-Boy | `TogglePipBoy` |
+| View | `ToggleFirstPerson` |
 | Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
 | Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
 | References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |

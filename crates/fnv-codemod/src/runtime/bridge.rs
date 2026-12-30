@@ -249,7 +249,7 @@ pub(super) fn to_wit(value: XVal, kind: ParamKind) -> Result<types::Value, Guest
 pub(super) type FunctionArgs = (u32, Vec<types::Value>, CallCtx);
 pub(super) enum GuestOutput {
     Unit,
-    Function(Result<types::Value, String>),
+    Function(Result<XVal, GuestError>),
     Hook(Vec<u8>),
     PreDamage(super::v02::combat_pipeline::DamageDecision),
     DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
@@ -276,6 +276,7 @@ pub(super) enum GuestCall<'a> {
         id: u32,
         args: &'a [types::Value],
         context: &'a CallCtx,
+        returns: ParamKind,
     },
     InteropCall {
         caller_mod_id: String,
@@ -370,13 +371,28 @@ impl GuestCall<'_> {
                 return Ok(GuestOutput::Hook(value));
             }
             Self::Shutdown => tier.bindings.call_on_shutdown(&mut tier.store).await?,
-            Self::Function { id, args, context } => {
+            Self::Function { id, args, context, returns } => {
                 let f = tier
                     .call_function
                     .ok_or_else(|| wasmtime::Error::msg("guest call-function export is missing"))?;
                 let (value,) = f
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
+                // Validate before committing any input or camera requests.
+                let value = value.map(from_wit).map_err(GuestError::from).and_then(|v| {
+                    if returns.accepts(&v) {
+                        Ok(v)
+                    } else {
+                        Err(GuestError::new(
+                            ErrorCode::WrongType,
+                            "code-mod return value does not match its signature",
+                        ))
+                    }
+                });
+                if value.is_err() {
+                    let scope = &tier.store.data().scope;
+                    scope.state().callback_failed(&scope.owner);
+                }
                 return Ok(GuestOutput::Function(value));
             }
             Self::InteropCall {

@@ -1468,29 +1468,61 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
     })
 }
 
-/// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
-/// Cleared automatically every frame in `PreUpdate` AND on owner retirement so no vanilla
-/// control can ever remain permanently suppressed!
+/// Per-frame requests clear before scripts run. Persistent control blocks last until
+/// explicitly released or their owner retires.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
+    gunfire: Vec<String>,
+    crosshair: Vec<String>,
     /// Controls a mod holds shut until it lets them go or ends (`game-controls.set-blocked`,
     /// #8669): not cleared each frame.
     blocked: Vec<(String, Control)>,
 }
 
 impl ControlConsumeState {
+    /// Whether there is any per-frame state to clear. Persistent blocks survive the clear.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty()
+            && self.gunfire.is_empty()
+            && self.crosshair.is_empty()
+            && !self.wheel.contains(&true)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
     }
 
+    fn hold_named(&mut self, name: &str) -> Option<&mut Vec<String>> {
+        if name.eq_ignore_ascii_case("gunfire") {
+            Some(&mut self.gunfire)
+        } else if name.eq_ignore_ascii_case("crosshair") {
+            Some(&mut self.crosshair)
+        } else {
+            None
+        }
+    }
+
+    pub fn holds_gunfire(&self) -> bool {
+        !self.gunfire.is_empty()
+    }
+
+    pub fn holds_crosshair_off(&self) -> bool {
+        !self.crosshair.is_empty()
+    }
+
     /// Suppress a named vanilla [`Control`] for the current frame only.
     pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        if let Some(owners) = self.hold_named(control_name.trim()) {
+            if owner.is_empty() {
+                return false;
+            }
+            if !owners.iter().any(|o| o == owner) {
+                owners.push(owner.to_owned());
+            }
+            return true;
+        }
         let Some(control) = parse_control_name(control_name) else {
             return false;
         };
@@ -1527,18 +1559,23 @@ impl ControlConsumeState {
         }
     }
 
-    /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
+    /// Clear all per-frame suppressions.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
         self.entries.clear();
+        self.gunfire.clear();
+        self.crosshair.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
-        let before = self.entries.len() + self.blocked.len();
+        let before =
+            self.entries.len() + self.blocked.len() + self.gunfire.len() + self.crosshair.len();
         self.entries.retain(|(o, _)| o != owner);
+        self.gunfire.retain(|o| o != owner);
+        self.crosshair.retain(|o| o != owner);
         self.blocked.retain(|(o, _)| o != owner);
-        before - self.entries.len() - self.blocked.len()
+        before - self.entries.len() - self.blocked.len() - self.gunfire.len() - self.crosshair.len()
     }
 }
 

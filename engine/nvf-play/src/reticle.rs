@@ -894,8 +894,24 @@ fn draw(
         Query<(&Drawn, &mut Visibility, &mut Node, &mut BackgroundColor, &mut Outline, Option<&Children>), (Without<Root>, Without<Cross>, Without<look::Ring>)>,
         look::Rings,
     ),
-    (texts, (roots, mut rebuild, mut seen), glance, minigames, script, fx): (Query<Entity, With<Texts>>, (Query<Entity, With<Root>>, crate::interface::HudRebuild, Local<u32>), Option<Res<crate::pipboy::glance::Glance>>, Option<Res<crate::minigame_hooks::MinigameState>>, Option<Res<crate::script::ScriptState>>, Option<Res<crate::codemod_hooks::CodemodFxHooks>>),
+    (texts, (roots, mut rebuild, mut seen), glance, minigames, script, fx, bridge, consumed): (
+        Query<Entity, With<Texts>>,
+        (
+            Query<Entity, With<Root>>,
+            crate::interface::HudRebuild,
+            Local<u32>,
+        ),
+        Option<Res<crate::pipboy::glance::Glance>>,
+        Option<Res<crate::minigame_hooks::MinigameState>>,
+        Option<Res<crate::script::ScriptState>>,
+        Option<Res<crate::codemod_hooks::CodemodFxHooks>>,
+        Option<Res<crate::codemod_hooks::CodemodInputHooks>>,
+        Option<Res<crate::codemod_hooks::ControlConsumeState>>,
+    ),
 ) {
+    if let Some(b) = &bridge {
+        b.set_crosshair_visible(false);
+    }
     // A mod's second action is on the screen only if this pass gets to draw it.
     if let Some(m) = mod_second.as_deref_mut().filter(|m| m.0.is_some()) {
         m.0 = None;
@@ -1086,6 +1102,16 @@ fn draw(
     // The player's tweaks: no crosshair in first or in third person (the prompt stays)
     // [design: docs/design/tweaks.md].
     let view_hidden = fx.is_some_and(|b| b.hud_hidden("crosshair")) || reticle_hidden || tweaks.as_ref().is_some_and(|t| if third { t.hide_crosshair_third } else { t.hide_crosshair_first });
+    // Report native visibility before any mod's one-frame hold.
+    if let Some(b) = bridge {
+        b.set_crosshair_visible(
+            !view_hidden
+                && !locks.movement
+                && !tweaks.as_ref().is_some_and(|t| t.crosshair_hidden)
+                && (aimed || plain != look::Shown::Hidden),
+        );
+    }
+    let view_hidden = view_hidden || consumed.is_some_and(|m| m.holds_crosshair_off());
     for (d, mut v, mut node, mut fill, mut edge, children) in &mut bars {
         let on = look::apply(d.0, plain, &look, *spread, colour, (&mut node, &mut fill, &mut edge), children, &mut rings);
         v.set_if_neq(show(!view_hidden && !locks.movement && !aimed && on));
@@ -1290,6 +1316,39 @@ mod tests {
     /// Every character 17 wide: about the game's font 7.
     fn font() -> Font {
         plain_font(36.0, 17.0)
+    }
+
+    #[test]
+    fn a_mod_can_hide_the_arrows_and_still_read_native_visibility() {
+        use crate::codemod_hooks::{CodemodInputHooks, ControlConsumeState};
+        let mut app = App::new();
+        app.insert_resource(State::new(PlayState::Playing))
+            .insert_resource(crate::sim::test_world::sim(Vec::new(), Vec::new()))
+            .init_resource::<Time>()
+            .init_resource::<Target>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<CodemodInputHooks>()
+            .init_resource::<ControlConsumeState>()
+            .insert_resource(DynamicCrosshair(false))
+            .add_systems(Update, draw);
+        app.update();
+        let mut arrows = app.world_mut().query::<(&Cross, &Visibility)>();
+        assert_eq!(arrows.iter(app.world()).filter(|(c, _)| !c.filled).count(), 2);
+        for held in [false, true, false] {
+            let mut controls = app.world_mut().resource_mut::<ControlConsumeState>();
+            controls.clear_frame();
+            if held {
+                assert!(controls.consume_control("test", "crosshair"));
+            }
+            app.update();
+            assert!(app.world().resource::<CodemodInputHooks>().crosshair_visible());
+            let visible = arrows.iter(app.world())
+                .filter(|(c, v)| !c.filled && **v == Visibility::Inherited).count();
+            assert_eq!(visible, if held { 0 } else { 2 });
+        }
+        app.insert_resource(State::new(PlayState::Loading));
+        app.update();
+        assert!(!app.world().resource::<CodemodInputHooks>().crosshair_visible());
     }
 
     #[test]

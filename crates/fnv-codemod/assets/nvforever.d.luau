@@ -578,7 +578,21 @@ declare input: {
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- API 0.3, input.bind.
+    -- Whether the controller is the device in use this frame (WIT pad-input.pad-active). "look-x"
+    -- and "look-y" differ by device: the right stick, -1..1 with up positive, or the mouse's
+    -- motion with down positive. False while the mod has no input (a menu, an unfocused window).
+    pad_active: () -> boolean,
+    -- Dead-zoned sticks (up positive) and analog triggers (0..1).
+    pad_axis: (name: "left-x" | "left-y" | "right-x" | "right-y" | "left-trigger" | "right-trigger") -> number,
     consume_control: (control_name: string) -> (boolean?, HostError?),
+    -- With input.bind, call before the trigger press and renew each tick to block ordinary
+    -- shots and throws in the next combat update. Earlier shots, melee and VATS are unaffected.
+    -- A held trigger can fire on expiry. Equivalent to consume_control("gunfire").
+    hold_fire: () -> (boolean?, HostError?),
+    -- API 0.4, input.bind. Call each gameplay tick to take only the light decision.
+    -- Returns fired, the active binding label and whether to prefix it with "Hold".
+    take_light_toggle: () -> (boolean?, (string | HostError)?, boolean?),
     -- api 0.3.1 (`game-controls`): a game control by its INI name ("Activate", "Use"),
     -- through the player's own bindings. All false outside play.
     control_state: (name: string) -> (ControlState?, HostError?),
@@ -630,6 +644,9 @@ declare camera: {
     set_time_scale_layer: (key: string, scale: number, blend_secs: number) -> (boolean?, HostError?),
     -- API 0.3.1, game.read. Game coordinates, vertical camera FOV.
     player_view: () -> (PlayerView?, HostError?),
+    -- API 0.3, script.functions and game.write. False or nil when the engine or a missing permission says no.
+    set_pov: (view: "first" | "third") -> boolean,
+    get_pov: () -> ("first" | "third")?,
     set_layer: (spec: LayerSpec, patch: CameraLayerPatch) -> (boolean?, HostError?),
     set_layer_with_body: (spec: LayerSpec, patch: CameraLayerPatch, visibility: BodyVisibility) -> (boolean?, HostError?),
     clear_layer: (name: string) -> (boolean?, HostError?),
@@ -717,6 +734,16 @@ declare hud_overlay: {
     update_text: (handle: OwnedHandle, spec: HudTextSpec) -> (boolean?, HostError?),
     draw_icon: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_radial_menu: (spec: RadialMenuSpec) -> (OwnedHandle?, HostError?),
+    -- Whether the engine's crosshair shows, as last drawn (api 0.4, ui.overlay): false in
+    -- menus, down true iron sights or a scope, and when the player has it off. A mod's own
+    -- hide_crosshair does not count.
+    crosshair: () -> ({ visible: boolean }?, HostError?),
+    -- The colour the player has the HUD and the menus in now, 0 to 1 each (api 0.4,
+    -- ui.overlay). The player may change it at any time: ask again when drawing.
+    color: () -> (Rgb?, HostError?),
+    -- Call it each frame the crosshair is to stay off, for a mark of the mod's own; the
+    -- prompt stays. The same as input.consume_control("crosshair"), so it needs input.bind.
+    hide_crosshair: () -> (boolean?, HostError?),
 }
 
 declare combat: {

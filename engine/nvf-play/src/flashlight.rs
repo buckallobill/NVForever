@@ -34,8 +34,10 @@
 //! Test aid: `NVF_PLAY_TEST_CONTROL=<seconds>:flashlight` toggles it as a hold would.
 
 use fnv_extender::traits::*;
-use crate::bindings::{Control, ControlInput};
+use crate::bindings::{Binding, Bindings, Control, ControlInput, InputDevice};
+use crate::codemod_hooks::{CodemodInputHooks, LightToggleView};
 use crate::menu::OpenInventory;
+use crate::pad::binding::PadBinding;
 use crate::{PlaySet, PlayState};
 use bevy::prelude::*;
 
@@ -98,6 +100,8 @@ pub struct MenuKeyHold {
     held: Option<f32>,
     /// The hold has toggled the light already.
     toggled: bool,
+    /// Input staged a light frame for scripts, even if no key fired.
+    pending_light: bool,
 }
 
 impl MenuKeyHold {
@@ -150,6 +154,96 @@ impl MenuKeyHold {
     }
 }
 
+/// The binding itself is cheap to copy. Only format a name if a mod asks.
+#[derive(Clone, Copy)]
+enum LightBinding {
+    Keys(Binding),
+    Pad(PadBinding),
+}
+
+/// From Menu Mode input through this frame's gameplay ticks only. Keep the native
+/// target as it was at input time, even if a script changes the player's aim.
+#[derive(Default)]
+pub(crate) struct LightFrame {
+    binding: Option<LightBinding>,
+    hold: bool,
+    pending: u8,
+    night_vision: Option<bool>,
+}
+
+impl LightFrame {
+    fn new(bindings: &Bindings, held: bool, direct: bool, night_vision: Option<bool>) -> Self {
+        let (binding, hold) = match bindings.device {
+            InputDevice::Controller => {
+                let hold = !bindings.split_moved(Control::ToggleLight);
+                let control = if hold {
+                    Control::MenuMode
+                } else {
+                    Control::ToggleLight
+                };
+                let pad = bindings.pad_binding(control);
+                // A hold binding already includes the prefix in its displayed name.
+                (pad.map(LightBinding::Pad), hold && !matches!(pad, Some(PadBinding::Hold(_))))
+            }
+            InputDevice::KeyboardMouse => {
+                // A dedicated keyboard/mouse key coexists with the Menu Mode hold.
+                let split = bindings.get(Control::ToggleLight);
+                let hold = held || split == Binding::default();
+                let key = if hold {
+                    bindings.get(Control::MenuMode)
+                } else {
+                    split
+                };
+                (
+                    (key != Binding::default()).then_some(LightBinding::Keys(key)),
+                    hold,
+                )
+            }
+        };
+        Self {
+            binding,
+            hold,
+            pending: u8::from(held) + u8::from(direct),
+            night_vision,
+        }
+    }
+
+    pub(crate) fn snapshot(&self) -> LightToggleView {
+        let label = match self.binding {
+            Some(LightBinding::Keys(key)) => Some(key.text()),
+            Some(LightBinding::Pad(pad)) => pad.shown(crate::pad::pad_labels()),
+            None => None,
+        };
+        LightToggleView {
+            // Scope switches must reach native_toggle even when a mod takes personal light input.
+            fired: self.pending != 0 && self.night_vision.is_none(),
+            hint: label.map(|label| (label, self.hold)),
+        }
+    }
+
+    pub(crate) fn claim(&mut self) {
+        self.pending = 0;
+    }
+
+    fn finish(self, light: &mut Flashlight) {
+        for _ in 0..self.pending {
+            native_toggle(light, self.night_vision);
+        }
+    }
+}
+
+fn native_toggle(light: &mut Flashlight, night_vision: Option<bool>) {
+    if let Some(off_first) = night_vision {
+        let on = crate::aim_zoom::switch_night_vision(off_first);
+        info!(
+            "scope: night vision switched {} (tweak)",
+            if on { "on" } else { "off" }
+        );
+    } else {
+        light.toggle();
+    }
+}
+
 pub struct FlashlightPlugin;
 
 impl Plugin for FlashlightPlugin {
@@ -165,7 +259,18 @@ impl Plugin for FlashlightPlugin {
 /// once a frame, after the scripts, the game is told whether it is on, and a script's on
 /// or off since then switches it (`fnv_game::Game::sync_pipboy_light`, which keeps the
 /// scripts' own timing). Detection, which counts the light, runs after this.
-pub fn script_light(mut light: ResMut<Flashlight>, mut script: Option<ResMut<crate::script::ScriptState>>) {
+pub fn script_light(
+    mut light: ResMut<Flashlight>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+    bridge: Option<Res<CodemodInputHooks>>,
+    mut hold: ResMut<MenuKeyHold>,
+) {
+    // Resolve even when the guest skipped this tick, before script readback and detection.
+    if let Some(bridge) = bridge.filter(|_| std::mem::take(&mut hold.pending_light)) {
+        bridge
+            .replace_light_frame(Default::default())
+            .finish(&mut light);
+    }
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     if rt.game.sync_pipboy_light(light.on).is_some_and(|on| on != light.on) {
         light.toggle();
@@ -184,35 +289,51 @@ pub(crate) fn menu_key(
     sim: Option<Res<crate::sim::SimState>>,
     modals: Option<Res<crate::codemod_hooks::CodemodModalHooks>>,
     locks: crate::seamless::fade::LockSources,
+    bridge: Option<Res<CodemodInputHooks>>,
+    script: Option<Res<crate::script::ScriptState>>,
 ) {
     // The player's Night Vision Toggle tweak: with a night-vision scope up, the light's
     // key switches its night vision instead [design: docs/design/tweaks.md].
     let nv = tweaks.as_ref().filter(|t| t.night_vision_toggle && crate::aim_zoom::night_scope_up()).map(|t| t.night_vision_off_first);
-    let toggle = |light: &mut Flashlight| match nv {
-        Some(off_first) => {
-            let on = crate::aim_zoom::switch_night_vision(off_first);
-            info!("scope: night vision switched {} (tweak)", if on { "on" } else { "off" });
-        }
-        None => light.toggle(),
-    };
     let playing = *state.get() == PlayState::Playing
         && !modals.is_some_and(|b| b.any_open());
     // The night-vision switch is the scope's, not the Pip-Boy light's: the lock leaves it alone.
     let may = nv.is_some() || key_may_switch(light.on, script_holds_pipboy(&locks));
     let light_on_hold = may && !input.bindings.split_moved(Control::ToggleLight);
     let threshold = hold_seconds(sim.as_ref().and_then(|s| s.world.setting_f32("fPlayerPipBoyLightTimer")));
-    match hold.step_with_threshold(input.pressed(Control::MenuMode), input.just_pressed(Control::MenuMode), time.delta_secs(), playing, light_on_hold, threshold) {
-        KeyOutcome::Nothing => {}
-        KeyOutcome::OpenInventory => {
-            inventory.write(OpenInventory);
-        }
-        KeyOutcome::ToggleLight => toggle(&mut light),
+    let outcome = hold.step_with_threshold(
+        input.pressed(Control::MenuMode),
+        input.just_pressed(Control::MenuMode),
+        time.delta_secs(),
+        playing,
+        light_on_hold,
+        threshold,
+    );
+    if outcome == KeyOutcome::OpenInventory {
+        inventory.write(OpenInventory);
     }
     // The Tweaks tab's own light key [design: docs/design/tweaks.md]; with a controller,
     // Toggle Light's own binding once it has one.
-    if playing && input.just_pressed(Control::ToggleLight) {
+    let direct = playing && input.just_pressed(Control::ToggleLight);
+    let held = outcome == KeyOutcome::ToggleLight;
+    let can_claim = || {
+        script
+            .as_deref()
+            .and_then(|s| s.rt.as_ref())
+            .and_then(|rt| rt.codemods.as_deref())
+            .is_some_and(|session| session.accepts_light_input())
+    };
+    if let Some(bridge) = bridge.filter(|_| playing && can_claim()) {
+        bridge.replace_light_frame(LightFrame::new(&input.bindings, held, direct && may, nv));
+        hold.pending_light = true;
+        return;
+    }
+    if held {
+        native_toggle(&mut light, nv);
+    }
+    if direct {
         if may {
-            toggle(&mut light);
+            native_toggle(&mut light, nv);
         } else {
             info!("flashlight: Toggle Light ignored, a script has disabled the player's controls (Pip-Boy)");
         }
@@ -222,6 +343,69 @@ pub(crate) fn menu_key(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_light_hint_prefixes_hold_only_once() {
+        let mut keys = Bindings::default();
+        keys.set_pad_binding(Control::ToggleLight, Some(PadBinding::BuiltIn));
+        keys.device = InputDevice::Controller;
+        let button = GamepadButton::East;
+        for (binding, prefix) in [
+            (PadBinding::Press(crate::pad::PadInput::Button(button)), true),
+            (PadBinding::Hold(button), false),
+        ] {
+            keys.set_pad_binding(Control::MenuMode, Some(binding));
+            let hint = LightFrame::new(&keys, true, false, None).snapshot().hint.unwrap();
+            assert_eq!(hint, (binding.shown(crate::pad::pad_labels()).unwrap(), prefix));
+        }
+    }
+
+    #[test]
+    fn script_light_drains_only_a_staged_frame() {
+        let mut app = App::new();
+        app.init_resource::<Flashlight>()
+            .init_resource::<MenuKeyHold>()
+            .init_resource::<CodemodInputHooks>()
+            .add_systems(Update, script_light);
+        let bridge = app.world().resource::<CodemodInputHooks>().clone();
+        let toggle = || LightFrame::new(&Bindings::default(), false, true, None);
+        bridge.replace_light_frame(toggle());
+        app.update();
+        assert_eq!(app.world().resource::<Flashlight>().toggles, 0);
+        app.world_mut().resource_mut::<MenuKeyHold>().pending_light = true;
+        app.update();
+        assert_eq!(app.world().resource::<Flashlight>().toggles, 1);
+        assert!(!bridge.replace_light_frame(toggle()).snapshot().fired);
+        app.update();
+        assert_eq!(app.world().resource::<Flashlight>().toggles, 1);
+    }
+
+    #[test]
+    fn a_scope_switch_stays_pending_for_the_scope_only() {
+        for (held, direct) in [(true, false), (false, true)] {
+            let frame = LightFrame::new(&Bindings::default(), held, direct, Some(false));
+            assert!(!frame.snapshot().fired);
+            assert_eq!(frame.pending, 1);
+            assert_eq!(frame.night_vision, Some(false));
+            assert!(LightFrame::new(&Bindings::default(), held, direct, None).snapshot().fired);
+        }
+    }
+
+    #[test]
+    fn a_light_claim_leaves_taps_alone_and_falls_back_when_unclaimed() {
+        let keys = Bindings::default();
+        let mut light = Flashlight::default();
+        let mut frame = LightFrame::new(&keys, true, false, None);
+        assert!(frame.snapshot().fired);
+        frame.claim();
+        assert!(!frame.snapshot().fired);
+        frame.finish(&mut light);
+        assert!(!light.on);
+        LightFrame::new(&keys, false, false, None).finish(&mut light);
+        assert!(!light.on);
+        LightFrame::new(&keys, false, true, None).finish(&mut light);
+        assert!(light.on);
+    }
 
     /// Run the key down for `secs` in frames of `dt`, then up; every outcome but Nothing.
     fn hold_for(h: &mut MenuKeyHold, secs: f32, dt: f32) -> Vec<KeyOutcome> {
