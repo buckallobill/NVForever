@@ -25,7 +25,7 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     crate::experience::award(g, crate::experience::Source::Script, n);
     // For co-op guests: part of a completed quest's reward, or script XP of its own
     // (`crate::coop_rewards`). A challenge's reward is the host's own.
-    if !challenge {
+    if !g.story_taker() && !challenge {
         g.coop_rewards.gain(g.frame, n, 0);
     }
     none()
