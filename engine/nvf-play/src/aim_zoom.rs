@@ -211,6 +211,10 @@ pub struct Scope {
     pub lens_3d: bool,
 }
 
+/// The world camera behind the circular 3D scope, shared with real-time V.A.T.S.
+#[derive(Component)]
+pub struct LensCamera;
+
 /// 3D scopes (docs/design/scope-3d-lens.md, a test version): the zoomed world is drawn in
 /// the lens of the first-person weapon's scope instead of the full-screen picture.
 /// `on` is the settings switch; `lens` is set by nvforever while the first-person weapon

@@ -223,10 +223,7 @@ impl ExtractResource<RenderApp> for ScopeCompositeTargets {
     }
 }
 
-/// The second world camera of a 3D scope (it takes the sun visibility too:
-/// sun_visibility.rs).
-#[derive(Component)]
-pub(crate) struct LensCamera;
+pub(crate) use nvf_play::aim_zoom::LensCamera;
 
 pub struct ScopeViewPlugin;
 

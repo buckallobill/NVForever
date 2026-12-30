@@ -593,6 +593,65 @@ fn semi_automatic_cycle_and_reload() {
 }
 
 #[test]
+fn realtime_moves_the_hit_delay_into_recovery_only_for_its_own_shots() {
+    let t = CombatTuning::default();
+    let w = gun(20);
+    let timing = Timing::of(&w, &ClipTiming { hit_time: Some(0.25), ..Default::default() }, &t);
+    let mut cycle = Cycle::new(&w, timing, false, 2);
+    let pull = Input { trigger: true, dt: 0.0625, ..Default::default() };
+    assert_eq!(shots(&cycle.step_realtime(&t, pull, u32::MAX)), 1);
+    assert_eq!(cycle.phase, Phase::Cooldown { left: 0.4375 });
+    assert!(cycle.step_realtime(&t, Input { dt: 0.4375, ..Default::default() }, u32::MAX).is_empty());
+    assert_eq!(shots(&cycle.step(&t, pull)), 0);
+    assert_eq!(cycle.phase, Phase::WindUp { left: 0.1875 });
+    let rest = Input { dt: 0.1875, ..Default::default() };
+    assert_eq!(shots(&cycle.step_realtime(&t, rest, u32::MAX)), 1);
+    assert_eq!(cycle.phase, Phase::Cooldown { left: 0.25 });
+}
+
+#[test]
+fn realtime_pulls_do_not_wait_for_recovery_or_a_closing_reload() {
+    let t = CombatTuning::default();
+    let w = WeaponStats { clip_size: 20, ..gun(20) };
+    let timing = Timing { interval: 0.125, fire_delay: 0.0, ..Timing::of(&w, &ClipTiming::default(), &t) };
+    let pull = Input { trigger: true, dt: 0.03125, ..Default::default() };
+    let release = Input { trigger: false, ..pull };
+    let mut cycle = Cycle::new(&w, timing, false, 20);
+    cycle.semi_auto_queue = 0.25;
+    assert_eq!(shots(&cycle.step_realtime(&t, pull, u32::MAX)), 1);
+    // Neither the shot itself nor a fresh early pull can become the next shot.
+    for input in [release, pull, release, release] {
+        assert_eq!(shots(&cycle.step_realtime(&t, input, u32::MAX)), 0);
+    }
+    assert_eq!(shots(&cycle.step_realtime(&t, pull, u32::MAX)), 1);
+
+    for phase in [Phase::Cooldown { left: 0.0625 }, Phase::ReloadClose { left: 0.0625, taken: 1 }] {
+        let mut normal = Cycle::new(&w, timing, false, 20);
+        normal.phase = phase;
+        normal.semi_auto_queue = 0.25;
+        let mut realtime = normal.clone();
+        assert_eq!(shots(&normal.step(&t, pull)), 0);
+        let mut entering = normal.clone();
+        assert_eq!(shots(&normal.step(&t, release)), 1, "ordinary grace remains for {phase:?}");
+        assert_eq!(shots(&entering.step_realtime(&t, release, u32::MAX)), 0, "no inherited pull");
+        assert_eq!(shots(&realtime.step_realtime(&t, pull, u32::MAX)), 0);
+        assert_eq!(shots(&realtime.step(&t, release)), 0, "no pull survives exit");
+        assert_eq!(shots(&realtime.step(&t, pull)), 1, "a new pull works after exit");
+    }
+}
+
+#[test]
+fn realtime_automatic_does_not_leave_a_shot_armed_after_a_long_tick() {
+    let t = CombatTuning::default();
+    let w = WeaponStats { automatic: true, fire_rate: 16.0, clip_size: 20, ..gun(20) };
+    let mut cycle = Cycle::new(&w, Timing::of(&w, &ClipTiming::default(), &t), false, 20);
+    cycle.phase = Phase::Cooldown { left: 0.03125 };
+    let pull = Input { trigger: true, dt: 0.25, ..Default::default() };
+    assert_eq!(shots(&cycle.step_realtime(&t, pull, u32::MAX)), 2);
+    assert_eq!(shots(&cycle.step_realtime(&t, Input { trigger: false, ..pull }, u32::MAX)), 0);
+}
+
+#[test]
 fn the_tweaks_keep_a_semi_auto_pull_and_reload_in_recovery() {
     // docs/design/tweaks.md: bSemiAutoQueue and bReloadWhileFiring.
     let t = CombatTuning::default();

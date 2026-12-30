@@ -5251,8 +5251,9 @@ pub(crate) fn fire(
     // below, with the weapon's effects at hand).
     let eject_now = anim.ejects != c.ejects_seen;
     c.ejects_seen = anim.ejects;
-    // VATS mode's marked shot due now: the point it goes straight at (vats-mode.md §9.1).
-    let (mut vats_shot, mut vats_crit, mut vats_dismember) = match vats.as_deref_mut() {
+    // Only playback can force a shot. Real Time can aim a round after the trigger
+    // and the weapon's cycle have fired it, never start one here.
+    let (mut vats_shot, mut vats_crit, mut vats_dismember) = match vats.as_deref_mut().filter(|v| !v.real_time_active()) {
         Some(v) => (v.take_shot(), v.take_shot_crit_roll(), v.take_dismember_roll()),
         None => (None, None, None),
     };
@@ -5346,7 +5347,13 @@ pub(crate) fn fire(
     let god = god_mode();
     // Before the weapon's readiness: a holstered gun, the HUD and VATS mode see the same count.
     cycle.magazine = magazine_in_hand(cycle.magazine, player_count(&sim, c.ammo), cycle.no_ammo, cycle.regen.is_some(), god);
+    let real_time_gun = !c.self_ammo && vats.as_deref().is_some_and(|v| v.real_time_active() && v.rt_weapon_matches(id));
     if !anim.ready {
+        if real_time_gun && !cycle.automatic {
+            // The cycle won't see this pull. Don't let it look fresh when the gun is ready.
+            control.trigger = false;
+            control.trigger_suspended = false;
+        }
         if vats_shot.is_some() {
             info!("combat: the VATS mode shot could not leave (the weapon is not out)");
             if let Some(v) = vats.as_deref_mut() {
@@ -5506,6 +5513,11 @@ pub(crate) fn fire(
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
     let trigger = control.trigger && !broken_in_hand(&sim, id);
+    if real_time_gun && !cycle.automatic && control.trigger && !trigger {
+        // A repair while Use stays down must not turn the blocked pull into a shot.
+        control.trigger = false;
+        control.trigger_suspended = false;
+    }
     let input = Input { trigger, reload: reload && !god, dt: own_dt, carried };
     // ITR `ForceReload` requires a weapon in hand [documented: ForceReload]; keeping the
     // player request across draw/recovery and forcing the weapon's own reload cycle even
@@ -5519,8 +5531,12 @@ pub(crate) fn fire(
     } else {
         false
     };
-    let mut before_rt = vats.as_deref().filter(|v| v.real_time_active()).map(|_| cycle.clone());
-    let mut events = cycle.step(&c.tuning, input);
+    let mut before_rt = real_time_gun.then(|| cycle.clone());
+    let mut events = if real_time_gun {
+        cycle.step_realtime(&c.tuning, input, u32::MAX)
+    } else {
+        cycle.step(&c.tuning, input)
+    };
     if forced_reload_started {
         events.insert(0, Event::ReloadStarted);
     }
@@ -5543,10 +5559,9 @@ pub(crate) fn fire(
     };
     // Real-time V.A.T.S.: the rounds that left on the trigger go at its point (a hit
     // straight at the lit part, a miss wide of it); the mode spends their AP.
-    let winding = matches!(cycle.phase, fnv_combat::attack::Phase::WindUp { .. });
-    let rt_aim = vats.as_deref_mut().filter(|v| v.real_time_active() && !c.self_ammo && vats_shot.is_none()).and_then(|v| {
+    let rt_aim = vats.as_deref_mut().filter(|_| real_time_gun && vats_shot.is_none()).and_then(|v| {
         let rounds = events.iter().filter(|e| matches!(e, Event::Fired { .. })).count() as u32;
-        v.rt_gun_cycle(id, was_winding, winding, trigger, rounds)
+        v.rt_gun_fired(id, rounds)
     });
     let vats_shot = vats_shot.or(rt_aim);
     // A pull whose shot waits for the clip's `Hit` key: the clip starts now (`wind_ups`).
@@ -5912,7 +5927,7 @@ pub(crate) fn fire(
                     if (broke || jams) && rt_aim.is_some() {
                         // The cycle may already have consumed later shots or begun a reload.
                         if let Some(mut prior) = before_rt.take() {
-                            let _ = prior.step_through(&c.tuning, input, processed);
+                            let _ = prior.step_realtime(&c.tuning, input, processed);
                             *cycle = prior;
                         }
                         if let Some(v) = vats.as_deref_mut() {

@@ -645,8 +645,8 @@ const CAM_PATIENCE: f64 = 1.0;
 /// attack belongs in it; the moment before is for the eye to find the attacker].
 pub const SHOOT_LEAD: f64 = 0.25;
 
-/// Camera frustum snapshot captured on entering Classic VATS so re-scans while the
-/// camera turns and zooms onto a selected target keep the entering view's frustum.
+/// Classic keeps the entering view across re-scans. Real time samples the last
+/// projected view each frame while aiming.
 #[derive(Debug, Clone, Copy)]
 struct EntryFrustum {
     clip_from_view: Mat4,
@@ -1312,13 +1312,14 @@ impl VatsMode {
         std::mem::take(&mut self.downed)
     }
 
-    /// Resolve Real Time's aim against what the normal gun cycle actually did.
-    pub(crate) fn rt_gun_cycle(&mut self, weapon: FormId, was_winding: bool, winding: bool, trigger: bool, rounds: u32) -> Option<[f32; 3]> {
+    /// Only rounds the gun actually fired can use this frame's aim or spend AP.
+    pub(crate) fn rt_gun_fired(&mut self, weapon: FormId, rounds: u32) -> Option<[f32; 3]> {
         let aim = self.rt_aim.take();
-        if !self.rt_weapon_matches(weapon) {
+        if rounds == 0 || !self.rt_weapon_matches(weapon) {
             return None;
         }
-        self.rt.as_mut()?.gun_cycle(aim, was_winding, winding, trigger, rounds)
+        self.rt.as_mut()?.fired(rounds);
+        aim
     }
 
     pub(crate) fn rt_interrupt(&mut self, processed: u32) {
@@ -2084,7 +2085,11 @@ fn read_keys(
         vats.keys.toggle = false;
         info!("vats mode: drawing the weapon first");
     }
-    if vats.holds_input() {
+    if vats.phase == Phase::Drawing && in_use == VatsStyle::RealTime {
+        // Let a press on the ready frame through, without carrying a pull from the draw.
+        control.trigger &= input.just_pressed(Control::Use);
+        control.trigger_suspended = false;
+    } else if vats.holds_input() {
         // Held back, not let go: a Use still held when the mode ends fires (#9034). Only a
         // trigger held before the mode took Use for itself: while it chooses targets (or
         // draws the weapon first), a new Use is its mark key, and a mark press still held
@@ -2247,6 +2252,10 @@ fn update(
         Some("the player died")
     } else if held {
         Some("a conversation or a script's menu began")
+    } else if v.active() && *style == VatsStyle::RealTime {
+        // A live style lock can change mid-selection or mid-volley. Drop the
+        // previous style's marks before another attack can be handed to combat.
+        Some("the V.A.T.S. style changed to Real Time")
     } else if v.phase == Phase::Drawing && waiting_for_host {
         Some("waiting for the host's V.A.T.S. style lock")
     } else if v.phase == Phase::Drawing && !control.weapon_out {
@@ -3910,6 +3919,8 @@ struct Preview {
     built_at: f64,
     /// The classic style: the actor's health now and at most.
     health: Option<(f32, f32)>,
+    /// The real-time style: the point over the target's head its label stands on.
+    above: Option<[f32; 3]>,
 }
 
 /// The preview's actor, when the crosshair is not on one, is the nearest valid actor
@@ -4062,6 +4073,14 @@ fn parts_of(phys: &PhysState, parts: &ActorParts, actor: u32, limb: impl Fn(u8) 
     out.into_iter().map(|(_, g)| g).collect()
 }
 
+/// A 3D scope's sight line sways independently of the main camera.
+fn preview_ray(v: &VatsMode, control: &PlayerControl, player: &Player) -> ([f32; 3], [f32; 3]) {
+    if let Some(view) = v.rt.as_ref().filter(|rt| rt.lens).and_then(|rt| rt.view.as_ref()) {
+        return (space::to_game(view.transform.translation()), space::to_game(*view.transform.forward()));
+    }
+    Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir())
+}
+
 /// While marking, every body part's chance on the previewed target (§17.5): the target and
 /// its parts' spots are worked out again when the target changes and every
 /// [`PREVIEW_REBUILD`]; their points, chances and sight every frame.
@@ -4079,7 +4098,7 @@ fn preview(
     control: &PlayerControl,
     chosen: Option<(ClassicTarget, usize)>,
 ) {
-    let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
+    let (from, dir) = preview_ray(v, control, player);
     let reach = v.weapon.as_ref().map_or(REACH, |w| w.reach);
     // An explicit target comes from Classic selection or a validated body touch.
     // The touch consumer resolves the actual part after this preview is built;
@@ -4088,7 +4107,14 @@ fn preview(
         Some((target, _)) => (Some(target), None),
         None => {
             let filter = shot_filter(phys);
-            match preview_target(phys, script.as_deref(), from, dir, reach, &filter) {
+            let found = if let Some(rt) = &v.rt {
+                let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+                let sight = if control.aiming && rt.view.is_none() { combat.sight_fov_with(game).map_or(0.0, |(_, f)| f) } else { 0.0 };
+                realtime::target(v, phys, script.as_deref_mut(), sim, player.eye(), from, dir, reach, &filter, sight)
+            } else {
+                preview_target(phys, script.as_deref(), from, dir, reach, &filter)
+            };
+            match found {
                 Some((actor, part)) => (Some(ClassicTarget::Actor(actor)), part),
                 None => (None, None),
             }
@@ -4106,7 +4132,7 @@ fn preview(
         pv.parts.clear();
         pv.health = None;
         match target {
-            Some(ClassicTarget::Actor(actor)) if barred(v, script.as_deref_mut(), sim, actor).is_ok() => {
+            Some(ClassicTarget::Actor(actor)) if (chosen.is_none() && v.real_time_active()) || barred(v, script.as_deref_mut(), sim, actor).is_ok() => {
                 let mut groups = parts_of(phys, parts, actor, |p| combat.vats_part(parts, actor, Some(p)).and_then(|b| fnv_game::combat::limb_condition(b.actor_value.as_deref()?)));
                 // A part that is gone is no choice, and no part of one (#9886).
                 for group in &mut groups {
@@ -4135,7 +4161,8 @@ fn preview(
                             let mut seen = Vec::with_capacity(several.len());
                             for &q in several {
                                 if let Some(at) = point_of(phys, actor, Some(q)) {
-                                    seen.push((q, crate::combat::distance(player.eye(), at), in_sight(phys, player.eye(), at)));
+                                    let visible = v.rt.as_ref().is_none_or(|rt| rt.in_view(at)) && in_sight(phys, player.eye(), at);
+                                    seen.push((q, crate::combat::distance(player.eye(), at), visible));
                                 }
                             }
                             aim_part(&seen, under.flatten(), was.iter().copied().find(|q| several.contains(q)))
@@ -4425,8 +4452,12 @@ fn preview(
             p.spot.chance = live_chance(script.as_deref_mut(), sim, target_id, w, chance_of(&p.spot, w, eye, combat.vats_cone));
             // With one capsule the whole actor is under the crosshair whenever it is.
             p.under = under.is_some_and(|u| one || p.covers(u));
-            // A part marked already shows its mark's label only.
-            p.shown = queued == 0 && in_sight(phys, from, p.spot.point);
+            // Real time chooses from these points before drawing. A queued mark has its own label.
+            p.shown = if let Some(rt) = &v.rt {
+                p.under || (rt.in_view(p.spot.point) && in_sight(phys, eye, p.spot.point))
+            } else {
+                queued == 0 && in_sight(phys, from, p.spot.point)
+            };
         }
     }
     v.preview = pv;
@@ -5403,7 +5434,7 @@ struct MarkCross(usize);
 
 fn spawn_marks(mut commands: Commands) {
     for i in 0..MAX_PREVIEW {
-        commands.spawn((Node { position_type: PositionType::Absolute, ..default() }, Visibility::Hidden, GlobalZIndex(5), PreviewLabel { i, shown: String::new(), width: 0.0 }));
+        commands.spawn((Node { position_type: PositionType::Absolute, ..default() }, Visibility::Hidden, GlobalZIndex(5), PreviewLabel { i, shown: String::new(), width: 0.0, tint: None }));
     }
     // The classic style's bars: one a part's label, each a dark ground and its filled share.
     for i in 0..MAX_PREVIEW {
@@ -5562,6 +5593,13 @@ struct PreviewLabel {
     i: usize,
     shown: String,
     width: f32,
+    tint: Option<[u8; 3]>,
+}
+
+impl PreviewLabel {
+    fn needs_draw(&self, text: &str, hud: Option<[u8; 3]>) -> bool {
+        self.shown != text || self.tint != hud
+    }
 }
 
 /// The part under the crosshair's preview: the amber lifted this far towards white,
@@ -5605,6 +5643,14 @@ pub fn preview_text(out: &mut String, part: &str, chance: f32, under: bool) {
     }
 }
 
+/// Keep a real-time label and its condition bar together at the edges of the view.
+fn above_position(at: Vec2, screen: Vec2, w: f32, tall: f32, px: f32, bar: bool) -> (f32, f32) {
+    let width = if bar { w.max(BAR_MIN_WIDTH * px) } else { w };
+    let height = if bar { tall.max(tall * 0.92 + (BAR_HEIGHT * px).max(2.0)) } else { tall };
+    let left = (at.x - width / 2.0).min(screen.x - width).max(0.0);
+    (left + (width - w) / 2.0, (at.y - tall).min(screen.y - height).max(0.0))
+}
+
 /// Put each previewed part's chance on its point (§17.5): centred on it, a label that
 /// would overlap one placed before it moved down a line, so a far actor's labels stay
 /// apart.
@@ -5621,7 +5667,7 @@ fn draw_previews(
     mut text: Local<String>,
     mut placed: Local<Vec<[f32; 4]>>,
     mut labels: Query<(Entity, &mut PreviewLabel, &mut Node, &mut Visibility)>,
-    mut bars: Query<(&PreviewBar, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<ClassicHeader>)>,
+    mut bars: Query<(&PreviewBar, &mut Node, &mut Visibility, &mut BackgroundColor), (Without<PreviewLabel>, Without<ClassicHeader>)>,
     mut header: Query<(Entity, &mut ClassicHeader, &mut Node, &mut Visibility), (Without<PreviewLabel>, Without<PreviewBar>)>,
     tiles: Option<Res<crate::tiles::vats_menu::VatsTiles>>,
 ) {
@@ -5630,6 +5676,9 @@ fn draw_previews(
     let from_file = tiles.is_some_and(|t| t.drawn);
     // New letters (`crate::vector_font::screen_face`): every label drawn again.
     let stale = face_.stale();
+    // Real time's label is in the HUD's colour, over the target's head.
+    let hud = vats.real_time_active().then(crate::interface::hud_rgb);
+    let above = hud.and(vats.preview.above);
     // Each bar's place and share this frame: left, top, width, share.
     let mut bar_at: [Option<[f32; 4]>; MAX_PREVIEW] = [None; MAX_PREVIEW];
     // The HUD's lengths at the UI scale (`crate::interface::hud_units`, #1631): the
@@ -5651,7 +5700,7 @@ fn draw_previews(
     for e in order.into_iter().flatten() {
         let Ok((e, mut label, mut node, mut vis)) = labels.get_mut(e) else { continue };
         let next = shown.next();
-        let at = next.zip(camera).and_then(|((_, p), (cam, t))| cam.world_to_viewport(t, space::to_bevy(p)).ok());
+        let at = next.zip(camera).and_then(|((_, p), (cam, t))| cam.world_to_viewport(t, space::to_bevy(above.unwrap_or(p))).ok());
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
             *vis = want;
@@ -5662,9 +5711,13 @@ fn draw_previews(
             use std::fmt::Write;
             let _ = write!(text, " x{}", p.queued);
         }
-        if label.shown != *text || stale {
+        if label.needs_draw(&text, hud) || stale {
             let f = face_.get_or_make(|| crate::interface::screen_face(LABEL_FONT, plain_font(36.0, 15.0), data.as_deref(), &mut images, bc_supported(formats.as_deref())));
-            let colour = if p.under { PREVIEW_UNDER_COLOUR } else { LABEL_COLOUR };
+            let colour = match hud {
+                Some([r, g, b]) => Color::srgb_u8(r, g, b),
+                None if p.under => PREVIEW_UNDER_COLOUR,
+                None => LABEL_COLOUR,
+            };
             let line = f.font.lines(&text, None).into_iter().next();
             label.width = line.as_ref().map_or(0.0, |l| l.width);
             commands.entity(e).despawn_related::<Children>().with_children(|c| {
@@ -5673,9 +5726,13 @@ fn draw_previews(
                 }
             });
             label.shown.clone_from(&text);
+            label.tint = hud;
         }
         let w = label.width * px;
-        let (x, mut y) = (at.x - w / 2.0, at.y - tall / 2.0);
+        let (mut x, mut y) = (at.x - w / 2.0, at.y - tall / 2.0);
+        if above.is_some() {
+            (x, y) = above_position(at, Vec2::new(width, height), w, tall, px, p.condition.is_some());
+        }
         while placed.iter().any(|r| x < r[0] + r[2] && r[0] < x + w && y < r[1] + r[3] && r[1] < y + tall) {
             y += tall;
         }
@@ -5684,7 +5741,8 @@ fn draw_previews(
         node.top = Val::Px(y);
         if let Some(share) = p.condition {
             let bw = w.max(BAR_MIN_WIDTH * px);
-            bar_at[label.i] = Some([at.x - bw / 2.0, y + tall * 0.92, bw, share]);
+            let left = if above.is_some() { x + (w - bw) / 2.0 } else { at.x - bw / 2.0 };
+            bar_at[label.i] = Some([left, y + tall * 0.92, bw, share]);
         }
     }
     drop(shown);
@@ -5713,7 +5771,11 @@ fn draw_previews(
         node.left = Val::Px(width / 2.0 - h.width * px / 2.0);
         node.top = Val::Px(top);
     }
-    for (bar, mut node, mut vis) in &mut bars {
+    let fill = hud.map_or(LABEL_COLOUR, |[r, g, b]| Color::srgb_u8(r, g, b));
+    for (bar, mut node, mut vis, mut ground) in &mut bars {
+        if bar.fill && ground.0 != fill {
+            ground.0 = fill;
+        }
         let at = bar_at.get(bar.i).copied().flatten();
         let want = if at.is_some() { Visibility::Inherited } else { Visibility::Hidden };
         if *vis != want {
@@ -6256,7 +6318,7 @@ mod tests {
         let head = Spot { point: [900.0, 0.0, 60.0], part: "Head".into(), base: 30.0, size: 0.4, ..Default::default() };
         let mut v = VatsMode { phase: Phase::Marking, queue: MarkQueue::new(20.0, 1, 100), weapon: Some(gun.clone()), style: VatsStyle::DeadEye, ..Default::default() };
         let previewed = chance_of(&head, &gun, [0.0; 3], Some(1.5));
-        v.preview = Preview { health: None, target: Some(ClassicTarget::Actor(7)), parts: vec![PreviewPart { part: Some(1), group: vec![1], spot: Spot { chance: previewed, ..head.clone() }, shown: true, under: true, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] }], built_at: 0.0 };
+        v.preview = Preview { health: None, target: Some(ClassicTarget::Actor(7)), parts: vec![PreviewPart { part: Some(1), group: vec![1], spot: Spot { chance: previewed, ..head.clone() }, shown: true, under: true, queued: 0, condition: None, damage: 0.0, custom_offset: [0.0; 3] }], built_at: 0.0, above: None };
         // Marked, the part's chance is worked out again the marks' way: the same figure.
         v.queue.push(FormId(7), Some(1), f32::INFINITY).unwrap();
         v.spots.push(head);
@@ -6285,6 +6347,27 @@ mod tests {
         assert_eq!(classic_look_at(false, None, Some(LEAVE_FADE)), [0.0; 4]);
         // Dead Eye keeps its swipe.
         assert!(look_at(true, Some(0.1), None)[1] > 0.0);
+    }
+
+    #[test]
+    fn a_hidden_preview_keeps_the_tint_of_its_last_glyphs() {
+        let mut label = PreviewLabel { i: 0, shown: "[Arm 50%]".into(), width: 80.0, tint: None };
+        let hud = Some([30, 200, 90]);
+        assert!(label.needs_draw("[Arm 50%]", hud));
+        label.tint = hud;
+        assert!(!label.needs_draw("[Arm 50%]", hud));
+        assert!(label.needs_draw("[Arm 50%]", Some([90, 80, 70])));
+        assert!(label.needs_draw("[Arm 50%]", None));
+    }
+
+    #[test]
+    fn a_clamped_label_keeps_its_whole_condition_bar() {
+        let screen = Vec2::new(800.0, 600.0);
+        for (edge, centre) in [(-20.0, 30.0), (850.0, 770.0)] {
+            let (x, y) = above_position(Vec2::new(edge, 630.0), screen, 40.0, LABEL_HEIGHT, 1.0, true);
+            assert_eq!(x + 20.0, centre);
+            assert!(y + LABEL_HEIGHT * 0.92 + BAR_HEIGHT <= screen.y + 1e-3);
+        }
     }
 
     #[test]
