@@ -238,6 +238,11 @@ impl HostLine {
 }
 
 impl SharedAudio {
+    #[cfg(feature = "test-support")]
+    pub(crate) fn set_guest_clock(&mut self, offset: f64) {
+        self.offset = Some(offset);
+    }
+
     /// The shared clock at this game's real time `local`, in a session once known.
     pub fn now(&self, local: f64) -> Option<f64> {
         self.offset.filter(|_| self.on).map(|o| local + o)

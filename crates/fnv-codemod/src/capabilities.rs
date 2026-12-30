@@ -252,7 +252,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v04(
         "audio.radio",
-        "Register Zero-ESP Pip-Boy radio stations, DJ hooks, and adaptive multi-stem music",
+        "Play spatial radio sources, register Pip-Boy stations, queue DJ lines and control music stems",
         &["radio-audio"],
     ),
     v04(

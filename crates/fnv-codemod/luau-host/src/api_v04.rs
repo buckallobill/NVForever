@@ -215,6 +215,74 @@ pub fn install(lua: &Lua) -> Result<()> {
 
 fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
     let m = lua.create_table()?;
+    fn line_table(lua: &Lua, line: radio_audio::SourceLine) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("file", line.file)?;
+        t.set("flat_file", line.flat_file)?;
+        t.set("song", line.song)?;
+        t.set("into", line.into)?;
+        Ok(t)
+    }
+    m.set(
+        "stations",
+        lua.create_function(|lua, ()| match radio_audio::game_stations() {
+            Ok(list) => {
+                let out = lua.create_table()?;
+                for (i, s) in list.into_iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("form", s.form)?;
+                    t.set("name", s.name)?;
+                    t.set("receivable", s.receivable)?;
+                    out.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    m.set(
+        "set_source",
+        lua.create_function(|lua, (key, spec): (LuaString, Option<Table>)| {
+            let spec = match spec {
+                Some(t) => Some(radio_audio::RadioSource {
+                    station: match t.get::<f64>("station")? {
+                        n if n.fract() == 0.0 => checked_u32(n, "station")?,
+                        _ => return Err(Error::runtime("expected an integer station form")),
+                    },
+                    pos: parse_vec3(&t.get::<Table>("pos")?)?,
+                    range: t.get("range")?,
+                    volume: t.get("volume")?,
+                    listener_inside: opt_bool(&t, "listener_inside")?.unwrap_or(false),
+                    line: match t.get::<Option<Table>>("line")? {
+                        Some(l) => Some(radio_audio::SourceLine {
+                            file: l.get("file")?,
+                            flat_file: l.get("flat_file")?,
+                            song: opt_bool(&l, "song")?.unwrap_or(false),
+                            into: l.get("into")?,
+                        }),
+                        None => None,
+                    },
+                }),
+                None => None,
+            };
+            match radio_audio::set_source(&key.to_str()?, spec.as_ref()) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "source_line",
+        lua.create_function(|lua, key: LuaString| {
+            match radio_audio::source_line_now(&key.to_str()?) {
+                Ok(Some(line)) => Ok(MultiValue::from_iter([Value::Table(line_table(
+                    lua, line,
+                )?)])),
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     m.set(
         "register_radio_station",
         lua.create_function(|lua, spec: Table| {
@@ -324,6 +392,7 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
             )
         })?,
     )?;
+    lua.globals().set("radio_audio", m.clone())?;
     nvf.set("radio_audio", m)?;
     Ok(())
 }

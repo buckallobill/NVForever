@@ -181,6 +181,23 @@ fn wit_v04_mirror_is_byte_identical() {
 }
 
 #[test]
+fn existing_motion_component_needs_no_radio_source_permission() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-legacy", "0.4", ALL_PERMS);
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let motion = Arc::new(RecordingPhase4aHost::default());
+    host.set_phase4a_host(motion.clone()).unwrap();
+    let other = Arc::new(crate::phase4b::RecordingPhase4bHost::default());
+    host.set_phase4b_host(other.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(motion.commands().len(), 3);
+    assert!(other.commands().is_empty());
+}
+
+#[test]
 fn claims_reach_the_bridge_and_both_stages_round_trip() {
     let tmp = tempdir().unwrap();
     let pkg = write_m1_package(tmp.path(), "m1-main", "0.4", ALL_PERMS);

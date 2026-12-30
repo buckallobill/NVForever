@@ -412,3 +412,80 @@ end
     // Unload triggers `on_shutdown` which verifies `wrong-stage` guard.
     assert!(h.unload("p2b1-lifecycle").unwrap());
 }
+
+#[test]
+fn spatial_radio_rolls_back_errors_and_counts_pending_sources() {
+    use crate::phase4b::{Phase4bCommand, RecordingPhase4bHost};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "source-test",
+        "0.4",
+        "luau",
+        "luau",
+        r#""events", "audio.radio""#,
+        r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    assert(nvf.radio_audio == radio_audio)
+    assert(#radio_audio.stations() == 0)
+    assert(radio_audio.source_line("speaker") == nil)
+    local s = {station=1, pos={x=1, y=2, z=3}, range=90, volume=0.5}
+    assert(radio_audio.set_source("", nil) == nil)
+    for i = 1,8 do assert(radio_audio.set_source("slot"..i, s)) end
+    assert(radio_audio.set_source("extra", s) == nil)
+    assert(radio_audio.set_source("slot2", nil))
+    assert(radio_audio.set_source("extra", s))
+    if first then first = false error("cancel") end
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase4bHost::default());
+    h.set_phase4b_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(rec.commands().is_empty());
+    h.gameplay_stage(&mut game, Some(0.016));
+    let commands = rec.commands();
+    assert_eq!(commands.len(), 10);
+    assert!(
+        matches!(&commands[8], Phase4bCommand::SetRadioSource { key, spec: None, .. } if key == "slot2")
+    );
+    assert!(
+        matches!(&commands[9], Phase4bCommand::SetRadioSource { key, spec: Some(spec), .. }
+        if key == "extra" && spec.pos == [1.0, 2.0, 3.0])
+    );
+}
+
+#[test]
+fn radio_reads_and_stops_require_audio_radio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "source-denied",
+        "0.4",
+        "luau",
+        "luau",
+        "",
+        r#"
+function on_init()
+    local list, e = radio_audio.stations()
+    assert(not list and e.code == "denied")
+    local ok, why = radio_audio.set_source("speaker", nil)
+    assert(not ok and why.code == "denied")
+    local line, err = radio_audio.source_line("speaker")
+    assert(not line and err.code == "denied")
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    host()
+        .load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+}
