@@ -1,0 +1,11 @@
+id = "quest-notices"
+name = "Quest notices (smoke test)"
+version = "0.1.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Complete a renamed objective before its HUD list appears."
+permissions = ["content.define"]
+function-prefix = "QuestNotices_"
