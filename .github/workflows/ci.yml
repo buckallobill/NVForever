@@ -595,6 +595,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
+        id: guest_toolchain
         with:
           # Not the version of rust-toolchain.toml: the tracked Wasm bytes were built with this
           # one, and a compiler change changes them. It moves together with that baseline.
@@ -622,6 +623,19 @@ jobs:
           mapfile -t licenses < <(find "${CARGO_HOME:-$HOME/.cargo}/registry/src" -path '*/foldhash-0.2.0/LICENSE' -type f)
           if [ "${#licenses[@]}" -ne 1 ]; then echo "expected exactly one foldhash 0.2.0 license" >&2; exit 1; fi
           python3 tools/codemod_wasm/verify.py --built "$RUNNER_TEMP/codemod-wasm-output" --foldhash-license "${licenses[0]}" --report "$RUNNER_TEMP/codemod-wasm-output/verification.json"
+      - name: Check native Luau integer conversions
+        # Native tests can still run if the WASI SDK or a Wasm comparison failed.
+        if: ${{ !cancelled() && steps.guest_toolchain.outcome == 'success' }}
+        env:
+          RUSTUP_TOOLCHAIN: "1.100.1"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/codemod-wasm-output"
+          log="$RUNNER_TEMP/codemod-wasm-output/luau-native.log"
+          cargo test --manifest-path crates/fnv-codemod/luau-host/Cargo.toml --locked --lib -- --format pretty --color never --test-threads=1 2>&1 | tee "$log"
+          grep -Fx 'test payload::wide_integer_payload_preserves_value_and_tag ... ok' "$log"
+          grep -Fx 'test wide_integer_signed_fields_check_both_limits ... ok' "$log"
       - name: Preserve reviewable build and comparison evidence
         if: always()
         uses: actions/upload-artifact@v7
