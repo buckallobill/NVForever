@@ -1064,6 +1064,29 @@ end
 
 
 #[test]
+fn luau_v041_keeps_the_v04_bindings() {
+    // `api = "0.4.1"` is the 0.4 contract plus `game:/` paths, so its scripts get every
+    // 0.4 table; an exact match on "0.4" left them out.
+    for (api, bound) in [("0.3.1", false), ("0.4", true), ("0.4.1", true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let script = format!(
+            r#"
+function on_init()
+    local v04 = type(nvf) == "table" and type(nvf.forms_v04) == "table"
+    assert(v04 == {bound}, "nvf.forms_v04 on {api}")
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
 fn luau_v04_inherits_v031_bindings() {
     // #8471: `api = "0.4"` is newer than 0.3.1, so the 0.3.1 bindings (installed on
     // "0.3.1 or newer") must be present. `audio.play_voice_with_lip` is added only by
