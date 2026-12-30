@@ -207,6 +207,8 @@ pub struct BlastOf {
 pub trait HostWorld {
     /// The thing `reference` is, when it is loaded in the host's world.
     fn thing(&self, reference: u32) -> Option<Thing>;
+    /// The host's ragdoll part centres, empty until the actor has a ragdoll.
+    fn ragdoll_centers(&self, reference: u32) -> Vec<[f32; 3]>;
     /// Weapon `form`'s numbers, when the host's load order has it.
     fn weapon(&self, form: u32) -> Option<Weapon>;
     /// Whether weapon `weapon` loads the ammunition `ammo`, by the host's load order.
@@ -232,6 +234,17 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
     t.space == g.space && dist(g.feet, t.pos) <= reach + SLACK
 }
 
+/// A corpse can settle far from its reference. Measure an actor blast from
+/// the same part as the shove, including for the tighter hit point limit.
+fn hit_target(w: &dyn HostWorld, h: &HitView) -> Option<Thing> {
+    let mut t = w.thing(h.target)?;
+    if let Some(at) = h.at.filter(|_| h.blast != 0 && h.location != HitView::OBJECT && t.kind == ThingKind::Actor) {
+        let parts = w.ragdoll_centers(h.target);
+        t.pos = parts.into_iter().min_by(|&a, &b| dist(a, at.point).total_cmp(&dist(b, at.point))).unwrap_or(t.pos);
+    }
+    Some(t)
+}
+
 /// A guest's hit (`Msg::Hit`): on a loaded actor, or, for a shot on an object
 /// ([`HitView::OBJECT`]), on a loaded placed thing, in the guest's space; within its
 /// weapon's reach; dealing no more than the weapon can; and, when it names its
@@ -244,7 +257,7 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 /// and the radius and damage by its own explosion record. A gas cloud's
 /// hit is on a thing with destruction stages (`nvf_coop::world::check_hit` has the rest).
 pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
-    let t = w.thing(h.target).ok_or(why::HIT_TARGET)?;
+    let t = hit_target(w, h).ok_or(why::HIT_TARGET)?;
     let object = h.location == HitView::OBJECT;
     match (object, t.kind) {
         (false, ThingKind::Actor) => {}
@@ -338,7 +351,7 @@ fn hit_most(w: &dyn HostWorld, h: &HitView, s: &Struck) -> f32 {
 /// they differ. `guest`: None when the host cannot tell where the guest is.
 pub fn hit_numbers(w: &dyn HostWorld, guest: Option<&Guest>, h: &HitView, s: &Struck) -> String {
     let mut out = Vec::new();
-    match (guest, w.thing(h.target)) {
+    match (guest, hit_target(w, h)) {
         (None, _) => out.push("the guest is loading or not heard from".to_string()),
         (_, None) => out.push("the target is not in the host's world, or is disabled".to_string()),
         (Some(g), Some(t)) if g.space != t.space => out.push(format!("the guest is in {:08X}, the target in {:08X}", g.space, t.space)),
@@ -367,7 +380,7 @@ pub fn hit_numbers(w: &dyn HostWorld, guest: Option<&Guest>, h: &HitView, s: &St
 /// (no push on the body, nothing for the scripts' `GetHit3DData`) rather than be refused:
 /// the guest's copy of a moving actor is a little behind the host's [design].
 pub fn hit_point(w: &dyn HostWorld, h: &HitView) -> Option<[f32; 3]> {
-    let (at, t) = (h.at?, w.thing(h.target)?);
+    let (at, t) = (h.at?, hit_target(w, h)?);
     (dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
 }
 
@@ -639,8 +652,7 @@ impl HostChecks {
 pub struct SimWorld<'a> {
     pub sim: &'a nvf_play::sim::SimState,
     pub combat: Option<&'a nvf_play::combat::Combat>,
-    /// The physics, for what it moves as one dynamic body (placed clutter, a dropped
-    /// item: what `nvf_play::grab` can hold).
+    /// The physics, for loose objects and the positions of ragdoll parts.
     pub phys: Option<&'a nvf_play::phys::PhysState>,
 }
 
@@ -695,6 +707,10 @@ impl HostWorld for SimWorld<'_> {
         })
     }
 
+    fn ragdoll_centers(&self, reference: u32) -> Vec<[f32; 3]> {
+        self.phys.map(|p| p.world.ragdoll_body_centers(reference)).unwrap_or_default()
+    }
+
     fn weapon(&self, form: u32) -> Option<Weapon> {
         let c = self.combat?;
         let wp = c.forms.weapons.get(&fnv_sim::FormId(form))?;
@@ -723,6 +739,7 @@ mod tests {
     #[derive(Default)]
     struct Fake {
         things: HashMap<u32, Thing>,
+        ragdolls: HashMap<u32, Vec<[f32; 3]>>,
         weapons: HashMap<u32, Weapon>,
         /// The ammunition each weapon loads.
         loads: HashMap<u32, Vec<u32>>,
@@ -731,6 +748,9 @@ mod tests {
     impl HostWorld for Fake {
         fn thing(&self, reference: u32) -> Option<Thing> {
             self.things.get(&reference).copied()
+        }
+        fn ragdoll_centers(&self, reference: u32) -> Vec<[f32; 3]> {
+            self.ragdolls.get(&reference).cloned().unwrap_or_default()
         }
         fn weapon(&self, form: u32) -> Option<Weapon> {
             self.weapons.get(&form).copied()
@@ -860,7 +880,33 @@ mod tests {
         assert_eq!(check(HitView { at: None, ..h }), Err(why::HIT_BLAST));
         assert_eq!(check(HitView { at: at(0.0), ..h }), Err(why::HIT_BLAST));
         assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..h }), Err(why::HIT_DEALT));
+        assert_eq!(check(HitView { ammo: ROUND, ..h }), Ok(()));
         assert_eq!(check(HitView { ammo: CELL, ..h }), Err(why::HIT_AMMO));
+        // An unresolved weapon still uses the explosion's bounds. remote_hits withholds its effects.
+        let unknown = HitView { weapon: 0x7777, ammo: ROUND, ..h };
+        assert_eq!(check(unknown), Ok(()));
+        assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..unknown }), Err(why::HIT_DEALT));
+    }
+
+    #[test]
+    fn a_blast_is_checked_against_the_nearest_part_of_a_displaced_corpse() {
+        let mut w = world();
+        let s = Struck { blast: Some(BlastOf { damage: 2.0, radius: 300.0 }), ..Struck::default() };
+        let at = |x| Some(nvf_coop::net::HitAt { point: [x, 0.0, 0.0], dir: [1.0, 0.0, 0.0] });
+        // The reference is at 1000. One centre would be stripped, the other hit refused.
+        for x in [1900.0, 3000.0] {
+            let h = HitView { blast: 7, at: at(x), ..shot(NPC, PISTOL, 2.0) };
+            w.ragdolls.insert(NPC, vec![[x + 1400.0, 0.0, 0.0], [x + 10.0, 0.0, 0.0]]);
+            assert_eq!(super::hit(&w, &guest(), &h, &s), Ok(()));
+            assert_eq!(hit_point(&w, &h), Some([x, 0.0, 0.0]));
+            assert_eq!(hit_point(&w, &HitView { blast: 0, ..h }), None, "direct hits still use the reference");
+            let far = HitView { at: at(x - 800.0), ..h };
+            assert_eq!(super::hit(&w, &guest(), &far, &s), Ok(()));
+            assert_eq!(hit_point(&w, &far), None, "the tighter point limit still applies");
+            assert_eq!(super::hit(&w, &guest(), &HitView { at: at(x - 1300.0), ..h }, &s), Err(why::HIT_BLAST));
+            let distant = Guest { feet: [x - HIT_RANGE_MAX - SLACK, 0.0, 0.0], ..guest() };
+            assert_eq!(super::hit(&w, &distant, &h, &s), Err(why::HIT_RANGE));
+        }
     }
 
     /// #5574: a car is a static the physics may not move, and a blast reaches it from
