@@ -95,6 +95,7 @@ fn put_back(ragdolls: &mut Ragdolls, bodies: &[Body]) -> usize {
     ragdolls.rest.clear();
     ragdolls.from_host.clear();
     ragdolls.falling.clear();
+    ragdolls.knocked.clear();
     ragdolls.designed.clear();
     ragdolls.settle_from_stored.clear();
     for b in bodies {
@@ -140,7 +141,10 @@ mod tests {
         // This run's own go.
         back.rest.insert(7, vec![iso(0.0)]);
         back.falling.insert(7);
+        back.knocked.insert(7);
+        back.from_host.insert(7, false);
         assert_eq!(put_back(&mut back, &serde_json::from_str::<Vec<Body>>(&text).unwrap()), 2);
+        assert!(back.knocked.is_empty() && back.from_host.is_empty());
         assert_eq!(back.falling.iter().copied().collect::<Vec<_>>(), [0x000C_EA66]);
         let lay = back.lies_at(0x000C_EA65, 3).expect("at rest");
         assert!(lay[1].is_none() && back.lies_at(0x000C_EA66, 3).is_none());
