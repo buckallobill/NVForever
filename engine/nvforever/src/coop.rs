@@ -4328,6 +4328,8 @@ fn stand_ins(
     // players whose blocks stopped a blow since, for the other players' copies of them.
     if let Some(c) = combat.as_deref_mut() {
         let want = if host { guest_guards(actor_world.as_deref(), coop.peers.values().map(|p| (p.actor, p.samples.back().map(|(_, s)| *s)))) } else { HashMap::new() };
+        // A lowered guard can still be recovering. Only forget departed stand-ins.
+        c.coop_guards.down_until.retain(|r, _| kept.contains(r));
         if c.coop_guards.guests != want {
             c.coop_guards.guests = want;
         }
@@ -7217,6 +7219,34 @@ mod tests {
     }
 
     #[test]
+    fn guard_breaks_belong_only_to_the_current_stand_ins() {
+        use nvf_play::combat::Combat;
+        let (left, stayed) = (FormId(0xFF00_0821), FormId(0xFF00_0822));
+        let mut coop = Coop::new("Host".into());
+        let session = Session::host_on(Box::new(NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        coop.link = Some(Link::new(session).unwrap());
+        coop.peers.entry(2).or_default().actor = Some(stayed);
+        let script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &script.rt.as_ref().unwrap().game;
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut combat = Combat::over_plugins(nvf_play::PlayData {
+            lo: Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())), schema: Box::leak(Box::default()), index: Box::leak(Box::default()),
+            world: 0, interior: None, eye: [0.0; 3], heading_deg: 0.0, pitch_deg: 0.0, auto_walk: 0.0, start_at_cell_spot: false, packages: false,
+        });
+        combat.coop_guards.down_until.extend([(left, 10.0), (stayed, 12.0)]);
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<CombatStats>()
+            .insert_resource(coop).insert_resource(sim).insert_resource(script).insert_resource(combat)
+            .add_systems(Update, stand_ins);
+        app.update();
+        assert_eq!(app.world().resource::<Combat>().coop_guards.down_until, HashMap::from([(stayed, 12.0)]));
+        app.world_mut().resource_mut::<Coop>().link = None;
+        app.update();
+        assert!(app.world().resource::<Combat>().coop_guards.down_until.is_empty());
+    }
+
+    #[test]
     fn a_block_hit_soon_after_this_players_blow_is_that_blows_once() {
         let mut struck = Some(10.0);
         assert!(own_blow_blocked(&mut struck, 10.2));
@@ -9904,6 +9934,19 @@ mod tests {
         let heard: HashSet<u32> = [0x0010_4C3A].into();
         let hidden = not_in_hosts_world(&drawn, &heard, host, HIDE_REACH);
         assert_eq!(hidden, [0x0010_4C1D, 0xFF00_0123].into());
+    }
+
+    #[test]
+    fn a_guest_arm_shot_loses_the_same_condition_as_a_local_shot() {
+        nvf_play::combat::check_guest_arm_shot(|sim, combat, sent| {
+            let w = checks::SimWorld { sim, combat: Some(combat), phys: None };
+            let view = hit_view(&sent);
+            let cap = checks::limb_cap(&w, view.weapon, view.dealt);
+            assert_eq!(cap, f64::from(view.dealt));
+            let received = clamp_limb(relayed_hit(&view), cap);
+            assert_eq!(received.limb.unwrap().damage, sent.limb.unwrap().damage);
+            received
+        });
     }
 
     #[test]
