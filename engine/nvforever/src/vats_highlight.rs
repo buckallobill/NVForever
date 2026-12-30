@@ -18,7 +18,8 @@
 //!   shape of the target in black, so the target hides its own parts as it does in the
 //!   world (a hand before a head), and over them the selected part in white. Nothing else
 //!   of the world is in it: the part shows through whatever stands between it and the
-//!   player.
+//!   player. In a 3D scope, Real Time matches the lens camera instead and composites
+//!   the mask into its square image, so the weapon's disc places and clips both together.
 //! - **How much of a vertex is the part's**: a body part is a chain of the skeleton's
 //!   bones (`crate::limbs::LimbRig::chains`); a bone in no chain goes with the nearest
 //!   chain above it (a hand with its arm, the fingers with the hand). A skinned vertex is
@@ -86,6 +87,7 @@ use nvf_play::vats_mode::VatsMode;
 use nvf_play::RefVisual;
 
 use crate::limbs::{ActorRig, LimbRig};
+use crate::scope_view::{LensCamera, LENS_WORLD_PX};
 use crate::weapons::{HeldWeapon, OnBack};
 use nvf_play::hitvol::WEAPON_PART;
 
@@ -194,7 +196,7 @@ impl Plugin for VatsHighlightPlugin {
         bevy::asset::embedded_asset!(app, "vats_mask.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<PartMaskMaterial>::default())
             .init_resource::<Glow>()
-            .add_systems(Update, (glow, view).chain().after(nvf_play::vats_mode::VatsUpdate))
+            .add_systems(Update, (glow, view.after(nvf_play::aim_zoom::LensCameraUpdate)).chain().after(nvf_play::PlaySet::Activation))
             .add_systems(Last, report);
     }
 }
@@ -593,30 +595,38 @@ fn view_thin(
 }
 
 /// Keep the mask's camera, its picture and the node drawn from it (the module's notes):
-/// made the first time a part is lit, the camera at the player's with its field of view,
-/// the picture the window's size, both at work only while a part is lit.
+/// made the first time a part is lit, matching the view that displays the target
+/// (window or mounted lens), both at work only while a part is lit.
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn view(
     mut commands: Commands,
     mut st: ResMut<Glow>,
     windows: Query<&Window, With<PrimaryWindow>>,
     player: Query<(Entity, &Projection), With<nvf_play::PlayerCamera>>,
-    mut cameras: Query<(&mut Camera, &mut Projection), Without<nvf_play::PlayerCamera>>,
-    mut nodes: Query<&mut Visibility, With<MaterialNode<PartMaskMaterial>>>,
+    lenses: Query<(Entity, &Projection, &Transform), With<LensCamera>>,
+    mut cameras: Query<(&mut Camera, &mut Projection, &mut Transform), (Without<nvf_play::PlayerCamera>, Without<LensCamera>)>,
+    mut nodes: Query<(&mut Visibility, Option<&UiTargetCamera>), With<MaterialNode<PartMaskMaterial>>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<PartMaskMaterial>>,
     real: Res<Time<Real>>,
     (vats, phys, who): (Option<Res<VatsMode>>, Option<Res<nvf_play::phys::PhysState>>, Option<Res<nvf_play::player::Player>>),
 ) {
-    let on = st.on.is_some();
     let pulse = nvf_play::hud::sight_alpha(real.elapsed_secs());
     let (Ok(window), Ok((eye, projection))) = (windows.single(), player.single()) else { return };
+    // Both cameras are children of the player camera. Copy the lens's local sway
+    // instead of parenting the retained mask to a lens that goes away on release.
+    let scoped = vats.as_deref().is_some_and(VatsMode::real_time_lens);
+    let lens = if scoped { lenses.single().ok() } else { None };
+    let on = st.on.is_some() && (!scoped || lens.is_some());
+    let (target, projection, turn, size) = match lens {
+        Some((entity, zoom, local)) => (Some(entity), zoom, *local, (LENS_WORLD_PX, LENS_WORLD_PX)),
+        None => (None, projection, Transform::IDENTITY, (window.physical_width().max(1), window.physical_height().max(1))),
+    };
     // Dead Eye: the lines as thin as its target is small in the view ([`thinned`]).
     // Follow the active stay's style (`VatsMode::style`) rather than the live settings
     // resource, matching `glow`.
     let style = vats.as_deref().map(VatsMode::style).unwrap_or_default();
     let thin = view_thin(style, st.on.as_ref(), phys.as_deref(), who.as_deref(), projection);
-    let size = (window.physical_width().max(1), window.physical_height().max(1));
     if st.view.is_none() {
         if !on {
             return;
@@ -625,16 +635,19 @@ fn view(
         let mut image = Image::new_fill(extent, TextureDimension::D2, &[0, 0, 0, 0], TextureFormat::Bgra8UnormSrgb, RenderAssetUsages::default());
         image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
         let image = images.add(image);
-        let camera = mask_camera(&mut commands, eye, projection, &image);
+        let camera = mask_camera(&mut commands, eye, projection, turn, &image);
         let material = materials.add(PartMaskMaterial { u: mask_uniform(size, nvf_play::interface::hud_rgb(), pulse, thin), mask: image.clone() });
         let whole = Node { position_type: PositionType::Absolute, left: Val::Px(0.0), top: Val::Px(0.0), width: Val::Percent(100.0), height: Val::Percent(100.0), ..default() };
         let node = commands.spawn((Name::new("VATS lit part"), whole, MaterialNode(material.clone()), GlobalZIndex(MASK_Z), bevy::picking::Pickable::IGNORE)).id();
+        if let Some(target) = target {
+            commands.entity(node).insert(UiTargetCamera(target));
+        }
         st.view = Some(View { camera: Some(camera), unlit_for: 0.0, node, image, material, size });
         info!("vats highlight: the mask's camera and its picture ({} x {})", size.0, size.1);
         return;
     }
     let Some(v) = st.view.as_mut() else { return };
-    // The window's size and the player's field of view, as they are now.
+    // Follow the destination image on resize or when raising or lowering the scope.
     if v.size != size {
         if let Some(mut image) = images.get_mut(&v.image) {
             image.resize(Extent3d { width: size.0, height: size.1, depth_or_array_layers: 1 });
@@ -645,7 +658,7 @@ fn view(
     if on {
         v.unlit_for = 0.0;
         if v.camera.is_none() {
-            v.camera = Some(mask_camera(&mut commands, eye, projection, &v.image));
+            v.camera = Some(mask_camera(&mut commands, eye, projection, turn, &v.image));
         }
     } else if let Some(camera) = v.camera {
         v.unlit_for += real.delta_secs();
@@ -655,16 +668,24 @@ fn view(
             info!("vats highlight: the mask's camera is put away");
         }
     }
-    if let Some((mut camera, mut own)) = v.camera.and_then(|c| cameras.get_mut(c).ok()) {
+    if let Some((mut camera, mut own, mut local)) = v.camera.and_then(|c| cameras.get_mut(c).ok()) {
         if camera.is_active != on {
             camera.is_active = on;
         }
         if on {
             *own = projection.clone();
+            local.set_if_neq(turn);
         }
     }
-    if let Ok(mut shown) = nodes.get_mut(v.node) {
+    if let Ok((mut shown, current)) = nodes.get_mut(v.node) {
         shown.set_if_neq(if on { Visibility::Inherited } else { Visibility::Hidden });
+        if current.map(|t| t.0) != target {
+            if let Some(target) = target {
+                commands.entity(v.node).insert(UiTargetCamera(target));
+            } else {
+                commands.entity(v.node).remove::<UiTargetCamera>();
+            }
+        }
     }
     let u = mask_uniform(size, nvf_play::interface::hud_rgb(), pulse, thin);
     if on && materials.get(&v.material).is_some_and(|m| m.u != u) {
@@ -676,7 +697,7 @@ fn view(
 
 /// The mask's camera: at the player's eye with its field of view, drawing the mask's
 /// layer into `image`.
-fn mask_camera(commands: &mut Commands, eye: Entity, projection: &Projection, image: &Handle<Image>) -> Entity {
+fn mask_camera(commands: &mut Commands, eye: Entity, projection: &Projection, turn: Transform, image: &Handle<Image>) -> Entity {
     commands
         .spawn((
             Name::new("VATS part mask camera"),
@@ -689,7 +710,7 @@ fn mask_camera(commands: &mut Commands, eye: Entity, projection: &Projection, im
             // `Tonemapping::None` every frame it sees the camera (#2757).
             DebandDither::Disabled,
             Msaa::Off,
-            Transform::IDENTITY,
+            turn,
             RenderLayers::layer(MASK_LAYER),
             ChildOf(eye),
         ))
@@ -891,6 +912,46 @@ mod tests {
         assert_eq!((half.shape.z, half.shape.w), (3.0, 6.0));
         let least = mask_uniform((1280, 720), [255, 255, 255], 1.0, 0.0);
         assert_eq!((least.shape.z, least.shape.w), (OUTLINE_THINNEST, SCAN_THINNEST));
+    }
+
+    #[test]
+    fn the_mask_follows_the_lens_and_returns_to_the_window_on_release() {
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<Assets<PartMaskMaterial>>()
+            .insert_resource(VatsMode::for_test_real_time_lens())
+            .insert_resource(Glow { on: Some((7, None)), ..default() })
+            .add_systems(Update, view);
+        app.world_mut().spawn((Window { resolution: bevy::window::WindowResolution::new(1280, 720), ..default() }, PrimaryWindow));
+        let eye = app.world_mut().spawn((Projection::Perspective(PerspectiveProjection::default()), nvf_play::PlayerCamera)).id();
+        let zoom = Projection::Perspective(PerspectiveProjection { fov: 0.15, aspect_ratio: 1.0, ..default() });
+        let sway = Transform::from_rotation(Quat::from_rotation_y(0.1));
+        let lens = app.world_mut().spawn((LensCamera, zoom, sway, ChildOf(eye))).id();
+        app.update();
+        let mask = app.world().resource::<Glow>().view.as_ref().unwrap();
+        let (node, camera) = (mask.node, mask.camera.unwrap());
+        assert_eq!(mask.size, (LENS_WORLD_PX, LENS_WORLD_PX));
+        assert_eq!(app.world().get::<UiTargetCamera>(node).unwrap().0, lens);
+        assert_eq!(app.world().get::<Transform>(camera), Some(&sway));
+        let Projection::Perspective(p) = app.world().get::<Projection>(camera).unwrap() else { panic!() };
+        assert_eq!((p.fov, p.aspect_ratio), (0.15, 1.0));
+
+        let changed = Transform::from_rotation(Quat::from_rotation_x(-0.05));
+        app.world_mut().entity_mut(lens).insert(changed);
+        app.update();
+        assert_eq!(app.world().get::<Transform>(camera), Some(&changed));
+
+        app.world_mut().despawn(lens);
+        app.update();
+        assert_eq!(app.world().get::<Visibility>(node), Some(&Visibility::Hidden));
+        assert!(!app.world().get::<Camera>(camera).unwrap().is_active);
+        app.insert_resource(VatsMode::default());
+        app.update();
+        assert_eq!(app.world().resource::<Glow>().view.as_ref().unwrap().size, (1280, 720));
+        assert!(app.world().get::<UiTargetCamera>(node).is_none());
+        assert!(app.world().get::<Camera>(camera).unwrap().is_active);
+        assert_eq!(app.world().get::<Transform>(camera), Some(&Transform::IDENTITY));
     }
 
     #[test]
