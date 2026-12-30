@@ -57,6 +57,7 @@ use fnv_game::repair::{gain_percent, vendor_lists, vendor_quote, Gear, Quote, Re
 use fnv_sim::forms::{BaseData, ItemKind};
 use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
+use nvf_coop::vendor::{self, Body, Line, Vendor};
 use nvf_assets::GameData;
 
 /// The menu's size [documented: repair_services_menu.xml `RSM_MainRect`].
@@ -174,7 +175,14 @@ impl RepairServices {
     }
 }
 
+struct PendingRepair {
+    request: Vendor,
+    rows: Vec<RowView>,
+    rest: Vec<RowView>,
+}
+
 pub struct Open {
+    pending: Option<PendingRepair>,
     vendor: FormId,
     selected: usize,
     /// The list's first row shown: moved only to keep the choice in view, so the pointer
@@ -400,6 +408,127 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
     })
 }
 
+fn repair_request(merchant: FormId, barter: f32, mut rows: Vec<RowView>) -> Option<PendingRepair> {
+    let Quote::Repair { to, .. } = rows.first()?.quote else { return None };
+    // Repair All may span orders. Only advance after applying the preceding grant.
+    let mut remaining = nvf_coop::loot::PUT_MAX;
+    let mut rest = Vec::new();
+    for i in 0..rows.len() {
+        if remaining == 0 || i == vendor::LINES {
+            rest = rows.split_off(i);
+            break;
+        }
+        if rows[i].count > remaining {
+            rest = rows.split_off(i);
+            rows.push(RowView { count: remaining, ..rest[0].clone() });
+            rest[0].count -= remaining;
+            break;
+        }
+        remaining -= rows[i].count;
+    }
+    let mut cost = 0i32;
+    let mut lines = Vec::new();
+    for r in &rows {
+        cost = cost.checked_add(i32::try_from(r.quote.cost()?).ok()?.checked_mul(r.count)?)?;
+        let data = nvf_coop::repl::ItemData { condition: Some(r.condition), mods: r.extra.mods, ..Default::default() };
+        lines.push(Line { base: r.item.0, count: r.count, data });
+    }
+    let body = Body::Repair { barter, to, cost, lines };
+    let request = Vendor { merchant: merchant.0, id: crate::menu::model::vendor::next_id(), body };
+    vendor::unpack(&vendor::pack(&request))?;
+    Some(PendingRepair { request, rows, rest })
+}
+
+/// Price the guest's worn gear with the host's repairman and pay his inventory
+/// only if the guest agreed to this exact cost and final condition.
+pub fn host_repair(script: &mut ScriptState, sim: &mut SimState, request: &Vendor) -> Option<()> {
+    let vendor = FormId(request.merchant);
+    let rt = script.rt.as_mut()?;
+    let eligible = crate::script::with_world(rt, sim, |rt| {
+        let game = &mut rt.game;
+        vendor != FormId::PLAYER_REF && game.guest_repair_vendor(vendor)
+    });
+    if !eligible { return None; }
+    credit_repair(rt, sim, request)
+}
+
+fn credit_repair(rt: &mut crate::script::Runtime, sim: &mut SimState, request: &Vendor) -> Option<()> {
+    let Body::Repair { barter, to, cost, lines } = &request.body else { return None };
+    let vendor = FormId(request.merchant);
+    let forms = sim.forms;
+    let mut settings = RepairSettings::from_settings(|n| sim.world.setting_f32(n));
+    crate::script::with_world(rt, sim, |rt| {
+        let game = &mut rt.game;
+        let skill = fnv_game::functions::actor_value_capped(game, vendor, fnv_game::actor_values::REPAIR) as f32;
+        let off = game.tweaks.barter_repair_discount;
+        if off > 0.0 { settings.cost_mult *= fnv_game::tweaks::barter_repair_factor(off, *barter); }
+        let mut total = 0i32;
+        let mut remaining = nvf_coop::loot::PUT_MAX;
+        for l in lines {
+            if !(1..=remaining).contains(&l.count) { return None; }
+            remaining -= l.count;
+            let item = forms.item(FormId(l.base))?;
+            let gear = match item.kind {
+                ItemKind::Weapon => Gear::Weapon,
+                ItemKind::Armor if !item.non_playable => Gear::Armor,
+                _ => return None,
+            };
+            let dt = if game.tweaks.repair_any_armor { Some(item.armor_dt.unwrap_or(1.0).max(1.0)) } else { item.armor_dt };
+            let from = l.data.condition?;
+            if !vendor_lists(gear, item.health, dt, from) { return None; }
+            let Quote::Repair { to: target, cost: unit } = vendor_quote(&settings, item.value.unwrap_or(0), from, skill) else { return None };
+            if target != *to { return None; }
+            total = total.checked_add(i32::try_from(unit).ok()?.checked_mul(l.count)?)?;
+        }
+        if total <= 0 || total != *cost { return None; }
+        let dest = if game.tweaks.repair_caps_to_container { game.merchant_container(vendor).unwrap_or(vendor) } else { vendor };
+        if dest == FormId::PLAYER_REF { return None; }
+        let inv = game.world.inventory_mut(dest).ok()?;
+        inv.count(CAPS).checked_add(total)?;
+        inv.add(CAPS, total);
+        Some(())
+    })
+}
+
+impl RepairServices {
+    pub fn vendor_request(&self) -> Option<&Vendor> {
+        self.0.as_ref()?.pending.as_ref().map(|p| &p.request)
+    }
+
+    pub fn vendor_answer(&mut self, script: &mut ScriptState, sim: &mut SimState, answer: &Vendor) {
+        let Some(open) = self.0.as_mut() else { return };
+        let Some(PendingRepair { request, .. }) = &open.pending else { return };
+        if (request.merchant, request.id) != (answer.merchant, answer.id) { return; }
+        let Body::Repair { cost, to, barter, .. } = request.body else { return };
+        let Some(PendingRepair { rows, rest, .. }) = open.pending.take() else { return };
+        open.drawn = None;
+        // A repair grants only the service. Never charge for a goods reply.
+        if let (Body::Granted(goods), Some(rt)) = (&answer.body, script.rt.as_mut()) {
+            if !goods.is_empty() { return; }
+            let applied = crate::script::with_world(rt, sim, |rt| {
+                let Ok(inv) = rt.game.world.inventory_mut(FormId::PLAYER_REF) else { return false };
+                let mut after = inv.clone();
+                if after.remove(CAPS, cost) != cost { return false; }
+                for r in &rows {
+                    for _ in 0..r.count {
+                        if !after.set_condition_one(r.item, r.extra, to) { return false; }
+                    }
+                }
+                *inv = after;
+                for r in rows {
+                    for _ in 0..r.count {
+                        fnv_game::repair::repaired(&mut rt.game, r.item, open.vendor, fnv_game::repair::RepairKind::Vendor);
+                    }
+                }
+                true
+            });
+            if applied && !rest.is_empty() {
+                open.pending = repair_request(open.vendor, barter, rest);
+            }
+        }
+    }
+}
+
 /// Repair one unit of a row: the caps go from the player to the vendor (back to the
 /// player when the vendor is the player) [documented: GECK wiki ShowRepairMenu].
 fn repair_one(rt: &mut crate::script::Runtime, vendor: FormId, r: &RowView) -> Result<(f32, u32), String> {
@@ -445,7 +574,7 @@ fn scripts_open(
     }
     let Some(r) = rt.game.repair_requests.pop() else { return };
     rt.game.repair_requests.clear();
-    let open = Open { vendor: r.vendor, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false };
+    let open = Open { pending: None, vendor: r.vendor, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false };
     let v = view(rt, &mut sim, combat.as_deref(), &open);
     let first: Vec<String> = v.rows.iter().take(6).map(|r| format!("{} {}%{}", r.label, (r.condition * 100.0).round(), r.quote.cost().map_or(" beyond".to_string(), |c| format!(" {c} caps")))).collect();
     info!(
@@ -491,6 +620,7 @@ fn keys(
     let normal_tokens:Vec<_>=asked.iter().filter_map(|a|if let RepairServicesInput::CommitNormal(t)=a {Some(*t)}else{None}).collect();
     let mobile = touch.take(crate::maintenance_touch::Kind::Vendor);
     let Some(open) = menu.0.as_mut() else { return };
+    if open.pending.is_some() { return; }
     let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
     // A world aid (`crate::pause::WorldAidClock`).
     let now = time.world_secs();
@@ -611,6 +741,22 @@ fn keys(
     // An idle frame between deliberate presses is not another repair intent.
     // Selection, close and a single repair retain their existing cancellation paths.
     if one || all {open.confirming = false;}
+    if (one || all) && rt.game.coop_guest && vendor != FormId::PLAYER_REF {
+        let rows = if one {
+            v.rows.get(open.selected.min(n.saturating_sub(1))).filter(|r| r.ready)
+                .map(|r| vec![RowView { count: 1, ..r.clone() }]).unwrap_or_default()
+        } else {
+            v.rows.into_iter().filter(|r| v.all_ready && r.ready).collect()
+        };
+        let barter = crate::script::with_world(rt, &mut sim, |rt| {
+            fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::BARTER) as f32
+        });
+        open.pending = repair_request(vendor, barter, rows);
+        if open.pending.is_none() {
+            sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Refused });
+        }
+        return;
+    }
     if one {
         let Some(r) = v.rows.get(open.selected.min(n.saturating_sub(1))) else { return };
         let name = crate::menu::model::display_name(&sim.world, r.item);
@@ -1066,7 +1212,7 @@ fn close(mut commands: Commands, mut menu: ResMut<RepairServices>, roots: Query<
 #[cfg(feature = "report-test-support")]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> RepairServices {
-    let mut o = Open { vendor: FormId(42), selected: 0, first: 0, drawn: None, pointer_pick: step >= 5, navigated: step as u32, confirming: false };
+    let mut o = Open { pending: None, vendor: FormId(42), selected: 0, first: 0, drawn: None, pointer_pick: step >= 5, navigated: step as u32, confirming: false };
     if step >= 1 {
         o.selected = 1;
     }
@@ -1112,7 +1258,7 @@ mod tests {
     use super::*;
 
     fn open() -> Open {
-        Open { vendor: FormId(1), selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false }
+        Open { pending: None, vendor: FormId(1), selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false }
     }
 
     #[test]

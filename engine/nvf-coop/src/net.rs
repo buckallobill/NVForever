@@ -1579,6 +1579,8 @@ impl Session {
     /// ([`crate::rel::MAX_UNACKED`]): the other side is not acknowledging, and the layer
     /// above sends its whole state again when the stream starts again
     /// ([`Event::RelReset`]).
+    /// Guest vendor traffic also waits for the new stream and any host change
+    /// notice to reach the game, so a queued retry cannot cross host runs.
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
         // Filter before numbering items, including targeted relays. Skipping a
@@ -1604,6 +1606,13 @@ impl Session {
                 all &= p.rel.push(item.clone());
             }
             all
+        } else if item.first() == Some(&crate::repl::kind::VENDOR)
+            && (self.host_epoch_before.is_some()
+                || self.events.iter().any(|e| matches!(e, Event::HostNewRun | Event::HostRestarting)))
+        {
+            // A Welcome can precede the first frame by several ticks. Items
+            // queued in that interval survive the change of epoch.
+            false
         } else if radio && !self.radio_sync() {
             true
         } else {
@@ -6594,6 +6603,24 @@ mod tests {
         let mut other = Session::join(&[addr], 0, secret(), "G0", token ^ 0x5555).unwrap();
         run(&mut [&mut host, &mut next, &mut other], &mut clock, step, |seen| welcomed(&seen[2]));
         assert_ne!(other.id(), Some(id));
+    }
+
+    #[test]
+    fn vendor_retries_wait_for_the_replacement_stream_and_host_notice() {
+        use crate::vendor::{self, Body, Vendor};
+        let hub = Hub::new();
+        let mut guest = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let order = vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Open });
+        guest.host_epoch = Some(9);
+        guest.hear_anew();
+        assert!(!guest.send_reliable(None, order.clone()));
+        guest.host_epoch_before = None;
+        guest.host_epoch = Some(5000);
+        guest.push_event(Event::HostNewRun);
+        assert!(!guest.send_reliable(None, order.clone()));
+        assert_eq!(guest.rel.pending(), 0);
+        assert!(guest.take_events().contains(&Event::HostNewRun));
+        assert!(guest.send_reliable(None, order));
     }
 
     /// The host's game closed and started again (a new session on the same port, with
