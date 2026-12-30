@@ -119,7 +119,7 @@ const ATTACK_SECONDS: f32 = 0.5;
 const LENS_CIRCLE: f32 = 361.0;
 /// 3D scopes: the reticle's and the zoomed world's images (pixels, square) [design].
 const RETICLE_PX: u32 = 512;
-const LENS_WORLD_PX: u32 = 768;
+pub(crate) const LENS_WORLD_PX: u32 = 768;
 /// 3D scopes: the reticle drawn this far in front of the world disc (model units).
 const RETICLE_LIFT: f32 = 0.02;
 
@@ -223,10 +223,7 @@ impl ExtractResource<RenderApp> for ScopeCompositeTargets {
     }
 }
 
-/// The second world camera of a 3D scope (it takes the sun visibility too:
-/// sun_visibility.rs).
-#[derive(Component)]
-pub(crate) struct LensCamera;
+pub(crate) use nvf_play::aim_zoom::LensCamera;
 
 pub struct ScopeViewPlugin;
 
@@ -247,7 +244,7 @@ impl Plugin for ScopeViewPlugin {
                     sway.in_set(nvf_play::PlaySet::Activation).run_if(resource_exists::<Combat>),
                     // After the desert haze and the aerial perspective (fog.rs FogWriters): the
                     // lens copies the main camera's fog.
-                    lens_camera.after(show).after(crate::fog::FogWriters),
+                    lens_camera.in_set(nvf_play::aim_zoom::LensCameraUpdate).after(show).after(crate::fog::FogWriters),
                     settle_picture.after(show),
                 ),
             )
@@ -1057,6 +1054,9 @@ fn draw_lens(commands: &mut Commands, model: &nvf_assets::model::PreparedModel, 
     let reticle_mat = models.materials.add(first_person(StandardMaterial { base_color_texture: Some(reticle), unlit: true, fog_enabled: false, alpha_mode: AlphaMode::Blend, ..default() }));
     for (name, mat, z) in [("Scope lens world", world_mat, 0.0), ("Scope lens reticle", reticle_mat, RETICLE_LIFT)] {
         let e = commands.spawn((Name::new(name), Mesh3d(disc.clone()), MeshMaterial3d(mat), Transform::from_xyz(0.0, 0.0, z), arms.clone(), bevy::light::NotShadowCaster)).id();
+        if z == 0.0 {
+            commands.entity(e).insert(nvf_play::aim_zoom::LensDisc { radius });
+        }
         commands.entity(mount).add_child(e);
         entities.push(e);
     }
