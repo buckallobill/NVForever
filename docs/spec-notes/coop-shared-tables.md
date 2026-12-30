@@ -25,6 +25,15 @@ The first game on this layer is blackjack (rules: `blackjack.md`); the others ar
   hand it is in is not stopped: the menu stays until its hand is settled (as the single
   table's Exit does); a player that is *gone* (link lost, left the session) has its hands
   stood by the host, and the seat goes with the hand [design].
+- The host getting up from a live hand also waits for its own settlement. Its menu
+  follows the same final view as a guest's before it detaches [design].
+- [design] Keep the result as soon as the dealer pays. Send it before any seat
+  removal or new deal processed in the same frame.
+- [design] A later change of seats can repeat a paid hand. On a return to
+  the table, do not charge or pay that hand again.
+- [design] A roster without our seat ends the previous visit. A recreated table
+  can repeat even the round number and opening cards. If Leave was missed, a
+  return after settlement starts watching again with a fresh balance and no log.
 - **One game.** The host decides every card; every viewer sees the same dealer, the same
   cards and the same result. **Each player's chips are its own**: a game takes its own
   player's bet and pays its own player's hands [design].
@@ -61,6 +70,11 @@ The shoe is shuffled between hands when the casino's share is dealt, as for one 
 A seat that has not moved for 45 s is stood for by the host, one hand at a time [design: a
 table must not wait for a player who stepped away].
 
+[design] During a hand, neither a choice nor a repeat arrival can restore chips
+already staked. After settlement the host keeps the resulting balance for bets
+and deals, even if the seat sits out a round. Those asks can still carry the
+balance from before the payout. A bet must also fit the chips its sender reports.
+
 ## 4. Asks (guest to host)
 
 A game's action (`coop_tables::game::BLACKJACK`; `table` = the table). Little-endian, a
@@ -95,8 +109,10 @@ comes faster than a burst of 12 and 6 a second, and drops any table state a gues
   each change, so a state is the whole table: one that is missed, repeated or arrives late
   changes nothing (a game keeps a state not older than the one it holds, by round and phase;
   the states it has not followed yet are kept in order, so two that come in one frame, a hand's
-  end and the next deal, are both played). A seat may switch hands at most four times a round,
-  which bounds its log.
+  end and the next deal, are both played). Keep only the latest consecutive roster
+  with the same local log in a round, or the latest in a run without our seat.
+  This keeps later activity from pushing a departing seat's result out of the queue.
+  A seat may switch hands at most four times a round, which bounds its log.
 - Refused (tag 17): a player was turned away (no such casino or no more tables; no place at
   the table; a start nobody at the table could cover).
 

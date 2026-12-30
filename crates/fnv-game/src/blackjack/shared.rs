@@ -70,7 +70,7 @@ pub struct Seat {
     pub player: u8,
     pub mode: Mode,
     pub bet: u32,
-    /// The chips the player carries, beyond those staked, as its game said last.
+    /// Chips beyond the stakes, including any settlement since the last report.
     pub chips: u32,
     /// This round's steps (empty when not dealt in).
     pub log: Vec<Step>,
@@ -85,6 +85,12 @@ impl Seat {
     /// The hands are done and the dealer's turn is awaited.
     pub fn waiting(&self) -> bool {
         self.mode == Mode::Playing && self.table.waiting
+    }
+
+    // Seat and Deal may have been sent before the last hand paid. A later round
+    // can clear this seat's log without dealing it in or changing its balance.
+    fn betting_chips(&self, reported: u32) -> u32 {
+        if self.table.phase == Phase::Over { self.chips } else { reported }
     }
 }
 
@@ -201,12 +207,24 @@ impl Shared {
         std::mem::take(&mut self.dirty)
     }
 
-    /// `player` walks up: watching, whatever is on. Told again, it only updates its chips.
+    /// A returning player keeps a live hand but starts a fresh visit after settlement.
     pub fn arrive(&mut self, player: u8, chips: u32, now: f32) -> Result<(), Refusal> {
         self.dirty = true;
+        let rules = self.rules;
         if let Some(s) = self.seat_mut(player) {
-            s.chips = chips;
-            // Back at the table in the hand it got up from: its hands are stood, the seat stays.
+            if s.mode == Mode::Playing {
+                // Keep the live hands on a return and never restore a stake.
+                s.chips = s.chips.min(chips);
+            } else {
+                if s.table.phase == Phase::Over {
+                    // Leave may have been dropped. Do not replay the previous visit.
+                    s.table = seat_table(rules);
+                    s.log.clear();
+                    s.mode = Mode::Watching;
+                    s.bet = rules.min_bet;
+                }
+                s.chips = chips;
+            }
             s.leaving = false;
             return Ok(());
         }
@@ -242,11 +260,12 @@ impl Shared {
         if bet < rules.min_bet || bet > rules.max_bet {
             return Err(Refusal::Limits);
         }
-        if bet > chips {
+        let balance = seat.betting_chips(chips);
+        if bet > chips || bet > balance {
             return Err(Refusal::Chips);
         }
         seat.bet = bet;
-        seat.chips = chips;
+        seat.chips = balance;
         seat.mode = Mode::Seated;
         self.dirty = true;
         Ok(())
@@ -262,7 +281,8 @@ impl Shared {
         if self.phase == Phase::Playing {
             return Err(Refusal::NotNow);
         }
-        self.seat_mut(by).ok_or(Refusal::NotNow)?.chips = chips;
+        let starter = self.seat_mut(by).ok_or(Refusal::NotNow)?;
+        starter.chips = starter.betting_chips(chips);
         let (min, max) = (self.rules.min_bet, self.rules.max_bet);
         let dealt: Vec<usize> = (0..self.seats.len()).filter(|&i| self.seats[i].chips >= min).collect();
         if dealt.is_empty() {
@@ -321,6 +341,8 @@ impl Shared {
         if action == Action::Switch && s.log.iter().filter(|st| matches!(st, Step::Act { action: Action::Switch, .. })).count() >= MAX_SWITCHES {
             return Err(Refusal::NotNow);
         }
+        // Two choices can report the balance from before the first one was heard.
+        let chips = chips.min(s.chips);
         let legal = s.table.legal(chips);
         if !legal.allows(action) {
             let short = matches!(action, Action::Double | Action::Split) && !s.table.waiting && s.table.hands.get(s.table.active).is_some_and(|h| chips < h.bet);
@@ -411,11 +433,10 @@ impl Shared {
             s.mode = Mode::Seated;
         }
         self.phase = Phase::Over;
-        if self.seats.iter().any(|s| s.leaving) {
-            self.settlements.push(self.view());
-            self.seats.retain(|s| !s.leaving);
-        }
-        self.dirty = true;
+        // A Leave or Deal later in this batch can replace the only copy of the result.
+        self.settlements.push(self.view());
+        self.dirty = self.seats.iter().any(|s| s.leaving);
+        self.seats.retain(|s| !s.leaving);
     }
 
     /// Tell leaving seats how their hands paid before telling everyone who remains.
@@ -632,6 +653,24 @@ mod tests {
     }
 
     #[test]
+    fn the_last_stay_and_a_leave_in_one_batch_still_pay_the_departing_seat() {
+        let mut t = two("10h 9c 8h 9s 6d 5c", "5h");
+        t.deal(0, 500, 0.0).unwrap();
+        t.act(0, Action::Stay, 495, 1.0).unwrap();
+        t.take_views();
+        // The guest's last choice runs before the host's queued Leave.
+        t.act(1, Action::Stay, 295, 2.0).unwrap();
+        t.leave(0, 2.0);
+        let views = t.take_views();
+        assert_eq!(views.len(), 2);
+        let paid = views[0].seat(0).unwrap();
+        assert_eq!(paid.chips, 505);
+        assert!(matches!(paid.steps.last(), Some(Step::Settle { .. })));
+        assert!(views[1].seat(0).is_none());
+        assert!(t.take_views().is_empty());
+    }
+
+    #[test]
     fn leaving_between_hands_is_at_once_and_leaving_twice_changes_nothing() {
         let mut t = two("10h 9c 8h 7s 6d 5c", "");
         t.leave(1, 0.0);
@@ -713,6 +752,64 @@ mod tests {
         }
         assert_eq!(t.arrive(MAX_SEATS as u8, 100, 0.0), Err(Refusal::NotNow));
         assert_eq!(t.seats.len(), MAX_SEATS);
+    }
+
+    #[test]
+    fn a_repeat_arrival_cannot_restore_the_split_stake() {
+        let mut t = two("8h 9c 10h 8s 6d 8c", "3c 10d 10s");
+        t.deal(0, 10, 0.0).unwrap();
+        t.act(0, Action::Split, 5, 1.0).unwrap();
+        t.arrive(0, 5, 2.0).unwrap();
+        assert_eq!(t.act(0, Action::Double, 5, 3.0), Err(Refusal::Chips));
+        let seat = t.seat_of(0).unwrap();
+        assert_eq!((seat.chips, seat.table.staked(), seat.log.len()), (0, 10, 2));
+    }
+
+    #[test]
+    fn simultaneous_starts_keep_the_first_payout_for_the_next_hand() {
+        let mut t = two("Ah Ac 9c Kh Qd 7s", "10h 9c 8h 7s 6d 10c 4s");
+        t.seat(1, 5, 5).unwrap();
+        // Both naturals settle immediately. Player 1 already sent Seat and Deal.
+        t.deal(0, 500, 0.0).unwrap();
+        assert_eq!(t.seat(1, 10, 5), Err(Refusal::Chips), "the ask must cover its bet");
+        t.seat(1, 5, 5).unwrap();
+        assert_eq!(t.seat_of(1).unwrap().chips, 12);
+        t.deal(1, 5, 0.0).unwrap();
+        let views = t.take_views();
+        assert_eq!(views.len(), 2);
+        assert_eq!(views[0].seat(1).unwrap().chips, 12);
+        assert_eq!(views[1].seat(1).unwrap().chips, 7);
+        t.act(1, Action::Double, 7, 1.0).unwrap();
+        assert_eq!(t.seat_of(1).unwrap().chips, 2);
+    }
+
+    #[test]
+    fn a_skipped_round_cannot_restore_a_lost_bet() {
+        let mut t = two("10h 9c 8h 7s 6d 5c", "5h Ah 9c Kd 7s 10d 9h 8c 7d");
+        t.seat(1, 5, 5).unwrap();
+        t.deal(0, 500, 0.0).unwrap();
+        let now = TURN_SECONDS + 1.0;
+        assert!(t.tick(now)); // Both lose to 18.
+        t.deal(0, 495, now).unwrap(); // A natural for player 0 alone.
+        assert!(t.seat_of(1).unwrap().log.is_empty());
+        assert_eq!(t.seat(1, 5, 5), Err(Refusal::Chips));
+        t.deal(1, 5, now).unwrap();
+        assert_eq!(t.seat_of(1).unwrap().chips, 0);
+        assert!(t.seat_of(1).unwrap().log.is_empty());
+    }
+
+    #[test]
+    fn a_late_double_cannot_spend_the_split_stake_again() {
+        let mut t = two("8h 9c 10h 8s 6d 8c", "3c 10d 10s");
+        t.deal(0, 10, 0.0).unwrap();
+        t.act(0, Action::Split, 5, 1.0).unwrap();
+        assert_eq!(t.seat_of(0).unwrap().chips, 0);
+        assert_eq!(t.act(0, Action::Double, 5, 2.0), Err(Refusal::Chips));
+        assert_eq!(t.seat_of(0).unwrap().table.staked(), 10);
+        t.leave(0, 3.0);
+        t.act(1, Action::Stay, 295, 4.0).unwrap();
+        let views = t.take_views();
+        assert_eq!(views[0].seat(0).unwrap().chips, 5, "11 loses and 18 pushes");
     }
 
     #[test]
