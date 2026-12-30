@@ -57,7 +57,8 @@ use fnv_game::repair::{gain_percent, vendor_lists, vendor_quote, Gear, Quote, Re
 use fnv_sim::forms::{BaseData, ItemKind};
 use fnv_sim::inventory::Extra;
 use fnv_sim::FormId;
-use nvf_coop::vendor::{self, Body, Line, Vendor};
+use nvf_coop::vendor::{self, Body, Line, RepairTerms, Vendor};
+use crate::menu::model::vendor::{next_id, Reservation};
 use nvf_assets::GameData;
 
 /// The menu's size [documented: repair_services_menu.xml `RSM_MainRect`].
@@ -177,11 +178,33 @@ impl RepairServices {
 
 struct PendingRepair {
     request: Vendor,
+    held: Reservation,
     rows: Vec<RowView>,
     rest: Vec<RowView>,
 }
 
+struct Remote {
+    query: Option<Vendor>,
+    terms: Option<RepairTerms>,
+    review: bool,
+}
+
+impl Remote {
+    fn ask(vendor: FormId, review: bool) -> Self {
+        let query = Vendor { merchant: vendor.0, id: next_id(), body: Body::Open { repair: true } };
+        Self { query: Some(query), terms: None, review }
+    }
+
+    fn notice(&self) -> Option<&'static str> {
+        if self.query.is_some() { Some("Waiting for quote") }
+        else if self.terms.is_none() { Some("Vendor unavailable") }
+        else if self.review { Some("New quote. Confirm repair") }
+        else { None }
+    }
+}
+
 pub struct Open {
+    remote: Option<Remote>,
     pending: Option<PendingRepair>,
     vendor: FormId,
     selected: usize,
@@ -200,6 +223,11 @@ pub struct Open {
 }
 
 impl Open {
+    fn new(vendor: FormId, guest: bool) -> Self {
+        let remote = (guest && vendor != FormId::PLAYER_REF).then(|| Remote::ask(vendor, false));
+        Self { remote, pending: None, vendor, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false }
+    }
+
     pub(crate) fn normal_guard(&self)->Option<crate::menu::normal_services::Guard> {
         Some(crate::menu::normal_services::Guard::Vendor {vendor:self.vendor,view:self.drawn.as_ref()?.clone()})
     }
@@ -329,6 +357,7 @@ pub(crate) struct View {
     pub(crate) selected: usize,
     /// The first row shown ([`window`]).
     pub(crate) first: usize,
+    pub(crate) notice: Option<&'static str>,
     pub(crate) skill: i32,
     pub(crate) caps: i32,
     /// What Repair All costs, and whether the player can pay it.
@@ -341,21 +370,58 @@ pub(crate) struct View {
 }
 
 impl View {
+    pub(crate) fn skill_label(&self, label: String) -> String {
+        match self.notice {
+            Some(notice) if self.rows.is_empty() => notice.to_owned(),
+            Some(notice) => format!("{label} · {notice}"),
+            None => label,
+        }
+    }
+
     pub(crate) fn normal_matches(&self,other:&Self)->bool {
-        self.rows==other.rows && self.selected==other.selected && self.skill==other.skill
+        self.notice==other.notice && self.rows==other.rows && self.selected==other.selected && self.skill==other.skill
             && self.caps==other.caps && self.total==other.total && self.all_ready==other.all_ready
             && self.confirming==other.confirming && self.labels==other.labels
     }
 }
 
+fn terms(game: &mut fnv_game::Game<'_>, vendor: FormId) -> RepairTerms {
+    RepairTerms {
+        skill: fnv_game::functions::actor_value_capped(game, vendor, fnv_game::actor_values::REPAIR) as f32,
+        cost_mult: RepairSettings::from_settings(|n| game.world.setting_f32(n)).cost_mult,
+        discount: game.tweaks.barter_repair_discount.clamp(0.0, 100.0),
+        any_armor: game.tweaks.repair_any_armor,
+    }
+}
+
+pub fn host_terms(script: &mut ScriptState, sim: &mut SimState, vendor: FormId) -> Option<RepairTerms> {
+    crate::script::with_world(script.rt.as_mut()?, sim, |rt| {
+        if vendor == FormId::PLAYER_REF || !rt.game.guest_repair_vendor(vendor) { return None; }
+        let offer = terms(&mut rt.game, vendor);
+        (offer.skill.is_finite() && offer.cost_mult.is_finite() && offer.cost_mult >= 0.0
+            && offer.discount.is_finite()).then_some(offer)
+    })
+}
+
 /// What `open` lists now (with the world in the runtime).
 fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&crate::combat::Combat>, open: &Open) -> View {
     let forms = sim.forms;
-    let mut settings = RepairSettings::from_settings(|n| sim.world.setting_f32(n));
     crate::script::with_world(rt, sim, |rt| {
-        let skill = fnv_game::functions::actor_value_capped(&mut rt.game, open.vendor, fnv_game::actor_values::REPAIR) as f32;
-        // The player's tweak: the player's Barter takes off part of the price [design: docs/design/tweaks.md].
-        let off = rt.game.tweaks.barter_repair_discount;
+        let notice = open.remote.as_ref().and_then(Remote::notice);
+        let offer = match &open.remote {
+            None => terms(&mut rt.game, open.vendor),
+            Some(remote) => match remote.terms {
+                Some(offer) => offer,
+                None => return View {
+                    rows: Vec::new(), selected: 0, first: 0, skill: 0, notice,
+                    caps: rt.game.world.item_count(FormId::PLAYER_REF, CAPS).unwrap_or(0),
+                    total: 0, all_ready: false, confirming: false, labels: crate::pad::labels(),
+                },
+            },
+        };
+        let skill = offer.skill;
+        let mut settings = RepairSettings { cost_mult: offer.cost_mult };
+        let off = offer.discount;
         if off > 0.0 {
             let barter = fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::BARTER) as f32;
             settings.cost_mult *= fnv_game::tweaks::barter_repair_factor(off, barter);
@@ -374,7 +440,7 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
             };
             let condition = extra.condition_or_whole();
             // The player's tweak lists armour with no DT too [design: docs/design/tweaks.md].
-            let dt = if rt.game.tweaks.repair_any_armor { Some(it.armor_dt.unwrap_or(1.0).max(1.0)) } else { it.armor_dt };
+            let dt = if offer.any_armor { Some(it.armor_dt.unwrap_or(1.0).max(1.0)) } else { it.armor_dt };
             if !vendor_lists(gear, it.health, dt, condition) {
                 continue;
             }
@@ -402,13 +468,18 @@ fn view(rt: &mut crate::script::Runtime, sim: &mut SimState, combat: Option<&cra
         }
         // Those that can be repaired first [observed], by name within each part [design].
         rows.sort_by(|a, b| b.ready.cmp(&a.ready).then_with(|| a.label.cmp(&b.label)).then(a.condition.total_cmp(&b.condition)));
-        let total: u32 = rows.iter().filter_map(|r| r.quote.cost().map(|c| c * r.count.max(1) as u32)).sum();
+        let total: u32 = if open.remote.is_some() {
+            rows.iter().filter_map(|r| r.quote.cost().map(|c| c.saturating_mul(r.count.max(1) as u32)))
+                .fold(0u32, u32::saturating_add)
+        } else {
+            rows.iter().filter_map(|r| r.quote.cost().map(|c| c * r.count.max(1) as u32)).sum()
+        };
         let selected = open.selected.min(rows.len().saturating_sub(1));
-        View { all_ready: total > 0 && total as i64 <= caps as i64, rows, selected, first: open.first, skill: skill.max(0.0).floor() as i32, caps, total, confirming: open.confirming, labels: crate::pad::labels() }
+        View { notice, all_ready: total > 0 && total as i64 <= caps as i64, rows, selected, first: open.first, skill: skill.max(0.0).floor() as i32, caps, total, confirming: open.confirming, labels: crate::pad::labels() }
     })
 }
 
-fn repair_request(merchant: FormId, barter: f32, mut rows: Vec<RowView>) -> Option<PendingRepair> {
+fn repair_request(player: &mut fnv_sim::Inventory, merchant: FormId, barter: f32, mut rows: Vec<RowView>) -> Option<PendingRepair> {
     let Quote::Repair { to, .. } = rows.first()?.quote else { return None };
     // Repair All may span orders. Only advance after applying the preceding grant.
     let mut remaining = nvf_coop::loot::PUT_MAX;
@@ -434,9 +505,18 @@ fn repair_request(merchant: FormId, barter: f32, mut rows: Vec<RowView>) -> Opti
         lines.push(Line { base: r.item.0, count: r.count, data });
     }
     let body = Body::Repair { barter, to, cost, lines };
-    let request = Vendor { merchant: merchant.0, id: crate::menu::model::vendor::next_id(), body };
+    let request = Vendor { merchant: merchant.0, id: next_id(), body };
     vendor::unpack(&vendor::pack(&request))?;
-    Some(PendingRepair { request, rows, rest })
+    // A stale row (also in a later Repair All batch) cannot leave a partial hold.
+    let mut pocket = player.clone();
+    let mut held = Reservation::default();
+    if !held.pay(&mut pocket, CAPS, cost) { return None; }
+    for r in &rows {
+        if !pocket.take_exact(r.item, r.count, r.extra) { return None; }
+        held.hold(r.item, r.extra, r.count);
+    }
+    held.commit(player, pocket);
+    Some(PendingRepair { request, held, rows, rest })
 }
 
 /// Price the guest's worn gear with the host's repairman and pay his inventory
@@ -456,11 +536,12 @@ fn credit_repair(rt: &mut crate::script::Runtime, sim: &mut SimState, request: &
     let Body::Repair { barter, to, cost, lines } = &request.body else { return None };
     let vendor = FormId(request.merchant);
     let forms = sim.forms;
-    let mut settings = RepairSettings::from_settings(|n| sim.world.setting_f32(n));
     crate::script::with_world(rt, sim, |rt| {
         let game = &mut rt.game;
-        let skill = fnv_game::functions::actor_value_capped(game, vendor, fnv_game::actor_values::REPAIR) as f32;
-        let off = game.tweaks.barter_repair_discount;
+        let offer = terms(game, vendor);
+        let skill = offer.skill;
+        let mut settings = RepairSettings { cost_mult: offer.cost_mult };
+        let off = offer.discount;
         if off > 0.0 { settings.cost_mult *= fnv_game::tweaks::barter_repair_factor(off, *barter); }
         let mut total = 0i32;
         let mut remaining = nvf_coop::loot::PUT_MAX;
@@ -473,7 +554,7 @@ fn credit_repair(rt: &mut crate::script::Runtime, sim: &mut SimState, request: &
                 ItemKind::Armor if !item.non_playable => Gear::Armor,
                 _ => return None,
             };
-            let dt = if game.tweaks.repair_any_armor { Some(item.armor_dt.unwrap_or(1.0).max(1.0)) } else { item.armor_dt };
+            let dt = if offer.any_armor { Some(item.armor_dt.unwrap_or(1.0).max(1.0)) } else { item.armor_dt };
             let from = l.data.condition?;
             if !vendor_lists(gear, item.health, dt, from) { return None; }
             let Quote::Repair { to: target, cost: unit } = vendor_quote(&settings, item.value.unwrap_or(0), from, skill) else { return None };
@@ -492,38 +573,71 @@ fn credit_repair(rt: &mut crate::script::Runtime, sim: &mut SimState, request: &
 
 impl RepairServices {
     pub fn vendor_request(&self) -> Option<&Vendor> {
-        self.0.as_ref()?.pending.as_ref().map(|p| &p.request)
+        let open = self.0.as_ref()?;
+        open.pending.as_ref().map(|p| &p.request).or_else(|| open.remote.as_ref()?.query.as_ref())
+    }
+
+    pub fn restart_vendor(&mut self, sim: &mut SimState, ended: bool) {
+        let Some(open) = self.0.as_mut().filter(|o| o.remote.is_some()) else { return };
+        open.cancel(sim);
+        open.drawn = None;
+        open.confirming = false;
+        open.remote = Some(if ended {
+            Remote { query: None, terms: None, review: false }
+        } else {
+            Remote::ask(open.vendor, true)
+        });
     }
 
     pub fn vendor_answer(&mut self, script: &mut ScriptState, sim: &mut SimState, answer: &Vendor) {
-        let Some(open) = self.0.as_mut() else { return };
-        let Some(PendingRepair { request, .. }) = &open.pending else { return };
+        let Some(request) = self.vendor_request() else { return };
         if (request.merchant, request.id) != (answer.merchant, answer.id) { return; }
-        let Body::Repair { cost, to, barter, .. } = request.body else { return };
-        let Some(PendingRepair { rows, rest, .. }) = open.pending.take() else { return };
+        let Some(open) = self.0.as_mut() else { return };
+        if let Some(remote) = open.remote.as_mut().filter(|r| r.query.is_some()) {
+            remote.terms = match &answer.body {
+                Body::Stock { repair: Some(offer), .. } => Some(*offer),
+                Body::Refused => None,
+                _ => return,
+            };
+            remote.query = None;
+            open.confirming = false;
+            open.drawn = None;
+            return;
+        }
+        if !matches!(answer.body, Body::Granted(_) | Body::Refused) { return; }
+        let Ok(player) = sim.world.inventory_mut(FormId::PLAYER_REF) else { return };
+        let Some(PendingRepair { request, held, rows, rest }) = open.pending.take() else { return };
+        let Body::Repair { to, barter, .. } = request.body else { return };
         open.drawn = None;
-        // A repair grants only the service. Never charge for a goods reply.
-        if let (Body::Granted(goods), Some(rt)) = (&answer.body, script.rt.as_mut()) {
-            if !goods.is_empty() { return; }
-            let applied = crate::script::with_world(rt, sim, |rt| {
-                let Ok(inv) = rt.game.world.inventory_mut(FormId::PLAYER_REF) else { return false };
-                let mut after = inv.clone();
-                if after.remove(CAPS, cost) != cost { return false; }
-                for r in &rows {
-                    for _ in 0..r.count {
-                        if !after.set_condition_one(r.item, r.extra, to) { return false; }
-                    }
-                }
-                *inv = after;
+        // A refusal invalidates the old terms. Reopen for a fresh quote only,
+        // never resubmit the previous order at an unconfirmed price.
+        if !matches!(&answer.body, Body::Granted(goods) if goods.is_empty()) {
+            held.release(player);
+            if open.remote.is_some() { open.remote = Some(Remote::ask(open.vendor, true)); }
+            return;
+        }
+        held.repaired(player, CAPS, to);
+        if let Some(rt) = script.rt.as_mut() {
+            crate::script::with_world(rt, sim, |rt| {
                 for r in rows {
                     for _ in 0..r.count {
                         fnv_game::repair::repaired(&mut rt.game, r.item, open.vendor, fnv_game::repair::RepairKind::Vendor);
                     }
                 }
-                true
             });
-            if applied && !rest.is_empty() {
-                open.pending = repair_request(open.vendor, barter, rest);
+        }
+        if !rest.is_empty() {
+            open.pending = sim.world.inventory_mut(FormId::PLAYER_REF).ok()
+                .and_then(|player| repair_request(player, open.vendor, barter, rest));
+        }
+    }
+}
+
+impl Open {
+    fn cancel(&mut self, sim: &mut SimState) {
+        if let Some(order) = self.pending.take() {
+            if let Ok(player) = sim.world.inventory_mut(FormId::PLAYER_REF) {
+                order.held.release(player);
             }
         }
     }
@@ -574,7 +688,7 @@ fn scripts_open(
     }
     let Some(r) = rt.game.repair_requests.pop() else { return };
     rt.game.repair_requests.clear();
-    let open = Open { pending: None, vendor: r.vendor, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false };
+    let open = Open::new(r.vendor, rt.game.coop_guest);
     let v = view(rt, &mut sim, combat.as_deref(), &open);
     let first: Vec<String> = v.rows.iter().take(6).map(|r| format!("{} {}%{}", r.label, (r.condition * 100.0).round(), r.quote.cost().map_or(" beyond".to_string(), |c| format!(" {c} caps")))).collect();
     info!(
@@ -635,6 +749,7 @@ fn keys(
         info!("repair menu: screenshot repair_menu.png");
         commands.spawn(bevy::render::view::screenshot::Screenshot::primary_window()).observe(bevy::render::view::screenshot::save_to_disk("repair_menu.png"));
     }
+    let quoted = open.drawn.is_some() && open.remote.as_ref().is_some_and(|r| r.terms.is_some());
     let mut v = open.drawn.clone().unwrap_or_else(|| view(rt, &mut sim, combat.as_deref(), open));
     let n = v.rows.len();
     let before = open.selected;
@@ -728,6 +843,9 @@ fn keys(
     // The player's Repair All Confirmation tweak: a Repair All at or over its price asks
     // first; any other repair takes the question back [design: docs/design/tweaks.md].
     let asks = tweaks.as_deref().filter(|t| t.repair_all_confirm).is_some_and(|t| v.total as f32 >= t.repair_all_threshold);
+    // A reply may arrive just before input. Discard clicks on the previous
+    // paint, including the first press of Repair All confirmation.
+    if (one || all) && open.remote.is_some() && !quoted { return; }
     if one && std::mem::take(&mut open.confirming) {
         open.drawn = None;
     }
@@ -741,7 +859,7 @@ fn keys(
     // An idle frame between deliberate presses is not another repair intent.
     // Selection, close and a single repair retain their existing cancellation paths.
     if one || all {open.confirming = false;}
-    if (one || all) && rt.game.coop_guest && vendor != FormId::PLAYER_REF {
+    if (one || all) && open.remote.is_some() {
         let rows = if one {
             v.rows.get(open.selected.min(n.saturating_sub(1))).filter(|r| r.ready)
                 .map(|r| vec![RowView { count: 1, ..r.clone() }]).unwrap_or_default()
@@ -751,8 +869,12 @@ fn keys(
         let barter = crate::script::with_world(rt, &mut sim, |rt| {
             fnv_game::functions::actor_value_capped(&mut rt.game, FormId::PLAYER_REF, fnv_game::actor_values::BARTER) as f32
         });
-        open.pending = repair_request(vendor, barter, rows);
-        if open.pending.is_none() {
+        open.pending = sim.world.inventory_mut(FormId::PLAYER_REF).ok()
+            .and_then(|player| repair_request(player, vendor, barter, rows));
+        if open.pending.is_some() {
+            if let Some(remote) = &mut open.remote { remote.review = false; }
+        } else {
+            open.drawn = None;
             sounds.write(UiSound { menu: UiMenu::Repair, event: UiEvent::Refused });
         }
         return;
@@ -988,7 +1110,8 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
                 }
             }
             text(m, &look.title, title, 70.0, -13.0, bright);
-            right(m, &look.row, &format!("{}  {}", word("sRepairSkill"), v.skill), v2 - 15.0, 20.0, bright);
+            let skill = v.skill_label(format!("{}  {}", word("sRepairSkill"), v.skill));
+            right(m, &look.row, &skill, v2 - 15.0, 20.0, bright);
             right(m, &look.row, &caps, 1005.0, 20.0, bright);
             // The list.
             m.spawn(Node {overflow:Overflow::clip(),..at(ROW_X,LIST_TOP,ROW_WIDTH+30.0,LIST_HEIGHT)}).with_children(|list| {
@@ -1030,7 +1153,7 @@ fn spawn(commands: &mut Commands, look: &mut RepairLook, presentation:(&View,cra
                 y += h;
             }
             });
-            if v.rows.is_empty() {
+            if v.rows.is_empty() && v.notice.is_none() {
                 // [observed: none; the words are ours, the original's `sNoItemsToRepair` is
                 // not in the masters].
                 text(m, &look.row, "No items to repair.", 45.0, 75.0, bright);
@@ -1126,6 +1249,8 @@ fn draw(
     (readability, mut drawn_for): (Option<Res<crate::menu_readability::MenuReadability>>, Local<Option<crate::vector_menu::DrawnFor>>),
 ) {
     let Some(open) = menu.0.as_mut() else { return };
+    // Keep the accepted rows on screen while the corresponding units are held.
+    if open.pending.is_some() { return; }
     if touch.as_ref().is_some_and(|s| s.visible()) {
         if let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) {
             // The alternate list owns its actual first row. Legacy window() keeps the
@@ -1193,10 +1318,9 @@ pub(crate) fn after_close(g: &fnv_game::Game) -> PlayState {
     }
 }
 
-fn close(mut commands: Commands, mut menu: ResMut<RepairServices>, roots: Query<Entity, With<RepairRoot>>, script: Option<ResMut<ScriptState>>) {
-    if menu.0.take().is_none() {
-        return;
-    }
+fn close(mut commands: Commands, mut menu: ResMut<RepairServices>, roots: Query<Entity, With<RepairRoot>>, script: Option<ResMut<ScriptState>>, sim: Option<ResMut<SimState>>) {
+    let Some(mut open) = menu.0.take() else { return };
+    if let Some(mut sim) = sim { open.cancel(&mut sim); }
     for e in &roots {
         commands.entity(e).despawn();
     }
@@ -1212,7 +1336,7 @@ fn close(mut commands: Commands, mut menu: ResMut<RepairServices>, roots: Query<
 #[cfg(feature = "report-test-support")]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> RepairServices {
-    let mut o = Open { pending: None, vendor: FormId(42), selected: 0, first: 0, drawn: None, pointer_pick: step >= 5, navigated: step as u32, confirming: false };
+    let mut o = Open { remote: None, pending: None, vendor: FormId(42), selected: 0, first: 0, drawn: None, pointer_pick: step >= 5, navigated: step as u32, confirming: false };
     if step >= 1 {
         o.selected = 1;
     }
@@ -1241,6 +1365,7 @@ pub fn report_progress_fixture(step: usize) -> RepairServices {
         selected: o.selected,
         first: o.first,
         skill: 50,
+        notice: None,
         caps: if step >= 4 { 50 } else { 100 },
         total: 20,
         all_ready: true,
@@ -1258,7 +1383,7 @@ mod tests {
     use super::*;
 
     fn open() -> Open {
-        Open { pending: None, vendor: FormId(1), selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false }
+        Open::new(FormId(1), false)
     }
 
     #[test]

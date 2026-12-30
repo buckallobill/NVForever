@@ -21,7 +21,55 @@ pub(super) struct Counter {
     pub caps: i32,
     id: u32,
     ready: bool,
-    pending: Option<Vendor>,
+    pending: Option<(Vendor, Reservation)>,
+}
+
+/// Kept outside the spendable inventory until the matching receipt. Return
+/// only these groups, preserving any unrelated script changes in the meantime.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Reservation(Inventory);
+
+impl Reservation {
+    pub(crate) fn hold(&mut self, item: FormId, extra: Extra, n: i32) {
+        self.0.add_extra(item, n, extra);
+    }
+
+    pub(crate) fn pay(&mut self, pocket: &mut Inventory, caps: FormId, cost: i32) -> bool {
+        if pocket.free_count(caps) < cost { return false; }
+        for (e, n) in pocket.take(caps, cost) {
+            self.hold(caps, e, n);
+        }
+        true
+    }
+
+    pub(crate) fn commit(&mut self, player: &mut Inventory, pocket: Inventory) {
+        let tokens: Vec<_> = self.0.iter().filter_map(|(item, _)| {
+            player.token(item).map(|token| (item, token))
+        }).collect();
+        for (item, (value, form)) in tokens {
+            self.0.set_token(item, value, form);
+        }
+        *player = pocket;
+    }
+
+    pub(crate) fn release(self, player: &mut Inventory) {
+        self.return_groups(player, None);
+    }
+
+    fn return_groups(self, player: &mut Inventory, repair: Option<f32>) {
+        for (item, mut extra, n) in self.0.groups() {
+            if let Some(to) = repair { extra.condition = (to < 1.0).then_some(to); }
+            player.add_extra(item, n, extra);
+            if let Some((value, form)) = self.0.token(item) {
+                player.set_token(item, value, form);
+            }
+        }
+    }
+
+    pub(crate) fn repaired(mut self, player: &mut Inventory, caps: FormId, to: f32) {
+        self.0.remove(caps, self.0.count(caps));
+        self.return_groups(player, Some(to));
+    }
 }
 
 fn line((base, at, mods): Units, count: i32) -> Line {
@@ -43,17 +91,21 @@ fn add(inv: &mut Inventory, l: &Line) -> Option<()> {
 }
 
 impl Counter {
-    pub(super) fn ask(&mut self, t: &Trade, player: &Inventory) -> String {
+    pub(super) fn ask(&mut self, t: &Trade, player: &mut Inventory) -> String {
         if self.side != Side::Container || !self.ready {
             return "Waiting for the vendor's stock".into();
         }
         let Ok(paid) = i32::try_from(t.paid()) else { return "Trade too large".into() };
         let mut lines: Vec<_> = t.offered[0].iter().map(|(&u, &n)| line(u, n)).collect();
         let mut pocket = player.clone();
-        if paid == i32::MIN || (paid < 0 && pocket.free_count(t.caps) < -paid) { return "Not enough caps".into(); }
+        let mut held = Reservation::default();
+        if paid == i32::MIN || (paid < 0 && !held.pay(&mut pocket, t.caps, -paid)) {
+            return "Not enough caps".into();
+        }
         for (&u, &n) in &t.offered[1] {
             if pocket.count_at(u.0, units_pick(&u)) < n { return "The item is gone".into(); }
             for (e, count) in pocket.take_at(u.0, n, units_pick(&u)) {
+                held.hold(u.0, e, count);
                 let mut l = line(u, -count);
                 let Ok(magazine) = e.magazine.map(u16::try_from).transpose() else { return "Unsupported magazine".into() };
                 l.data.magazine = magazine;
@@ -61,10 +113,19 @@ impl Counter {
                 lines.push(l);
             }
         }
+        // Refuse an unrepresentable payout or delivery before the host commits.
+        let mut room = BTreeMap::new();
+        for (&(item, _, _), &count) in &t.offered[0] {
+            let total = room.entry(item).or_insert_with(|| pocket.count(item));
+            let Some(next) = total.checked_add(count) else { return "Trade too large".into() };
+            *total = next;
+        }
+        if paid > 0 && pocket.count(t.caps).checked_add(paid).is_none() { return "Trade too large".into(); }
         let body = Body::Trade { skill: t.skill, discount: t.discount, paid, lines };
         let request = Vendor { merchant: t.merchant.0, id: next_id(), body };
         if wire::unpack(&wire::pack(&request)).as_ref() != Some(&request) { return "Trade too large or unsupported".into(); }
-        self.pending = Some(request);
+        held.commit(player, pocket);
+        self.pending = Some((request, held));
         "Waiting for the host".into()
     }
 }
@@ -76,11 +137,18 @@ impl MenuModel {
     }
 
     /// The shop and the pending order belong to the previous host's world.
-    pub fn restart_vendor(&mut self) {
+    pub fn restart_vendor(&mut self, world: &mut World<'_>) {
         if self.vendor_watch().is_some() {
+            self.cancel_vendor(world);
             self.clear_offer();
             self.quantity = None;
             self.wait_for_vendor();
+        }
+    }
+
+    pub(crate) fn cancel_vendor(&mut self, world: &mut World<'_>) {
+        if let Some((_, held)) = self.counter.as_mut().and_then(|c| c.pending.take()) {
+            if let Ok(player) = world.inventory_mut(PLAYER) { held.release(player); }
         }
     }
 
@@ -90,7 +158,7 @@ impl MenuModel {
     }
 
     pub fn vendor_request(&self) -> Option<&Vendor> {
-        self.counter.as_ref()?.pending.as_ref()
+        self.counter.as_ref()?.pending.as_ref().map(|(request, _)| request)
     }
 
     pub fn vendor_stock(&self) -> (i32, Vec<Line>) {
@@ -134,9 +202,8 @@ impl MenuModel {
         let request = self.vendor_request()?;
         if (request.merchant, request.id) != (answer.merchant, answer.id) { return None; }
         if !matches!(answer.body, Body::Granted(_) | Body::Refused) { return None; }
-        // A terminal answer cannot be retried, even if the player's inventory changed.
-        let request = self.counter.as_mut()?.pending.take()?;
-        self.clear_offer();
+        let (stock, merchant, caps) = self.trade.as_ref().map(|t| (t.stock, t.merchant, t.caps))?;
+        let player = world.inventory_mut(PLAYER).ok()?;
         let Body::Trade { lines, paid, .. } = &request.body else { return None };
         let mut out = Applied::default();
         match &answer.body {
@@ -154,39 +221,42 @@ impl MenuModel {
                     *delivered.entry(units(l)).or_insert(0i32) += l.count;
                 }
                 if delivered != purchases {
+                    self.cancel_vendor(world);
+                    self.clear_offer();
                     self.status = Some("The delivery did not match the order.".into());
                     return None;
                 }
-                self.status = Some("Inventory changed. Trade could not be applied.".into());
-                let t = self.trade.as_ref()?;
-                let player = world.inventory_mut(PLAYER).ok()?;
-                let mut after = player.clone();
-                for (u, count) in sales {
-                    let item = u.0;
-                    let pick = units_pick(&u);
-                    if after.count_at(item, pick) < count { return None; }
-                    after.take_at(item, count, pick);
-                    out.sold.push(Sale { item, seller: PLAYER, buyer: t.stock, count });
+                // The selected groups are already held. Aggregate only the events.
+                for ((item, _, _), count) in sales {
+                    out.sold.push(Sale { item, seller: PLAYER, buyer: stock, count });
                 }
                 for ((item, _, _), count) in purchases {
-                    out.sold.push(Sale { item, seller: t.merchant, buyer: PLAYER, count });
+                    out.sold.push(Sale { item, seller: merchant, buyer: PLAYER, count });
                 }
-                if *paid < 0 && after.remove(t.caps, -*paid) != -*paid { return None; }
+                // If a script filled a destination stack since acceptance, keep
+                // the hold and request for the cached grant instead of refunding
+                // a trade the host already committed.
+                let mut after = player.clone();
                 if *paid > 0 {
-                    after.count(t.caps).checked_add(*paid)?;
-                    after.add(t.caps, *paid);
+                    after.count(caps).checked_add(*paid)?;
+                    after.add(caps, *paid);
                 }
                 for l in goods { add(&mut after, l)?; }
                 *player = after;
                 world.prune_equip_locks(PLAYER);
                 out.traded = paid.unsigned_abs();
                 out.changed = true;
+                self.counter.as_mut()?.pending = None;
                 self.moved_items = true;
                 self.status = Some("Traded".into());
             }
-            Body::Refused => self.status = Some("Trade refused. Review the vendor's stock.".into()),
+            Body::Refused => {
+                self.cancel_vendor(world);
+                self.status = Some("Trade refused. Review the vendor's stock.".into());
+            }
             _ => return None,
         }
+        self.clear_offer();
         Some(out)
     }
 

@@ -847,10 +847,11 @@ pub(crate) fn close_menu(
         Some(crate::pause::OverMenu::BackToTalk) => return,
         _ => {}
     }
-    if let Some(m) = active.0.take() {
+    if let Some(mut m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());
         if let Some(sim) = sim.as_deref_mut() {
+            m.cancel_vendor(&mut sim.world);
             review_companion(&m, script.as_deref_mut(), sim);
         }
         crate::script::engine_menu_closed_in_world(script, sim, m.mode);

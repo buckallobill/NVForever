@@ -470,7 +470,7 @@ impl Rule for VendorRule {
             Err(why) => return why,
         };
         let lines = match v.body {
-            Body::Open | Body::Close => return Verdict::Accept,
+            Body::Open { .. } | Body::Close => return Verdict::Accept,
             Body::Trade { lines, .. } | Body::Repair { lines, .. } => lines,
             _ => return Verdict::Drop(Reason::HostOnly),
         };
@@ -1024,7 +1024,7 @@ mod tests {
         assert!(vendor::unpack(&order(vec![line; vendor::LINES + 1])).is_none());
         assert!(vendor::unpack(&order(vec![Line { count: i32::MIN, ..line }])).is_none());
         assert_eq!(g.admit_item(1, &item(Body::Granted(vec![line])), now), Verdict::Drop(Reason::HostOnly));
-        assert_eq!(g.admit_item(1, &item(Body::Stock { caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Stock { repair: None, caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]

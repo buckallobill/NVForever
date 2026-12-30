@@ -172,16 +172,32 @@ the stock sources, the exact units and the payment before committing a basket.
 The guest supplies its Barter skill (0–100), dialogue discount (−100 to 100) and
 offered gear. The host recalculates the price. A smaller payout needs a new
 acceptance. A repair uses the host's repair skill, price and payment destination.
-Only a matching grant changes the guest's own items and caps.
+On opening repair services, the guest waits for the host's terms before
+offering a price. A refused repair asks for fresh terms under a new open
+number. The menu shows the new quote and requires fresh confirmation.
+It never retries a repair at a different price on its own.
+
+[design] Before sending an order the guest sets aside the exact offered groups,
+payment and repair units, out of reach of scripts. Each Repair All batch
+reserves its own units and payment before it goes out. A failed reservation
+changes nothing. A refusal or cancellation returns the held groups once.
+A matching grant consumes the payment and sales and returns any repaired
+units with their new condition. A retry uses the same reservation.
 The guest checks the delivered rows and quantities against the request.
 A split sale still fires OnSell once per menu row, before purchases.
-A script that consumes the payment or changes repair gear in flight can
-still prevent local settlement after the host has committed.
 
-[design] Required feature 6396 revision 1 adds reliable kind 0x19
+[design] Required feature 6396 revision 2 uses reliable kind 0x19
 (`engine/nvf-coop/src/vendor.rs`). After the kind come the merchant reference and
 request number (little-endian u32) and a tag. Guests open (1), close (2), trade
 (4) or request repairs (5). The host sends stock (3), grants (6) or refuses (7).
+Open and stock each start their payload with a service byte (0 barter,
+1 repair). Repair stock carries the host's Repair skill, cost multiplier
+and Barter discount percentage (little-endian finite f32, skill and discount
+0–100, multiplier nonnegative), then a byte for allowing any armour (0 or 1).
+The usual stock fields follow with zero caps, final chunk and no rows.
+This one reply needs no continuing watch. The guest applies its own Barter
+skill to the host's discount. The host checks the price and target again
+on receipt of the order.
 Positive trade counts buy, negative counts sell. Stock can span messages. A
 basket or repair order fits one message, up to 48 lines of at most 20 bytes each.
 Orders use shared loot's per-line count bound and total put bound for sales.
@@ -189,9 +205,10 @@ The guard uses the shared-loot rate on a separate bucket. The host checks open
 shops every quarter second and after requests. A guest waiting two seconds
 repeats the same number. The host keeps the last answer per connected guest
 across a stream reset. A full disconnect ends that protection.
-On a detected host restart the guest discards the old order and reopens
-the shop. An unanswered open is retried after two seconds. The host finishes
-a partially queued stock list before sending an update. The display limit
+On a detected host restart the guest releases the old reservation and
+reopens the shop or asks for fresh repair terms. An unanswered open is retried
+after two seconds. The host finishes a partially queued stock list before
+sending an update. The display limit
 is 8,192 rows. Larger shops get a refusal. Inventory Caravan cards and
 carryable lights are valid barter items.
 

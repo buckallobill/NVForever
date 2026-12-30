@@ -21,11 +21,21 @@ pub struct Vendor {
     pub body: Body,
 }
 
+/// The host's inputs to the shared repair formula. The guest supplies its
+/// own Barter skill and the worn item's condition.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RepairTerms {
+    pub skill: f32,
+    pub cost_mult: f32,
+    pub discount: f32,
+    pub any_armor: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Body {
-    Open,
+    Open { repair: bool },
     Close,
-    Stock { caps: i32, last: bool, lines: Vec<Line> },
+    Stock { repair: Option<RepairTerms>, caps: i32, last: bool, lines: Vec<Line> },
     Trade { skill: f32, discount: i32, paid: i32, lines: Vec<Line> },
     Repair { barter: f32, to: f32, cost: i32, lines: Vec<Line> },
     Granted(Vec<Line>),
@@ -37,10 +47,16 @@ pub fn pack(v: &Vendor) -> Vec<u8> {
     b.extend(v.merchant.to_le_bytes());
     b.extend(v.id.to_le_bytes());
     let lines = match &v.body {
-        Body::Open => { b.push(1); None }
+        Body::Open { repair } => { b.extend([1, u8::from(*repair)]); None }
         Body::Close => { b.push(2); None }
-        Body::Stock { caps, last, lines } => {
-            b.push(3);
+        Body::Stock { repair, caps, last, lines } => {
+            b.extend([3, u8::from(repair.is_some())]);
+            if let Some(terms) = repair {
+                b.extend(terms.skill.to_le_bytes());
+                b.extend(terms.cost_mult.to_le_bytes());
+                b.extend(terms.discount.to_le_bytes());
+                b.push(u8::from(terms.any_armor));
+            }
             b.extend(caps.to_le_bytes());
             b.push(u8::from(*last));
             Some(lines)
@@ -96,10 +112,25 @@ pub fn unpack(bytes: &[u8]) -> Option<Vendor> {
     let (merchant, id, tag) = (r.u32()?, r.u32()?, r.u8()?);
     if merchant == 0 || id == 0 { return None; }
     let skill = |r: &mut Reader| r.finite().filter(|v| (0.0..=100.0).contains(v));
+    let flag = |r: &mut Reader| r.u8().filter(|v| *v <= 1).map(|v| v != 0);
     let body = match tag {
-        1 => Body::Open,
+        1 => Body::Open { repair: flag(&mut r)? },
         2 => Body::Close,
-        3 => Body::Stock { caps: r.i32().filter(|n| *n >= 0)?, last: r.u8()? != 0, lines: read_lines(&mut r, tag)? },
+        3 => {
+            let repair = if flag(&mut r)? {
+                Some(RepairTerms {
+                    skill: skill(&mut r)?,
+                    cost_mult: r.finite().filter(|v| *v >= 0.0)?,
+                    discount: skill(&mut r)?,
+                    any_armor: flag(&mut r)?,
+                })
+            } else { None };
+            let caps = r.i32().filter(|n| *n >= 0)?;
+            let last = flag(&mut r)?;
+            let lines = read_lines(&mut r, tag)?;
+            if repair.is_some() && (caps != 0 || !last || !lines.is_empty()) { return None; }
+            Body::Stock { repair, caps, last, lines }
+        }
         4 => Body::Trade {
             skill: skill(&mut r)?, discount: r.i32().filter(|d| (-100..=100).contains(d))?,
             paid: r.i32().filter(|n| *n != i32::MIN)?, lines: read_lines(&mut r, tag)?,
@@ -110,4 +141,22 @@ pub fn unpack(bytes: &[u8]) -> Option<Vendor> {
         _ => return None,
     };
     r.0.is_empty().then_some(Vendor { merchant, id, body })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repair_open_and_terms_round_trip_without_a_barter_snapshot() {
+        let message = |body| Vendor { merchant: 3, id: 17, body };
+        let terms = RepairTerms { skill: 65.0, cost_mult: 1.5, discount: 20.0, any_armor: true };
+        let stock = |terms, last| message(Body::Stock { repair: Some(terms), caps: 0, last, lines: vec![] });
+        for v in [message(Body::Open { repair: true }), stock(terms, true)] {
+            assert_eq!(unpack(&pack(&v)), Some(v));
+        }
+        assert!(unpack(&pack(&stock(terms, false))).is_none());
+        assert!(unpack(&pack(&stock(RepairTerms { cost_mult: f32::NAN, ..terms }, true))).is_none());
+        assert!(unpack(&pack(&stock(RepairTerms { skill: 101.0, ..terms }, true))).is_none());
+    }
 }

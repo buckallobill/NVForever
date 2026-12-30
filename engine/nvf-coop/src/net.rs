@@ -6621,7 +6621,7 @@ mod tests {
         use crate::vendor::{self, Body, Vendor};
         let hub = Hub::new();
         let mut guest = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
-        let order = vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Open });
+        let order = vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Open { repair: false } });
         guest.host_epoch = Some(9);
         guest.hear_anew();
         assert!(!guest.send_reliable(None, order.clone()));

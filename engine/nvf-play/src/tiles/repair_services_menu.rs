@@ -208,7 +208,7 @@ impl Snapshot {
             selected: chosen.map(|_| v.selected),
             pointer_pick,
             navigated,
-            skill: labelled(&w.skill, v.skill),
+            skill: v.skill_label(labelled(&w.skill, v.skill)),
             caps: labelled(&w.caps, v.caps),
             icon: chosen.and_then(|r| r.icon.clone()),
             figures: chosen.map(|r| figures(r, w)),
@@ -664,7 +664,7 @@ pub(crate) mod tests {
         second.count = 3;
         second.label = "Item 2 (3)".into();
         let third = row(3, 0.9, Quote::Beyond, false);
-        View { rows: vec![first, second, third], selected: 0, first: 0, skill: 60, caps: 90, total: 61, all_ready: true, confirming: false, labels: crate::pad::Labels::Keys }
+        View { notice: None, rows: vec![first, second, third], selected: 0, first: 0, skill: 60, caps: 90, total: 61, all_ready: true, confirming: false, labels: crate::pad::Labels::Keys }
     }
 
     fn frame(ui: &mut Ui, s: Snapshot, st: &mut RepairServicesTiles) {

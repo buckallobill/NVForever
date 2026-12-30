@@ -308,7 +308,7 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 if let (Some(merchant), Some(at), Some(h), false) = (vendor, welcomed, host_at, opened) {
                     guest.set_state(PlayerState::at(h.place, h.feet, h.yaw));
                     if now - at >= Duration::from_secs(5) {
-                        let order = nvf_coop::vendor::Vendor { merchant, id: 1, body: nvf_coop::vendor::Body::Open };
+                        let order = nvf_coop::vendor::Vendor { merchant, id: 1, body: nvf_coop::vendor::Body::Open { repair: false } };
                         opened = guest.send_reliable(None, nvf_coop::vendor::pack(&order));
                     }
                 }

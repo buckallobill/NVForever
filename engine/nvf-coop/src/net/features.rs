@@ -294,14 +294,13 @@ mod tests {
     #[test]
     fn shared_vendor_orders_and_counted_pickups_require_both_peers() {
         let current = Offer::default();
-        for (id, revision) in [(6396, 1), (7762, 3)] {
+        for (id, revision) in [(6396, 2), (7762, 3)] {
             assert!(current.features.contains(&Feature { id, revision, required: true }));
             let mut older = current.clone();
-            if id == 6396 {
-                older.without(id);
-            } else {
-                older.features.iter_mut().find(|f| f.id == id).unwrap().revision -= 1;
-            }
+            older.features.iter_mut().find(|f| f.id == id).unwrap().revision -= 1;
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+            older.without(id);
             assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
             assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
         }

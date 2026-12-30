@@ -27,7 +27,7 @@ impl Watch {
         while let Some(start) = self.next {
             let end = (start + wire::LINES).min(rows.len());
             let last = end == rows.len();
-            if !tell(Body::Stock { caps: *caps, last, lines: rows[start..end].to_vec() }) { break; }
+            if !tell(Body::Stock { repair: None, caps: *caps, last, lines: rows[start..end].to_vec() }) { break; }
             self.next = (!last).then_some(end);
         }
     }
@@ -108,14 +108,13 @@ pub(super) fn tick(
     if new_host || ended {
         // A replacement host has neither the old order's receipt nor its stock.
         // A plain stream reset keeps both the pending order and its number.
-        if let Some(v) = repair.vendor_request() {
-            let refused = Vendor { merchant: v.merchant, id: v.id, body: Body::Refused };
-            repair.vendor_answer(&mut script, &mut sim, &refused);
+        if new_host || repair.vendor_request().is_some() {
+            repair.restart_vendor(&mut sim, ended);
         }
         if let Some(m) = active.0.as_mut().filter(|m| {
             m.vendor_watch().is_some() && (new_host || m.vendor_request().is_some())
         }) {
-            m.restart_vendor();
+            m.restart_vendor(&mut sim.world);
             vendor::refresh(m, &mut sim, &mut script);
         }
     }
@@ -148,7 +147,20 @@ pub(super) fn tick(
                 }
                 continue;
             }
-            Body::Open => {
+            Body::Open { repair: true } => {
+                // A one-shot quote uses the open's id. No barter watch or
+                // transaction receipt is created for a price enquiry.
+                let body = if near(id, merchant, &sim, &script) {
+                    nvf_play::repair::host_terms(&mut script, &mut sim, FormId(merchant))
+                        .map(|terms| Body::Stock { repair: Some(terms), caps: 0, last: true, lines: vec![] })
+                        .unwrap_or(Body::Refused)
+                } else {
+                    Body::Refused
+                };
+                send(link, Some(id), &Vendor { body, ..v });
+                continue;
+            }
+            Body::Open { repair: false } => {
                 if st.watching.get(&id).is_none_or(|w| (w.merchant, w.id) != (merchant, v.id)) {
                     st.watching.insert(id, Watch { merchant, id: v.id, sent: None, next: None });
                 }
@@ -230,7 +242,7 @@ fn guest(link: &Link, st: &mut State, sim: &mut SimState, script: &mut ScriptSta
     }
     if let Some((merchant, id)) = watch {
         if st.open_due(now)
-            && send(link, None, &Vendor { merchant, id, body: Body::Open }) {
+            && send(link, None, &Vendor { merchant, id, body: Body::Open { repair: false } }) {
             st.open = watch;
             st.retry_open = Some(now + 2.0);
         }
@@ -239,7 +251,7 @@ fn guest(link: &Link, st: &mut State, sim: &mut SimState, script: &mut ScriptSta
         if Some((v.merchant, v.id)) == watch {
             let Some(m) = active.0.as_mut() else { continue };
             match v.body {
-                Body::Stock { caps, last, lines } => {
+                Body::Stock { repair: None, caps, last, lines } => {
                     st.retry_open = None;
                     let Some(rows) = st.append_stock(lines, last) else { continue };
                     m.show_vendor(caps, &rows);
@@ -254,7 +266,7 @@ fn guest(link: &Link, st: &mut State, sim: &mut SimState, script: &mut ScriptSta
                 _ => continue,
             }
             vendor::refresh(m, sim, script);
-        } else if matches!(v.body, Body::Granted(_) | Body::Refused) {
+        } else if matches!(v.body, Body::Granted(_) | Body::Refused | Body::Stock { repair: Some(_), .. }) {
             repair.vendor_answer(script, sim, &v);
             if let Some(m) = active.0.as_mut() {
                 if let Some(a) = m.vendor_answer(&mut sim.world, &v) {
@@ -337,7 +349,7 @@ mod tests {
         let mut received = Vec::new();
         for _ in 0..2 {
             w.publish((5, vec![]), |body| {
-                let Body::Stock { caps, last, lines } = body else { panic!() };
+                let Body::Stock { caps, last, lines, .. } = body else { panic!() };
                 if let Some(list) = guest.append_stock(lines, last) { received.push((caps, list)); }
                 true
             });
