@@ -647,6 +647,30 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+#[test]
+fn a_blast_without_an_impulse_neither_wakes_nor_reports_a_body() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll { bodies: vec![body("test", Shape::Sphere { radius: 5.0 }, 1.0, [0.0; 3])], joints: vec![], problems: vec![] });
+    let poses = [at([70.0, 0.0, 0.0])];
+    w.add_ragdoll(&RagdollStart { asleep: true, ..start(7, &rag, &poses) });
+    let mut moved = Vec::new();
+    for (radius, speed) in [(140.0, f32::NAN), (f32::INFINITY, 100.0), (140.0, 0.0), (0.0, 100.0), (-140.0, 100.0), (70.0, 100.0)] {
+        assert_eq!(w.push_dynamic_reporting([0.0; 3], radius, speed, &|_| false, &mut |id| moved.push(id)), 0);
+        assert!(w.is_ragdoll_at_rest(7));
+        assert!(moved.is_empty());
+    }
+    assert_eq!(w.push_dynamic_reporting([0.0; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 1);
+    assert_eq!(moved, [7]);
+    let speed = w.ragdoll_speed(7).unwrap().0;
+    assert!(speed.is_finite() && speed > 0.0);
+    assert_eq!(w.push_dynamic_reporting([f32::NAN; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 0);
+    assert_eq!(moved, [7]);
+    assert_eq!(w.ragdoll_speed(7).unwrap().0, speed);
+    // A mod can use a negative force to pull an object back.
+    assert_eq!(w.push_dynamic([0.0; 3], 140.0, -100.0), 1);
+    assert!(w.ragdoll_speed(7).unwrap().0 < 0.01);
+}
+
 /// Which bodies still belong to the trunk (part 0) after dismemberment, and which lie apart:
 /// an uncut ragdoll is one part, and so is a body its stored joints never held (#9270).
 #[test]

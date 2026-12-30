@@ -1181,15 +1181,28 @@ impl PhysWorld {
     /// nothing: every distance to it is no number, so it read as inside the radius and every
     /// loose body of the area took an impulse that was none either (#10431).
     pub fn push_dynamic_but(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool) -> usize {
+        self.push_dynamic_reporting(center, radius, speed, spared, &mut |_| {})
+    }
+
+    /// As [`Self::push_dynamic_but`], reporting each ragdoll part given a nonzero impulse.
+    pub fn push_dynamic_reporting(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool, moved: &mut dyn FnMut(u32)) -> usize {
         if !center.iter().chain([&radius, &speed]).all(|v| v.is_finite()) {
             return 0;
         }
+        // Check the scaled inputs before rebuilding sleeping bodies. A finite
+        // negative speed still pulls loose bodies towards the centre.
         let k = self.k;
         let c = vec3(center) * k;
-        let r = (radius * k).max(1e-4);
+        let r = radius * k;
+        let speed = speed * k;
+        if r <= 0.0 || speed == 0.0 || !r.is_finite() || !speed.is_finite() || !c.is_finite() {
+            return 0;
+        }
         // Corpses lying at rest in the blast are thrown too.
         for id in self.ragdolls_at_rest_near(center, radius) {
-            self.rouse_ragdoll(id);
+            if !spared(id) {
+                self.rouse_ragdoll(id);
+            }
         }
         let mut n = 0;
         let mut struck_ragdolls = Vec::new();
@@ -1197,21 +1210,26 @@ impl PhysWorld {
             if !b.is_dynamic() {
                 continue;
             }
-            if matches!(Owner::decode(b.user_data), Some(Owner::Ref { form_id, .. }) if spared(form_id)) {
+            if matches!(Owner::decode(b.user_data), Some(Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. }) if spared(form_id)) {
                 continue;
             }
             let d = b.position().translation - c;
             let dist = d.length();
-            if dist > r {
+            if !dist.is_finite() || dist >= r {
                 continue;
             }
             let dir = if dist > 1e-4 { d / dist } else { Vector::Z };
-            let dv = speed * k * (1.0 - dist / r);
-            let m = b.mass();
-            b.apply_impulse(dir * (dv * m), true);
+            let impulse = dir * (speed * (1.0 - dist / r) * b.mass());
+            if impulse == Vector::ZERO || !impulse.is_finite() {
+                continue;
+            }
+            b.apply_impulse(impulse, true);
             // A query before the next step must not lose the wake-up (`update_queries`).
             self.struck.push(h);
-            struck_ragdolls.extend(self.ragdoll_of.get(&h).map(|o| o.0));
+            if let Some(&(id, _)) = self.ragdoll_of.get(&h) {
+                struck_ragdolls.push(id);
+                moved(id);
+            }
             n += 1;
         }
         for id in struck_ragdolls {

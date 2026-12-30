@@ -281,7 +281,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     if h.dealt > hit_most(w, h, s) {
         return Err(why::HIT_DEALT);
     }
-    // (A weapon this world cannot resolve gives a hit no effects either way.)
+    // With an unresolved weapon the bounded damage still lands. remote_hits drops the ammo.
     if h.ammo != 0 && weapon_of(w, h).is_some() && !w.fires(h.weapon, h.ammo) {
         return Err(why::HIT_AMMO);
     }
@@ -796,6 +796,9 @@ mod tests {
         let mut near = world();
         near.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
         assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, KNIFE, 10.0) }), Err(why::HIT_AMMO));
+        for weapon in [0, 0x7777] {
+            assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, weapon, 10.0) }), Ok(()));
+        }
         // The damage bound stands whatever the ammunition.
         assert_eq!(hit(&w, &guest(), &HitView { ammo: ROUND, ..shot(NPC, PISTOL, 1.0e6) }), Err(why::HIT_DEALT));
     }
@@ -860,7 +863,12 @@ mod tests {
         assert_eq!(check(HitView { at: None, ..h }), Err(why::HIT_BLAST));
         assert_eq!(check(HitView { at: at(0.0), ..h }), Err(why::HIT_BLAST));
         assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..h }), Err(why::HIT_DEALT));
+        assert_eq!(check(HitView { ammo: ROUND, ..h }), Ok(()));
         assert_eq!(check(HitView { ammo: CELL, ..h }), Err(why::HIT_AMMO));
+        // An unresolved weapon still uses the explosion's bounds. remote_hits withholds its effects.
+        let unknown = HitView { weapon: 0x7777, ammo: ROUND, ..h };
+        assert_eq!(check(unknown), Ok(()));
+        assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..unknown }), Err(why::HIT_DEALT));
     }
 
     /// #5574: a car is a static the physics may not move, and a blast reaches it from
