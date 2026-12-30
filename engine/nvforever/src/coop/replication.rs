@@ -1349,7 +1349,7 @@ pub(super) fn replicate(
     // the marker, the bottles were drawn with no collision body, and a guest's shots went
     // through them [observed: buckallobill, in game, FNV 1.4.0.525]).
     let freed = std::mem::take(&mut coop.repl.freed);
-    if let Some(mut p) = phys {
+    if let Some(p) = phys.as_deref_mut() {
         for id in freed {
             p.forget_created(id);
         }
