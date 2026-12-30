@@ -1,0 +1,23 @@
+[[scenario]]
+name = "coop-party-device"
+source = "#9950, docs/design/coop-quest-sync.md. The guest who uses a talking device gets its talk and the box that follows it."
+note = "Two players. Set NVF_SMOKE_PARTY_DEVICE=1 and NVF_COOP_JOIN to a test host's join code. The host must enable Party mode, have a working Sink appliance in The Sink and admit the guest. Have trade items ready for the guest."
+areas = ["dialogue", "scripts"]
+paths = ["crates/fnv-game/src/coop_party_use.rs", "crates/fnv-game/tests/coop_party_use.rs", "crates/fnv-game/src/coop_party_menu.rs", "engine/nvf-play/src/coop_party.rs"]
+requires = ["NVF_SMOKE_PARTY_DEVICE", "NVF_COOP_JOIN"]
+data_files = ["OldWorldBlues.esm"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_PLAY_TEST_GOD = "1" }
+args = ["--play", "--cell", "NVDLC03TheSink", "--no-voice"]
+messages = true
+run_seconds = 180
+manual = "Record both inventories. As the guest, use the appliance, choose its trade line and confirm the exchange once. Check that only the guest sees the choices and box, only the guest pays and receives items, and the counts change exactly once."
+expect = [{ text = "party mode: received an exchange for menu request", count = 1 }]
+order = [[
+  "party mode: on for this game",
+  { re = "party mode: .* is the host's to run: asked", label = "the guest asks to use the device" },
+  { re = "party mode: the host opens a talk with .* for this player", label = "the guest receives the conversation" },
+  { re = 'message box shown: .*\[message [0-9A-F]{8}, buttons \[', label = "the follow-up box appears on the guest" },
+  { re = 'script: menu 1001 \(message .*\) answered \(button [0-9]+\)', label = "the guest picks a button" },
+  "party mode: received an exchange for menu request",
+]]
+forbid = [{ re = "party mode: the host's change of .* did not apply:" }, "party mode: the host did not run the request: NoAnswer", "party mode: the host did not run the object:", "panicked"]

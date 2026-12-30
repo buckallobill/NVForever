@@ -314,7 +314,7 @@ mod hex_bytes {
 }
 
 /// Every statement of `s` and of the bodies in it, in order.
-fn walk_body<'a>(s: &'a [Stmt], f: &mut impl FnMut(&'a Stmt)) {
+pub fn walk_body<'a>(s: &'a [Stmt], f: &mut impl FnMut(&'a Stmt)) {
     for st in s {
         f(st);
         match st {

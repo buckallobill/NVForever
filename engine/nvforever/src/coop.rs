@@ -645,6 +645,8 @@ pub(crate) struct Coop {
     checks: checks::HostChecks,
     /// The players' actions heard on the reliable stream, by sender (`social`).
     actions_in: Vec<(u8, Vec<u8>)>,
+    /// The host: guests that started over ([`guest_started_over`]), for [`social::pump`].
+    started_over: Vec<u8>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
     /// Shared progress's state on this side (`progress`).
@@ -777,6 +779,7 @@ impl Coop {
             sneak: Default::default(),
             checks: Default::default(),
             actions_in: Vec::new(),
+            started_over: Vec::new(),
             social_open: social::Open::default(),
             progress: Default::default(),
             story: Default::default(),
@@ -1657,6 +1660,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         self.vacant_seats.clear();
+        self.started_over.clear();
         self.new_runs.clear();
         self.restarts.clear();
         self.told_again.clear();
@@ -3248,6 +3252,11 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
+            coop.started_over.push(id);
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3834,6 +3843,9 @@ fn take_events(
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
                 if let Event::RelReset { id } = &e {
+                    if let Some(t) = tables.as_deref_mut().filter(|_| coop.link.as_ref().is_some_and(|l| l.supports_peer(*id, nvf_coop::net::PARTY_USE_FEATURE))) {
+                        nvf_play::coop_party::stream_reset(t, &mut coop.actions_in, *id, is_host);
+                    }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
@@ -6694,11 +6706,12 @@ mod tests {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
         coop.new_runs.push(2);
+        coop.started_over.push(2);
         coop.restarts.insert(2, 1);
         coop.told_again.push(1);
         coop.forget_peers();
         assert!(!seat_replaced(&mut coop.vacant_seats, &Event::Joined { id: 2, name: String::new() }));
-        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty());
+        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty() && coop.started_over.is_empty());
     }
 
     #[test]
