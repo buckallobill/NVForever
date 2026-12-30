@@ -2,13 +2,22 @@
 name = "drink-contest-win"
 source = "[design] docs/design/drink.md (the win stage): at the Prospector Saloon's bottle the test aid starts a contest of the player, steered well, against the two nearest people; the player wins, steps onto the stage, tap-dances in the one lit win shot, and the view comes back at the contest's end"
 areas = ["minigames"]
-paths = ["engine/nvf-minigames/src/drink_world.rs", "engine/nvf-play/src/emotes.rs", "engine/nvforever/src/drink_stage.rs", "crates/fnv-game/src/drink_table.rs"]
+paths = ["engine/nvf-minigames/src/drink_world.rs", "engine/nvf-play/src/emotes.rs", "engine/nvforever/src/drink_stage.rs", "engine/nvforever/src/anim_objects.rs", "engine/nvforever/src/idles.rs", "crates/fnv-game/src/drink_table.rs"]
 env = { NVFOREVER_HOME = "drink-contest-win-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "1:215:-600:3457", NVF_PLAY_TEST_EXTRA_GAMES = "2:on", NVF_PLAY_TEST_DRINK_TABLE = "6:42:3:2", NVF_PLAY_TEST_DRINK_SHOTS = "drink-win-shots" }
 args = ["--cell", "GSProspectorSaloonInterior", "--play", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 120
-manual = "in target/smoke/drink-win-shots: drink_win.png and drink_board.png the player on the stage south-east of the marks, seen from the front and above, lit, tap-dancing, nobody in anybody, the camera in no wall"
+manual = "In drink-win-shots, inspect drink_shrink_1.png for a raised drink in the hand. In drink_win.png and drink_board.png the player is on the stage south-east of the marks, seen from the front and above, lit, tap-dancing with empty hands, nobody in anybody, the camera in no wall."
+expect = [
+  { re = 'drink stage: slot [12] sip 1 on [0-9A-F]{8} \(idle [0-9A-F]{8}\)', label = "an NPC starts the first sip" },
+  { re = 'anim object: [0-9A-F]{8} holds .+ \(aoDrinkingStanding[AB], idle [0-9A-F]{8}\)', label = "an actor holds the standing drink prop" },
+]
+forbid = [
+  { text = "drink stage: no standing drink", label = "no usable standing drink" },
+]
 order = [[
   { re = 'drink world: test aid starts a contest at bottle FF7FA102 \(seed 42, skill Some\(3\.0\), 2 NPC\(s\)\)', label = "a contest at the saloon's bottle against two NPCs" },
+  { re = 'drink stage: slot 0 sip 1 on [0-9A-F]{8} \(idle [0-9A-F]{8}\)', label = "the player starts the first sip" },
+  { re = 'anim object: player \(third-person\) holds .+ \(aoDrinkingStanding[AB], idle [0-9A-F]{8}\)', label = "the third-person body holds the standing drink prop" },
   { re = 'drink contest: slot 0 \(You\) wins', label = "the player wins" },
   { re = 'drink world: goodsprings: player slot 0 wins: the win camera at \(-\d+, -\d+, \d+\) looks at the stage \(-60, -700, 3556\)', label = "the win camera on the stage" },
   { re = 'drink world: goodsprings: the winner steps onto the stage \(-60, -700\) facing 200 deg', label = "the winner steps onto the stage, facing the camera" },

@@ -1056,7 +1056,7 @@ fn clip_path(game: &Game, idle: FormId) -> Option<String> {
 /// after it, the stack's top winning) [hypothesis: as `Rig::clip`, a kNVSE idle replacement
 /// goes by its file's name]. Vanilla actors with no active overrides keep the exact record
 /// path. `exists`: whether the game has a file at a path.
-fn clip_path_for(game: &Game, actor: FormId, pov: Option<IdlePov>, idle: FormId, exists: impl Fn(&str) -> bool) -> Option<String> {
+pub(crate) fn clip_path_for(game: &Game, actor: FormId, pov: Option<IdlePov>, idle: FormId, exists: impl Fn(&str) -> bool) -> Option<String> {
     let vanilla = clip_path(game, idle)?;
     if game.anim_paths.actor.is_empty() && game.anim_paths.weapon.is_empty() && game.anim_folders.active.is_empty() {
         return Some(vanilla);
@@ -1132,7 +1132,7 @@ fn weapon_word(clip: &Clip) -> String {
 /// knock-down clip under its calm idles (ED-E's `EDECloneKnockDownFaceUp`): picked for a
 /// knocked-down ED-E on a co-op guest, it was played every 2 s, 32 times in a minute
 /// [observed: report R-QDRWBUFL's log, #6094].
-fn out_cold(game: &Game, actor: u32) -> bool {
+pub(crate) fn out_cold(game: &Game, actor: u32) -> bool {
     game.is_dead(FormId(actor)) || game.extra.get(&FormId(actor)).is_some_and(|e| e.dead || e.out_cold())
 }
 
