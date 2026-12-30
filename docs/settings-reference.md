@@ -3230,6 +3230,12 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
 
+## Tweaks › Prompts and Subtitles
+
+[design] In the HUD group, **Subtitle Distance** (`tweak-subtitle-distance`) sets the
+range for general subtitles in game units. Zero keeps the default. Intercoms in the
+listener's interior or worldspace ignore this limit, including shared intercoms in co-op.
+
 ## Tweaks › Pip-Boy Items
 
 ### `menu-list-virtualization`: Virtualize long menu lists

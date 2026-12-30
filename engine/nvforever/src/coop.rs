@@ -4309,7 +4309,7 @@ fn stand_ins(
         }
         let players: HashMap<FormId, u8> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
         let said: Vec<fnv_game::game::Speech> = rt.game.speech.iter().cloned().chain(conversation_line(&rt.game)).collect();
-        link.set_lines(lines_out(&said, |r| players.get(&r).copied()));
+        link.set_lines(lines_out(&said, |r| players.get(&r).copied(), |r| rt.game.always_subtitles(r)));
         // The host's world's presence, made again when it changed (or now and then: a
         // load makes a new world).
         let now = time.elapsed_secs();
@@ -6112,8 +6112,9 @@ fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
     g.data.infos.get(&line.info)?;
     // The later responses and the pauses between them (#9017).
     let after = g.seconds_after_response(c.actor, line.info, line.response);
-    let mut s = lines_in(&[net::LineView { speaker: c.actor.0, target: 0, topic: line.topic.0, info: line.info.0, remaining: 1.0, flags: 0, conversation: 0 }], 0.0, None).pop()?;
+    let mut s = lines_in(&[net::LineView { speaker: c.actor.0, target: 0, topic: line.topic.0, info: line.info.0, remaining: 1.0, flags: 0, conversation: 0, source: Default::default() }], 0.0, None).pop()?;
     s.target = Some(FormId::PLAYER_REF);
+    s.through = c.through;
     s.remaining = line.remaining.max(0.0) + after;
     s.remote = false;
     Some(s)
@@ -6122,7 +6123,7 @@ fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
 /// The host's lines as they go to the guests: its player as [`net::LineView::HOST`], a
 /// guest's actor (`player`) as that guest; a line by an actor the host's scripts made
 /// (a reference no other game has) is not sent, nor a listener of that kind.
-fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<u8>) -> Vec<net::LineView> {
+fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<u8>, actor_forced: impl Fn(FormId) -> bool) -> Vec<net::LineView> {
     let map = |r: FormId| match (r, player(r)) {
         (FormId::PLAYER_REF, _) => Some(net::LineView::HOST),
         (_, Some(id)) => Some(net::LineView::guest(id)),
@@ -6140,11 +6141,21 @@ fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Optio
         .filter(|s| s.speaker != FormId::PLAYER_REF && player(s.speaker).is_none())
         .filter_map(|s| {
             let speaker = map(s.speaker).filter(|r| !is_puppet(*r))?;
+            let target = s.target.and_then(map).unwrap_or(0);
+            // [design] Losing a host-only listener must not turn a directed Say into
+            // an announcement. Only the in-range override survives on this line.
+            let local_force = s.force_subtitles && !s.say_to && s.target.is_some() && target == 0;
             let mut flags = 0;
-            for (on, f) in [(s.say_to, L::SAY_TO), (s.greeting, L::GREETING), (s.hello, L::HELLO), (s.force_subtitles, L::FORCE_SUBTITLES), (s.two_d, L::TWO_D)] {
+            for (on, f) in [(s.say_to, L::SAY_TO), (s.greeting, L::GREETING), (s.hello, L::HELLO), (s.force_subtitles && !local_force, L::FORCE_SUBTITLES), (s.two_d, L::TWO_D)] {
                 flags |= if on { f } else { 0 };
             }
-            Some(L { speaker, target: s.target.and_then(map).unwrap_or(0), topic: s.topic.0, info: s.info.0, remaining: s.remaining as f32, flags, conversation: s.conversation.unwrap_or(0).min(u16::MAX as u32) as u16 })
+            // Never resolve a host-created reference against the guest's dynamic IDs.
+            // Retain the speech for legacy peers, announcements and 2D playback.
+            let through = s.through.map_or(0, |t| {
+                if t.0 == 0 || t.0 >= 0xFF00_0000 || is_puppet(t.0) { u32::MAX } else { t.0 }
+            });
+            let source = net::LineSource { through, local_subtitles: local_force || s.local_subtitles || actor_forced(s.speaker) };
+            Some(L { speaker, target, topic: s.topic.0, info: s.info.0, remaining: s.remaining as f32, flags, conversation: s.conversation.unwrap_or(0).min(u16::MAX as u32) as u16, source })
         })
         .take(net::LINES_MAX)
         .collect()
@@ -6182,6 +6193,15 @@ fn lines_in(lines: &[net::LineView], ago: f32, me: Option<u8>) -> Vec<fnv_game::
             look: fnv_game::game::LineLook::Both,
             response: 0,
             force_subtitles: l.has(L::FORCE_SUBTITLES),
+            local_subtitles: false,
+            remote_source: (l.source != net::LineSource::default()).then(|| {
+                let through = match l.source.through {
+                    0 => None,
+                    r if r >= 0xFF00_0000 || is_puppet(r) => Some(FormId(0)),
+                    r => Some(FormId(r)),
+                };
+                fnv_game::game::RemoteSource { through, local_subtitles: l.source.local_subtitles }
+            }),
             two_d: l.has(L::TWO_D),
             end_ran: false,
             remote: true,
@@ -8446,7 +8466,7 @@ mod tests {
     }
 
     fn speech(speaker: u32, target: Option<u32>, remaining: f64) -> fnv_game::game::Speech {
-        let mut s = lines_in(&[net::LineView { speaker, target: 0, topic: 0x10, info: 0x11, remaining: 1.0, flags: 0, conversation: 0 }], 0.0, None).remove(0);
+        let mut s = lines_in(&[net::LineView { speaker, target: 0, topic: 0x10, info: 0x11, remaining: 1.0, flags: 0, conversation: 0, source: Default::default() }], 0.0, None).remove(0);
         s.target = target.map(FormId);
         s.remaining = remaining;
         s.remote = false;
@@ -9204,6 +9224,59 @@ mod tests {
         assert_eq!(hit_on_me(FormId::PLAYER_REF.0, &hit, Some(1)).by, FormId(PUPPET_REF));
     }
 
+    #[test]
+    fn a_forced_say_losing_its_host_only_target_stays_local_on_the_guest() {
+        use nvf_play::script_hud::overheard_for_test;
+        let mut directed = speech(0x700, Some(0xFF00_1234), 4.0);
+        directed.force_subtitles = true;
+        let mut announcement = speech(0x701, None, 4.0);
+        announcement.force_subtitles = true;
+        let out = lines_out(&[directed, announcement], |_| None, |_| false);
+        assert_eq!(out[0].target, 0);
+        assert!(!out[0].has(net::LineView::FORCE_SUBTITLES));
+        assert!(out[0].source.local_subtitles);
+        let lines = lines_in(&out, 0.0, Some(1));
+        let line = &lines[0];
+        assert!(line.remote && !line.say_to && line.target.is_none());
+        let heard = |distance| nvf_play::voice::subtitle_in_reach(distance, false, Some(500.0));
+        assert!(overheard_for_test(line, heard(100.0), false), "near, Overheard off");
+        assert!(!overheard_for_test(line, heard(900.0), true), "far, Overheard on");
+        assert!(overheard_for_test(&lines[1], heard(900.0), false), "a genuine announcement");
+    }
+
+    #[test]
+    fn guest_hears_the_intercom_and_keeps_actor_force_distinct_from_say_force() {
+        let mut directed = speech(0x700, Some(0xFF00_1234), 4.0);
+        directed.say_to = true;
+        directed.force_subtitles = true;
+        directed.through = Some(FormId(0x701));
+        let say = speech(0x702, None, 3.0);
+        let said = [directed, say];
+        let out = lines_out(&said, |_| None, |r| r == FormId(0x702));
+        let mut g = bare_game();
+        g.set_remote_speech(lines_in(&out, 0.25, Some(1)), |_| false);
+        assert_eq!(g.speech.len(), 2);
+        let first = &g.speech[0];
+        assert_eq!((first.speaker, first.heard_through(), first.target), (FormId(0x700), Some(FormId(0x701)), None));
+        assert!(first.remote && first.say_to && first.force_subtitles);
+        assert_eq!(first.place(), first.speaker, "the guest's script identity stays local");
+        assert!(g.speech[1].remote_source.unwrap().local_subtitles);
+        assert!(!g.speech[1].force_subtitles);
+        let next = lines_out(&said, |_| None, |_| false);
+        g.set_remote_speech(lines_in(&next, 0.5, Some(1)), |_| false);
+        assert!(g.speech[1].remote_source.is_none());
+        g.set_remote_speech(Vec::new(), |_| false);
+        assert!(g.speech.is_empty());
+        assert!(!g.always_subtitles(FormId(0x702)));
+        let mut renewed = speech(0x703, None, 4.0);
+        renewed.local_subtitles = true;
+        renewed.through = Some(FormId(0xFF00_1234));
+        let out = lines_out(&[renewed], |_| None, |_| false);
+        let copy = lines_in(&out, 0.0, Some(1)).pop().unwrap();
+        assert_eq!(copy.heard_through(), Some(FormId(0)));
+        assert!(copy.remote_source.unwrap().local_subtitles && !copy.force_subtitles);
+    }
+
     /// The host's lines reach a guest as the host says them: its player is the host's
     /// puppet there, a guest's actor that guest's player (or its puppet on another
     /// guest); a line by an actor the host's scripts made is not sent; the time left
@@ -9219,7 +9292,7 @@ mod tests {
         let made = speech(0xFF00_0900, None, 5.0);
         let mut own_remote = speech(0x0010_4C1D, None, 5.0);
         own_remote.remote = true;
-        let out = lines_out(&[scene.clone(), hello, to_guest, made, own_remote], |r| (r == stand_in).then_some(1));
+        let out = lines_out(&[scene.clone(), hello, to_guest, made, own_remote], |r| (r == stand_in).then_some(1), |_| false);
         assert_eq!(out.len(), 3, "{out:?}");
         assert_eq!((out[1].target, out[2].target), (net::LineView::HOST, net::LineView::guest(1)));
         // On guest 1, half a second later.
@@ -9239,7 +9312,7 @@ mod tests {
         // stand-in for a guest are not sent as speakers.
         let host_grunt = speech(FormId::PLAYER_REF.0, None, 1.0);
         let stand_in_line = speech(stand_in.0, None, 1.0);
-        assert!(lines_out(&[host_grunt, stand_in_line], |r| (r == stand_in).then_some(1)).is_empty());
+        assert!(lines_out(&[host_grunt, stand_in_line], |r| (r == stand_in).then_some(1), |_| false).is_empty());
     }
 
     /// A line the host holds at its end (Click to Continue Dialogue: its player has not
@@ -9257,7 +9330,7 @@ mod tests {
             for frame in 0..120 {
                 let (update, ago) = (frame / 15, (frame % 15) as f32 / 60.0);
                 held.remaining = (first - update as f64 * 0.25).max(1e-6);
-                g.set_remote_speech(lines_in(&lines_out(std::slice::from_ref(held), |_| None), ago, Some(1)), |_| false);
+                g.set_remote_speech(lines_in(&lines_out(std::slice::from_ref(held), |_| None, |_| false), ago, Some(1)), |_| false);
                 let now = g.speech.iter().any(|s| s.remote);
                 times += usize::from(now && !said);
                 said = now;
@@ -9270,7 +9343,7 @@ mod tests {
         assert!(g.speech.is_empty());
         assert_eq!(begun(&mut g, &mut held, 0.0), (0, false), "first heard at its end");
         // The host not heard any more: a line does not stay up for good.
-        assert!(lines_in(&lines_out(&[held], |_| None), LINE_LINGER, Some(1)).is_empty());
+        assert!(lines_in(&lines_out(&[held], |_| None, |_| false), LINE_LINGER, Some(1)).is_empty());
     }
 
     fn placed(id: u32, disabled: bool) -> fnv_sim::refs::PlacedRef {

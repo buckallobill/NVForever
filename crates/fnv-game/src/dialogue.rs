@@ -2169,6 +2169,8 @@ impl<'a> Game<'a> {
             look: LineLook::Both,
             response: line.response,
             force_subtitles: false,
+            local_subtitles: false,
+            remote_source: None,
             two_d: false,
             speaks_as: None,
             end_ran: def.has(info_flag::RUN_IMMEDIATELY),
