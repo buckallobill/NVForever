@@ -139,6 +139,9 @@ pub const FAMILY: u32 = 256;
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
 pub const LISTEN_FEATURE: u32 = features::LISTEN;
+/// Negotiated: a guest tells the host which terminal item it chose
+/// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
+pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
@@ -2442,6 +2445,11 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        // A Hello, a reset state counter or a ping can reveal a new run. Retire the old
+        // character before the next reliable item, even if the game has not read the event.
+        if let Event::Restarted { id } = &e {
+            self.guard.end_run(*id);
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
@@ -5376,6 +5384,26 @@ mod tests {
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
     }
 
+    #[test]
+    fn a_new_run_can_identify_its_character_before_the_game_drains_events() {
+        let (_, mut host, a, now) = host_with_raw_guest();
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        let choice = |character| crate::progress::Progress::JointChoice { character, on: false, sat_out: 0 }.encode();
+        assert_eq!(host.guard.admit_item(1, &choice(81), now), Verdict::Accept);
+        let Role::Guest { token, .. } = &a.role else { panic!() };
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: String::new(), offer: Default::default() });
+        host.handle(&hello(*token), addr(2), now);
+        assert_eq!(checks.character(1), Some(81));
+        host.handle(&hello(*token ^ 0x5555), addr(2), now);
+        assert_eq!(host.guard.admit_item(1, &choice(82), now), Verdict::Accept);
+        assert_eq!(checks.character(1), Some(82));
+        host.drop_peer(1);
+        assert_eq!(checks.character(1), None);
+    }
+
     /// A known token's Hello (the host was silent a while) starts the stream again but is
     /// not a game started again; a new token at the guest's address is.
     #[test]
@@ -6697,16 +6725,26 @@ mod tests {
     #[test]
     fn a_guests_states_tell_a_new_run_with_its_old_token() {
         let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        let choice = crate::progress::Progress::JointChoice { character: 81, on: false, sat_out: 0 }.encode();
         let raw = hub.endpoint(addr(2));
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
         let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
         let mut say = |msgs: &[Vec<u8>]| {
+            if checks.character(1).is_none() {
+                assert_eq!(host.guard.admit_item(1, &choice, clock), Verdict::Accept);
+            }
             for m in msgs {
                 raw.send_to(m, addr(1)).unwrap();
             }
             clock += Duration::from_millis(10);
             host.tick(clock);
-            host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count()
+            let restarts = host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count();
+            assert_eq!(checks.character(1), (restarts == 0).then_some(81));
+            restarts
         };
         let at = |seq| encode(&Msg::State { id: 1, seq, state: state(1.0) });
         assert_eq!(say(&[at(5_000)]), 0);
