@@ -215,10 +215,15 @@ pub fn complete_all_objectives(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Val
         // can change the answer meanwhile.
         let fresh = !g.quest_state(q).objectives.contains_key(&i);
         let answer = g.other.last_current_objective;
+        // A temporary first touch must also leave the pre-kill answer intact for a revive.
+        let previous = g.scripted_death.as_ref().and_then(|d| d.previous_objective);
         // Also on a completed or failed quest (`Game::set_objective_whatever`).
         g.set_objective_whatever(q, i, None, Some(true));
         if fresh {
             g.other.last_current_objective = answer;
+            if let Some(d) = &mut g.scripted_death {
+                d.previous_objective = previous;
+            }
         }
     }
     none()
@@ -248,6 +253,7 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     g.coop_replay_hold.remove(&q);
     g.quests.insert(q, crate::quest::QuestState { running, delay, ..Default::default() });
     g.instances.remove(&InstKey::Quest { quest: q });
+    g.scripted_quest_reset(q);
     none()
 }
 
@@ -256,6 +262,7 @@ pub fn reset_quest(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 /// layer5-captures.md §5.3].
 pub fn complete_quest(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
+    g.scripted_quest_outcome(q, false);
     let s = g.quest(q);
     if !s.completed {
         s.completed = true;
