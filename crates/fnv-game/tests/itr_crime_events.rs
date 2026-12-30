@@ -17,6 +17,7 @@ const OWNED: FormId = FormId(0x831);
 const UNOWNED: FormId = FormId(0x832);
 const FIRST: FormId = FormId(0x833);
 const SECOND: FormId = FormId(0x834);
+const GUEST: FormId = FormId(0x835);
 
 fn with_game(test: impl FnOnce(&mut Game)) {
     let placed = |sig: &[u8; 4], id: FormId, base: FormId, name: &str, owned: bool| {
@@ -32,6 +33,7 @@ fn with_game(test: impl FnOnce(&mut Game)) {
         placed(b"REFR", UNOWNED, ITEM, "UnownedItem", false),
         placed(b"ACHR", FIRST, OWNER, "FirstWitness", false),
         placed(b"ACHR", SECOND, OWNER, "SecondWitness", false),
+        placed(b"ACHR", GUEST, OWNER, "GuestActor", false),
     ].concat();
     let cell_id = FormId(0x200);
     let cell = record(b"CELL", 0, cell_id.0, &[sub(b"DATA", vec![1])]);
@@ -120,6 +122,23 @@ end)"#);
             assert_eq!(value(g, &format!(r#"PlayerREF.NX_GetEVFo "{key}""#)), XVal::Ref(form.0));
         }
         assert_eq!(value(g, r#"PlayerREF.NX_GetEVFl "Qty""#), XVal::Num(3.0));
+    });
+}
+
+#[test]
+fn witnessed_guest_murder_reports_the_guest_and_its_detection() {
+    with_game(|g| {
+        g.coop_actors.insert(GUEST, String::new());
+        query(g, r#"SetEventHandler "ITR:OnWitnessed" (begin function {ref rWitness, ref rPerpetrator, int iCrime, ref rVictim, int iDetection}
+rWitness.NX_SetEVFo "Perpetrator" rPerpetrator
+rWitness.NX_SetEVFl "Detection" iDetection
+end)"#);
+        for (actor, score) in [(PLAYER, 12.0), (GUEST, 74.5)] {
+            g.detection.pairs.insert((FIRST, actor), (Detection { band: Band::Detected, value: score, ..Default::default() }, g.time));
+        }
+        assert!(g.kill(SECOND, Some(GUEST)));
+        assert_eq!(value(g, r#"FirstWitness.NX_GetEVFo "Perpetrator""#), XVal::Ref(GUEST.0));
+        assert_eq!(value(g, r#"FirstWitness.NX_GetEVFl "Detection""#), XVal::Num(74.0));
     });
 }
 
