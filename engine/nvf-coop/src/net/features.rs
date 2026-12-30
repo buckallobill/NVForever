@@ -3,6 +3,7 @@
 use super::Reader;
 
 pub(super) const JOIN_DIAG: u32 = 8016;
+pub(super) const REJOIN: u32 = 10015;
 pub(super) const VOICE: u32 = 32;
 pub(super) const RADIO_SYNC: u32 = 5462;
 pub(super) const STORY_WAIT: u32 = 6240;
@@ -56,6 +57,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
     match id {
         VOICE => Some("Proximity Voice"),
         JOIN_DIAG => Some("Join Diagnostics"),
+        REJOIN => Some("Numbered Rejoins"),
         RESTART => Some("Host Restart Notice"),
         GUEST_PLACE => Some("Guest Placement"),
         6000 => Some("Ash and Goo Piles"),
