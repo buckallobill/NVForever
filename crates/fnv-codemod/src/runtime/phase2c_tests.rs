@@ -619,6 +619,79 @@ fn donor_and_spawn_check_capacity_before_reserving_ids() {
 }
 
 #[test]
+fn failed_audio_tick_keeps_the_successful_stop_definition_and_handle() {
+    use crate::owned_handles::HandleKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define", "audio.control""#, r#"
+function on_sounds_stop(ids)
+    assert(content.define_npc({key = "stop", name = "Stop", face_from = 42}))
+end
+function on_audio_tick(dt)
+    assert(content.define_misc({key = "tick", name = "Tick"}))
+    error("unrelated tick failure")
+end
+"#);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.lift_audio_time_limit();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let _ = h.run_audio_decide(0.016, vec![], vec![1]);
+    let stop = p2c.resolve_runtime_form(ID, "stop").unwrap();
+    assert!(p2c.resolve_runtime_form(ID, "tick").is_some());
+    let actions = p2c.actions();
+    let [Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm { token, form_id, .. })] =
+        actions.as_slice() else { panic!("only the stop definition should commit") };
+    assert_eq!(*form_id, stop);
+    let scope = &h.mods[0].gameplay.as_ref().unwrap().store.data().scope;
+    assert_eq!(
+        scope.state().handles().owner_kind_backends(&scope.owner, HandleKind::RuntimeForm),
+        [(*token, u64::from(stop))]
+    );
+}
+
+#[test]
+fn failed_redefinition_without_a_face_keeps_the_committed_donor_until_success() {
+    use crate::owned_handles::HandleKind;
+    use crate::phase2c::RuntimeFormSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define", "input.bind""#, r#"
+assert(content.define_npc({key = "scout", name = "Scout", face_from = 42}))
+function on_second_action(target)
+    assert(content.define_npc({key = "scout", name = "Replacement"}))
+    if target ~= 2 then error("replacement failed") end
+end
+"#);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let id = p2c.resolve_runtime_form(ID, "scout").unwrap();
+    let definitions = || p2c.actions().into_iter().filter_map(|action| match action {
+        Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            form_id, spec: RuntimeFormSpec::Npc(npc), ..
+        }) => Some((form_id, npc.face_from)),
+        _ => None,
+    }).collect::<Vec<_>>();
+
+    h.dispatch_second_action(ID, 1, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42))]);
+    let scope = &h.mods[0].gameplay.as_ref().unwrap().store.data().scope;
+    assert_eq!(scope.state().handles().owner_kind_len(&scope.owner, HandleKind::RuntimeForm), 1);
+    h.dispatch_second_action(ID, 2, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42)), (id, None)]);
+    // With the donor cleared, a legacy-only call keeps its previous error behaviour.
+    h.dispatch_second_action(ID, 3, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42)), (id, None), (id, None)]);
+}
+
+#[test]
 fn two_failing_luau_audio_callbacks_publish_neither_donor() {
     let dir = tempfile::tempdir().unwrap();
     let pkg = v04_package(dir.path(), ID, r#""content.define", "audio.control""#, r#"

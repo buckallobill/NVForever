@@ -3421,6 +3421,12 @@ impl GameData {
         self.runtime_overlay.read().ok()?.face_donors.get(&id).copied().flatten().map(FormId)
     }
 
+    /// Includes an explicit request for which neither donor nor fallback was available.
+    pub(crate) fn has_runtime_face_request(&self, id: FormId) -> bool {
+        fnv_save::is_codemod_runtime_form(id.0)
+            && self.runtime_overlay.read().is_ok_and(|ov| ov.face_donors.contains_key(&id))
+    }
+
     /// Only face-enabled definitions replace the clone's faction inheritance.
     pub(crate) fn runtime_face_factions(&self, id: FormId) -> Option<Vec<(FormId, i8)>> {
         if !fnv_save::is_codemod_runtime_form(id.0) {

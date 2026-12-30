@@ -211,7 +211,7 @@ impl Game<'_> {
     pub fn voice_type_of(&self, r: FormId) -> Option<FormId> {
         let player = (r == FormId::PLAYER_REF).then(|| self.player_voice_type()).flatten();
         player
-            .or_else(|| self.traits_def(r).and_then(|d| d.voice))
+            .or_else(|| self.class_and_voice_traits(r).and_then(|d| d.voice))
             .or_else(|| crate::functions::base_of(self, r).and_then(|b| self.data.talking_voices.get(&b).copied()))
     }
 

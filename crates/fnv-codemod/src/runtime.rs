@@ -3509,6 +3509,7 @@ impl Host {
             }
 
             let audio_epochs = self.audio_epochs;
+            let script_host = matches!(self.mods[index].runtime, Runtime::Luau | Runtime::ScriptHost);
             #[cfg(test)]
             let epoch_gate = self.audio_epoch_gate.clone();
             let run_on_tier = |tier: &mut Tier| -> Result<_> {
@@ -3534,6 +3535,19 @@ impl Host {
                 tier.store.data().scope.begin();
                 let outcome = contain_host_panic(|| {
                     let mut edits = Vec::new();
+                    // Keep one outer transaction for traps, with a savepoint between
+                    // exports that can stage a face definition and report a Luau error.
+                    let mut ran_export = false;
+                    let mut begin_export = |tier: &Tier| {
+                        let data = tier.store.data();
+                        if ran_export {
+                            data.scope.next_callback();
+                            if script_host && data.permissions.contains("content.define") {
+                                data.scope.state().callback_savepoint(&data.scope.owner);
+                            }
+                        }
+                        ran_export = true;
+                    };
                     if !started.is_empty() && tier.store.data().audio_hook_registered {
                         if let Some(func) = tier.on_sounds_start {
                             let cats = tier.store.data().audio_hook_categories.clone();
@@ -3546,6 +3560,7 @@ impl Host {
                                 }
                             }
                             if !batch.is_empty() {
+                                begin_export(tier);
                                 let (decisions,) = Bridge::without_game(
                                     func.call_async(&mut tier.store, (batch,)),
                                 )?;
@@ -3564,7 +3579,7 @@ impl Host {
                     }
                     if !stopped.is_empty() {
                         if let Some(func) = tier.on_sounds_stop {
-                            tier.store.data().scope.next_callback();
+                            begin_export(tier);
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
@@ -3572,7 +3587,7 @@ impl Host {
                     }
                     if dt > 0.0 && dt.is_finite() {
                         if let Some(func) = tier.on_audio_tick {
-                            tier.store.data().scope.next_callback();
+                            begin_export(tier);
                             Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
                         }
                     }
