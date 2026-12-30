@@ -2280,7 +2280,7 @@ mod tests {
 
     #[test]
     fn place_applies_child_camera_transform_and_fov_x_and_restores_without_corrupting_aim_zoom() {
-        use nvf_play::aim_zoom::{AimZoom, Scope, Scope3d};
+        use nvf_play::aim_zoom::{AimZoom, Scope};
         use nvf_play::combat::WeaponAnim;
         use nvf_play::dialogue_zoom::DialogueZoom;
 
@@ -2305,7 +2305,6 @@ mod tests {
             .init_resource::<WeaponAnim>()
             .init_resource::<AimZoom>()
             .init_resource::<Scope>()
-            .init_resource::<Scope3d>()
             .init_resource::<DialogueZoom>()
             .add_systems(Update, (nvf_play::aim_zoom::zoom, nvf_play::dialogue_zoom::apply).chain().in_set(nvf_play::PlaySet::Sync))
             .add_systems(PostUpdate, place);

@@ -757,19 +757,6 @@ the bullet and note the ruling in the spec it links to.
     critical on an unseen target) show nothing on screen; the game files have only the
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
-33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: `--scope-3d` on the command line
-    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
-    (sniper, hunting, varmint/Ratslayer, 9mm,
-    laser, trail carbine); other scoped guns keep the original overlay. It costs about
-    1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
-    the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
-33. **3D scopes (not built).** You asked about the mod look: the gun stays on screen and
-    the zoomed world shows in the scope's lens. It can be built. Weapons with no lens in
-    their model get a measured disc, and a few scopes keep the original overlay. It
-    costs a second world render while aiming. Planned as a Gameplay switch, off = the
-    original overlay. Should it be on by default, and should the view around the lens
-    zoom a little or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
 34. **MCM and the pause menu (UI tile tree).** Built 2026-11-12 and on by default (#976):
     with MCM installed and an MCM mod loaded, the pause menu's Mods entry opens MCM's own
     window, drawn from MCM's files where the original draws it; look at it beside the

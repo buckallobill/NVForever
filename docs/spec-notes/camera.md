@@ -148,7 +148,7 @@ is not covered: the frames show no weapon.
   magnified as the world is and the hand and forearm leave the frame [design: the owner,
   2026-11-30, a screenshot of the original's Cowboy Repeater down its sights, the rear
   sight ring about two fifths of the view's height with the front post inside, no hand;
-  this section's "both points of view zoom" hypothesis]. Not with a 3D scope.
+  this section's "both points of view zoom" hypothesis]. Not with a scope a code mod draws.
   Only weapons whose model has the node; the others keep the original aim
   [design: the owner, 2026-10-20, "check its nif for the sight node"]. The crosshair is
   hidden while the sights come up [design: the owner, 2026-10-20]. The switch is on the

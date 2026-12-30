@@ -1,0 +1,51 @@
+== creaturedt-original-v3-guns-1.log
+RUN 1.265 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.265 0 1 0 37000.0 -117160.0 2 0 0 0 49951.8 0 0 100 2 1 328.2
+DONE 21.765 1
+
+gun 10mm DR 0: damage not given, 16 hits, 29 blows
+  DR 0 DT 0 part 0: [16.06, 16.06, 16.06, 16.06, 16.06]
+  DR 0 DT 0 part 3: [16.06]
+  DR 0 DT 0 part 5: [16.06]
+  DR 0 DT 0 part 7: [16.06]
+  DR 0 DT 5 part 0: [11.06, 11.06, 11.06, 11.06, 11.06, 11.06, 11.06, 11.06]
+== creaturedt-original-v3-guns-2.log
+RUN 1.265 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.218 0 1 0 37000.0 -117160.0 2 0 0 0 49977.5 0 30 100 2 1 429.5
+DONE 21.718 1
+
+gun 10mm DR 30: damage not given, 16 hits, 29 blows
+  DR 30 DT 0 part 0: [11.24, 11.24, 11.24, 11.24, 11.24, 11.24]
+  DR 30 DT 0 part 1: [22.48]
+  DR 30 DT 0 part 3: [11.24]
+  DR 30 DT 5 part 0: [6.24, 6.24, 6.24, 6.24, 6.24]
+  DR 30 DT 5 part 1: [12.48]
+  DR 30 DT 5 part 3: [6.24, 6.24]
+== creaturedt-original-v3-guns-3.log
+RUN 1.282 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.157 0 1 0 37000.0 -117160.0 2 0 0 0 50000 0 0 100 2 1 284.6
+DONE 20.891 1
+
+gun laser DR 0: damage not given, 16 hits, 30 blows
+  DR 0 DT 0 part 0: [12.65, 12.65, 12.65, 12.65, 12.65]
+  DR 0 DT 0 part 1: [25.3, 25.3]
+  DR 0 DT 0 part 5: [12.65]
+  DR 0 DT 5 part 0: [9.65, 9.65, 9.65, 9.65, 9.65, 9.65, 9.65]
+  DR 0 DT 5 part 7: [9.65]
+== creaturedt-original-v3-guns-4.log
+RUN 1.281 creaturedt guns 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.125 0 1 0 37000.0 -117160.0 2 0 0 0 49973.4 0 30 100 2 1 400.0
+DONE 29.796 1
+
+gun laser DR 30: damage not given, 16 hits, 58 blows
+  DR 30 DT 0 part 0: [8.86, 8.85, 8.86, 8.85, 8.86, 8.86]
+  DR 30 DT 0 part 5: [8.86]
+  DR 30 DT 0 part 10 critical: [24.26]
+  DR 30 DT 5 part 0: [5.86, 5.86, 5.86, 5.86, 5.86]
+  DR 30 DT 5 part 1: [11.71]
+  DR 30 DT 5 part 3: [5.85]
+  DR 30 DT 5 part 10: [5.86]

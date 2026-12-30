@@ -24,8 +24,8 @@
 //!   allocator labels, upstream main 6c393607a, #4781, then one camera]. They render
 //!   without MSAA or transmission. The pictures are kept (their images held in `Drawn`),
 //!   out of the composite while the scope is down, and composited again at the next
-//!   scope-up with the same model and window size; another model, the 3D lens or another
-//!   window size makes them anew.
+//!   scope-up with the same model and window size; another model or another window size
+//!   makes them anew.
 //! - **Night vision** (§4): a night-vision scope holds `NightScopeISFX` on the screen at its
 //!   first keys in an interior or at night [documented: GECK wiki "Weapons"; hypothesis:
 //!   the record, and night as sunset's end to sunrise's start].
@@ -34,15 +34,11 @@
 //!   Formula (New Vegas)"] × `fGunWobbleMultScope`, × `fNonAttackGunWobbleMult` while the
 //!   player is not attacking [documented: the same page; hypothesis: the curve's meaning
 //!   and the axes, X up and down, Z sideways]. The shots follow the view.
-//! - **3D scopes** (`Scope::lens_3d`, a test version; docs/design/scope-3d-lens.md): the
-//!   picture is not shown and the arms stay. A second world camera, under the player's
-//!   camera, renders the zoomed world into a square image; a disc on the weapon's
-//!   eyepiece (`scope_lens::LensMount`) shows it, with the MOD3 reticle drawn over it
-//!   without its black mask. The camera's angle keeps the full zoom's magnification for
-//!   the lens's size on screen [design].
+//! - **A scope a code mod draws** (`suppress_vanilla_scope`,
+//!   docs/design/code-mods-render-extensions.md): no picture and no night vision here, and
+//!   the sway turns the gun (`LensSway`) instead of the view.
 
-use crate::imagespace::{ImageSpaceGrade, LensGrade, ScreenModifiers};
-use crate::scope_lens::LensMount;
+use crate::imagespace::{ImageSpaceGrade, ScreenModifiers};
 use crate::sky::SkyState;
 use crate::world::WorldData;
 use bevy::asset::RenderAssetUsages;
@@ -54,7 +50,7 @@ use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::core_pipeline::{Core3d, Core3dSystems, FullscreenShader};
 use bevy::light::AmbientLight;
 use bevy::math::Affine3A;
-use bevy::pbr::{DistanceFog, PreparedMaterial, RenderMaterialInstances, ScreenSpaceTransmission, SpecializedMaterialPipelineCache};
+use bevy::pbr::{PreparedMaterial, RenderMaterialInstances, ScreenSpaceTransmission, SpecializedMaterialPipelineCache};
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy::render::erased_render_asset::ErasedRenderAssets;
@@ -82,7 +78,6 @@ use nvf_assets::nif_material::NifMaterial;
 use nvf_play::aim_zoom::Scope;
 use nvf_play::combat::Combat;
 use nvf_play::player::{Player, MAX_PITCH};
-use nvf_play::PlayerCamera;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::Arc;
 
@@ -114,14 +109,6 @@ pub const WOBBLE_MODEL: &str = "meshes\\characters\\weaponwobbles\\scopewobble.n
 pub const SPREAD_TO_DEG: f32 = 5.955;
 /// A shot within this many seconds counts as attacking (full sway) [hypothesis].
 const ATTACK_SECONDS: f32 = 0.5;
-/// 3D scopes: the mask's inner circle (model units) the reticle is cut to [observed:
-/// `keepScope01:0`'s ring, weapon-scopes.md §3].
-const LENS_CIRCLE: f32 = 361.0;
-/// 3D scopes: the reticle's and the zoomed world's images (pixels, square) [design].
-const RETICLE_PX: u32 = 512;
-const LENS_WORLD_PX: u32 = 768;
-/// 3D scopes: the reticle drawn this far in front of the world disc (model units).
-const RETICLE_LIFT: f32 = 0.02;
 
 /// Which off-screen pass draws a scope NIF shape [design, #3225].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,29 +166,6 @@ pub fn composite_scope_pixel(world: [f32; 3], mul: [f32; 3], add: [f32; 3], over
     })
 }
 
-/// Whether a scope NIF shape is excluded from a 3D scope's reticle-only texture (masks,
-/// additive glare/tint, multiply filters/shading) [design].
-fn is_lens_veil(name: &str, mode: AlphaMode) -> bool {
-    if matches!(mode, AlphaMode::Multiply | AlphaMode::Add) {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    let prefixes = [
-        "keepscope",
-        "maskring",
-        "tintring",
-        "additive",
-        "inner lens shading",
-        "superredfilter",
-        "redfilter",
-        "greenfilter",
-        "rededge",
-        "blueedge",
-        "dlcanchgaussscope",
-    ];
-    lower == "scope:0" || lower == "scope01:0" || lower == "edge:0" || prefixes.iter().any(|p| lower.starts_with(p))
-}
-
 /// Active off-screen scope overlay image handles extracted to the render world for
 /// [`scope_composite_pass`] [design, #3225].
 #[derive(Resource, Default, Clone, PartialEq, Eq)]
@@ -210,7 +174,7 @@ pub(crate) struct ScopeCompositeTargets {
     multiply: Option<AssetId<Image>>,
     add: Option<AssetId<Image>>,
     /// True when the active 2D scope NIF carries zero drawable shapes (e.g. an empty
-    /// placeholder NIF used by scripted 3D PiP scopes to suppress vanilla's 2D mask),
+    /// placeholder NIF used by a mod's scripted picture-in-picture scopes to suppress vanilla's 2D mask),
     /// so `player_body` keeps the 1st-person weapon rig visible instead of hiding it [design].
     pub(crate) empty_model: bool,
 }
@@ -222,11 +186,6 @@ impl ExtractResource<RenderApp> for ScopeCompositeTargets {
         source.clone()
     }
 }
-
-/// The second world camera of a 3D scope (it takes the sun visibility too:
-/// sun_visibility.rs).
-#[derive(Component)]
-pub(crate) struct LensCamera;
 
 pub struct ScopeViewPlugin;
 
@@ -245,16 +204,10 @@ impl Plugin for ScopeViewPlugin {
                     show.after(nvf_play::PlaySet::Ui).before(nvf_play::PlaySet::Sync),
                     night_vision.after(nvf_play::PlaySet::Sync),
                     sway.in_set(nvf_play::PlaySet::Activation).run_if(resource_exists::<Combat>),
-                    // After the desert haze and the aerial perspective (fog.rs FogWriters): the
-                    // lens copies the main camera's fog.
-                    lens_camera.after(show).after(crate::fog::FogWriters),
                     settle_picture.after(show),
                 ),
             )
-            .init_resource::<PictureCheck>()
-            // After underwater_fog in PostUpdate so the 3D scope lens receives the current
-            // frame's underwater fog or freshly restored weather/interior fog.
-            .add_systems(PostUpdate, sync_lens_fog.after(crate::underwater::underwater_fog));
+            .init_resource::<PictureCheck>();
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else { return };
         render_app
             .add_systems(RenderStartup, init_scope_composite)
@@ -367,7 +320,7 @@ fn settle_picture(mut commands: Commands, scope: Res<Scope>, mut check: ResMut<P
         check.ready.store(0, Relaxed);
         return;
     }
-    let on = scope.on && !scope.lens_3d;
+    let on = scope.on;
     for (_, mut camera, mut pic) in &mut cameras {
         if on {
             pic.frames += 1;
@@ -494,7 +447,7 @@ fn init_scope_composite(mut commands: Commands, device: Res<RenderDevice>, queue
     });
 }
 
-type ScopeCompositeViews<'w, 's> = Query<'w, 's, (Entity, &'static ExtractedView), (With<ImageSpaceGrade>, Without<LensGrade>)>;
+type ScopeCompositeViews<'w, 's> = Query<'w, 's, (Entity, &'static ExtractedView), With<ImageSpaceGrade>>;
 
 fn prepare_scope_composite(
     mut commands: Commands,
@@ -597,7 +550,6 @@ pub fn is_night(hour: f32, sunrise_begin: f32, sunset_end: f32) -> bool {
 struct Drawn {
     entities: Vec<Entity>,
     model: Option<String>,
-    lens: bool,
     size: UVec2,
     /// The 2D picture's images, held here: its cameras, which held them as their targets,
     /// are gone once it is drawn (`settle_picture`).
@@ -620,13 +572,12 @@ enum Keep {
     Remake,
 }
 
-fn keep(drawn_model: Option<&str>, drawn_lens: bool, drawn_size: UVec2, hidden: bool, want: Option<&str>, lens: bool, size: UVec2) -> Keep {
+fn keep(drawn_model: Option<&str>, drawn_size: UVec2, hidden: bool, want: Option<&str>, size: UVec2) -> Keep {
     let Some(model) = drawn_model else { return Keep::Leave };
     match want {
-        // The 3D lens goes with its scope; the 2D picture is kept for the next scope-up.
-        None if drawn_lens => Keep::Remake,
+        // The picture is kept for the next scope-up.
         None => if hidden { Keep::Leave } else { Keep::Hide },
-        Some(w) if w != model || lens != drawn_lens || (!lens && drawn_size != size) => Keep::Remake,
+        Some(w) if w != model || drawn_size != size => Keep::Remake,
         Some(_) if hidden => Keep::Show,
         Some(_) => Keep::Leave,
     }
@@ -853,10 +804,9 @@ fn apply_keep(
     composite: &mut ScopeCompositeTargets,
     check: &mut PictureCheck,
     want: Option<&str>,
-    lens: bool,
     size: UVec2,
 ) {
-    match keep(drawn.model.as_deref(), drawn.lens, drawn.size, drawn.hidden, want, lens, size) {
+    match keep(drawn.model.as_deref(), drawn.size, drawn.hidden, want, size) {
         Keep::Leave => {}
         k @ (Keep::Hide | Keep::Show) => {
             drawn.hidden = k == Keep::Hide;
@@ -893,7 +843,6 @@ fn mark_empty_scope(
     drawn.images.clear();
     drawn.targets = targets;
     drawn.model = Some(path);
-    drawn.lens = false;
     drawn.size = size;
     info!("scope view: {} has 0 shapes; suppressing 2D overlay and keeping 1st-person rig visible", drawn.model.as_deref().unwrap_or(""));
 }
@@ -907,15 +856,13 @@ fn show(
     mut plain: ResMut<Assets<StandardMaterial>>,
     mut composite: ResMut<ScopeCompositeTargets>,
     window: Query<&Window, With<PrimaryWindow>>,
-    (mounts, main_cam): (Query<(Entity, &LensMount)>, Query<Entity, With<PlayerCamera>>),
     mut check: ResMut<PictureCheck>,
     mut drawn: Local<Drawn>,
 ) {
     let size = window.single().map(|w| UVec2::new(w.physical_width().max(1), w.physical_height().max(1))).unwrap_or(UVec2::new(1280, 720));
-    let suppressed = !scope.lens_3d && bridge.is_some_and(|b| b.suppress_vanilla_scope());
+    let suppressed = bridge.is_some_and(|b| b.suppress_vanilla_scope());
     let want = scope.model.as_deref().filter(|_| scope.on && !suppressed).map(model_path);
-    let lens = scope.lens_3d;
-    apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), lens, size);
+    apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, want.as_deref(), size);
     let Some(path) = want else { return };
     if drawn.model.is_some() {
         return;
@@ -927,15 +874,6 @@ fn show(
         }
         return;
     };
-    if lens {
-        let (Some((mount, m)), Ok(cam)) = (mounts.iter().next(), main_cam.single()) else { return };
-        drawn.entities = draw_lens(&mut commands, &model, &mut models, mount, m.radius, cam);
-        info!("scope view: {path} in the lens (3D scope), radius {:.2}, reticle cut to {LENS_CIRCLE} units", m.radius);
-        drawn.model = Some(path);
-        drawn.lens = true;
-        *composite = ScopeCompositeTargets::default();
-        return;
-    }
     if model.shapes.is_empty() {
         mark_empty_scope(&mut drawn, &mut composite, path, size);
         return;
@@ -964,188 +902,25 @@ fn show(
     drawn.images = images;
     drawn.targets = targets;
     drawn.model = Some(path);
-    drawn.lens = false;
     drawn.size = size;
 }
 
-/// A square image to render into: `hdr` linear (the world, tonemapped by the main
-/// camera when drawn on the lens), else sRGB with alpha (the reticle).
-fn target_image(images: &mut Assets<Image>, px: u32, hdr: bool) -> Handle<Image> {
-    let format = if hdr { TextureFormat::Rgba16Float } else { TextureFormat::Bgra8UnormSrgb };
-    let mut image = Image::new_uninit(Extent3d { width: px, height: px, depth_or_array_layers: 1 }, TextureDimension::D2, format, RenderAssetUsages::default());
-    image.texture_descriptor.usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST | TextureUsages::RENDER_ATTACHMENT;
-    images.add(image)
-}
-
-/// The 3D scope: the reticle (the MOD3 model without its mask) and the zoomed world, each
-/// rendered into an image, shown on two discs at the eyepiece `mount`.
-fn draw_lens(commands: &mut Commands, model: &nvf_assets::model::PreparedModel, models: &mut ModelCtx, mount: Entity, radius: f32, cam: Entity) -> Vec<Entity> {
-    let mut entities = Vec::new();
-    let reticle = target_image(&mut models.images, RETICLE_PX, false);
-    let layer = RenderLayers::layer(SCOPE_LAYER);
-    let place = Affine3A::from_translation(PLACE) * Affine3A::from_rotation_x(-std::f32::consts::FRAC_PI_2);
-    for s in &model.shapes {
-        let name = s.name.as_deref().unwrap_or("");
-        let mode = models.materials.get(&s.material).map_or(AlphaMode::Opaque, |m| m.base.alpha_mode);
-        // The reticle only: not the black mask (vanilla `keepScope01:0`; `Scope:0` and
-        // `MaskRing*` in the other layouts), nor the tint ring, the glare (`Additive*`),
-        // or multiply/additive lens filters (`SuperRedFilter:0`, `Inner Lens Shading:3`),
-        // which over the lens drew as a dark veil (drawn into a clear image they keep
-        // their alpha) [observed: scope-3d-lens-interior, the lens much darker than the
-        // door behind it until they were left out].
-        if is_lens_veil(name, mode) {
-            continue;
-        }
-        let world = place * model.root * s.transform;
-        // Lit by the reticle camera's own ambient light, as the 2D picture is (#6517).
-        let material = overlay_material(&mut models.materials, &s.material, ScopePass::Over);
-        entities.push(commands.spawn((Name::new(format!("Scope lens reticle {name}")), Mesh3d(s.mesh.clone()), MeshMaterial3d(material), Transform::from_matrix(Mat4::from(world)), layer.clone())).id());
-    }
-    let to = |p: Vec3| place.transform_point3(p);
-    entities.push(
-        commands
-            .spawn((
-                Name::new("Scope lens reticle camera"),
-                Camera3d::default(),
-                Camera { order: -5, clear_color: ClearColorConfig::Custom(Color::NONE), ..default() },
-                RenderTarget::Image(ImageRenderTarget::from(reticle.clone())),
-                Projection::Orthographic(OrthographicProjection { scaling_mode: ScalingMode::FixedVertical { viewport_height: 2.0 * LENS_CIRCLE }, near: 0.0, far: 3000.0, ..OrthographicProjection::default_3d() }),
-                Tonemapping::Linear,
-                Msaa::Sample4,
-                AmbientLight { color: Color::WHITE, brightness: 500.0, ..default() },
-                Transform::from_translation(to(Vec3::new(0.0, -1000.0, 0.0))).looking_at(to(Vec3::ZERO), Vec3::Y),
-                layer,
-            ))
-            .id(),
-    );
-    // The zoomed world: the main camera's view without the arms and body and the scope's
-    // own layer; the impact decals too (they need a depth prepass, which it has). Its own
-    // grade holds only what belongs in the lens (a night-vision scope's modifier).
-    let world_image = target_image(&mut models.images, LENS_WORLD_PX, true);
-    let lens_cam = commands
-        .spawn((
-            Name::new("Scope lens camera"),
-            LensCamera,
-            Camera3d::default(),
-            Camera { order: -4, ..default() },
-            RenderTarget::Image(ImageRenderTarget::from(world_image.clone())),
-            bevy::camera::Hdr,
-            Tonemapping::Linear,
-            Msaa::Sample4,
-            Projection::Perspective(PerspectiveProjection { fov: 0.1, near: 5.0, far: crate::sky::OUTDOOR_FAR, aspect_ratio: 1.0, ..default() }),
-            crate::sky::initial_fog(),
-            bevy::core_pipeline::prepass::DepthPrepass,
-            // On the current seamless doors place's slot (place_layers.rs).
-            (RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::decals::DECAL_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]), crate::place_layers::SlotAware),
-            (crate::imagespace::ImageSpaceGrade::default(), crate::imagespace::LensGrade),
-            Transform::IDENTITY,
-        ))
-        .id();
-    commands.entity(cam).add_child(lens_cam);
-    entities.push(lens_cam);
-    let disc = models.meshes.add(Circle::new(radius));
-    let arms = RenderLayers::layer(crate::sky::ARMS_LAYER);
-    // NIF materials drawn as first-person shapes, as the rifle and its scope around them
-    // are (docs/design/first-person-depth.md): at world depth the squeezed scope tube hid
-    // the discs inside it.
-    let first_person = |base: StandardMaterial| {
-        let mut m = nvf_assets::nif_material::nif_material(base);
-        m.extension.first_person = true;
-        m
-    };
-    let world_mat = models.materials.add(first_person(StandardMaterial { base_color_texture: Some(world_image), unlit: true, fog_enabled: false, ..default() }));
-    let reticle_mat = models.materials.add(first_person(StandardMaterial { base_color_texture: Some(reticle), unlit: true, fog_enabled: false, alpha_mode: AlphaMode::Blend, ..default() }));
-    for (name, mat, z) in [("Scope lens world", world_mat, 0.0), ("Scope lens reticle", reticle_mat, RETICLE_LIFT)] {
-        let e = commands.spawn((Name::new(name), Mesh3d(disc.clone()), MeshMaterial3d(mat), Transform::from_xyz(0.0, 0.0, z), arms.clone(), bevy::light::NotShadowCaster)).id();
-        commands.entity(mount).add_child(e);
-        entities.push(e);
-    }
-    entities
-}
-
-/// Keep the 3D scope's camera on the main view's fog and far plane, and its angle such
-/// that the lens magnifies as the full zoom does: the lens's angular radius on screen
-/// (tan a) over the zoom's magnification tan(base/2) / tan(sight/2).
-#[allow(clippy::type_complexity)]
-fn lens_camera(
-    zoom: Option<Res<nvf_play::aim_zoom::AimZoom>>,
-    (player, sway): (Option<Res<Player>>, Res<nvf_play::aim_zoom::LensSway>),
-    main: Query<(&GlobalTransform, &Projection, &DistanceFog), (With<PlayerCamera>, Without<LensCamera>)>,
-    mut lens: Query<(&mut Projection, &mut DistanceFog, &mut Transform), With<LensCamera>>,
-    mounts: Query<(&GlobalTransform, &LensMount)>,
-    mut told: Local<Option<i32>>,
-) {
-    let Ok((mut proj, mut fog, mut turn)) = lens.single_mut() else {
-        *told = None;
-        return;
-    };
-    let (Ok((cam, main_proj, main_fog)), Some((mount, m)), Some(z)) = (main.single(), mounts.iter().next(), zoom) else { return };
-    let (Some(base), Some(sight), Projection::Perspective(mp)) = (z.base(), z.sight, main_proj) else { return };
-    let centre = mount.translation();
-    let edge = mount.transform_point(Vec3::X * m.radius);
-    let tan_a = (edge - centre).length() / (centre - cam.translation()).length().max(1e-3);
-    let magnification = (base / 2.0).tan() / (sight / 2.0).tan().max(1e-4);
-    let fov = 2.0 * (tan_a / magnification.max(1e-3)).atan();
-    if let Projection::Perspective(p) = &mut *proj {
-        if (p.fov - fov).abs() > 1e-5 || p.far != mp.far {
-            p.fov = fov;
-            p.far = mp.far;
-            p.aspect_ratio = 1.0;
-        }
-    }
-    *fog = main_fog.clone();
-    // The sway turns the lens's view with the gun, off the main view's (§5): the turn
-    // from the view's direction to the swayed one, in the main camera's frame.
-    let local = match player.as_deref() {
-        Some(p) if *sway != nvf_play::aim_zoom::LensSway::default() => {
-            let dir = |d: [f32; 3]| nvf_play::space::to_bevy(d) - nvf_play::space::to_bevy([0.0; 3]);
-            let (from, to) = (dir(nvf_play::space::look_dir(p.heading, p.pitch)), dir(sway.look_dir(p.heading, p.pitch)));
-            let r = cam.compute_transform().rotation;
-            r.inverse() * Quat::from_rotation_arc(from.normalize_or(Vec3::NEG_Z), to.normalize_or(Vec3::NEG_Z)) * r
-        }
-        _ => Quat::IDENTITY,
-    };
-    if turn.rotation != local {
-        turn.rotation = local;
-    }
-    let deg = (fov.to_degrees() * 10.0).round() as i32;
-    if told.is_none_or(|t| (t - deg).abs() > 5) {
-        *told = Some(deg);
-        info!("scope lens camera: FOV {:.1}°, the lens {:.1}° across on screen, magnification {magnification:.2}", fov.to_degrees(), 2.0 * tan_a.atan().to_degrees());
-    }
-}
-
-/// Keep the 3D scope lens's fog synchronized with the main camera after `underwater_fog`
-/// runs in `PostUpdate`, avoiding 1-frame stale underwater/above-water fog in the lens.
-#[allow(clippy::type_complexity)]
-pub(crate) fn sync_lens_fog(
-    main: Query<&DistanceFog, (crate::fly::WorldCamera, Without<LensCamera>)>,
-    mut lens: Query<&mut DistanceFog, With<LensCamera>>,
-) {
-    let Ok(mut fog) = lens.single_mut() else { return };
-    let Ok(main_fog) = main.single() else { return };
-    *fog = main_fog.clone();
-}
-
 /// Hold the night-vision scope's modifier on the screen while it gives night vision.
-fn night_vision(fx: Option<Res<nvf_codemods::codemod_p3c::Phase3cBridge>>, scope: Res<Scope>, sky: Option<Res<SkyState>>, world: Option<Res<WorldData>>, mut mods: ResMut<ScreenModifiers>, mut state: Local<(Option<Option<u32>>, bool, bool)>, tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>) {
+fn night_vision(fx: Option<Res<nvf_codemods::codemod_p3c::Phase3cBridge>>, scope: Res<Scope>, sky: Option<Res<SkyState>>, world: Option<Res<WorldData>>, mut mods: ResMut<ScreenModifiers>, mut state: Local<(Option<Option<u32>>, bool)>, tweaks: Option<Res<nvf_play::tweaks::TweakSettings>>) {
     // The player's Night Vision Toggle tweak's By Day Too [design: docs/design/tweaks.md].
     let by_day = tweaks.as_ref().is_some_and(|t| t.night_vision_toggle && t.night_vision_by_day);
     let night = by_day || sky.as_deref().is_some_and(|s| s.interior.is_some() || is_night(s.hour, s.climate.sunrise.0, s.climate.sunset.1));
-    let on = scope.on && scope.night_vision && night && (scope.lens_3d || !fx.is_some_and(|b| b.suppress_vanilla_scope()));
-    // A 3D scope gives its night vision in the lens only [design].
-    let lens = on && scope.lens_3d;
-    if (on, lens) == (state.1, state.2) {
+    let on = scope.on && scope.night_vision && night && !fx.is_some_and(|b| b.suppress_vanilla_scope());
+    if on == state.1 {
         return;
     }
-    (state.1, state.2) = (on, lens);
+    state.1 = on;
     let Some(world) = world else { return };
     let form = *state.0.get_or_insert_with(|| fnv_world::image_modifier::find_image_modifier(world.lo, world.schema, NIGHT_SCOPE_IMAD));
     match form {
         Some(f) => {
-            mods.hold(f, on && !lens);
-            mods.hold_lens(f, lens);
-            info!("scope: night vision {NIGHT_SCOPE_IMAD} {}", if lens { "on in the lens" } else if on { "on" } else { "off" });
+            mods.hold(f, on);
+            info!("scope: night vision {NIGHT_SCOPE_IMAD} {}", if on { "on" } else { "off" });
         }
         None if on => warn!("scope: no image space modifier {NIGHT_SCOPE_IMAD}; the night-vision scope shows no night vision"),
         None => {}
@@ -1258,9 +1033,9 @@ fn sway(
         st.told = false;
         [0.0, 0.0]
     };
-    // A 3D scope sways the gun and its lens (`LensSway`); the picture sways the view.
-    let (view, lens) = if scope.lens_3d || fx.is_some_and(|b| b.suppress_vanilla_scope()) { ([0.0, 0.0], want) } else { (want, [0.0, 0.0]) };
-    let turn = nvf_play::aim_zoom::LensSway { yaw: lens[0].to_radians(), pitch: lens[1].to_radians() };
+    // A scope a code mod draws sways the gun (`LensSway`); the picture sways the view.
+    let (view, gun) = if fx.is_some_and(|b| b.suppress_vanilla_scope()) { ([0.0, 0.0], want) } else { (want, [0.0, 0.0]) };
+    let turn = nvf_play::aim_zoom::LensSway { yaw: gun[0].to_radians(), pitch: gun[1].to_radians() };
     if *lens_sway != turn {
         *lens_sway = turn;
     }
@@ -1369,23 +1144,19 @@ mod tests {
     }
 
     /// #4781: the 2D picture is kept out of the composite across a scope-down and put back
-    /// for the same model and window size; anything else makes it anew; the 3D lens goes
-    /// with it.
+    /// for the same model and window size; anything else makes it anew.
     #[test]
     fn the_2d_picture_is_kept_between_scope_ups() {
         let (a, b, s, t) = (Some("meshes\\a.nif"), Some("meshes\\b.nif"), UVec2::new(3440, 1440), UVec2::new(1280, 720));
-        assert_eq!(keep(None, false, s, false, a, false, s), Keep::Leave, "nothing drawn: build");
-        assert_eq!(keep(a, false, s, false, a, false, s), Keep::Leave, "up and drawn");
-        assert_eq!(keep(a, false, s, false, None, false, s), Keep::Hide, "down: hidden, kept");
-        assert_eq!(keep(a, false, s, true, None, false, s), Keep::Leave, "down and hidden");
-        assert_eq!(keep(a, false, s, true, a, false, s), Keep::Show, "up again, the same");
-        assert_eq!(keep(a, false, s, true, None, false, t), Keep::Leave, "a resize while down waits for the next scope-up");
-        assert_eq!(keep(a, false, s, true, a, false, t), Keep::Remake, "up again at another window size");
-        assert_eq!(keep(a, false, s, false, a, false, t), Keep::Remake, "a resize while up");
-        assert_eq!(keep(a, false, s, true, b, false, s), Keep::Remake, "another scope");
-        assert_eq!(keep(a, false, s, true, a, true, s), Keep::Remake, "the 3D lens instead");
-        assert_eq!(keep(a, true, s, false, None, true, s), Keep::Remake, "the 3D lens goes down with its scope");
-        assert_eq!(keep(a, true, s, false, a, true, t), Keep::Leave, "the 3D lens does not follow the window size");
+        assert_eq!(keep(None, s, false, a, s), Keep::Leave, "nothing drawn: build");
+        assert_eq!(keep(a, s, false, a, s), Keep::Leave, "up and drawn");
+        assert_eq!(keep(a, s, false, None, s), Keep::Hide, "down: hidden, kept");
+        assert_eq!(keep(a, s, true, None, s), Keep::Leave, "down and hidden");
+        assert_eq!(keep(a, s, true, a, s), Keep::Show, "up again, the same");
+        assert_eq!(keep(a, s, true, None, t), Keep::Leave, "a resize while down waits for the next scope-up");
+        assert_eq!(keep(a, s, true, a, t), Keep::Remake, "up again at another window size");
+        assert_eq!(keep(a, s, false, a, t), Keep::Remake, "a resize while up");
+        assert_eq!(keep(a, s, true, b, s), Keep::Remake, "another scope");
     }
 
     /// #4781: every pass's camera renders without MSAA, holds its picture's image, and each
@@ -1699,18 +1470,6 @@ mod tests {
     }
 
     #[test]
-    fn lens_veil_filters_masks_and_multiply_add_shapes_while_keeping_reticles() {
-        assert!(!is_lens_veil("keepAdditive03:0", AlphaMode::Blend));
-        assert!(!is_lens_veil("Plane01:0", AlphaMode::Blend));
-        assert!(is_lens_veil("keepScope01:0", AlphaMode::Opaque));
-        assert!(is_lens_veil("Scope:0", AlphaMode::Opaque));
-        assert!(is_lens_veil("SuperRedFilter:0", AlphaMode::Multiply));
-        assert!(is_lens_veil("RedFilter:0", AlphaMode::Add));
-        assert!(is_lens_veil("Additive:5", AlphaMode::Add));
-        assert!(is_lens_veil("TintRing:0", AlphaMode::Add));
-    }
-
-    #[test]
     fn scope_view_plugin_builds_with_and_without_embedded_asset_registry() {
         use bevy::asset::io::embedded::EmbeddedAssetRegistry;
 
@@ -1769,21 +1528,21 @@ mod tests {
 
         {
             let mut commands = Commands::new(&mut queue, &world);
-            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, None, false, size);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, None, size);
         }
         queue.apply(&mut world);
         assert!(drawn.hidden && !composite.empty_model, "Keep::Hide clears active empty_model");
 
         {
             let mut commands = Commands::new(&mut queue, &world);
-            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/empty.nif"), false, size);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/empty.nif"), size);
         }
         queue.apply(&mut world);
         assert!(!drawn.hidden && composite.empty_model, "Keep::Show restores empty_model");
 
         {
             let mut commands = Commands::new(&mut queue, &world);
-            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/other.nif"), false, size);
+            apply_keep(&mut commands, &mut drawn, &mut composite, &mut check, Some("meshes/scope/other.nif"), size);
         }
         queue.apply(&mut world);
         assert!(drawn.model.is_none() && !drawn.targets.empty_model && !composite.empty_model, "Keep::Remake resets empty_model");

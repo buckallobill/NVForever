@@ -1,0 +1,160 @@
+RUN 0.000 creaturedt full 6.49 57.3
+JIP bIgnoreDTDRFix 1 bProjImpactDmgFix 1 bLocalizedDTDR 0
+CHECK 8.483 0 1 0 37000.3 -117248.2 2 0 0 0 50000 0 0 100 2 1 92.6
+AGAIN 37.107 0 173.1 1 0
+CHECK 54.861 1 1 0 36940.6 -117189.2 2 0 0 0 50000 0 0 100 2 1 72.0
+CHECK 96.023 2 1 0 36987.6 -117160.6 2 0 0 0 50000 0 0 100 2 1 72.0
+CHECK 135.542 3 1 0 36975.6 -117195.1 2 0 0 0 50000 0 0 100 2 1 70.7
+CHECK 166.166 4 1 0 36925.3 -117159.6 2 0 0 0 50000 0 0 100 2 1 86.0
+CHECK 211.865 5 1 0 36912.7 -117159.6 2 0 0 0 50000 0 0 100 3 1 92.6
+CHECK 242.485 6 1 0 37000.3 -117246.2 2 0 0 0 50000 0 30 100 2 1 92.6
+CHECK 261.638 7 1 0 37000.3 -117240.2 4 0 1 2 50000 0 0 100 2 1 92.6
+CHECK 282.962 8 1 0 36938.3 -117159.6 4 0 1 2 50000 0 0 100 2 1 76.0
+CHECK 298.445 9 1 0 37000.3 -117245.2 4 0 1 2 50000 0 0 100 2 1 92.6
+CHECK 310.190 10 1 0 37000.3 -117250.2 2 0 0 0 50000 0 0 100 4 1 92.6
+CHECK 326.002 11 1 0 37000.3 -117241.2 2 0 0 0 50000 0 30 100 3 1 92.6
+CHECK 347.880 12 1 0 36913.7 -117159.6 2 0 0 0 50000 0 0 100 2 1 92.6
+CHECK 375.421 13 1 0 37049.1 -117159.7 2 0 0 0 50000 0 0 100 2 1 50.8
+DONE 403.932 14
+
+Giant Radscorpion: damage 60, 24 hits, 24 blows
+  pace by the game's clock, 23 gaps: average 1.79 s, median 1.31 (1.27-4.27)
+  pace in real time, 23 gaps: average 1.80 s, median 1.31 (1.27-4.27); the clock ran 1.00 times as fast
+  DT 0: lost [60.0] on 4 | rule 60.00
+  DT 10: lost [50.0] on 4 | rule 50.00
+  DT 20: lost [40.0] on 4 | rule 40.00
+  DT 40: lost [20.0] on 4 | rule 20.00
+  DT 80: lost [12.0] on 3 | rule 12.00
+  DT 80 critical: lost [40.0] on 1 | rule 40.00
+  DT 200: lost [12.0] on 4 | rule 12.00
+
+Deathclaw: damage 125, 24 hits, 27 blows
+  pace by the game's clock, 26 gaps: average 1.40 s, median 1.45 (0.92-2.32)
+  pace in real time, 26 gaps: average 1.40 s, median 1.45 (0.93-2.32); the clock ran 1.00 times as fast
+  only between two blows that both hit, 20 gaps: average 1.22 s
+  blows without a hit, at distance: [253, 271, 240]
+  DT 0: lost [125.0] on 2 | rule 125.00
+  DT 0 critical: lost [250.0] on 2 | rule 250.00
+  DT 10: lost [115.0] on 4 | rule 115.00
+  DT 20: lost [105.0] on 4 | rule 105.00
+  DT 40: lost [85.0] on 4 | rule 85.00
+  DT 80: lost [45.0] on 4 | rule 45.00
+  DT 200: lost [25.0] on 4 | rule 25.00
+
+Cazador: damage 50, 24 hits, 24 blows
+  pace by the game's clock, 23 gaps: average 1.52 s, median 1.66 (0.87-2.41)
+  pace in real time, 23 gaps: average 1.52 s, median 1.66 (0.87-2.41); the clock ran 1.00 times as fast
+  DT 0: lost [50.0] on 4 | rule 50.00
+  DT 10: lost [40.0] on 4 | rule 40.00
+  DT 20: lost [30.0] on 4 | rule 30.00
+  DT 40: lost [10.0] on 3 | rule 10.00
+  DT 40 critical: lost [60.0] on 1 | rule 60.00
+  DT 80: lost [10.0] on 2 | rule 10.00
+  DT 80 critical: lost [20.0] on 2 | rule 20.00
+  DT 200: lost [10.0] on 4 | rule 10.00
+
+Gecko: damage 30, 24 hits, 24 blows
+  pace by the game's clock, 23 gaps: average 1.13 s, median 1.35 (0.53-2.64)
+  pace in real time, 23 gaps: average 1.13 s, median 1.36 (0.53-2.64); the clock ran 1.00 times as fast
+  DT 0: lost [30.0] on 4 | rule 30.00
+  DT 10: lost [20.0] on 4 | rule 20.00
+  DT 20: lost [10.0] on 4 | rule 10.00
+  DT 40: lost [6.0] on 4 | rule 6.00
+  DT 80: lost [6.0] on 4 | rule 6.00
+  DT 200: lost [6.0] on 4 | rule 6.00
+
+Green Gecko: damage 75, 24 hits, 24 blows
+  pace by the game's clock, 23 gaps: average 1.76 s, median 2.16 (0.53-3.58)
+  pace in real time, 23 gaps: average 1.76 s, median 2.16 (0.53-3.58); the clock ran 1.00 times as fast
+  DT 0: lost [75.0] on 3 | rule 75.00
+  DT 0 critical: lost [150.0] on 1 | rule 150.00
+  DT 10: lost [65.0] on 4 | rule 65.00
+  DT 20: lost [55.0] on 3 | rule 55.00
+  DT 20 critical: lost [130.0] on 1 | rule 130.00
+  DT 40: lost [35.0] on 4 | rule 35.00
+  DT 80: lost [15.0] on 4 | rule 15.00
+  DT 200: lost [15.0] on 4 | rule 15.00
+
+Giant Radscorpion Hard: damage 60, 12 hits, 12 blows
+  pace by the game's clock, 11 gaps: average 2.30 s, median 2.63 (1.27-2.76)
+  pace in real time, 11 gaps: average 2.30 s, median 2.64 (1.27-2.76); the clock ran 1.00 times as fast
+  DT 0: lost [90.0] on 3 | rule 90.00 (difficulty before armor 90.00)
+  DT 20: lost [60.0] on 3 | rule 60.00 (difficulty before armor 70.00)
+  DT 55: lost [18.0] on 3 | rule 18.00 (difficulty before armor 35.00)
+  DT 200: lost [18.0] on 3 | rule 18.00 (difficulty before armor 18.00)
+
+Giant Radscorpion DR 30: damage 60, 9 hits, 9 blows
+  pace by the game's clock, 8 gaps: average 1.71 s, median 1.54 (0.79-2.52)
+  pace in real time, 8 gaps: average 1.71 s, median 1.54 (0.80-2.52); the clock ran 1.00 times as fast
+  DT 0 DR 30: lost [42.0] on 1 | rule 42.00 (DT first 42.00; if DR also cut the minimum 42.00)
+  DT 0 DR 30 critical: lost [84.0] on 2 | rule 84.00 (DT first 84.00; if DR also cut the minimum 84.00)
+  DT 20 DR 30: lost [28.0] on 2 | rule 22.00 (DT first 28.00; if DR also cut the minimum 22.00)
+  DT 20 DR 30 critical: lost [70.0] on 1 | rule 64.00 (DT first 70.00; if DR also cut the minimum 64.00)
+  DT 200 DR 30: lost [12.0] on 3 | rule 12.00 (DT first 12.00; if DR also cut the minimum 8.40)
+
+Giant Radscorpion worn: damage 60, 10 hits, 10 blows
+  pace by the game's clock, 9 gaps: average 1.81 s, median 1.30 (1.27-3.77)
+  pace in real time, 9 gaps: average 1.81 s, median 1.30 (1.27-3.77); the clock ran 1.00 times as fast
+  t 262.2 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 641.25, head 100.00
+  t 264.6 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 632.50, head 100.00, worn by 8.75 and 0.00
+  t 265.8 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 623.75, head 100.00, worn by 8.75 and 0.00
+  t 267.1 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 615.00, head 100.00, worn by 8.75 and 0.00
+  t 269.7 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 606.25, head 100.00, worn by 8.75 and 0.00
+  t 271.0 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 597.50, head 100.00, worn by 8.75 and 0.00
+  t 272.3 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 588.75, head 100.00, worn by 8.75 and 0.00
+  t 276.1 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 580.00, head 100.00, worn by 8.75 and 0.00
+  t 277.3 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 571.25, head 100.00, worn by 8.75 and 0.00
+  t 278.6 lost 35.00, DT read 0, DR 0, DT that fits 25.00, body 562.50, head 100.00, worn by 8.75 and 0.00
+
+Deathclaw worn: damage 125, 8 hits, 8 blows
+  pace by the game's clock, 7 gaps: average 1.51 s, median 1.77 (0.97-1.87)
+  pace in real time, 7 gaps: average 1.51 s, median 1.77 (0.97-1.87); the clock ran 1.00 times as fast
+  t 283.5 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 641.25, head 100.00
+  t 285.2 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 632.50, head 100.00, worn by 8.75 and 0.00
+  t 286.2 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 623.75, head 100.00, worn by 8.75 and 0.00
+  t 287.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 615.00, head 100.00, worn by 8.75 and 0.00
+  t 288.7 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 606.25, head 100.00, worn by 8.75 and 0.00
+  t 290.5 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 597.50, head 100.00, worn by 8.75 and 0.00
+  t 292.2 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 588.75, head 100.00, worn by 8.75 and 0.00
+  t 294.1 lost 100.00, DT read 0, DR 0, DT that fits 25.00, body 580.00, head 100.00, worn by 8.75 and 0.00
+
+Giant Radscorpion worn out: damage 60, 5 hits, 5 blows
+  pace by the game's clock, 4 gaps: average 1.67 s, median 1.70 (0.81-2.49)
+  pace in real time, 4 gaps: average 1.67 s, median 1.70 (0.81-2.48); the clock ran 1.00 times as fast
+  t 298.7 lost 99.00 critical, DT read 0, DR 0, DT that fits 21.00, body 187.65, head 30.00
+  t 300.0 lost 39.18, DT read 0, DR 0, DT that fits 20.82, body 180.36, head 30.00, worn by 7.29 and 0.00
+  t 301.3 lost 39.36, DT read 0, DR 0, DT that fits 20.64, body 173.14, head 30.00, worn by 7.22 and 0.00
+  t 304.2 lost 39.54, DT read 0, DR 0, DT that fits 20.46, body 165.98, head 30.00, worn by 7.16 and 0.00
+  t 305.9 lost 39.71, DT read 0, DR 0, DT that fits 20.29, body 158.88, head 30.00, worn by 7.10 and 0.00
+
+Giant Radscorpion Very Hard: damage 60, 6 hits, 6 blows
+  pace by the game's clock, 5 gaps: average 2.07 s, median 2.36 (1.27-2.43)
+  pace in real time, 5 gaps: average 2.07 s, median 2.36 (1.27-2.43); the clock ran 1.00 times as fast
+  DT 0: lost [120.0] on 3 | rule 120.00 (difficulty before armor 120.00)
+  DT 20: lost [80.0] on 2 | rule 80.00 (difficulty before armor 100.00)
+  DT 20 critical: lost [200.0] on 1 | rule 200.00 (difficulty before armor 220.00)
+
+Giant Radscorpion Hard DR 30: damage 60, 9 hits, 9 blows
+  pace by the game's clock, 8 gaps: average 2.09 s, median 1.97 (1.28-3.48)
+  pace in real time, 8 gaps: average 2.09 s, median 1.97 (1.27-3.49); the clock ran 1.00 times as fast
+  DT 0 DR 30: lost [63.0] on 2 | rule 63.00 (DT first 63.00; if DR also cut the minimum 63.00) (difficulty before armor 63.00)
+  DT 0 DR 30 critical: lost [126.0] on 1 | rule 126.00 (DT first 126.00; if DR also cut the minimum 126.00) (difficulty before armor 126.00)
+  DT 20 DR 30: lost [42.0] on 2 | rule 33.00 (DT first 42.00; if DR also cut the minimum 33.00) (difficulty before armor 43.00)
+  DT 20 DR 30 critical: lost [105.0] on 1 | rule 96.00 (DT first 105.00; if DR also cut the minimum 96.00) (difficulty before armor 106.00)
+  DT 200 DR 30: lost [18.0] on 3 | rule 18.00 (DT first 18.00; if DR also cut the minimum 12.60) (difficulty before armor 18.00)
+
+Giant Radscorpion critical: damage 60, 12 hits, 12 blows
+  pace by the game's clock, 11 gaps: average 2.02 s, median 2.16 (1.27-3.40)
+  pace in real time, 11 gaps: average 2.02 s, median 2.16 (1.27-3.40); the clock ran 1.00 times as fast
+  DT 0 critical: lost [120.0] on 6 | rule 120.00
+  DT 200 critical: lost [24.0] on 6 | rule 24.00
+
+Spore Carrier: damage 50, 24 hits, 24 blows
+  pace by the game's clock, 23 gaps: average 1.10 s, median 0.98 (0.97-1.31)
+  pace in real time, 23 gaps: average 1.10 s, median 0.98 (0.97-1.31); the clock ran 1.00 times as fast
+  DT 0: lost [50.0] on 4 | rule 50.00
+  DT 10: lost [40.0] on 4 | rule 40.00
+  DT 20: lost [30.0] on 4 | rule 30.00
+  DT 40: lost [10.0] on 4 | rule 10.00
+  DT 80: lost [10.0] on 4 | rule 10.00
+  DT 200: lost [10.0] on 4 | rule 10.00

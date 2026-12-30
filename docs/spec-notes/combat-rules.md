@@ -224,7 +224,7 @@ each the identity by default. Reading PERK records is a later step.
     WEAP DNAM flags 1 bit 6, `fnvtool esm decode --formid` 0008F21C, 00004353 and 0008F214], so the flag does not decide the fire clip here. NVForever plays
     the down-the-sights fire clip while the scope's picture covers the view
     (`Rig::sights_fire`). A flagged gun without a scope, such as the Laser Rifle, keeps the
-    hip one [hypothesis], and so does a gun with a 3D scope, whose arms stay in view [design].
+    hip one [hypothesis], and so does a gun whose scope a code mod draws, the arms staying in view [design].
     Through a scope the original's aim sways (0.35° in pitch, 0.59° in heading, about every
     3.6 s, before the first shot as after it). The shots add nothing to it: the aim is
     within 0.06° of where it was one sway before [observed: `scopes`].
@@ -1366,6 +1366,126 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
   45 s; the log's last distance for it is 144 units. Not looked into.
 - Not measured: a player who moves or fights back, several creatures at once, other levels.
 
+#### Higher DT, DR, difficulty and worn armor (2026-12-29, #10889, #10893, #6157)
+
+[observed: `tools/capture/creature_dt`, 2026-12-29 and 30, Fallout: New Vegas 1.4.0.525 (Steam), no
+mods, xNVSE 6.4.8, JIP LN NVSE 57.30; every `[GamePatches]` entry of JIP at 0 unless a line
+says otherwise] The same runway at 37000, -117160, one creature at a time, a level 1 player
+standing still with nothing worn. NVForever 0.10.2 and a build of main at 5fff421f6 ran the
+same scripts there. Runs, versions, failed tries and printed output: that folder's README.md
+and `counts/`. Every hit of the original's runs with JIP's patches off fits one rule:
+
+```
+loss = difficulty × part × max(D × (1 − DR) − DT, 0.2 × D)
+```
+
+D is the damage before armor, measured as the Health lost at DT 0 and DR 0 on Normal; on a critical
+with the critical's damage added (a creature's own attack: its damage again). What each part of it was seen on:
+
+- **DT, no DR** [observed]: 24 hits each of the giant radscorpion (60 at DT 0), deathclaw (125), cazador
+  (50), gecko (30), green gecko (75) and spore carrier (50) at DT 0, 10, 20, 40, 80 and 200,
+  Normal. No creature's melee hit skips DT. The radscorpion: 60, 50, 40, 20, 12, 12. NVForever,
+  both versions: the same amounts, 144 hits each.
+- **DR 30** [observed: radscorpion]: 42 at DT 0, **22** at DT 20 (a critical on Hard 96), 12 at
+  DT 200. So DR came off before DT, and it did not cut the 20 % minimum. With 40 DR and armor on:
+  31 at DT 5, 21 at DT 15, 12 at DT 25 and 40, the same rule. Both
+  NVForever versions took **28** at DT 20 (Hard 42, critical 105), the rest the same: they follow
+  damage-armour.md §2, whose rows with both do not state JIP's settings. A branch with DR first
+  (a5c59519ec, the same scripts, 2026-12-30) took 22, on Hard 33 and 96, a 10mm Pistol's 6.24 and a
+  Laser Rifle's 5.86. Which order is the target is open in #10893.
+- **With JIP's defaults** (no settings file) the original took 28 at DR 30 and DT 20, on seven of
+  seven hits in two runs: DT first [observed]. Its rows without DR were the same as with the patches off. The defaults
+  switch several patches together. A 10mm Pistol on 40 DR and armor: 6.64 at DT 5 with the
+  defaults (DT first), 4.64 without (DR first), five of five and four of four hits.
+  In the wear runs below, at DR 20 to 70, every hit's Health fits DR first with the patches off and DT
+  first with the defaults. That `bIgnoreDTDRFix` is the one is a [hypothesis].
+- **Guns** [observed: an NCR trooper with a 10mm Pistol and with a Laser Rifle, Normal; body hits]:
+
+  | DR, DT | 10mm, original | 10mm, NVForever | Laser, original | Laser, NVForever |
+  |---|---|---|---|---|
+  | 0, 0 | 16.06 | 16.06 | 12.65 | 12.65 |
+  | 0, 5 | 11.06 | 11.06 | 9.65 | 9.65 |
+  | 30, 0 | 11.24 | 11.24 | 8.86 | 8.86 |
+  | 30, 5 | **6.24** | **7.74** | **5.86** | **6.75** |
+
+  At DT 5 the laser lost 3, not 5: its Microfusion Cell takes DT down (damage-armour.md §5). A head hit was twice the
+  body's, after armor (12.48 and 11.71 at DR 30, DT 5). A second run on the 30th gave the same. A deathclaw's blow that landed
+  on the head was not doubled (three hits in the wear runs below). The original's gun criticals added
+  22 to D. NVForever 5fff421f6 gave the same figures as 0.10.2, but its first case (10mm, DR 0)
+  read 16.10 to 16.14 and 11.06 to 11.17: tiny losses of unknown cause fell in the same frames.
+- **Difficulty** [observed: radscorpion]: × 1.5 on Hard, × 2 on Very Hard, after DT, DR and the
+  minimum: at DT 20 60 and 80, not 70 and 100; at DT 200 on Hard 18. NVForever does the same.
+  Other creatures and the easier difficulties are not measured here.
+- **Worn armor** [observed: Combat Armor and Helmet, Reinforced Mark 2, worn together]: 25 DT at 100
+  and 60 % condition in both games (radscorpion 35; at 100 % deathclaw 100). At 30 % the
+  original gave 20 DT on four of four hits (40), NVForever 21 falling to 20.5 as the armor wore
+  (39.00 to 39.54, a critical 99.36).
+  At 10, 20 and 40 % the original gave 15, 18 and 23, as GetAV read and as the hits showed. The four
+  figures fit the documented formula of §17 without the 0.8, `DT × (1 − (0.5 − condition))`,
+  rounded up, and so do the three Pip-Boy card figures there (10, 8, 6) [hypothesis: the rounding, and
+  whether it is per piece or on the total; both fit here].
+- **Condition lost per hit** [observed]: at DT 25 the deathclaw's 100 took 8.75 off the body
+  armor in both games. The radscorpion's 35 took 8.05 in the original and 8.75 in NVForever; at 30 % condition
+  (DT 20) 7.00 in the original. The helmet lost nothing. The original's radscorpion at other DT, body
+  armor's loss per hit, two or more hits each and always the same [observed]:
+
+  | DT | 15 | 18 | 22 | 23 | 24 | 25 | 30 | 40 |
+  |---|---|---|---|---|---|---|---|---|
+  | DR 0 | 5.25 | 6.30 | 7.70 | 8.05 | 8.40 | 8.05 | 6.30 | 2.80 |
+
+  With DR 40: 10.15 at DT 5, 11.55 at 15, 8.05 at 25, 2.80 at 40.
+- **The rule of the wear** [observed: `original-wear2` and `-wear3`, a 10mm Pistol, deathclaw, giant
+  radscorpion and gecko, DT 0 to 200, DR 0 to 70, criticals, Hard]. With JIP's patches off:
+
+  ```
+  wear = 0.35 × max(0, D − max(L, DT + 0.2 × D))
+  ```
+
+  L is the Health lost before difficulty and body part, `max(D × (1 − DR) − DT, 0.2 × D)`; DT is the
+  total worn; the piece hit loses the condition. With JIP's defaults:
+
+  ```
+  wear = 0.35 × ((1 − DR) × min(DT, max(D − DT, 0.2 × D)) + DR × 0.2 × D)
+  ```
+
+  The first was made from the 57 hits of the `worn` and `wear` runs, the second from the five figures of
+  13 December in §17. Both predictions were fixed before 83 new hits with the patches off and 78 with
+  the defaults, and each run followed its own rule (two hits show extra wear from hits before the
+  log began: README.md). Without DR the second is the rule NVForever has. So §17's 1.75, 1.12, 6.30 and 1.50 are what
+  the original gives with JIP's defaults, measured again; its 2.116 fits too, but the game crashed before that case.
+  With the patches off the same five hits wore 1.75, 0, 4.36, 2.75 and 7.08. Which is the target is open,
+  as in #10893. Not covered: blasts, energy weapons, other armor, NPCs' armor.
+- **GetAV and SetAV DamageThreshold** [observed]: in the original GetAV counts the worn armor (25), in
+  NVForever it read 0. SetAV to 0 before the armor went on left the original's player with no DT
+  from it (60 a hit, no wear); NVForever's kept it (35).
+
+Pace: average seconds by the game's own clock from the start of one attack to the start of the
+next, whether it hit or not. The original's clock ran 1.31 to 1.39 times as fast as real time at 99
+frames a second, NVForever's as fast as real time, so real times do not compare:
+
+| Creature | Original, one figure per run | NVForever 0.10.2 | NVForever 5fff421f6 |
+|---|---|---|---|
+| Gecko | 2.47 (11 gaps), 2.70 (23), 2.64 (23), 2.39 (11) | 1.11 (23) | 1.13 (23) |
+| Giant radscorpion | 2.78 (13), 2.39 (27), 2.52 (27), 2.65 (12) | 1.44 (23) | 1.79 (23) |
+| Deathclaw | 1.76 (24), 1.75 (23) | 1.37 (27) | 1.40 (26) |
+| Spore carrier | 1.41 (23), 1.44 (23), 1.35 (23) | 1.08 (23) | 1.10 (23) |
+| Cazador | 1.80 (23), 1.76 (23) | 0.98 (23) | 1.52 (23) |
+| Green gecko | 1.74 (31), 1.29 (35) | 1.17 (24) | 1.76 (23) |
+
+[observed], one run each for NVForever. The original's first `full` run did not log the clock and is
+left out. The original's green gecko often strikes twice within 0.5 to 0.8 s, and the second blow
+often misses the player its first one pushed away: 8 of 32 and 12 of 36 blows missed, in
+NVForever 1 of 25 and none of 24. So a pace taken only between two blows that both hit drops most of
+those short gaps and reads much too long for it (2.34 and 2.13 s). In armor the original's
+deathclaw averaged 2.10 (7 gaps) and the radscorpion 2.39 (9). 5fff421f6 has the pause after a
+run of blows (#10161); in its armor run the radscorpion averaged 1.81 (9 gaps) against 1.34 (9)
+in 0.10.2's, the deathclaw 1.21 (7) against 1.39 (8). These are few gaps, and the green gecko's two
+runs differ widely, so a first reading (#9452).
+
+Not covered: explosions, fire, plasma and named resistances; targets other than the player; DR
+above 70; NVForever at 10, 20 and 40 % condition or at any DR but 30; creatures' ranged attacks and
+poison; a moving player; third person; co-op.
+
 ## 11. Explosives and destructible objects (step C7)
 
 - **Thrown weapons and mines.** They are their own ammo (`self_ammo`): a shot spends one
@@ -2330,7 +2450,7 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   - **What is built** is the gunshot rule for armour without DR, as o41 measured it.
     Two cases wear otherwise in the original (batch o44 below) and are **open, not
     built**: ours still takes 0.35 × min(D, DT) for them.
-  - **Open: armour with DR** [observed: batch o44, 2026-12-13, #7739, observer check
+  - **Armour with DR** (the rule was found later: §10.2, 2026-12-29) [observed: batch o44, 2026-12-13, #7739, observer check
     6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
     (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
     Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body

@@ -2883,7 +2883,7 @@ claimed by authored CPU fixtures.
 
 [design: engine render scheduling] The water fog override is composed after the current
 camera transform propagates, before auxiliary world cameras copy that fog (the reflection
-camera in `reflection.rs`, the 3D scope lens fog sync in `scope_view.rs`, and JIP extra
+camera in `reflection.rs` and JIP extra
 cameras in `extra_camera.rs`). Active `RemapWaterType` remaps (`WaterRemaps`) apply to
 underwater fog in both classic and enhanced water modes, matching `water::water_material`.
 The weather/interior composition is shared with the ordinary sky updater. Leaving water

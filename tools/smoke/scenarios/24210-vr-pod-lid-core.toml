@@ -1,0 +1,13 @@
+[[scenario]]
+name = "vr-pod-lid-core"
+source = "#10908: the virtual reality pod's lid (furniture\\tlpod01.nif, glass and ribs in one blended shape marked for an environment map) drew its far ribs over its near ones; its ribs now have their solid core with no light in the air (engine/nvforever/src/solid_cores.rs core_for)"
+note = "needs NVF_SMOKE_DEV_AIDS: an nvforever built with --features dev-aids (a release build does not read the aid). Without the rule the pod 0x00108424 has no core"
+requires = ["NVF_SMOKE_DEV_AIDS"]
+areas = ["renderer", "models"]
+paths = ["engine/nvforever/src/solid_cores.rs", "engine/nvf-assets/src/nif_spawn.rs"]
+env = { NVF_PLAY_DEBUG_SOLID_CORES = "ref:00108424" }
+args = ["--cell", "NellisHangar2", "--pos=218,-2849,190", "--heading", "0", "--pitch", "-25", "--hour", "12"]
+run_seconds = 15
+expect = [
+  { re = 'solid cores: reference 00108424: [1-9]\d* cores \([1-9]\d* of them in view\)', label = "the pod's ribs have their solid core indoors, in view (#10908)" },
+]

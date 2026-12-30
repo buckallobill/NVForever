@@ -5419,8 +5419,8 @@ pub(crate) fn fire(
     kick_back(&mut c.kick_back_goal, turned, soft);
     let back_seconds = soft.then_some(crate::inertia::KICK_BACK_SECONDS);
     ease_back(&mut player, &mut c.kick_back_goal, &mut c.kick_back, back_seconds, dt);
-    // Where the gun points: the view, turned by a 3D scope's sway (the view itself sways
-    // otherwise).
+    // Where the gun points: the view, turned by the sway of a scope a code mod draws (the
+    // view itself sways otherwise).
     let gun_dir = lens_sway.as_deref().map_or_else(|| player.look_dir(), |s| s.look_dir(player.heading, player.pitch));
     // The attack clip passed its `Eject` key since the last frame (the casing is thrown
     // below, with the weapon's effects at hand).

@@ -98,7 +98,7 @@ pub fn twin(slot: Slot, layers: &RenderLayers) -> RenderLayers {
 pub struct PlaceLayered(pub Slot);
 
 /// On the cameras and lights that go with the player, and so see or light the current
-/// place whichever slot it holds: the main camera, the water's mirror, the scope's lens,
+/// place whichever slot it holds: the main camera, the water's mirror, code mods' and
 /// JIP's extra cameras, the minimap's camera, the sun, the arms' shade light, the flashlight
 /// (the Pip-Boy light) and photo mode's lights. [`follow`] re-slots their own layers; no copy
 /// of them is kept, so what other systems set on them stays (the mirror's flat clouds,

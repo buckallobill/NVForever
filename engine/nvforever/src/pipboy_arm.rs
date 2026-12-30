@@ -524,7 +524,7 @@ const STEALTH_SCREEN_REFRACTION: f32 = 0.004 / nvf_assets::nif_material::REFRACT
 /// in `PlaySet::Ui`): put on in `show_screen`, which runs before that set, a new page was
 /// drawn for a frame under the last look (unwashed) and the end of a change came a frame late.
 fn upload_look(
-    grades: Query<&crate::imagespace::ImageSpaceGrade, Without<crate::imagespace::LensGrade>>,
+    grades: Query<&crate::imagespace::ImageSpaceGrade>,
     worn: Res<MenusWorn>,
     look: Option<Res<ScreenLook>>,
     field: Option<Res<StealthField>>,

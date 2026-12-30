@@ -1218,6 +1218,9 @@ pub struct SolidCoreSource {
     /// The material's alpha outline was seen changing (nvforever solid_cores.rs, which marks it when
     /// it stops following).
     pub animated: bool,
+    /// The file marks the shape as one with an environment map (a shiny one, not a window's), whether or not it
+    /// names the map: the virtual reality pod's lid names only the map's mask (#10908).
+    pub shiny: bool,
 }
 
 /// The values of a [`NifSurface`] the shaders read (`nif_surface_bindings.wesl`, shared
@@ -1339,8 +1342,7 @@ pub const SOFT_SCALE_UNIFORM: f32 = 0.01;
 /// that grows its flames in grass_fire_fx.rs). No placed fade there: weapons
 /// (weapons.rs) and other actor parts, whose materials (actor.rs) never mark a billboard;
 /// the dialogue Pip-Boy (dialogue_pipboy.rs) clears `soft`; the terminal, roulette and
-/// scope overlay cameras have no depth prepass, so only the near fade runs there (the
-/// scope's lens camera has one, but draws the world's references).
+/// scope overlay cameras have no depth prepass, so only the near fade runs there.
 ///
 /// The shader's `placed_soft_distance` (nif_material.wesl) is this rule, computed in the
 /// same order (the axes, the volume, the uniform test, the model scale's floor, the clamp,

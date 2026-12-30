@@ -1,0 +1,32 @@
+RUN 0.000 creaturedt guns 6.49 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 8.571 0 1 0 36953.0 -117183.2 2 0 0 0 49995.9 0 0 100 2 1 63.2
+CHECK 18.183 1 1 0 36968.1 -117164.4 2 0 0 0 49988.8 0 30 100 2 1 48.3
+CHECK 27.437 2 1 0 36912.3 -117182.5 2 0 0 0 50000 0 0 100 2 1 63.8
+CHECK 35.808 3 1 0 36854.4 -117196.2 2 0 0 0 50000 0 30 100 2 1 63.7
+DONE 41.762 4
+
+gun 10mm DR 0: damage not given, 16 hits, 26 blows
+  64 losses under 2 left out, 1.25 Health in all (not looked into)
+  DR 0 DT 0 part 0: [16.08, 16.06, 16.06, 16.06, 16.06, 16.06, 16.06]
+  DR 0 DT 0 part 0 critical: [38.06]
+  DR 0 DT 5 part 0: [11.06, 11.06, 11.06, 11.06, 11.06, 11.06]
+  DR 0 DT 5 part 1: [22.12]
+  DR 0 DT 5 part 5: [11.06]
+
+gun 10mm DR 30: damage not given, 16 hits, 27 blows
+  DR 30 DT 0 part 0: [11.24, 11.24, 11.24, 11.24, 11.24, 11.24, 11.24]
+  DR 30 DT 0 part 5: [11.24]
+  DR 30 DT 5 part 0: [7.74, 7.74, 7.74, 7.74, 7.74]
+  DR 30 DT 5 part 5: [7.74, 7.74, 7.74]
+
+gun laser DR 0: damage not given, 16 hits, 29 blows
+  DR 0 DT 0 part 0: [12.65, 12.65, 12.65, 12.65, 12.65, 12.65, 12.65]
+  DR 0 DT 0 part 0 critical: [34.65]
+  DR 0 DT 5 part 0: [9.65, 9.65, 9.65, 9.65, 9.65, 9.65, 9.65]
+  DR 0 DT 5 part 0 critical: [31.65]
+
+gun laser DR 30: damage not given, 16 hits, 27 blows
+  DR 30 DT 0 part 0: [8.86, 8.86, 8.86, 8.86, 8.86, 8.86]
+  DR 30 DT 0 part 0 critical: [24.25, 24.25]
+  DR 30 DT 5 part 0: [6.75, 6.75, 6.75, 6.75, 6.75, 6.75, 6.75, 6.75]

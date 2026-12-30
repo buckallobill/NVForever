@@ -1,0 +1,28 @@
+RUN 1.266 creaturedt wear2 6.48 57.3
+JIP bIgnoreDTDRFix 1 bProjImpactDmgFix 1 bLocalizedDTDR 0
+DONE 75.156 9
+gun 10mm wear: D 16.06, DT 5, DR 0, part 0, 3 hits, Health [11.059, 11.062], wear [1.75] | plain 1.750, jip defaults 1.750 | fits plain, jip defaults
+gun 10mm wear: D 16.06, DT 5, DR 0, part 3, 2 hits, Health [11.059, 11.062], wear [1.75] | plain 1.750, jip defaults 1.750 | fits plain, jip defaults
+gun 10mm wear: D 16.06, DT 10, DR 0, part 0, 4 hits, Health [6.059, 6.062], wear [2.121] | plain 0.997, jip defaults 2.121 | fits jip defaults
+gun 10mm wear: D 16.06, DT 10, DR 0, part 3, 1 hits, Health [6.059], wear [2.121] | plain 0.997, jip defaults 2.121 | fits jip defaults
+gun 10mm wear: D 16.06, DT 18, DR 0, part 0, 3 hits, Health [3.211, 3.215], wear [1.124, 1.125] | plain 0.000, jip defaults 1.124 | fits jip defaults
+gun 10mm wear: D 16.06, DT 18, DR 0, part 3, 2 hits, Health [3.211], wear [1.124] | plain 0.000, jip defaults 1.124 | fits jip defaults
+gun 10mm wear DR 40: D 16.06, DT 5, DR 40, part 0, 5 hits, Health [6.633, 6.637], wear [1.499, 1.5] | plain 2.747, jip defaults 1.500 | fits jip defaults
+gun 10mm wear DR 40: D 16.06, DT 10, DR 40, part 0, 3 hits, Health [3.637], wear [1.722, 1.723] | plain 0.997, jip defaults 1.722 | fits jip defaults
+gun 10mm wear DR 40: D 16.06, DT 10, DR 40, part 1, 2 hits, Health [7.27, 7.273], wear [1.722, 1.723] | plain 0.997, jip defaults 1.722 | fits jip defaults
+Deathclaw wear: D 125, DT 60, DR 0, part -1, 2 hits, Health [65.0], wear [21.0] | plain 14.000, jip defaults 21.000 | fits jip defaults
+Deathclaw wear: D 125, DT 90, DR 0, part 3, 1 hits, Health [35.0], wear [12.25] | plain 3.500, jip defaults 12.250 | fits jip defaults
+Deathclaw wear: D 125, DT 90, DR 0, part -1, 1 hits, Health [35.0], wear [12.25] | plain 3.500, jip defaults 12.250 | fits jip defaults
+Deathclaw wear: D 125, DT 110, DR 0, part -1, 2 hits, Health [25.0], wear [8.75] | plain 0.000, jip defaults 8.750 | fits jip defaults
+Deathclaw wear DR 20: D 125, DT 0, DR 20, part 1, 1 hits, Health [100.0], wear [1.75] | plain 8.750, jip defaults 1.750 | fits jip defaults
+Deathclaw wear DR 20: D 125, DT 0, DR 20, part 0, 1 hits, Health [100.0], wear [1.75] | plain 8.750, jip defaults 1.750 | fits jip defaults
+Deathclaw wear DR 70: D 125, DT 0, DR 70, part 5, 1 hits, Health [37.5], wear [6.125] | plain 30.625, jip defaults 6.125 | fits jip defaults
+Deathclaw wear DR 70: D 125, DT 0, DR 70, part -1, 1 hits, Health [37.5], wear [6.125] | plain 30.625, jip defaults 6.125 | fits jip defaults
+Giant Radscorpion wear at the minimum: D 60, DT 0, DR 0, part 3, 1 hits, Health [60.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Giant Radscorpion wear at the minimum: D 60, DT 0, DR 0, part 7, 1 hits, Health [60.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Giant Radscorpion critical: D 120 critical, DT 0, DR 0, part -1, 1 hits, Health [120.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Giant Radscorpion critical: D 120 critical, DT 0, DR 0, part 0, 1 hits, Health [120.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Giant Radscorpion wear Hard: D 60, DT 0, DR 0, part 5, 1 hits, Health [90.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Giant Radscorpion wear Hard: D 60, DT 0, DR 0, part 3, 1 hits, Health [90.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Gecko wear: D 30, DT 0, DR 0, part 5, 1 hits, Health [30.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults
+Gecko wear: D 30, DT 0, DR 0, part 3, 1 hits, Health [30.0], wear [0.0] | plain 0.000, jip defaults 0.000 | fits plain, jip defaults

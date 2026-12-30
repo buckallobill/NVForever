@@ -186,7 +186,10 @@ is the placed machine.
   player is at it, the menu does not open ("Someone else is using that machine.") [design].
   A spin is asked of the host with the bet; **the host rolls the three stops** and tells them;
   the player's game takes its bet and plays them, paying its own line. A guest never picks its
-  luck [design].
+  luck [design]. The host draws the line at the original's plain odds, without Luck
+  ([casino-luck.md](casino-luck.md) §5, point 1), then one of the stops that show it: with each stop
+  as likely and cherries paying on any reel ([slots.md](slots.md) §3) a spin would win 39% of the time
+  instead of 22% [design].
 - **Everyone sees it.** The host tells every game each machine in use (player, spins, stops,
   bet); a game draws the others' reels turning on the machines in the world
   (`slots::machines::track`), so a passer-by sees every player's spin and result.

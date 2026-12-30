@@ -35,7 +35,7 @@ fly camera, screenshots and the lab's frame captures keep working).
   camera is the one `setup` spawns (main.rs), marked `FlyCam` with or without `--play`
   (`PlayerCamera` joins it with `--play`); the marker stays on that one entity for the
   whole run (free camera, death camera, VATS and third person move it, none replaces it).
-  It is not the only `Camera3d`: the water reflection, a scope's lens and reticle, and the
+  It is not the only `Camera3d`: the water reflection, a scope's picture, and the
   menus that draw a model of their own (lockpicking, terminals, the Vigor Tester,
   blackjack, poker, roulette) spawn 3D cameras beside it. So a system that means "where
   the player looks from" takes the camera by the filter `fly::WorldCamera`, never as the

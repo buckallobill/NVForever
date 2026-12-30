@@ -1,5 +1,7 @@
-//! Where the eyepiece of a first-person weapon model's scope is, for 3D scopes
-//! (docs/design/scope-3d-lens.md §2; `nvf_play::aim_zoom::Scope3d`, a test version).
+//! Where the eyepiece of a first-person weapon model's scope is, for the code mods that draw
+//! a scope themselves (`viewmodel:ScopeLens`, docs/design/code-mods-render-extensions.md):
+//! the gun is lined up by it and the mod's display goes on it. The engine draws no lens of
+//! its own.
 //!
 //! - **The table** [observed: `fnvtool nif decode` of each model in `Fallout -
 //!   Meshes.bsa`, 2026-10-26]: per model file, the middle of the scope's rear end in the
@@ -10,7 +12,7 @@
 //! - The sniper rifles' `##ScopeLens:0` is the glass itself (two domed caps): the disc
 //!   goes just behind the rear dome. The others are open tubes: the disc goes just inside
 //!   the rear rim, so the rim frames it [design].
-//! - Models not in the table keep the full-screen picture.
+//! - On a model not in the table the mod's own mesh is the display.
 
 use bevy::math::Vec3;
 
@@ -21,21 +23,17 @@ pub struct Eyepiece {
     pub centre: Vec3,
     /// The disc's radius (a little inside the tube's).
     pub radius: f32,
-    /// Extra measured anchors are available to custom optics without
-    /// changing which models use the optional built-in 3D scope.
-    pub custom_only: bool,
 }
 
-/// The entity at a first-person weapon's eyepiece that the 3D scope's lens is drawn
-/// on (`scope_view`): its +Z faces the eye, +Y is up; `radius` is the disc's.
+/// The entity at a first-person weapon's eyepiece that a code mod's scope display is
+/// put on (`codemod_render_fx.rs` `sync_scope_surface`): its +Z faces the eye, +Y is up; `radius` is the disc's.
 #[derive(bevy::prelude::Component, Debug, Clone, Copy)]
 pub struct LensMount {
     pub radius: f32,
 }
 
 /// How far behind the eyepiece the eye is put while looking through it (model units)
-/// [design: the scope body about half the screen's height at the default field of view,
-/// docs/design/scope-3d-lens.md §4.2].
+/// [design: the scope body about half the screen's height at the default field of view].
 pub const EYE_RELIEF: f32 = 14.0;
 
 /// The disc's share of the tube's measured radius [design].
@@ -68,22 +66,19 @@ const TABLE: &[(&str, [f32; 3], f32)] = &[
     // the least sure of the table].
     ("laserriflescope.nif", [0.6, 14.95, -0.14], 1.5),
     ("laserriflescopebeamsplitter.nif", [0.6, 14.95, -0.14], 1.5),
+    // Rear rings in the merged `AntiMaterialRifle:0` and `GaussRifle:0` shapes, after their
+    // local transforms [observed: fnvtool nif decode, Fallout - Meshes.bsa, 2handrifle,
+    // 2026-12-15]. The disc sits just ahead of the glass toward the viewer [design].
+    ("antimaterialrifle.nif", [-0.14, 10.344, 0.0], 1.08),
+    ("gaussrifle.nif", [2.84, 13.439, -0.386], 1.37),
+    ("1stpersongaussrifleunique.nif", [2.84, 13.439, -0.386], 1.37),
 ];
 
 /// The eyepiece of the model at game path `path`, if the table has it.
 pub fn eyepiece(path: &str) -> Option<Eyepiece> {
     let name = path.rsplit(['\\', '/']).next()?.to_ascii_lowercase();
-    // [observed: fnvtool nif decode, Fallout - Meshes.bsa, 2handrifle,
-    // 2026-12-15] Rear rings in the merged AntiMaterialRifle:0 and
-    // GaussRifle:0 shapes, after their local transforms. The disc sits
-    // just ahead of the glass toward the viewer [design].
-    let custom = match name.as_str() {
-        "antimaterialrifle.nif" => Some(([-0.14, 10.344, 0.0], 1.08)),
-        "gaussrifle.nif" | "1stpersongaussrifleunique.nif" => Some(([2.84, 13.439, -0.386], 1.37)),
-        _ => None,
-    };
-    let (centre, radius) = custom.or_else(|| TABLE.iter().find(|(n, _, _)| *n == name).map(|(_, c, r)| (*c, *r)))?;
-    Some(Eyepiece { centre: Vec3::from_array(centre), radius: radius * INSIDE, custom_only: custom.is_some() })
+    let &(_, centre, radius) = TABLE.iter().find(|(n, _, _)| *n == name)?;
+    Some(Eyepiece { centre: Vec3::from_array(centre), radius: radius * INSIDE })
 }
 
 /// The point that goes on the eye: behind the eyepiece along the barrel (+X).
@@ -101,15 +96,14 @@ mod tests {
         assert_eq!(e.centre, Vec3::new(-1.45, 11.84, 0.0));
         assert!((e.radius - 1.37 * INSIDE).abs() < 1e-6);
         assert!(eyepiece("meshes/weapons/2handrifle/huntingriflescope.nif").is_some());
-        assert!(!e.custom_only);
         assert!(eyepiece("unknown.nif").is_none());
     }
 
     #[test]
-    fn merged_glass_has_a_custom_mount_without_enabling_native_scopes() {
+    fn merged_glass_has_a_mount() {
         for name in ["AntiMaterialRifle.NIF", "gaussrifle.nif", "1stPersonGaussRifleUnique.nif"] {
             let e = eyepiece(name).unwrap();
-            assert!(e.custom_only && e.radius > 1.0);
+            assert!(e.radius > 1.0);
             assert!((e.centre - eye_point(&e) - Vec3::X * EYE_RELIEF).length() < 1e-5);
         }
     }

@@ -254,8 +254,8 @@ engine if needed, and delete the item here.
    given a sound with no sight line at all (npc-behaviour-compare.md §11): its
    GetIsAlerted, procedure, package and combat target.
 7. **Casino payouts.**
-   - Slots: ours pays back about 1.35 per chip, so max winnings come fast. Check the
-     reading of "= BET × N", the cherry rule and the middle row.
+   - Slots: answered 2026-12-29 (#10499, slots.md §3): a win comes on top of the bet, a cherry
+     pays on any reel, the payline is the middle row.
    - Blackjack: the dealer doesn't peek, split aces play on, one split only, surrender
      returns half rounded up, comps come at ¼ / ½ / ¾ of max winnings.
    To check: drive many hands and spins by key taps and read caps and chips.

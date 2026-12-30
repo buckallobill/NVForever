@@ -2280,7 +2280,7 @@ mod tests {
         let mut blend = NifMaterial::default();
         blend.base.alpha_mode = AlphaMode::Blend;
         let image = Handle::<Image>::default();
-        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false });
+        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false, shiny: false });
         blend.base.base_color_texture = Some(image);
         let (a, b) = (materials.add(blend.clone()), materials.add(blend));
         let first = shared_core(&mut cores, &mut materials, &a, SolidTexels::Whole).expect("a core");

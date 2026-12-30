@@ -71,7 +71,7 @@ struct WaterParams {
     // x = Bevy y of the plane the reflection texture shows, y = 1 when it is in use,
     // z = 1 when screen-space reflections stand in where it is not (enhanced graphics),
     // w = 1 when the texture is looked up by reflection_clip_from_world (another camera
-    // than the one the mirror follows draws water: a scope's lens, a picture-in-picture)
+    // than the one the mirror follows draws water: a code mod's, a picture-in-picture)
     reflection_plane: vec4<f32>,
     // ripple grid: game x, y of its corner, units per cell, height scale (0: none)
     ripple: vec4<f32>,
@@ -890,7 +890,7 @@ fn fragment(in: VertexOutput) -> @location(0) vec4<f32> {
     let R_level = normalize(vec3(R.x, max(R.y, 1.0e-3), R.z));
     let mirrored = pos + vec3(R_level.x, -R_level.y, R_level.z) * REFLECTION_SAMPLE_DISTANCE;
     // The texture holds the view of the camera the mirror follows (the main view). A
-    // camera with another projection or place (the 3D scope's lens, a picture in
+    // camera with another projection or place (a code mod's, a picture in
     // picture) looks it up by that view's matrix, passed in the material while one is
     // on (#5071); a point outside that view is not in the texture, and the sky or
     // the screen-space trace stands in.

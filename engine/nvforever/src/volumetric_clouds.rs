@@ -23,7 +23,7 @@
 //!   FSR and DLSS treat it as they treat the sky. Only the main world camera draws it
 //!   ([`VOLUME_LAYER`]); while it is drawn the flat layers move to [`FLAT_CLOUD_LAYER`]
 //!   ([`hide_flat_layers`], in the same frame as the volume shows or goes), out of the main
-//!   camera's view. The scope and extra cameras see those layers. The water camera sees them
+//!   camera's view. The mods' cameras see those layers. The water camera sees them
 //!   until its own reflected volume is ready. The volume shows only once the medium has written its buffer at the
 //!   right size (medium.rs, the handover). The march (volumetric_clouds_march.wesl) is a
 //!   module of plain functions the medium's trace imports.
@@ -101,7 +101,7 @@ use fnv_world::sky::{smoothstep, ColorType};
 mod air;
 
 /// Render layer of the volume: only the main world camera has it (main.rs), so the
-/// reflection and lens cameras never run the march [design].
+/// reflection and code mod cameras never run the march [design].
 pub const VOLUME_LAYER: usize = 21;
 
 // --- The constants that trade cost for look, in one place [engineering choice: starting
@@ -2187,7 +2187,7 @@ struct Follow {
     told_level: Option<CloudLevel>,
 }
 
-/// The weather's flat layers while the main volume draws. The scope and extra cameras see them
+/// The weather's flat layers while the main volume draws. The mods' cameras see them
 /// (#3032 decision 9), as does the water camera while its own reflected volume is warming.
 pub const FLAT_CLOUD_LAYER: usize = 20;
 
@@ -4370,7 +4370,7 @@ pub(crate) mod tests {
             assert!(f != v, "switching on, frame {frame}: one of the two each frame, flat {f} volume {v}");
         }
         assert_eq!(seen(&mut app), (false, true), "on: the volume alone");
-        assert_eq!(app.world().get::<RenderLayers>(flat), Some(&RenderLayers::layer(FLAT_CLOUD_LAYER)), "the flat layer moved for the mirror and the lens");
+        assert_eq!(app.world().get::<RenderLayers>(flat), Some(&RenderLayers::layer(FLAT_CLOUD_LAYER)), "the flat layer moved for the mirror and the mods' cameras");
         assert_ne!(app.world().get::<Visibility>(flat), Some(&Visibility::Hidden), "its weather visibility kept");
         assert!(app.world().resource::<CloudCoverWanted>().0);
         let output = app.world().resource::<MediumOutput>().clone();

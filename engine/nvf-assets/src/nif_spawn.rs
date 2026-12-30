@@ -1607,6 +1607,10 @@ pub struct BlendSurveyShape {
     pub only_window_env: bool,
     /// Kept blended, it writes its depth in the main pass ([`blend_writes_depth`], #6174).
     pub writes_depth: bool,
+    /// Kept blended, marked for an environment map and not writing its depth, how solid the
+    /// texture is of a shape that can have a solid core ([`solid_core_rules`]): nvforever
+    /// `solid_cores.rs` draws the core of its solid texels at all times (#10908).
+    pub reflecting_core: Option<crate::texture::SolidTexels>,
 }
 
 /// The shapes of one model that are drawn blended by their NiAlphaProperty, with whether
@@ -1637,7 +1641,8 @@ pub fn blend_opaque_survey(bytes: &[u8], schema: &fnv_nif::Schema, opaque: impl 
             blend_is_opaque(&p, None, mode, tex_opaque)
         };
         let writes_depth = !drawn_opaque && blend_writes_depth(&props, None, mode, || solid(&texture));
-        out.push(BlendSurveyShape { shape: o.name.clone().unwrap_or_else(|| "?".into()), texture, drawn_opaque, tested: flags & 0x200 != 0, only_window_env, writes_depth });
+        let reflecting_core = (!drawn_opaque && !writes_depth && props.env.is_some() && solid_core_rules(&props, None, mode)).then(|| solid(&texture)).filter(|t| t.cut().is_some());
+        out.push(BlendSurveyShape { shape: o.name.clone().unwrap_or_else(|| "?".into()), texture, drawn_opaque, tested: flags & 0x200 != 0, only_window_env, writes_depth, reflecting_core });
     }
     out
 }
@@ -1709,7 +1714,8 @@ pub const BLEND_DEPTH_CUT: f32 = 0.05;
 /// #6174; fnvtool nif decode]. That the original writes depth there is a hypothesis (its
 /// shader asks for it). Such a shape without an environment map has its solid core at all
 /// times where it is placed (nvforever `solid_cores.rs`, #4290), which fixes the same order;
-/// one with an environment map has no such core, and an actor's parts (a weapon in the hands,
+/// one with an environment map has none for a texture this rule takes (its glass with thin solid
+/// parts does, #10908), and an actor's parts (a weapon in the hands,
 /// first-person ones) have none at all, so this rule holds for the environment-mapped ones
 /// wherever they are drawn. Survey: docs/spec-notes/nif.md "Solid shapes that blend".
 pub(crate) fn blend_writes_depth(props: &Props, cut: Option<f32>, alpha_mode: AlphaMode, solid: impl FnOnce() -> crate::texture::SolidTexels) -> bool {
@@ -2046,7 +2052,7 @@ fn shape_material_inner(props: &Props, mesh: &mut Mesh, textures: &mut impl Text
     if solid_core_rules(props, cut, alpha_mode) {
         material.extension.solid_core = diffuse
             .zip(material.base.base_color_texture.as_ref())
-            .map(|(t, image)| crate::nif_material::SolidCoreSource { texture: t.clone(), image: image.id(), animated: false });
+            .map(|(t, image)| crate::nif_material::SolidCoreSource { texture: t.clone(), image: image.id(), animated: false, shiny: props.env.is_some() });
     }
     if props.hair && cut.is_none() && matches!(alpha_mode, AlphaMode::Blend) {
         material.extension.alpha_cut = HAIR_DEPTH_CUT;

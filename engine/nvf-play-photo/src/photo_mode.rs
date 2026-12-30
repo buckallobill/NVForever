@@ -3150,7 +3150,6 @@ mod tests {
             .init_resource::<nvf_play::combat::WeaponAnim>()
             .init_resource::<nvf_play::aim_zoom::AimZoom>()
             .init_resource::<nvf_play::aim_zoom::Scope>()
-            .init_resource::<nvf_play::aim_zoom::Scope3d>()
             .init_resource::<nvf_play::dialogue_zoom::DialogueZoom>()
             .init_resource::<PhotoMode>()
             .init_resource::<nvf_play::camera_hooks::PhotoModeState>()

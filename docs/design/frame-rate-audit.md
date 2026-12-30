@@ -703,8 +703,7 @@ What is built now [design: `particles.rs` and `effect_particles.rs`, module note
   geometry build and the mesh write are left out for a system whose live particles' box
   (squares within half their size × √2, ribbons within their half width of every trail
   point, effect-shader squares the same) lies outside every active 3D camera drawing its
-  layers: the main camera, the water reflection camera while it is on, a 3D scope's lens
-  camera. The test uses each frustum's four sides only, so a box between a camera and its
+  layers: the main camera, the water reflection camera while it is on, a code mod's. The test uses each frustum's four sides only, so a box between a camera and its
   near plane, or under the reflection's water clip plane, counts as seen.
 - Meanwhile its render entity is hidden, so its old mesh cannot draw; its emitter is not
   touched. In doubt (no box, no placement, no active camera, a frustum not set) it is built

@@ -7,8 +7,7 @@ Spec: #6972, [weapon-scopes.md](../../spec-notes/weapon-scopes.md) §2
 Ours: the scope's picture (the WEAP MOD3 overlay: reticle, vignette) comes up on the
 first frame Block is held with the gun drawn and ready, in first person; the zoom to the
 weapon's Sight FOV (0.25 s, eased) runs behind it [hypothesis]. Before #6972 the picture
-came up only once the zoom was full. A 3D scope's lens (NVForever's own test feature)
-still waits for the full zoom [design].
+came up only once the zoom was full.
 
 1. First person, Sniper Rifle (`player.additem 00004353 1`, equip, draw). Press and hold
    Block. Say whether the picture shows at once, partway through the zoom, or only after
