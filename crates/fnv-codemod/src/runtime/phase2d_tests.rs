@@ -40,6 +40,14 @@ impl Phase2dHost for RecordingPhase2dHost {
             .extend(actions.iter().cloned());
     }
 
+    fn part_angles(
+        &self,
+        _owner: &OwnerScope,
+        _token: HandleToken,
+    ) -> Result<crate::phase2d::PartAngles, String> {
+        Ok((0..15).map(|i| (format!("p{i}"), Some(0.25))).collect())
+    }
+
     fn get_vehicle_state(
         &self,
         _owner: &OwnerScope,
@@ -131,6 +139,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                 Phase2dCommand::ApplyTorque { torque, .. } => {
                     format!("torque:{:.0},{:.0},{:.0}", torque[0], torque[1], torque[2])
                 }
+                Phase2dCommand::SetPivot { node, .. } => format!("pivot:{node}"),
                 Phase2dCommand::SetPartTransform { part_name, local_pos, .. } => {
                     format!("part:{}:{:.0},{:.0},{:.0}", part_name, local_pos[0], local_pos[1], local_pos[2])
                 }
@@ -821,4 +830,85 @@ function-prefix = "P2d1_"
         cmds.iter().any(|c| c == "attach-joint:Winch:120:0:64"),
         "expected omitted winch_speed to default to 64 for luau, got {cmds:?}"
     );
+}
+
+#[test]
+fn pivot_returns_the_angle_and_only_stages_valid_targets() {
+    let script = r#"
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    local a = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    events.subscribe("tick")
+    function on_event()
+        local p = {pitch=false, lower=-1, upper=1, rate=1, target=2}
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0.25)
+        assert(vehicles.set_pivot_target(a, "mount", p) == 0)
+        assert(vehicles.set_pivot_target(a, "excess", p) == nil)
+        assert(vehicles.set_part_transform(a, "p0"))
+        assert(vehicles.set_pivot_target(a, "excess", p) == 0)
+        assert(vehicles.set_part_transform(a, "excess"))
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0)
+        for i = 1, 47 do assert(vehicles.set_part_transform(a, "d" .. i)) end
+        assert(vehicles.set_part_transform(a, "overflow") == nil)
+        assert(vehicles.set_part_transform(a, "mount"))
+        assert(vehicles.set_pivot_target(a, "overflow", p) == nil)
+        assert(vehicles.set_pivot_target(a, "d1", p) == 0)
+        p.rate = 0
+        assert(vehicles.set_pivot_target(a, "d1", p) == nil)
+        p.rate = 1
+        p.target = 0/0
+        assert(vehicles.set_pivot_target(a, "d1", p) == nil)
+        storage.set("done", "yes")
+    end
+end
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "pivot"
+name = "Pivot"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Pivot target fixture"
+permissions = ["vehicles.control", "events", "save"]
+function-prefix = "Pivot_"
+"#,
+    )
+    .unwrap();
+    fs::write(dir.path().join("main.luau"), script).unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(h.snapshot()["pivot"].storage["done"], b"yes");
+    let actions = rec.snapshot();
+    let pivots: Vec<_> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Phase2dAction::Command {
+                command: Phase2dCommand::SetPivot { target, .. },
+                ..
+            } => Some(*target),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pivots, [1.0; 5]);
 }

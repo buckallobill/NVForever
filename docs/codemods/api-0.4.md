@@ -641,3 +641,45 @@ order wins, with its last request for the frame. Requests expire on the next
 frame or unload. The normal HUD and Quick Loot visibility rules still apply.
 The prompt stays hidden while the enemy bar names the current target.
 A hidden replacement does not change the crosshair.
+
+## Turning a named vehicle part
+
+Use `vehicles.control` on the gameplay tier. Once the vehicle has spawned,
+set a local target in radians and a positive rate in radians per second.
+The result is the current angle before the new target takes effect, initially
+zero. The engine moves the part on playing frames without another script call.
+
+```luau
+local angle, err = vehicles.set_pivot_target(vehicle, "hinge", {
+    pitch = false, lower = -math.pi, upper = math.pi, rate = 1.5, target = 0.8,
+})
+```
+
+Use pitch for X rotation or yaw for Z. A span within 0.00001 radians of a
+full turn takes the shortest route across the seam. A smaller range outside
+that tolerance clamps the target to its stops. Use a nonempty node name of up to
+44 bytes without control characters, finite limits within ±1000 radians spanning
+at most one turn plus the tolerance, and a rate up to 500.
+Each vehicle has up to 16 pivots within its 64 part overrides. Pending writes
+count in call order. A write beyond either limit returns an error. A direct
+`vehicles.set_part_transform` on that node ends the pivot. Other parts keep
+their direct transforms. Travel resets the driven rotations. In Rust use
+`vehicle_pivots::set_pivot_target` and `PivotTarget`.
+
+## Drawing between movement samples
+
+Compiled motion mods can read `motion_types::draw_clock()` in
+`on_pose_finalize`. It returns movement steps completed minus one plus the
+engine's render fraction. Playing frames with a pose or movement claim update
+the clock even when the actor has no loaded skeleton. Prepare sees the previous
+measurement. The clock returns zero before the first measurement and outside
+the motion tier.
+
+```rust
+let t = motion_types::draw_clock();
+let fraction = (t - previous_step as f64).clamp(0.0, 1.0) as f32;
+let angle = previous_angle + (current_angle - previous_angle) * fraction;
+```
+
+This example assumes consecutive steps. Capture and replay preserve the clock
+answer when queried. Without a query no clock answer is added to the tape.

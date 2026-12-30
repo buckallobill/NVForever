@@ -106,6 +106,7 @@ mod bindings {
             "nvforever:api/actor-query@0.3.1": nvforever_codemod::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
+            "nvforever:api/vehicle-pivots@0.4.0": nvforever_codemod::v04::vehicle_pivots,
             "nvforever:api/motion-types@0.4.0": nvforever_codemod::v04::motion_types,
             "nvforever:api/pose-control@0.4.0": nvforever_codemod::v04::pose_control,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
