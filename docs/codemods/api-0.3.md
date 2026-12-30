@@ -201,8 +201,30 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `set-widget-value`, and `destroy-panel`.
 - Widget kinds: `label`, `tabs`, `button`, `slider`, `toggle`, `text-input`,
   `scroll-list`, `inventory-grid` (drag-and-drop & gamepad move), and
-  `preview-3d` (isolated `.glb`/`.gltf` turntable viewport, `<= 2`/panel,
-  `<= 4` global).
+  `preview-3d` (`<= 2`/panel, `<= 4` global). By default the preview shows
+  an isolated `.glb` or `.gltf` model on a turntable.
+- Start the title with `layout:carousel|` or `layout:split_work|` and then
+  the caption. Both use a column and hide the main HUD and reticle while
+  visible and modal. Up/Down moves focus, including out of a text field.
+  In a carousel, Left/Right (or A/D outside text entry) selects a list
+  item or uses the corresponding `nav_prev`/`nav_next` button if present.
+  Sliders and grids keep their arrows. Split work puts previews on the
+  right. Up/Down browses a focused list and leaves it at either end.
+- Append up to 512 bytes after `?` in the asset path, for example
+  `assets/car.glb?focus_node=hood&distance=1.5&fov_deg=40`.
+  `distance` (0.05–50 m) overrides orbit zoom. `fov_deg` sets the vertical
+  angle (10–120°, default 38°). Use `first_person=1&eye_node=seat` for
+  a fixed eye. Node names accept 1–64 ASCII letters, digits, dots, dashes
+  or underscores. A missing focus falls back to the bounds centre and a
+  missing eye to orbit. `focus_offset` and `eye_offset` add local `x,y,z`
+  metres to the respective named point (each component within ±100).
+- On a modal panel, add `vehicle=` and the decimal token of your own
+  spawned vehicle (`mod_scope.token(handle)` in Luau). Upsert requires
+  `input.bind` and `vehicles.control` in addition to `ui.menus`.
+  While playing, a visible shot uses the game camera, hides the player
+  body and holds movement. The base path must still be valid. A non-modal
+  panel ignores the token and loads that path as an isolated model.
+  Hosts predating framing reject queries. Retry with a plain path there.
 - Modal panels automatically unlock the cursor and isolate gameplay movement,
   look, and controls until closed; interactions emit `events-v03::ui-menu`.
 

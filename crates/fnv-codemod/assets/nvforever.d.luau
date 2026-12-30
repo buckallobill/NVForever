@@ -1273,6 +1273,7 @@ type UiMenuEventKind =
 
 type UiPanelSpec = {
     panel_key: string,
+    -- Optional prefixes "layout:carousel|" and "layout:split_work|" select menu layouts.
     title: string?,
     x: number,
     y: number,
@@ -1331,6 +1332,9 @@ type UiWidgetSpec = {
     cols: number?,
     rows: number?,
     slots: { UiGridSlot }?,
+    -- preview-3d accepts a framing query, e.g. "assets/car.glb?focus_node=hood&distance=2".
+    -- Modal live shots require input.bind and vehicles.control. Append "&vehicle=" .. tostring(mod_scope.token(car)).
+    -- Non-modal panels ignore the vehicle token and load the model from the base path.
     asset_path: string?,
     width_px: number?,
     height_px: number?,
