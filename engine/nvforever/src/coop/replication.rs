@@ -553,6 +553,9 @@ pub(super) struct Repl {
     /// Picked back up before Made. None means no matching units remained
     /// at pickup time, so Made must not take another unit out of the bag.
     before_made: HashMap<u32, Option<Held>>,
+    /// Those whose units went back after the wait: the host refused the drop, or its
+    /// Made is very late. A departure does not wait for them again.
+    made_overdue: BTreeSet<u32>,
     /// Earlier numbers belong to the guest's saved world, even above GUEST_CREATED.
     drop_floor: u32,
     /// Enabled drops from the solo snapshot hidden for the duration of the visit.
@@ -3359,14 +3362,15 @@ impl Repl {
             }
             if let Some(s) = sim.world.peek(FormId(local)).filter(|s| s.player_drop && s.deleted()) {
                 let (base, extra, count) = (s.base, s.extra, s.count);
-                // The request's timeout starts only once Made supplies its number.
-                self.before_made.insert(local, hold_pickup(sim, base, &extra, count, 0.0));
+                // guest_drops starts the wait for Made on its own clock. The
+                // request gets a new one once Made supplies its number.
+                self.before_made.insert(local, hold_pickup(sim, base, &extra, count, f32::INFINITY));
             }
         }
     }
 
     pub(super) fn pickups_pending(&self) -> bool {
-        !self.before_made.is_empty() || !self.held.is_empty()
+        self.before_made.keys().any(|k| !self.made_overdue.contains(k)) || !self.held.is_empty()
     }
 
     pub(super) fn finish_pickups(&mut self, sim: &mut nvf_play::sim::SimState) -> i32 {
@@ -3705,6 +3709,20 @@ fn guest_drops(link: &Link, r: &mut Repl, sim: &mut nvf_play::sim::SimState, phy
         if let Some(held) = r.held.remove(&k) {
             warn!("replication: the host did not answer this player's pickup of {k:#010X} in {HELD_SECONDS} s: the item goes back in the inventory");
             let _ = settle_pickup(sim, held, true);
+        }
+    }
+    // The host does not answer a drop it refused. The units go back, and a late
+    // Made still asks for the pickup, with nothing held.
+    for (&local, early) in &mut r.before_made {
+        let Some(held) = early.as_mut() else { continue };
+        held.at = held.at.min(now);
+        if now - held.at <= HELD_SECONDS {
+            continue;
+        }
+        if let Some(held) = early.take() {
+            warn!("replication: the host did not name this player's drop {local:#010X} in {HELD_SECONDS} s after it was taken back: the item goes back in the inventory");
+            let _ = settle_pickup(sim, held, true);
+            r.made_overdue.insert(local);
         }
     }
     // A disabled drop has not transferred any units. Keep watching it
@@ -6798,6 +6816,52 @@ mod tests {
         assert_eq!(app.world().resource::<Messages<nvf_play::save::SaveRequest>>().len(), 1);
         assert!(gun_groups(app.world().resource::<nvf_play::sim::SimState>()).is_empty());
         assert!(!app.world().resource::<Coop>().repl.pickups_pending());
+    }
+
+    #[test]
+    fn a_refused_drop_taken_back_returns_to_the_inventory_after_the_wait() {
+        // Then nothing, or a very late Made with either answer.
+        for late in [None, Some(true), Some(false)] {
+            let e = damaged(0.4);
+            let mut guest = carrying(&[(e, 1)]);
+            guest.world.number_created_from(GUEST_CREATED);
+            let local = drop_by_hand(&mut guest, 1, &e);
+            let mut host = gun_world();
+            let mut server = Coop::new(String::new());
+            let elsewhere = checks::Guest { space: 2, feet: [0.0; 3] };
+            let drop = Loose::Dropped { local: local.0, base: GUN, count: 1, cell: 0, pos: [0.0; 3], rot: [0.0; 3], data: data_of(&e) };
+            host_loose(&drop_link(), &mut server.repl, (&mut server.checks, Some(&elsewhere), None), &mut host, 1, drop, 0.0);
+            assert!(server.repl.drop_assignments.is_empty() && server.repl.loose_out.waiting.is_empty());
+            assert_eq!(host.world.created().count(), 0, "refused, and the guest is not told");
+
+            let mut coop = Coop::new(String::new());
+            coop.link = Some(pickup_link());
+            coop.repl.drops_sent.insert(local.0);
+            pick_up(&mut guest, local);
+            hear_drop(&mut coop, &mut guest, local, &[]);
+            assert!(gun_groups(&guest).is_empty() && coop.repl.pickups_pending());
+            coop.repl.before_made.get_mut(&local.0).unwrap().as_mut().unwrap().at = -HELD_SECONDS;
+            for _ in 0..2 {
+                hear_drop(&mut coop, &mut guest, local, &[]);
+                assert_eq!(gun_groups(&guest), [(e, 1)], "back once, and not held again");
+                assert!(!coop.repl.pickups_pending(), "a departure has nothing to wait for");
+            }
+
+            let Some(granted) = late else { continue };
+            let id = FormId::FIRST_DYNAMIC;
+            let made = Loose::Made { local: local.0, host: id.0 };
+            coop.repl.inbox.push(Event::Reliable { id: 0, item: repl::pack_loose(&made) });
+            hear_drop(&mut coop, &mut guest, id, &[]);
+            assert!(coop.repl.awaiting_take.contains(&id.0) && coop.repl.held.is_empty());
+            let answer = if granted {
+                Loose::Granted { reference: id.0 }
+            } else {
+                Loose::Refused { reference: id.0, base: GUN, count: 1, data: data_of(&e) }
+            };
+            coop.repl.inbox.push(Event::Reliable { id: 0, item: repl::pack_loose(&answer) });
+            hear_drop(&mut coop, &mut guest, id, &[]);
+            assert_eq!(gun_groups(&guest).len(), usize::from(granted));
+        }
     }
 
     #[test]

@@ -109,6 +109,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     until `Made` supplies the host number for the request. A departure waits
     for this hold too. If the wait ends before `Made`, no pickup request
     entered the link and the held units stay out of the save.
+    The host does not answer a drop it refused. After 30 seconds without
+    `Made`, return the units. If `Made` still comes, ask for the pickup with
+    nothing held, so a refusal takes back only matching units still there.
     Older item and enable messages cannot restore the drop while the guest
     waits. Even after a timeout returns the held units for a request the link accepted,
     the guest waits for an answer or a stream restart before showing the item again.
