@@ -921,3 +921,108 @@ end
         [Phase2bCommand::Prompt { .. }]
     ));
 }
+
+#[test]
+fn dust_rejects_invalid_inputs_and_discards_failed_callbacks() {
+    for api in ["0.4", "0.4.1"] {
+        check_dust_callbacks(api);
+    }
+}
+
+fn check_dust_callbacks(api: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "dust-test",
+        api,
+        "luau",
+        "luau",
+        r#""events", "vfx.draw""#,
+        r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    local puff = {pos={x=0,y=0,z=0}, vel={x=0,y=0,z=15}, color={r=1,g=0.7,b=0.4},
+                  strength=0.5, size=30, lifetime=1}
+    assert(vfx.emit_dust(puff))
+    puff.facing_light = 1
+    assert(not pcall(vfx.emit_dust, puff))
+    puff.facing_light = false
+    puff.strength = 2
+    assert(vfx.emit_dust(puff) == nil)
+    puff.strength, puff.growth, puff.facing_light = 0.5, 6, true
+    assert(vfx.emit_dust(puff))
+    puff.wind = -1
+    assert(vfx.emit_dust(puff) == nil)
+    puff.strength, puff.wind = 0, 1
+    assert(vfx.emit_dust(puff))
+    if first then first = false error("cancel") end
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let effects = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    h.set_phase2a_host(effects.clone()).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(effects.actions().is_empty());
+    h.gameplay_stage(&mut game, Some(0.016));
+    use crate::phase2a::{Phase2aAction, Phase2aCommand};
+    let puffs: Vec<_> = effects
+        .actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            Phase2aAction::Command(Phase2aCommand::EmitDust {
+                motion,
+                facing_light,
+                ..
+            }) => Some((motion, facing_light)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        puffs,
+        [
+            (None, false),
+            (
+                Some(crate::phase2a::PuffMotion {
+                    growth: 6.0,
+                    wind: 0.24,
+                    rise: 0.0,
+                    drag: 2.3,
+                    swirl: 0.0,
+                    camera_fade: 0.0,
+                }),
+                true
+            )
+        ],
+        "what is left out keeps the plain puff's value"
+    );
+}
+
+#[test]
+fn dust_requires_draw_permission_and_api_04() {
+    for api in ["0.3", "0.3.1", "0.4", "0.4.1"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = if matches!(api, "0.3" | "0.3.1") {
+            "assert(vfx.emit_dust == nil)"
+        } else {
+            r#"
+local ok, err = vfx.emit_dust({
+    pos={x=0,y=0,z=0}, vel={x=1,y=0,z=2}, color={r=1,g=1,b=1},
+    strength=1, size=4, lifetime=1,
+})
+assert(not ok and err.code == "denied")
+"#
+        };
+        let pkg = script_pkg(tmp.path(), "dust-gate", api, "luau", "luau", "", src);
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        host()
+            .load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+    }
+}

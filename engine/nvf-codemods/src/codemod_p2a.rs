@@ -258,6 +258,7 @@ impl Phase2aHost for Phase2aBridge {
                 | Phase2aCommand::UpdateLight { .. }
                 | Phase2aCommand::SpawnParticleEmitter { .. }
                 | Phase2aCommand::UpdateParticleEmitter { .. }
+                | Phase2aCommand::EmitDust { .. }
                 | Phase2aCommand::BurstParticles { .. }
                 | Phase2aCommand::UpdateDecal { .. }
                 | Phase2aCommand::SpawnDecal { .. }

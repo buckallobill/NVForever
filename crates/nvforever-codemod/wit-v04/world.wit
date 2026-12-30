@@ -1409,6 +1409,43 @@ interface container-rules {
     set-rules: func(container: u32, rules: option<rules>) -> result<_, error>;
 }
 
+// Requires vfx.draw.
+interface dust {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+    record dust-spec {
+        pos: vec3,
+        vel: vec3,
+        strength: f32,
+        color: rgb,
+        size: f32,
+        lifetime: f32,
+        /// Lit by the side it turns to the camera, brighter with the sun behind you and darker
+        /// against it. False: lit like open ground, the same from every side.
+        facing-light: bool,
+    }
+    emit-dust: func(spec: dust-spec) -> result<_, error>;
+    /// How a puff moves and spreads after it is let go.
+    record puff-motion {
+        /// Diameter at the end of its life over the diameter at the start.
+        growth: f32,
+        /// The share of the game's wind it takes on.
+        wind: f32,
+        /// How fast it rises once its own speed is gone, units a second.
+        rise: f32,
+        /// How fast its own speed gives way to wind and rise, per second.
+        drag: f32,
+        /// How fast its parts wander sideways, units a second.
+        swirl: f32,
+        /// Closer than this to the camera it thins out; 0 never.
+        camera-fade: f32,
+    }
+    /// A dust puff that moves and spreads as asked.
+    emit-puff: func(spec: dust-spec, motion: puff-motion) -> result<_, error>;
+    /// Drop only this caller’s pending dust writes in the current callback.
+    discard-dust: func();
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1422,6 +1459,7 @@ world code-mod-host-v04 {
     import physical-rig;
     import motion-debug;
     import crosshair;
+    import dust;
     import radio-audio;
     import vehicle-shot-boxes;
     import vehicle-motion;
@@ -1461,6 +1499,7 @@ world code-mod-v04 {
     import physical-rig;
     import motion-debug;
     import crosshair;
+    import dust;
     import radio-audio;
     import vehicle-shot-boxes;
     import vehicle-motion;

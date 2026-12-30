@@ -477,6 +477,12 @@ declare vfx: {
     update_light: (handle: OwnedHandle, spec: LightSpec) -> (boolean?, HostError?),
     spawn_particle_emitter: (spec: ParticleEmitterSpec) -> (OwnedHandle?, HostError?),
     update_particle_emitter: (handle: OwnedHandle, spec: ParticleEmitterSpec) -> (boolean?, HostError?),
+    -- API 0.4, vfx.draw
+    -- With any of the optional fields the puff moves and spreads as they say: `growth` is its last
+    -- diameter over its first, `wind` its share of the game's wind, `rise` and `swirl` units a second,
+    -- `drag` how fast its own speed is lost (per second), `camera_fade` how near the camera it thins out.
+    -- `facing_light` lights it by the side it turns to the camera; without it, like open ground.
+    emit_dust: ((spec: { pos: Vec3, vel: Vec3, strength: number, color: Rgb, size: number, lifetime: number, growth: number?, wind: number?, rise: number?, drag: number?, swirl: number?, camera_fade: number?, facing_light: boolean? }) -> (boolean?, HostError?))?,
     burst_particles: (spec: ParticleEmitterSpec) -> (boolean?, HostError?),
     -- API 0.3.1, vfx.draw. Absolute alpha, scale relative to spawn size, rotation in radians.
     update_decal: (handle: OwnedHandle, patch: { alpha: number?, scale: number?, position: Vec3?, rotation: number? }) -> (boolean?, HostError?),

@@ -116,6 +116,7 @@ mod bindings {
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
             "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
+            "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/vehicle-shot-boxes@0.4.0": nvforever_codemod::v04::vehicle_shot_boxes,
             "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
@@ -201,6 +202,10 @@ fn is_v04() -> bool {
     api_version_tuple() >= (0, 4, 0)
 }
 
+fn supports_dust() -> bool {
+    api_version_tuple() >= (0, 4, 0)
+}
+
 impl ScriptHost {
     fn prepare(files: Vec<(String, Vec<u8>)>) -> Result<Self, String> {
         let lua = Lua::new_with(StdLib::ALL_SAFE, LuaOptions::default())
@@ -273,6 +278,9 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
     if result.is_err() && is_v04() {
         nvforever_codemod::v04::radio_audio::discard_sources();
         nvforever_codemod::v04::crosshair::discard_prompt();
+    }
+    if result.is_err() && supports_dust() {
+        nvforever_codemod::v04::dust::discard_dust();
     }
     if result.is_err() {
         bindings::discard_failed_callback();

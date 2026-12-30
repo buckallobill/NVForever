@@ -699,6 +699,60 @@ fn install_vfx(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::supports_dust() {
+        use nvforever_codemod::v04::dust;
+        lib.set(
+            "emit_dust",
+            lua.create_function(|lua, t: Table| {
+                let spec = dust::DustSpec {
+                    pos: parse_vec3_value(&t.get("pos")?, "pos")?,
+                    vel: parse_vec3_value(&t.get("vel")?, "vel")?,
+                    strength: t.get("strength")?,
+                    color: parse_rgb_value(&t.get("color")?, "color")?,
+                    size: t.get("size")?,
+                    lifetime: t.get("lifetime")?,
+                    facing_light: match t.get::<Value>("facing_light")? {
+                        Value::Nil => false,
+                        Value::Boolean(v) => v,
+                        _ => return Err(Error::runtime("expected a boolean for facing_light")),
+                    },
+                };
+                let (growth, wind, rise) = (
+                    opt_f32(&t, "growth")?,
+                    opt_f32(&t, "wind")?,
+                    opt_f32(&t, "rise")?,
+                );
+                let (drag, swirl, camera_fade) = (
+                    opt_f32(&t, "drag")?,
+                    opt_f32(&t, "swirl")?,
+                    opt_f32(&t, "camera_fade")?,
+                );
+                let sent = if [growth, wind, rise, drag, swirl, camera_fade]
+                    .iter()
+                    .any(Option::is_some)
+                {
+                    // What is left out keeps the plain puff's value.
+                    dust::emit_puff(
+                        spec,
+                        dust::PuffMotion {
+                            growth: growth.unwrap_or(2.2),
+                            wind: wind.unwrap_or(0.24),
+                            rise: rise.unwrap_or(0.0),
+                            drag: drag.unwrap_or(2.3),
+                            swirl: swirl.unwrap_or(0.0),
+                            camera_fade: camera_fade.unwrap_or(0.0),
+                        },
+                    )
+                } else {
+                    dust::emit_dust(spec)
+                };
+                match sent {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     lib.set(
         "burst_particles",
         lua.create_function(|lua, spec_tbl: Table| {

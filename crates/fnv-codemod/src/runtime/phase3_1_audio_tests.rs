@@ -78,6 +78,81 @@ fn write_audio_pkg(
 }
 
 #[test]
+fn dust_error_preserves_dust_from_the_previous_audio_callback() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_audio_pkg(
+        tmp.path(),
+        "dust-audio",
+        "0.4",
+        "luau",
+        r#""audio.control", "vfx.draw""#,
+        r#"
+local pos = {x=1,y=0,z=0}
+local function puff(size)
+    assert(vfx.emit_dust({pos=pos, vel={x=0,y=0,z=1}, color={r=1,g=1,b=1},
+                          strength=1, size=size, lifetime=1}))
+end
+local function fail_after_puff()
+    puff(20)
+    -- This also proves the failing callback ran and got past the dust call.
+    assert(vfx.burst_particles({position=pos, lifetime=1, burst_count=1}))
+    error("cancel only this callback's dust")
+end
+function on_init()
+    assert(audio_live.register_sound_hook({"shot"}))
+end
+function on_sounds_start(items)
+    puff(10)
+end
+function on_sounds_stop(ids)
+    if ids[1] == 1 then fail_after_puff() end
+    puff(10)
+end
+function on_audio_tick(dt)
+    fail_after_puff()
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.disable_audio_epoch_limit();
+    let effects = Arc::new(RecordingPhase2aHost::default());
+    host.set_phase2a_host(effects.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    let started = SoundStartItem {
+        info: SoundInfo {
+            id: 2,
+            form: None,
+            path: "sound/fx/shot.wav".into(),
+            category: "shot".into(),
+            source: None,
+            position: None,
+            looping: false,
+            reverb_control: 0,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            distance_gain: 1.0,
+        },
+        built_in: AudioDecision::default(),
+    };
+    // Successful start then failed stop, and successful stop then failed tick.
+    for (dt, starts, stops) in [(0.0, vec![started], vec![1]), (0.016, vec![], vec![2])] {
+        assert!(host.run_audio_decide(dt, starts, stops).is_empty());
+        let commands = effects.take_commands();
+        assert!(
+            matches!(
+                commands.as_slice(),
+                [Phase2aCommand::EmitDust { spec, .. }, Phase2aCommand::BurstParticles { .. }]
+                    if spec.size_start == 10.0
+            ),
+            "dt={dt}, commands={commands:?}"
+        );
+    }
+}
+
+#[test]
 fn wit_v031_audio_interfaces_and_capabilities_gated() {
     let raw_v03 = r#"
 id = "aud-gate-test"

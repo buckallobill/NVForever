@@ -756,7 +756,7 @@ fn register_codemod_asset_consumers(app: &mut App) {
             .after(nvf_play::PlaySet::Scripts)
             .after(codemod_devtools::CodemodHotReloadEvictSet)
             .before(imagespace::update_grade)
-            .run_if(nvf_codemods::codemods::host_active),
+            .run_if(codemod_vfx::vfx_active),
     )
     .add_systems(
         Update,

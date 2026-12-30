@@ -25,10 +25,10 @@ use fnv_sim::{forms::ItemKind, FormId};
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, container_rules,
-    content_v04, crosshair, dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug,
-    motion_kernels, motion_types, movement_control, physical_rig, pose_control, procedural_gfx,
-    radio_audio, vehicle_motion, vehicle_pivots, vehicle_shot_boxes, vfx_render_v04,
-    world_builder_v04, world_destruct,
+    content_v04, crosshair, dialogue_v04, dust, events_v04, external_bridge, forms_v04,
+    motion_debug, motion_kernels, motion_types, movement_control, physical_rig, pose_control,
+    procedural_gfx, radio_audio, vehicle_motion, vehicle_pivots, vehicle_shot_boxes,
+    vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 use wit_v04::nvforever::api0_4_0::{water, coop_players};
@@ -1288,6 +1288,83 @@ impl crosshair::Host for Data {
                 spec: Box::new(spec),
             },
         );
+        Ok(())
+    }
+}
+
+impl dust::Host for Data {
+    fn discard_dust(&mut self) {
+        self.scope.state().discard_dust(&self.scope.owner);
+    }
+
+    fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
+        self.puff(d, None)
+    }
+
+    fn emit_puff(&mut self, d: dust::DustSpec, m: dust::PuffMotion) -> Result<(), types::Error> {
+        let motion = crate::phase2a::PuffMotion {
+            growth: m.growth,
+            wind: m.wind,
+            rise: m.rise,
+            drag: m.drag,
+            swirl: m.swirl,
+            camera_fade: m.camera_fade,
+        };
+        self.puff(d, Some(motion))
+    }
+}
+
+impl Data {
+    fn puff(
+        &mut self,
+        d: dust::DustSpec,
+        motion: Option<crate::phase2a::PuffMotion>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2a::{
+            validate_particle_spec, ParticleEmitterSpec, Phase2aCommand, Rgb, VfxAnchor,
+        };
+        self.v04_claim_stage("dust", "vfx.draw")?;
+        if !(0.0..=512.0).contains(&d.size) || !(0.0..=15.0).contains(&d.lifetime) {
+            return Err(invalid_arg("dust size or lifetime out of range"));
+        }
+        let color = Rgb {
+            r: d.color.r,
+            g: d.color.g,
+            b: d.color.b,
+        };
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World(from_vec3(d.pos)),
+            velocity: from_vec3(d.vel),
+            spread_angle: 0.15,
+            rate: 0.0,
+            lifetime: d.lifetime,
+            size_start: d.size,
+            size_end: d.size * 2.2,
+            color_start: color,
+            color_end: color,
+            alpha: d.strength,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        if let Some(motion) = &motion {
+            crate::phase2a::validate_puff_motion(motion).map_err(invalid_arg)?;
+        }
+        if d.strength > 0.0 {
+            let owner = self.scope.owner.clone();
+            self.scope.state().record_command(
+                &owner,
+                Phase2aCommand::EmitDust {
+                    owner: owner.clone(),
+                    spec,
+                    motion,
+                    facing_light: d.facing_light,
+                },
+            );
+        }
         Ok(())
     }
 }
