@@ -64,6 +64,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
+        6396 => Some("Shared Vendors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
@@ -288,6 +289,22 @@ mod tests {
         older.features.retain(|f| f.id != id);
         assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+    }
+
+    #[test]
+    fn shared_vendor_orders_and_counted_pickups_require_both_peers() {
+        let current = Offer::default();
+        for (id, revision) in [(6396, 1), (7762, 3)] {
+            assert!(current.features.contains(&Feature { id, revision, required: true }));
+            let mut older = current.clone();
+            if id == 6396 {
+                older.without(id);
+            } else {
+                older.features.iter_mut().find(|f| f.id == id).unwrap().revision -= 1;
+            }
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+        }
     }
 
     #[test]

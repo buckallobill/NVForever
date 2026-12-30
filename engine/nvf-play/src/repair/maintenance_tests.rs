@@ -11,7 +11,7 @@ fn vendor_app(native_configuration: bool) -> App {
         .init_resource::<crate::pause::PlayClock>().init_resource::<crate::pad::PadGlyphs>()
         .init_resource::<Assets<Image>>().insert_resource(RepairAid(Vec::new()))
         .add_message::<RepairServicesInput>().add_message::<bevy::window::CursorMoved>()
-        .insert_resource(RepairServices(Some(Open { vendor: VENDOR, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false })))
+        .insert_resource(RepairServices(Some(Open { pending: None, vendor: VENDOR, selected: 0, first: 0, drawn: None, pointer_pick: false, navigated: 0, confirming: false })))
         .insert_resource(crate::pipboy::PipBoy::default()).insert_resource(crate::menu::ActiveMenu(None))
         .insert_resource(crate::pipboy::repair::PipRepair::default())
         .insert_resource(crate::tiles::vanilla::TileMenus { repair_services: native_configuration, ..default() })
@@ -86,6 +86,35 @@ fn actual_script_message_opened_after_vendor_raw_confirmation_keeps_caps_until_f
     assert_eq!(count(&app, CAPS), 1000 - cost as i32);
 }
 
+#[test]
+fn shared_vendor_repair_all_splits_a_large_stack_without_losing_units() {
+    let app = vendor_app(false);
+    let mut row = app.world().resource::<RepairServices>().0.as_ref().unwrap().drawn.as_ref().unwrap().rows[0].clone();
+    row.count = nvf_coop::loot::PUT_MAX + 1;
+    let first = repair_request(VENDOR, 0.0, vec![row]).unwrap();
+    assert_eq!(first.rows[0].count, nvf_coop::loot::PUT_MAX);
+    let last = repair_request(VENDOR, 0.0, first.rest).unwrap();
+    assert_ne!(first.request.id, last.request.id);
+    assert_eq!(last.rows[0].count, 1);
+    assert!(last.rest.is_empty());
+}
+
+#[test]
+fn shared_vendor_repair_rejects_a_delivery_of_goods() {
+    let mut app = vendor_app(false);
+    app.world_mut().run_system_once(|mut menu: ResMut<RepairServices>, mut sim: ResMut<SimState>, mut script: ResMut<ScriptState>| {
+        let open = menu.0.as_mut().unwrap();
+        let row = open.drawn.as_ref().unwrap().rows[0].clone();
+        let order = repair_request(VENDOR, 0.0, vec![row]).unwrap();
+        let goods = vec![Line { base: GEAR.0, count: 1, data: Default::default() }];
+        let wrong = Vendor { body: Body::Granted(goods), ..order.request.clone() };
+        open.pending = Some(order);
+        menu.vendor_answer(&mut script, &mut sim, &wrong);
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, CAPS).unwrap(), 1000);
+        assert!(menu.vendor_request().is_none());
+    }).unwrap();
+}
+
 /// A co-op guest's repair (docs/spec-notes/coop-guest-services.md): the menu a guest's line
 /// opens runs in the guest's own game, so the repair mends the guest's own item and the
 /// caps come from the guest's own purse.
@@ -104,6 +133,34 @@ fn a_co_op_guests_repair_mends_the_guests_item_and_charges_the_guest() {
     let Quote::Repair { to, cost } = row.quote else { panic!("fixture must have a genuine affordable quote") };
     raw_tap(&mut app, 91, Action::Confirm);
     app.update();
+    assert_eq!(count(&app, CAPS), 1000, "no payment until the host answers");
+    let request = app.world().resource::<RepairServices>().vendor_request().unwrap().clone();
+    assert!(matches!(request.body, Body::Repair { cost: asked, .. } if asked == cost as i32));
+    let mut host = vendor_app(false);
+    let order = request.clone();
+    host.world_mut().run_system_once(move |mut sim: ResMut<SimState>, mut script: ResMut<ScriptState>| {
+        let rt = script.rt.as_mut().unwrap();
+        let mut wrong = order.clone();
+        if let Body::Repair { cost, .. } = &mut wrong.body { *cost += 1; }
+        assert!(credit_repair(rt, &mut sim, &wrong).is_none());
+        let mut oversized = order.clone();
+        if let Body::Repair { lines, cost, .. } = &mut oversized.body {
+            let limit = nvf_coop::loot::PUT_MAX;
+            lines.push(Line { count: limit, ..lines[0] });
+            *cost *= limit + 1;
+        }
+        assert!(credit_repair(rt, &mut sim, &oversized).is_none());
+        assert_eq!(sim.world.item_count(VENDOR, CAPS).unwrap(), 0);
+        credit_repair(rt, &mut sim, &order).unwrap();
+        assert_eq!(sim.world.item_count(VENDOR, CAPS).unwrap(), cost as i32);
+    }).unwrap();
+    assert_eq!(count(&host, CAPS), 1000, "the host's player does not pay");
+    app.world_mut().run_system_once(move |mut menu: ResMut<RepairServices>, mut script: ResMut<ScriptState>, mut sim: ResMut<SimState>| {
+        let answer = Vendor { body: Body::Granted(Vec::new()), ..request };
+        menu.vendor_answer(&mut script, &mut sim, &answer);
+        menu.vendor_answer(&mut script, &mut sim, &answer);
+        assert_eq!(sim.world.item_count(VENDOR, CAPS).unwrap(), 0, "the guest never credits a local repairman");
+    }).unwrap();
     assert_eq!(count(&app, CAPS), 1000 - cost as i32, "the guest paid from its own caps");
     let world = &app.world().resource::<SimState>().world;
     assert!(world.peek(FormId::PLAYER_REF).unwrap().inventory.as_ref().unwrap().groups().any(|(item, extra, n)| item == GEAR && n == 1 && extra.condition == Some(to)), "the guest's own item is mended");
