@@ -1211,6 +1211,9 @@ impl Session {
             engine_frame: None,
         });
         if let Some(launch) = launch {
+            if let Some(bridge) = launch.phase4a_bridge() {
+                bridge.set_draw_clock(0.0);
+            }
             game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()

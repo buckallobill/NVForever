@@ -228,6 +228,8 @@ fn write_capture(frame: Option<ResMut<MotionFrame>>) {
 
 #[derive(Resource, Default)]
 struct MotionActors {
+    /// Includes claims without a loaded skeleton.
+    has_motion_claims: bool,
     /// Claimed actors' tracked skeleton roots, by reference.
     roots: HashMap<u32, Entity>,
     /// Override keys written last frame, cleared before this frame's writes.
@@ -361,10 +363,11 @@ fn track_claimed(
     frame: Option<ResMut<MotionFrame>>,
 ) {
     let Some(mut frame) = frame else { return };
-    let claimed: HashSet<u32> = bridge
+    let (claimed, moving) = bridge
         .as_deref()
-        .map(|b| b.pose_claims().iter().map(|c| c.actor).collect())
+        .map(Phase4aBridge::draw_claims)
         .unwrap_or_default();
+    actors.has_motion_claims = moving || !claimed.is_empty();
     actors.roots.clear();
     if claimed.is_empty() {
         frame.skeletons.clear();
@@ -476,6 +479,8 @@ fn pose_finalize(
     phys: Option<ResMut<PhysState>>,
     idles: Query<(&ActorRig, &crate::idles::ActorIdle)>,
     furniture: Option<Res<crate::furniture::Furnishings>>,
+    state: Res<State<nvf_play::PlayState>>,
+    hold: Option<Res<nvf_play::coop_hold::CoopHold>>,
     skeletons: Query<&LiveSkeleton>,
     mut actors: ResMut<MotionActors>,
     mut overrides: ResMut<BoneOverrides>,
@@ -508,6 +513,9 @@ fn pose_finalize(
         }
     }
     frame.refresh_rig_control(&bridge, script.as_deref(), guest);
+    if actors.has_motion_claims && frame.dt > 0.0 && nvf_play::coop_hold::world_steps(state, hold) {
+        bridge.set_draw_clock(phys.player_steps() - 1.0 + f64::from(phys.draw_alpha()));
+    }
     if actors.roots.is_empty() {
         actors.last_writes.clear();
         return;
@@ -520,6 +528,7 @@ fn pose_finalize(
             written,
             last_writes,
             roots,
+            ..
         } = &mut *actors;
         prune_last_writes(last_writes, roots, &claims, None);
         replay_last_writes(last_writes, written, &mut overrides, &frame.suspended, None);
@@ -579,6 +588,7 @@ fn pose_finalize(
         written,
         last_writes,
         roots,
+        ..
     } = &mut *actors;
     prune_last_writes(last_writes, roots, &claims, Some((&posed, &frame.held)));
     replay_last_writes(
@@ -965,6 +975,121 @@ mod tests {
             });
         app.update();
         assert!(app.world().resource::<MotionActors>().written.is_empty());
+    }
+
+    #[test]
+    fn a_claim_without_a_skeleton_still_measures_playing_frames() {
+        use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost, RootMotionMode,
+        };
+
+        let (mut app, _, _, _data, _package) =
+            motion_test_app(42, &[("Bip01", Transform::IDENTITY)]);
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        app.update();
+        assert_eq!(bridge.draw_clock(), None);
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("player"),
+            command: Phase4aCommand::ClaimPose {
+                token: HandleToken::new(1).unwrap(),
+                actor: PLAYER,
+                spec: ClaimSpec::default(),
+            },
+        }]);
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<PhysState>().world.step();
+            app.update();
+            assert!(app.world().resource::<MotionActors>().roots.is_empty());
+            let phys = app.world().resource::<PhysState>();
+            let expected = phys.world.steps() as f64 - 1.0 + f64::from(phys.draw_alpha());
+            assert_eq!(bridge.draw_clock(), Some(expected));
+        }
+        let last = bridge.draw_clock();
+        app.world_mut().resource_mut::<MotionFrame>().dt = 0.0;
+        app.world_mut().resource_mut::<PhysState>().world.step();
+        app.update();
+        assert_eq!(bridge.draw_clock(), last);
+
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("player"),
+            command: Phase4aCommand::ReleasePose { token: HandleToken::new(1).unwrap() },
+        }]);
+        app.world_mut().resource_mut::<MotionFrame>().dt = 1.0 / 60.0;
+        app.update();
+        assert_eq!(bridge.draw_clock(), last);
+
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("player"),
+            command: Phase4aCommand::ClaimMovement {
+                token: HandleToken::new(2).unwrap(),
+                actor: PLAYER,
+                mode: RootMotionMode::ModDisplacement,
+            },
+        }]);
+        // Living menus can have positive virtual time while movement is stopped.
+        app.insert_resource(State::new(nvf_play::PlayState::Menu));
+        app.update();
+        assert_eq!(bridge.draw_clock(), last);
+        app.insert_resource(nvf_play::coop_hold::CoopHold::of(&[false], true));
+        app.update();
+        let phys = app.world().resource::<PhysState>();
+        let expected = phys.world.steps() as f64 - 1.0 + f64::from(phys.draw_alpha());
+        assert_eq!(bridge.draw_clock(), Some(expected));
+
+        app.insert_resource(State::new(nvf_play::PlayState::Loading));
+        app.world_mut().resource_mut::<PhysState>().world.step();
+        app.update();
+        assert_eq!(bridge.draw_clock(), Some(expected));
+
+        app.insert_resource(State::new(nvf_play::PlayState::Playing));
+        app.update();
+        assert_eq!(bridge.draw_clock(), Some(expected + 1.0));
+    }
+
+    #[test]
+    fn draw_clock_follows_the_player_across_seamless_doors() {
+        use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+        use nvf_play::phys::SwapArrival;
+
+        let (mut app, _, _, _data, _package) =
+            motion_test_app(42, &[("Bip01", Transform::IDENTITY)]);
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("player"),
+            command: Phase4aCommand::ClaimPose {
+                token: HandleToken::new(1).unwrap(),
+                actor: PLAYER,
+                spec: ClaimSpec::default(),
+            },
+        }]);
+        {
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            for _ in 0..8 {
+                phys.world.step();
+            }
+            phys.stepper.accumulated = f64::from(phys.world.params.dt) * 0.5;
+        }
+        app.update();
+        assert_eq!(bridge.draw_clock(), Some(7.5));
+
+        let mut other = PhysState::default();
+        other.world.step();
+        for expected in [7.5, 8.5] {
+            app.world_mut().resource_mut::<PhysState>().swap_place(
+                &mut other,
+                SwapArrival { feet: [0.0; 3], heading_deg: 0.0 },
+            );
+            app.update();
+            assert_eq!(bridge.draw_clock(), Some(expected));
+            app.world_mut().resource_mut::<PhysState>().world.step();
+            app.update();
+            assert_eq!(bridge.draw_clock(), Some(expected + 1.0));
+            // Independent steps in the place left behind must not count on return.
+            other.world.step();
+            other.world.step();
+        }
     }
 
     #[test]

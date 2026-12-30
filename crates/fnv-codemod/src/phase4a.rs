@@ -780,6 +780,11 @@ pub trait Phase4aHost: Send + Sync {
         None
     }
 
+    /// The time the frame is drawn at, in movement steps (`motion-types.draw-clock`).
+    fn draw_clock(&self) -> Option<f64> {
+        None
+    }
+
     /// Whether `motion-debug` shapes are drawn (the game runs with
     /// `--codemod-dev`); when not, the host drops them as they arrive.
     fn debug_shown(&self) -> Option<bool> {

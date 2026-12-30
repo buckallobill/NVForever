@@ -221,6 +221,15 @@ pub enum Phase2dCommand {
         token: HandleToken,
         torque: [f32; 3],
     },
+    SetPivot {
+        token: HandleToken,
+        node: String,
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    },
     SetPartTransform {
         token: HandleToken,
         part_name: String,
@@ -269,8 +278,53 @@ pub enum Phase2dAction {
     Scope(ScopeEvent),
 }
 
+/// Each overridden part maps to its current pivot angle, or None for a direct write.
+pub type PartAngles = std::collections::BTreeMap<String, Option<f32>>;
+
+/// Whether the stops span one turn within the input tolerance.
+pub fn full_turn(lower: f32, upper: f32) -> bool {
+    use std::f32::consts::TAU;
+    (TAU - 0.00001..=TAU + 0.00001).contains(&(upper - lower))
+}
+
+/// Apply the same angular stops when staging a pivot and when drawing it.
+pub fn pivot_angle_in_range(angle: f32, lower: f32, upper: f32) -> f32 {
+    use std::f32::consts::TAU;
+    let offset = angle - lower;
+    // Subtracting and adding a distant lower stop can erase a small, in-range angle.
+    if !full_turn(lower, upper) || (0.0..TAU).contains(&offset) {
+        return angle.clamp(lower, upper);
+    }
+    let wrapped = (lower + offset.rem_euclid(TAU)).clamp(lower, upper);
+    // A tiny negative remainder can round up to a whole turn. Projecting
+    // the staged angle again on the bridge must give the same answer.
+    if wrapped - lower >= TAU {
+        lower
+    } else {
+        wrapped
+    }
+}
+
+#[test]
+fn pivot_stops_allow_rounding_on_either_side_of_one_turn() {
+    use std::f32::consts::TAU;
+    for span in [TAU - 0.00001, TAU, TAU + 0.00001] {
+        assert!(full_turn(0.0, span));
+        assert!((pivot_angle_in_range(-0.25, 0.0, span) - (TAU - 0.25)).abs() < 1e-6);
+    }
+    assert_eq!(pivot_angle_in_range(0.0, -TAU, 0.0), -TAU);
+    assert_eq!(pivot_angle_in_range(1e-8, -3.0, TAU - 3.0), 1e-8);
+    assert_eq!(pivot_angle_in_range(-1e-8, 0.0, TAU), 0.0);
+    assert_eq!(pivot_angle_in_range(-0.25, 0.0, TAU - 0.00002), 0.0);
+    assert!(!full_turn(0.0, TAU + 0.00002));
+}
+
 pub trait Phase2dHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase2dAction]);
+
+    fn part_angles(&self, _owner: &OwnerScope, _token: HandleToken) -> Result<PartAngles, String> {
+        Ok(PartAngles::new())
+    }
 
     fn get_vehicle_state(
         &self,

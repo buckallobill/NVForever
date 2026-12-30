@@ -96,6 +96,7 @@ struct Inner {
     loads: HashMap<String, f32>,
     /// Whether `motion-debug` shapes are drawn (`--codemod-dev`).
     debug_shown: bool,
+    draw_clock: Option<f64>,
 }
 
 impl Inner {
@@ -300,6 +301,12 @@ impl Phase4aBridge {
         self.lock().loads.insert(mod_id.to_owned(), load);
     }
 
+    /// Publish the time this frame is drawn at, in movement steps
+    /// for `motion-types.draw-clock`.
+    pub fn set_draw_clock(&self, steps: f64) {
+        self.lock().draw_clock = Some(steps);
+    }
+
     /// Whether mods' `motion-debug` shapes are drawn: the game runs with
     /// `--codemod-dev` (design §6.8). Off, the host drops them as they come.
     pub fn set_debug_shown(&self, shown: bool) {
@@ -343,6 +350,13 @@ impl Phase4aBridge {
             .write()
             .unwrap_or_else(PoisonError::into_inner)
             .insert(mod_id.into(), root);
+    }
+
+    /// Actors to track for drawing and whether any movement claim is active.
+    pub fn draw_claims(&self) -> (HashSet<u32>, bool) {
+        let inner = self.lock();
+        let actors = inner.pose.values().map(|(actor, _)| *actor).collect();
+        (actors, !inner.movement.is_empty())
     }
 
     /// Pose claims in (mod, generation, token) order.
@@ -437,6 +451,9 @@ impl Phase4aHost for Phase4aBridge {
                     ScopeEvent::OwnerRetired { owner, .. } => {
                         inner.pose.retain(|(o, _), _| o != owner);
                         inner.movement.retain(|(o, _), _| o != owner);
+                        if inner.pose.is_empty() && inner.movement.is_empty() {
+                            inner.draw_clock = None;
+                        }
                         inner.rigs.retain(|(o, _), _| o != owner);
                         inner.drivers.retain(|_, ((o, _), _)| o != owner);
                     }
@@ -547,6 +564,10 @@ impl Phase4aHost for Phase4aBridge {
 
     fn motion_load(&self, mod_id: &str) -> Option<f32> {
         self.lock().loads.get(mod_id).copied()
+    }
+
+    fn draw_clock(&self) -> Option<f64> {
+        self.lock().draw_clock
     }
 
     fn debug_shown(&self) -> Option<bool> {
@@ -1563,6 +1584,7 @@ fn pick_root_motion<T: Copy>(
 /// [`RootMotionOverride`].
 #[allow(clippy::too_many_arguments)]
 pub fn motion_prepare(
+    travels: Option<MessageReader<nvf_play::Travel>>,
     time: Res<Time>,
     script: Option<Res<ScriptState>>,
     bridge: Option<Res<Phase4aBridge>>,
@@ -1586,6 +1608,11 @@ pub fn motion_prepare(
     ),
     sprinting: PlayerExtras<'_>,
 ) {
+    if travels.is_some_and(|mut r| r.read().count() > 0) {
+        if let Some(bridge) = bridge.as_deref() {
+            bridge.lock().draw_clock = None;
+        }
+    }
     let (stance_motion, sprint_tuning, mut feedback) = sprinting;
     let sprinting = (stance_motion, sprint_tuning);
     root.player = None;
@@ -2080,6 +2107,38 @@ mod tests {
     }
 
     #[test]
+    fn retiring_another_owner_preserves_the_movement_clock() {
+        let bridge = Phase4aBridge::new();
+        let a = owner("mod-a");
+        let b = owner("mod-b");
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: a.clone(),
+                command: Phase4aCommand::ClaimMovement {
+                    token: HandleToken::new(1).unwrap(),
+                    actor: PLAYER,
+                    mode: RootMotionMode::ModDisplacement,
+                },
+            },
+            Phase4aAction::Command {
+                owner: b.clone(),
+                command: claim(2, PLAYER, 1),
+            },
+        ]);
+        bridge.set_draw_clock(42.25);
+        let retire = |owner| Phase4aAction::Scope(ScopeEvent::OwnerRetired {
+            owner,
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: Vec::new(),
+            released: Vec::new(),
+        });
+        bridge.apply_actions(&[retire(b)]);
+        assert_eq!(bridge.draw_clock(), Some(42.25));
+        bridge.apply_actions(&[retire(a)]);
+        assert_eq!(bridge.draw_clock(), None);
+    }
+
+    #[test]
     fn batches_and_root_motion_follow_the_best_owner() {
         let bridge = Phase4aBridge::new();
         let (a, b) = (owner("mod-a"), owner("mod-b"));
@@ -2209,6 +2268,9 @@ mod tests {
         let bridge = Phase4aBridge::default();
         assert_eq!(bridge.motion_load("m"), None);
         bridge.set_motion_load("m", frame.load("m"));
+        assert_eq!(bridge.draw_clock(), None, "no frame yet");
+        bridge.set_draw_clock(12.25);
+        assert_eq!(bridge.draw_clock(), Some(12.25));
         assert_eq!(bridge.motion_load("m"), Some(0.75));
         assert_eq!(bridge.motion_load("other"), None);
     }

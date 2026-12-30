@@ -197,6 +197,8 @@ enum ScopeAction {
     Scope(ScopeEvent),
 }
 
+const MAX_TRANSACTION_ACTIONS: usize = 4096;
+
 type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
 /// Changes staged by one guest call. Commit publishes the events; rollback
@@ -209,6 +211,7 @@ struct Transaction {
     overflow_reported: bool,
     // Actions before this index belong to completed callbacks in the same batch.
     callback_start: usize,
+    staged_parts: BTreeMap<HandleToken, crate::phase2d::PartAngles>,
     staged_state_sets: BTreeSet<(String, String)>,
     staged_state_deletes: BTreeSet<(String, String)>,
     staged_entities: BTreeMap<HandleToken, String>,
@@ -1856,7 +1859,6 @@ impl ScopeState {
     }
 
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        const MAX_TRANSACTION_ACTIONS: usize = 4096;
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             transaction.actions.push(action);
         } else if !transaction.overflow_reported {
@@ -1916,20 +1918,91 @@ impl ScopeState {
         }
     }
 
+    /// Project a command the same way the vehicle bridge applies it. A direct
+    /// transform past the part limit is a successful no-op for the caller.
+    fn project_part(
+        parts: &mut crate::phase2d::PartAngles,
+        node: &str,
+        limits: Option<(f32, f32)>,
+    ) -> Result<f32, String> {
+        if parts.len() >= 64 && !parts.contains_key(node) {
+            return Err("part limit reached".into());
+        }
+        let previous = parts.get(node).copied().flatten();
+        if limits.is_some() && previous.is_none() && parts.values().flatten().count() >= 16 {
+            return Err("pivot limit reached".into());
+        }
+        let angle = previous.unwrap_or(0.0);
+        let next = limits.map(|(lo, hi)| crate::phase2d::pivot_angle_in_range(angle, lo, hi));
+        parts.insert(node.to_owned(), next);
+        Ok(angle)
+    }
+
+    /// Only pivot users need a snapshot. Include earlier direct writes, and
+    /// replay surviving commands if a failed audio callback invalidated it.
+    pub(super) fn reserve_pivot(
+        &mut self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        node: &str,
+        limits: (f32, f32),
+    ) -> Result<f32, String> {
+        use std::collections::btree_map::Entry;
+
+        let host = self.phase2d.as_ref().ok_or("vehicle host unavailable")?;
+        let tx = self.open.get_mut(owner).ok_or("no vehicle transaction")?;
+        if tx.actions.len() >= MAX_TRANSACTION_ACTIONS {
+            return Err("command queue full".into());
+        }
+        let parts = match tx.staged_parts.entry(token) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let commands = tx.actions.iter().filter_map(|action| match action {
+                    ScopeAction::Phase2d { command, .. } => Some(command),
+                    _ => None,
+                });
+                let spawned = commands.clone().any(|cmd| {
+                    matches!(cmd, Phase2dCommand::SpawnVehicle { token: t, .. } if *t == token)
+                });
+                let mut parts = if spawned { BTreeMap::new() } else { host.part_angles(owner, token)? };
+                for cmd in commands {
+                    match cmd {
+                        Phase2dCommand::SetPartTransform { token: t, part_name, .. } if *t == token => {
+                            let _ = Self::project_part(&mut parts, part_name, None);
+                        }
+                        Phase2dCommand::SetPivot { token: t, node, lower, upper, .. } if *t == token => {
+                            Self::project_part(&mut parts, node, Some((*lower, *upper)))?;
+                        }
+                        _ => {}
+                    }
+                }
+                entry.insert(parts)
+            }
+        };
+        Self::project_part(parts, node, Some(limits))
+    }
+
     pub(super) fn record_phase2d_command(
         &mut self,
         owner: &OwnerScope,
         command: Phase2dCommand,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(
-                owner,
-                transaction,
-                ScopeAction::Phase2d {
-                    owner: owner.clone(),
-                    command,
-                },
-            ),
+            Some(transaction) => {
+                if let Phase2dCommand::SetPartTransform { token, part_name, .. } = &command {
+                    if let Some(parts) = transaction.staged_parts.get_mut(token) {
+                        let _ = Self::project_part(parts, part_name, None);
+                    }
+                }
+                Self::push_bounded_action(
+                    owner,
+                    transaction,
+                    ScopeAction::Phase2d {
+                        owner: owner.clone(),
+                        command,
+                    },
+                );
+            }
             None => {
                 if let Some(phase2d) = &self.phase2d {
                     phase2d.apply_actions(&[Phase2dAction::Command {
@@ -2653,6 +2726,29 @@ impl TierScope {
         if let Some(tx) = self.state().open.get_mut(&self.owner) {
             tx.callback_start = tx.actions.len();
         }
+    }
+
+    /// A recovered Luau error ends just one callback, even in a shared audio
+    /// transaction. Keep earlier pivots and all other commands in their original order.
+    pub(super) fn discard_callback_pivots(&self, count: usize) {
+        let mut state = self.state();
+        let Some(tx) = state.open.get_mut(&self.owner) else { return };
+        let pivot = |action: &ScopeAction| matches!(
+            action,
+            ScopeAction::Phase2d { command: Phase2dCommand::SetPivot { .. }, .. }
+        );
+        let mut keep = tx.actions.iter().filter(|a| pivot(a)).count().saturating_sub(count);
+        tx.actions.retain(|action| {
+            if !pivot(action) {
+                return true;
+            }
+            if keep == 0 {
+                return false;
+            }
+            keep -= 1;
+            true
+        });
+        tx.staged_parts.clear();
     }
 
     pub(super) fn commit(&self) {
