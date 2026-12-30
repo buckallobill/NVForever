@@ -13,7 +13,7 @@ order = [[
   "blackjack view: the table built for Gommorah",
   "blackjack: help message closed",
   "blackjack: round 1: bet 25 of 500 chips",
-  "blackjack: round 1 over: blackjack (dealer 16); paid 62, net 37",
+  "blackjack: round 1 over: blackjack (dealer 16); paid 63, net 38",
   "blackjack: split",
   "blackjack: round 2 over: lose, lose (dealer 21); paid 0, net -50",
   "blackjack: leaving (the player left",

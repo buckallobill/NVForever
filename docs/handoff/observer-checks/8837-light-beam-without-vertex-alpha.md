@@ -27,3 +27,8 @@ Partial answer (1) [observed 2026-12-28]: both fade with the flag clear. Conditi
 nif.md §6 "Vertex colours". xNVSE and two plugins were loaded, so "without extender plugins" was
 not met. Open: 2, and the plasma weapons (`weapons\2handrifle\plasmarifle.nif`), the missile's
 flame (`projectiles\mlprojectile.nif`) and the other shapes of the census.
+
+The light crack's thin beams (`NVDLC04LightCracks:2`, blended SRC_ALPHA / INV_SRC_ALPHA, the same
+flags) fade there too, and so do those of `nvdlc04lightcracks02.nif` in NVDLC04RoadHQ [observed
+2026-12-30]; nif.md, the same section, "blended light beams". Open: the blended shapes without a
+texture (`nvdlc04_silokit-windowfalloff.nif`), which NVForever draws without their vertex alpha.

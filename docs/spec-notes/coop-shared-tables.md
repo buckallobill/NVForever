@@ -54,6 +54,9 @@ every seat, and each seat's table settles against them. The dealer draws when at
 has a hand standing that is not a lone natural; a hand where every seat busted, surrendered or
 holds a natural is paid without a draw, as at the single table [observed: `blackjack.md` §3
 for the single table]. A natural is paid, with the others', when the hand is settled [design].
+A dealer's natural ends the hand at the deal, as at the single table (blackjack.md §3): the
+host stands for every seat and settles at once [design]. The seats' logs hold those stands, so
+a game of a build that lets the player choose first follows them too.
 
 The shoe is shuffled between hands when the casino's share is dealt, as for one player
 (`blackjack.md` §3), and a deal that follows a shuffle says so (the menu plays the shuffle).

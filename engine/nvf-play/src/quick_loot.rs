@@ -1443,12 +1443,14 @@ mod tests {
 
     #[test]
     fn a_container_listed_by_quick_loot_still_qualifies_for_the_mod_prompt_query() {
-        use crate::activate::test_support::{scene, CHEST_REF};
+        use crate::activate::test_support::{scene, CHEST_REF, STIMPAK};
         use crate::activate::{activate, find_target};
         use crate::script::ScriptState;
         use fnv_script::vm::XVal;
 
         let mut app = scene(&[(CHEST_REF, 100.0)]);
+        // An empty container has no list.
+        app.world_mut().resource_mut::<SimState>().world.add_item(FormId(CHEST_REF), FormId(STIMPAK), 1).unwrap();
         // Open the list between targeting and activation without changing global input flags.
         let list = |target: Res<Target>, mut sim: ResMut<SimState>, mut script: ResMut<ScriptState>, mut loot: ResMut<QuickLoot>| {
             let t = target.0.as_ref().unwrap();

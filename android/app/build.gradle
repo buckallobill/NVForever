@@ -3,9 +3,29 @@ plugins { id 'com.android.application' }
 // Monotonic Android versionCode for downgrade protection: explicit NVF_ANDROID_VERSION_CODE
 // or -PnvfAndroidVersionCode wins; otherwise derive from versionName
 // (major*10_000_000 + minor*100_000 + patch*1_000 + androidRevision).
+// Automatic derivation supports major.minor.patch with an optional -android-rN suffix;
+// pass NVF_ANDROID_VERSION_CODE / -PnvfAndroidVersionCode for custom or ordinary prerelease builds.
+// Default versionName tracks engine/Cargo.toml [workspace.package] version.
+def readWorkspaceVersion = {
+    def manifest = rootProject.file('../engine/Cargo.toml')
+    def section = false
+    for (String line : manifest.readLines('UTF-8')) {
+        def trimmed = line.trim()
+        if (trimmed.startsWith('[')) {
+            section = (trimmed =~ /^\[workspace\.package\](?:\s+#.*)?$/).matches()
+            continue
+        }
+        if (section) {
+            def m = (trimmed =~ /^version\s*=\s*(?:"([^"]+)"|'([^']+)')(?:\s+#.*)?$/)
+            if (m.matches()) return m.group(1) != null ? m.group(1) : m.group(2)
+        }
+    }
+    throw new GradleException("Cannot read [workspace.package] version from ${manifest}")
+}
 def resolvedVersionName = providers.environmentVariable('NVF_ANDROID_VERSION_NAME')
     .orElse(providers.gradleProperty('nvfAndroidVersionName'))
-    .getOrElse('0.7.0-android-r10')
+    .orElse(providers.provider { readWorkspaceVersion() })
+    .get()
 def explicitVersionCode = providers.environmentVariable('NVF_ANDROID_VERSION_CODE')
     .orElse(providers.gradleProperty('nvfAndroidVersionCode'))
     .orNull

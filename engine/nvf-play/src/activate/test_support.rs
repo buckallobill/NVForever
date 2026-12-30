@@ -11,7 +11,7 @@ use fnv_sim::refs::{Lock, PlacedRef, Teleport};
 use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_world::{Cell, WorldIndex};
 
-pub(super) const STIMPAK: u32 = 0x100;
+pub(crate) const STIMPAK: u32 = 0x100;
 pub(super) const KEY: u32 = 0x101;
 pub(super) const MAGAZINE: u32 = 0x102;
 const CHEST: u32 = 0x120;

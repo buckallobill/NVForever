@@ -1680,6 +1680,24 @@ mod tests {
     }
 
     #[test]
+    fn a_dealers_natural_ends_the_hand_for_both_seats_at_the_deal() {
+        let mut r = Rig::new(500);
+        r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);
+        r.frame(0.1);
+        r.host.stack(T, &cards("10h 9c Kd 7s 8h Ad"));
+        r.wait(10);
+        r.press(BlackjackInput::SetBet(10));
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        assert_eq!(r.s().table.phase, Phase::Over, "the other seat is not waited for");
+        assert_eq!((r.s().table.hands[0].cards.len(), r.s().table.dealer.len()), (2, 2));
+        assert_eq!(r.chips(), 490, "the bet is lost, once");
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        assert_eq!(r.s().table.rounds, 2, "the next hand can be dealt");
+    }
+
+    #[test]
     fn a_seat_that_has_stood_waits_for_the_other_players_and_a_repeated_tell_changes_nothing() {
         let mut r = Rig::new(500);
         r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);

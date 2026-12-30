@@ -1619,6 +1619,35 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   - `nvdlc04lightcracks.nif` in NVDLC04DivideStartBldg (camera -60, 0, 480, heading 0, level,
     12:00): soft shafts that die away, not solid wedges (compared by eye).
   For the other shapes the fade stays a [hypothesis].
+  The **blended light beams** take it too: the additive beams' shape with the blend SRC_ALPHA /
+  INV_SRC_ALPHA in place of SRC_ALPHA / ONE, and a texture (nvf-assets nif_spawn.rs
+  `blended_beam_fade`). The case is the thin beams of the same light cracks:
+  - `nvdlc04lightcracks.nif` holds two beam shapes with the same shader flags (0xA2000140), texture
+    (`fxsoftglowbeammulti.dds`), falloff and vertex alphas (0 to 0.25): `NVDLC04LightCracks:1` has
+    NiAlphaProperty 4109 (additive) and emissive multiplier 3, `NVDLC04LightCracks:2` has 4333
+    (blended) and multiplier 1; `…02.nif` is built the same way [observed 2026-12-30, `fnvtool nif
+    decode`].
+  - With the alpha taken as 1 the four thin beams of NVDLC04DivideStartBldg were bright rods of
+    one strength from end to end; taking it changes those four and no other beam in the picture,
+    so they are `:2`'s. The original draws them faint and fading downwards, and so does
+    NVForever with the alpha taken [observed 2026-12-30, compared by eye: the camera above,
+    12:00, 2560x1440; Steam's unedited game 1.4.0.525 without mods, xNVSE 6.4.8 with a console
+    helper plugin that places the camera, its own screenshot; NVForever 487d1cb5b2 and
+    1d0825dd83 without mods]. The two wide shafts (`:1`) and the wall are still darker there than
+    in the original.
+  - `…02.nif`, in the restroom of NVDLC04RoadHQ: wide pale cones cut off at their end before, faint
+    ones after. The original draws them faint in the same places [observed 2026-12-30, compared
+    by eye from two cameras: 485, -925, 0, pitch 1.4, heading 207.8, and 285, -925, 0, pitch
+    1.4, heading 149.7; 12:00, 2560x1440; the same game, plugins and two commits as above, the
+    actors' AI switched off in both games]. The wall around the cracks is darker there than in
+    the original, before and after alike.
+  - Census of the base game's and the add-ons' mesh archives [observed 2026-12-30, visible
+    shapes, `baked_shadow_survey.rs`]: 3 shapes meet the rule, `:2` of the two light cracks and
+    `sStorm02:0` of `meshes\effects\nv\sanddust\sanddust01.nif`, which has material alpha 0 and no
+    controller on it, so it is not seen either way. 4 more have no texture and are left as they
+    were [design: no frame of the original was compared]: three window panes of Lonesome Road's
+    silos and the roof of `hotelroofelevator01.nif`, a baked shadow that takes its vertex alpha
+    already.
   Left alone: the untextured beam-shaped shapes without a NiAlphaProperty in the same files
   ("Unlit shapes faded by vertex alpha alone" below), which the replacer leaves without the flag
   and which that rule therefore draws opaque.

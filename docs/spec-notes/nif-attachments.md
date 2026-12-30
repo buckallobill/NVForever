@@ -35,6 +35,16 @@ selector) registers and detaches on both models (matching `InsertNode`), drawing
 first-person attachments on `ARMS_LAYER` with `arms_material` depth/shadow flags
 and keeping third-person attachments on `SHADOW_LAYER` while in first person.
 
+[design] Rigged and static first-person attachments apply `keep_display_glow`
+to the arms material copy. Non-refractive additive cards skip near-eye soft
+fade there. World attachments retain the source material's fade.
+
+[design] When `SetMaterialPropertyValue` edits emissive colour or multiplier,
+unlit additive shapes use `unlit_additive_emission` regardless of grouping.
+For ungrouped equipped shapes, the mirror starts from the colour and
+multiplier in the shape's stored look. The drawn emission already includes
+the display conversion. Alpha and specular edits leave it untouched.
+
 [hypothesis: engineering policy] A first available model pins a cold request.
 An observed or synchronous removal of its Transform, or of a captured parent,
 retires its instance. A different parent with the same name does not inherit it

@@ -821,9 +821,9 @@ pub(crate) fn shape_props(file: &NifFile, dec: &Decoded, o: &SceneObject, by_blo
     props.vertex_faded = props.vertex_faded && props.unlit && props.alpha.is_none() && vertex_alpha_below_one(dec, o.block);
     props.shadow_patch = baked_shadow_patch(&props, dec, o.block);
     // A shadow patch takes its vertex alpha whatever the flag ([`baked_shadow_patch`]), and so
-    // does a blended sheet with no other picture ([`blended_vertex_fade`]) and an additive light
-    // beam ([`additive_beam_fade`]).
-    props.vertex_alpha |= props.shadow_patch || blended_vertex_fade(&props, dec, o.block) || additive_beam_fade(&props, dec, o.block);
+    // does a blended sheet with no other picture ([`blended_vertex_fade`]) and a light beam
+    // ([`additive_beam_fade`], [`blended_beam_fade`]).
+    props.vertex_alpha |= props.shadow_patch || blended_vertex_fade(&props, dec, o.block) || additive_beam_fade(&props, dec, o.block) || blended_beam_fade(&props, dec, o.block);
     props
 }
 
@@ -930,6 +930,26 @@ fn additive_beam_fade(props: &Props, dec: &Decoded, shape: usize) -> bool {
         && stores_alpha_gradient(dec, shape)
 }
 
+/// Whether a shape is a light beam blended over what is behind it: [`additive_beam_fade`]'s
+/// shape with the blend SRC_ALPHA / INV_SRC_ALPHA ([`blends_over`]; not one its alpha test cuts)
+/// and a texture.
+///
+/// Such a shape takes its vertex alpha although its shader sets neither "Vertex_Alpha" nor
+/// "Dynamic_Alpha". The case: the thin beams of Lonesome Road's light cracks, shape
+/// `NVDLC04LightCracks:2` of `nvdlc04lightcracks.nif`, shader flags 0xA2000140, NiAlphaProperty
+/// 4333, alpha 0 at both ends and 0.25 near the top [observed: fnvtool nif decode]. With the
+/// alpha taken as 1 they were bright rods of one strength from end to end; the original draws
+/// them barely visible and fading downwards [observed: the same camera in both games]. Without a
+/// texture the shape is left as it was [design: no frame of the original was compared].
+/// docs/spec-notes/nif.md §6 "Vertex colours".
+fn blended_beam_fade(props: &Props, dec: &Decoded, shape: usize) -> bool {
+    props.unlit
+        && props.falloff.is_some()
+        && props.textures.iter().any(|t| !t.is_empty())
+        && props.alpha.is_some_and(|(flags, threshold)| blends_over(flags) && matches!(alpha_mode(flags, threshold), AlphaMode::Blend))
+        && stores_alpha_gradient(dec, shape)
+}
+
 /// Whether a shape's stored vertex alphas are a gradient ([`clean_gradient`]).
 fn stores_alpha_gradient(dec: &Decoded, shape: usize) -> bool {
     let data = dec.blocks.get(shape).and_then(|b| b.as_ref().ok()).and_then(|s| s.block_ref("data")).and_then(|r| dec.get(r));
@@ -1006,8 +1026,8 @@ pub(crate) fn physical_unauthored_roughness(
 /// Clean a shape's vertex colours: non-finite values become 1 and the rest are clamped
 /// to 0..1, and the alpha is 1 unless the shape takes its vertex alpha: the shader property
 /// sets the vertex-alpha flag, or the alpha is the shape's only picture
-/// ([`baked_shadow_patch`], [`blended_vertex_fade`]) or an additive beam's fade
-/// ([`additive_beam_fade`])
+/// ([`baked_shadow_patch`], [`blended_vertex_fade`]) or a light beam's fade
+/// ([`additive_beam_fade`], [`blended_beam_fade`])
 /// [hypothesis, docs/spec-notes/nif.md §6 "Vertex colours": of 3,032 visible shapes with
 /// some vertex alpha below 1, 2,445 set the flag, while 331 of the 343 shapes with
 /// non-finite or out-of-range values do not (Victor's shack trim: NaN, −3e38 and denormal
@@ -4523,7 +4543,7 @@ mod tests {
         assert!(takes(BEAM, "", fading, ADD), "the texture is not asked for");
         assert!(!takes(BEAM & !(1 << 6), "beam.dds", fading, ADD), "no view-angle falloff");
         assert!(!takes(BEAM, "beam.dds", fading, Some(0x1001)), "ONE / ONE does not add by the alpha");
-        assert!(!takes(BEAM, "beam.dds", fading, Some(0x10ED)), "SRC_ALPHA / INV_SRC_ALPHA");
+        assert!(!takes(BEAM, "", fading, Some(0x10ED)), "SRC_ALPHA / INV_SRC_ALPHA without a texture");
         assert!(!takes(BEAM, "beam.dds", fading, Some(0x100C)), "blending off");
         assert!(!takes(BEAM, "beam.dds", fading, None), "no NiAlphaProperty");
         assert!(!takes(BEAM, "beam.dds", [0.2; 4], ADD), "one alpha throughout is no gradient");
@@ -4531,6 +4551,38 @@ mod tests {
         assert!(!takes(BEAM, "beam.dds", [0.2, -3e38, 0.0, 1.0], ADD), "out of range");
         // A lit shape has no such rule, whatever else it has.
         assert!(adds_by_alpha(0x100D) && !adds_by_alpha(0x100C) && !adds_by_alpha(0x1001) && !adds_by_alpha(0x10ED));
+    }
+
+    /// A shape like the thin beams of Lonesome Road's light cracks: unlit, textured, blended
+    /// over what is behind it, with a view-angle falloff, an alpha that fades and no Vertex_Alpha.
+    /// It is drawn by that alpha as the same shape with the flag is; every neighbour without the
+    /// flag is left as it was. Fixtures written for the test.
+    #[test]
+    fn a_blended_beam_takes_its_vertex_alpha_with_the_flag_set_or_clear() {
+        const FLAG: u32 = 1 << 3;
+        const BEAM: u32 = 0xA200_0140;
+        const OVER: Option<u16> = Some(4333);
+        let fading = [0.0, 0.25, 0.25, 0.0];
+        assert!(!uses_vertex_alpha("BSShaderNoLightingProperty", BEAM as i64));
+
+        let (set, with_flag) = faded_model(BEAM | FLAG, "beam.dds", fading, OVER);
+        let (clear, without) = faded_model(BEAM, "beam.dds", fading, OVER);
+        assert!(set.vertex_alpha && clear.vertex_alpha && !clear.shadow_patch);
+        for m in [&with_flag, &without] {
+            assert_eq!(m.base.alpha_mode, AlphaMode::Blend);
+        }
+        assert_eq!(with_flag.base.emissive, without.base.emissive);
+        assert_eq!(with_flag.extension.falloff, without.extension.falloff);
+        assert_eq!(clean_vertex_color([1.0, 1.0, 1.0, 0.25], clear.vertex_alpha)[3], 0.25);
+
+        let takes = |flags, texture, alphas, alpha| faded_model(flags, texture, alphas, alpha).0.vertex_alpha;
+        assert!(!takes(BEAM, "", fading, OVER), "no texture");
+        assert!(!takes(BEAM & !(1 << 6), "beam.dds", fading, OVER), "no view-angle falloff");
+        assert!(!takes(BEAM, "beam.dds", fading, Some(4332)), "blending off");
+        assert!(!takes(BEAM, "beam.dds", fading, None), "no NiAlphaProperty");
+        assert!(!takes(BEAM, "beam.dds", [0.25; 4], OVER), "one alpha throughout is no gradient");
+        assert!(!takes(BEAM, "beam.dds", [0.25, f32::NAN, 0.0, 0.0], OVER), "no number");
+        assert!(!takes(BEAM, "beam.dds", [0.25, -3e38, 0.0, 1.0], OVER), "out of range");
     }
 
     #[test]

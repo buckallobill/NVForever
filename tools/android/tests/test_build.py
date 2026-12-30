@@ -49,6 +49,80 @@ class StageTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "compiler not found"):
                 build.build_environment(Path(name), Path(name) / "target", 2)
 
+    def test_android_version_tracks_engine_workspace_version(self):
+        gradle = (build.ROOT / "android/app/build.gradle").read_text(encoding="utf-8")
+        engine_toml = (build.ROOT / "engine/Cargo.toml").read_text(encoding="utf-8")
+        root_toml = (build.ROOT / "Cargo.toml").read_text(encoding="utf-8")
+        launcher_activity = (
+            build.ROOT / "android/app/src/main/java/org/nvforever/android/LauncherActivity.java"
+        ).read_text(encoding="utf-8")
+        mobile_launcher = (
+            build.ROOT / "android/app/src/main/java/org/nvforever/android/MobileLauncher.java"
+        ).read_text(encoding="utf-8")
+
+        def workspace_version(toml_text: str) -> str:
+            in_section = False
+            for line in toml_text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    in_section = stripped == "[workspace.package]"
+                    continue
+                if in_section:
+                    match = re.match(r'^version\s*=\s*"([^"]+)"', stripped)
+                    if match:
+                        return match.group(1)
+            self.fail("Missing [workspace.package] version")
+
+        version = workspace_version(engine_toml)
+        self.assertEqual(version, workspace_version(root_toml))
+        self.assertIn("../engine/Cargo.toml", gradle)
+        self.assertNotIn("0.7.0-android-r10", gradle)
+        self.assertNotRegex(gradle, r"\.getOrElse\(['\"]\d+\.\d+\.\d+")
+        self.assertIn("getPackageManager().getPackageInfo(getPackageName(), 0).versionName", launcher_activity)
+        self.assertIn("activity.installedVersion()", mobile_launcher)
+
+        # Mirror the exact section and version regexes from android/app/build.gradle and
+        # verify they handle single/double quotes and trailing TOML comments.
+        section_re_match = re.search(r"section = \(trimmed =~ /(.+?)/\)\.matches\(\)", gradle)
+        version_re_match = re.search(r"def m = \(trimmed =~ /(.+?)/\)", gradle)
+        self.assertIsNotNone(section_re_match, "Expected section regex in build.gradle")
+        self.assertIsNotNone(version_re_match, "Expected version regex in build.gradle")
+        section_re = re.compile(section_re_match.group(1))
+        version_re = re.compile(version_re_match.group(1))
+
+        def parse_with_gradle_patterns(toml_text: str) -> str | None:
+            in_section = False
+            for line in toml_text.splitlines():
+                stripped = line.strip()
+                if stripped.startswith("["):
+                    in_section = bool(section_re.match(stripped))
+                    continue
+                if in_section:
+                    match = version_re.match(stripped)
+                    if match:
+                        return match.group(1) if match.group(1) is not None else match.group(2)
+            return None
+
+        self.assertEqual(parse_with_gradle_patterns(engine_toml), version)
+        self.assertEqual(
+            parse_with_gradle_patterns(
+                "[package]\nversion = \"9.9.9\"\n"
+                "[workspace.package] # comment\n"
+                "version = '1.2.3-android-r4' # release note\n"
+            ),
+            "1.2.3-android-r4",
+        )
+        self.assertEqual(
+            parse_with_gradle_patterns(
+                "[workspace.package]\n"
+                "version=\"2.3.4\" # double-quoted\n"
+            ),
+            "2.3.4",
+        )
+        self.assertIsNone(
+            parse_with_gradle_patterns("[workspace.package.extra]\nversion = \"1.0.0\"\n")
+        )
+
 
 class BuildProfileTests(unittest.TestCase):
     def test_apk_stages_the_library_from_the_selected_cargo_profile(self):

@@ -6,7 +6,9 @@
 //! listed apart), how it lies in the model (the share of its triangles' area that faces up,
 //! the model's z), its size and its alpha range, by folder. First, the coloured shapes
 //! `nif_spawn::blended_vertex_fade` takes without the vertex-alpha flag (#8168), then the
-//! additive beams `nif_spawn::additive_beam_fade` takes without it (#8837; textured ones too).
+//! light beams taken without it: the additive ones `nif_spawn::additive_beam_fade` takes
+//! (#8837; textured ones too), then the ones blended over what is behind them, first the textured
+//! ones `nif_spawn::blended_beam_fade` takes, then those without a texture, which it leaves alone.
 //!
 //! cargo run --release -p fnv-nif --example baked_shadow_survey -- <schema dir> <archive.bsa>...
 
@@ -36,6 +38,8 @@ fn main() {
     let mut rows: BTreeMap<(bool, bool), BTreeMap<String, Vec<String>>> = BTreeMap::new();
     let mut coloured: Vec<String> = Vec::new();
     let mut beams: Vec<String> = Vec::new();
+    // [textured, without a texture].
+    let mut blended_beams: [Vec<String>; 2] = Default::default();
     for arc in &a[2..] {
         let mut bsa = fnv_bsa::Archive::open(arc).unwrap();
         let entries: Vec<(String, fnv_bsa::FileRecord)> =
@@ -93,12 +97,19 @@ fn main() {
                 };
                 let mesh = mesh_data(d);
                 let gradient = mesh.colors.iter().all(|c| (0.0..=1.0).contains(&c[3])) && mesh.colors.iter().any(|c| c[3] != mesh.colors[0][3]);
-                // Added SRC_ALPHA / ONE, with the falloff (bit 6) and neither Vertex_Alpha (bit 3)
-                // nor Dynamic_Alpha (bit 19).
+                // With the falloff (bit 6) and neither Vertex_Alpha (bit 3) nor Dynamic_Alpha
+                // (bit 19): added SRC_ALPHA / ONE, or blended SRC_ALPHA / INV_SRC_ALPHA and not
+                // cut by its test (`BLEND_TEST_CUT`).
                 let adds = alpha.is_some_and(|f| f & 1 != 0 && (f >> 1) & 15 == 6 && (f >> 5) & 15 == 0);
-                if adds && gradient && shader_flags & (1 << 3 | 1 << 6 | 1 << 19) == 1 << 6 {
+                let over = alpha.is_some_and(|f| f & 1 != 0 && (f >> 1) & 15 == 6 && (f >> 5) & 15 == 7 && (f & 0x200 == 0 || threshold < 64));
+                if (adds || over) && gradient && shader_flags & (1 << 3 | 1 << 6 | 1 << 19) == 1 << 6 {
                     let (lo, hi) = mesh.colors.iter().fold((1.0f32, 0.0f32), |(lo, hi), c| (lo.min(c[3]), hi.max(c[3])));
-                    beams.push(format!("{path} :: {:?}: {} vertices, alpha {lo:.2}..{hi:.2}, shader flags {shader_flags:#x}", o.name.as_deref().unwrap_or(""), mesh.colors.len()));
+                    let line = format!("{path} :: {:?}: {} vertices, alpha {lo:.2}..{hi:.2}, shader flags {shader_flags:#x}", o.name.as_deref().unwrap_or(""), mesh.colors.len());
+                    if adds {
+                        beams.push(line);
+                    } else {
+                        blended_beams[usize::from(!textured)].push(format!("{line}, material alpha {material_alpha}"));
+                    }
                 }
                 if textured {
                     continue;
@@ -108,7 +119,6 @@ fn main() {
                 // Blended SRC_ALPHA / INV_SRC_ALPHA and not cut by its test (`BLEND_TEST_CUT`),
                 // without Vertex_Alpha (bit 3), falloff (bit 6) and Dynamic_Alpha (bit 19), its
                 // alphas all numbers from 0 to 1 and not all the same.
-                let over = alpha.is_some_and(|f| f & 1 != 0 && (f >> 1) & 15 == 6 && (f >> 5) & 15 == 7 && (f & 0x200 == 0 || threshold < 64));
                 if !black && over && gradient && material_alpha >= 1.0 && shader_flags & (1 << 3 | 1 << 6 | 1 << 19) == 0 {
                     let (lo, hi) = mesh.colors.iter().fold((1.0f32, 0.0f32), |(lo, hi), c| (lo.min(c[3]), hi.max(c[3])));
                     let name = o.name.as_deref().unwrap_or("");
@@ -170,6 +180,12 @@ fn main() {
     println!("\n== additive, a falloff, an alpha gradient and no flag (additive_beam_fade's): {} shapes", beams.len());
     for l in &beams {
         println!("    {l}");
+    }
+    for (lines, what) in blended_beams.iter().zip(["a texture (blended_beam_fade's)", "no texture (left alone)"]) {
+        println!("\n== blended over, a falloff, an alpha gradient, no flag, {what}: {} shapes", lines.len());
+        for l in lines {
+            println!("    {l}");
+        }
     }
     for ((blends, flat), folders) in &rows {
         let shapes: usize = folders.values().map(Vec::len).sum();

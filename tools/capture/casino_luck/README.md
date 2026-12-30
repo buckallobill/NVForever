@@ -22,6 +22,8 @@ printed counts behind its tables are in [counts/](counts/).
 | `counts/blackjack-rule.json` | what the rule gives, 1.8 million hands for each Luck and way to play |
 | `counts/blackjack-rule.txt` | the test of the rule, and the 29,700 hands counted before it, 2026-12-29 |
 | `counts/blackjack-bet-2.txt` | `analyze.py luck_bj1.log … luck_bj5.log`, 2026-12-29 |
+| `naturals.py` | what a natural pays, and that the dealer's ends the hand at the deal (blackjack.md §3) |
+| `counts/naturals.txt` | its output for the hands of 2026-12-28 to 30 |
 
 The scripts open the casino menus, press their own buttons and write down what the menus show.
 They read and patch no game program. `plans.py` gives the plans that were played, and
