@@ -303,6 +303,7 @@ fn function_result(
     scope.state().discard_sources(&scope.owner);
     scope.state().callback_failed(&scope.owner);
     scope.state().discard_prompt(&scope.owner);
+    scope.state().discard_failed_callback(&scope.owner);
     Err(error)
 }
 

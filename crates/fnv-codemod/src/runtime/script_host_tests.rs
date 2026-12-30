@@ -1236,6 +1236,33 @@ end
 }
 
 #[test]
+fn luau_container_rules_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_rules = api != "0.3.1";
+        // The shared 0.4.1 inheritance change belongs to #10819.
+        let has_events = api == "0.4";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(inventory.set_rules) == "function") == {has_rules})
+    local events = type(nvf) == "table" and type(nvf.events_v04) == "table"
+    assert(events == {has_events}, "nvf.events_v04 on {api}")
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
 fn luau_v04_inherits_v031_bindings() {
     // #8471: `api = "0.4"` is newer than 0.3.1, so the 0.3.1 bindings (installed on
     // "0.3.1 or newer") must be present. `audio.play_voice_with_lip` is added only by

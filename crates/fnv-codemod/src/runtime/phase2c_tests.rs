@@ -61,6 +61,12 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
         .iter()
         .filter_map(|a| match a {
             Phase2cAction::Command(cmd) => Some(match cmd {
+                Phase2cCommand::SetContainerRules {
+                    container,
+                    base,
+                    rules,
+                    ..
+                } => format!("rules:{container:08x}:{base:08x}:{rules:?}"),
                 Phase2cCommand::SetReviveItem { item, .. } => format!("revive-item:{item:?}"),
                 Phase2cCommand::SetHeldDown { actor, held, .. } => format!("held-down:{actor:08x}:{held}"),
                 Phase2cCommand::RegisterPremade { premade, .. } => {
@@ -222,6 +228,7 @@ fn phase2c_permission_denial_and_v01_non_leak() {
         dir.path().join("main.luau"),
         r#"
 local r, err = content.define_misc({ key = "denied_item", name = "Denied" })
+assert(inventory.set_rules == nil, "container rules must not leak to 0.2")
 assert(r == nil and err.code == "denied", "expected denied for content.define")
 local h, err2 = ai_patrols.order_follow(0x14, 0x14, 100.0)
 assert(h == nil and err2.code == "denied", "expected denied for ai.control")
@@ -258,6 +265,7 @@ function-prefix = "P2cD_"
         dir01.path().join("main.luau"),
         r#"
 assert(content == nil, "content must not leak to 0.1")
+assert(inventory.set_rules == nil, "container rules must not leak to 0.1")
 assert(ai_patrols == nil, "ai_patrols must not leak to 0.1")
 assert(dialogue_audio == nil, "dialogue_audio must not leak to 0.1")
 "#,
@@ -840,6 +848,297 @@ function-prefix = "V04T_"
     )
     .unwrap();
     Package::open(dir).unwrap()
+}
+
+#[test]
+fn container_rules_require_an_owned_container_and_game_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+local rack = assert(content.define_world_object({key = "rack", kind = "container", name = "Rack"}))
+local function refused(code, ref, rules)
+    local ok, err = inventory.set_rules(ref, rules)
+    assert(not ok and err.code == code, tostring(err and err.message))
+end
+refused("denied", 0x106, {})
+refused("not-found", 0x5555, {})
+refused("not-found", RETIRED_ID, {})
+refused("invalid-arg", 0, {})
+refused("invalid-arg", 0x109, { text = " " })
+refused("invalid-arg", 0x109, { text = string.rep("a", 121) })
+refused("invalid-arg", 0x109, { text = "two\nlines" })
+refused("invalid-arg", 0x109, { text = "two" .. string.char(226, 128, 168) .. "lines" })
+refused("invalid-arg", 0x109, { only = { { item = 5, text = "a" .. string.char(226, 128, 169) .. "b" } } })
+refused("invalid-arg", 0x109, { max_weight = -1 })
+refused("invalid-arg", 0x109, { max_weight = 0 / 0 })
+refused("invalid-arg", 0x109, { only = { { item = 0 } } })
+refused("invalid-arg", 0x109, { only = { { item = 5, most = -1 } } })
+refused("invalid-arg", 0x109, { only = { { item = 5 }, { item = 5 } } })
+refused("invalid-arg", 0x109, { only = { [2] = { item = 5 } } })
+local many = {}
+for i = 1, 65 do many[i] = { item = i } end
+refused("invalid-arg", 0x109, { only = many })
+many[65] = nil
+assert(inventory.set_rules(0x109, { only = many }))
+assert(inventory.set_rules(0x109, {
+    only = { { item = 0xFE7F8001, most = 1, text = "Full." } },
+    text = "Tools only.", quest_text = "Keep it.", max_weight = 12.5, weight_text = "Too heavy.",
+}))
+assert(inventory.set_rules(0x109, { only = {} }))
+assert(inventory.set_rules(0x109, nil))
+function on_second_action(target)
+    if target == 3 then
+        assert(mod_scope.release_handle(rack.handle))
+        refused("denied", 0x109, {})
+        storage.set("after_release", "denied")
+        return
+    end
+    assert(inventory.set_rules(0x109, { text = "Changed." }))
+    if target == 1 then error("discard this change") end
+end
+"#;
+    let fixture = WorldFixture::placing(0x109, CODEMOD_RUNTIME_FORM_BASE);
+    let mut game = fixture.game();
+    let stale = game
+        .world
+        .place(fnv_sim::FormId(0x104), None, [0.0; 3], [0.0; 3], 1)
+        .unwrap();
+    game.world.mark_transient_reference(stale).unwrap();
+    game.world.set_enabled(stale, false).unwrap();
+    let pkg = v04_package(
+        dir.path(),
+        "rack",
+        r#""content.define", "game.write", "input.bind", "save""#,
+        &script.replace("RETIRED_ID", &stale.0.to_string()),
+    );
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>)
+        .unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    let actions = recording.actions();
+    let rules: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+                base,
+                container,
+                rules,
+                ..
+            }) => {
+                assert_eq!((*base, *container), (CODEMOD_RUNTIME_FORM_BASE, 0x109));
+                Some(rules.as_ref())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(rules.len(), 4);
+    assert_eq!(rules[0].unwrap().only.as_ref().unwrap().len(), 64);
+    let rule = rules[1].unwrap();
+    let item = &rule.only.as_ref().unwrap()[0];
+    assert_eq!((item.item, item.most), (0xFE7F_8001, Some(1)));
+    assert_eq!(item.text.as_deref(), Some("Full."));
+    assert_eq!(rule.max_weight, Some(12.5));
+    assert_eq!(rule.weight_text.as_deref(), Some("Too heavy."));
+    assert_eq!(rule.quest_text.as_deref(), Some("Keep it."));
+    assert!(rules[2].unwrap().only.as_ref().unwrap().is_empty());
+    assert!(rules[3].is_none());
+
+    h.dispatch_second_action("rack", 1, Some(&mut game));
+    assert_eq!(recording.actions().len(), actions.len());
+    h.dispatch_second_action("rack", 2, Some(&mut game));
+    assert_eq!(recording.actions().len(), actions.len() + 1);
+
+    let other = tempfile::tempdir().unwrap();
+    let denied = r#"
+local ok, err = inventory.set_rules(0x109, nil)
+assert(not ok and err.code == "denied")
+"#;
+    let pkg = v04_package(other.path(), "other", r#""game.write""#, denied);
+    h.load_package_in_game(&pkg, other.path(), None, &mut game)
+        .unwrap();
+    h.dispatch_second_action("rack", 3, Some(&mut game));
+    assert!(h.gameplay_active("rack"));
+    assert_eq!(h.snapshot()["rack"].storage["after_release"], b"denied");
+    assert_eq!(normalize_commands(&recording.actions()).len(), 6);
+}
+
+#[test]
+fn failed_registered_functions_keep_the_committed_container_rule() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(
+        dir.path(),
+        "rack",
+        r#""content.define", "game.write", "script.functions""#,
+        r#"
+local fail, wrong
+function on_init()
+    assert(content.define_world_object({key = "rack", kind = "container", name = "Rack"}))
+    assert(inventory.set_rules(0x109, { max_weight = 4 }))
+    fail = script.register_function("V04T_Fail", {}, "int")
+    wrong = script.register_function("V04T_Wrong", {}, "int")
+    script.register_function("V04T_Clear", {}, "int")
+end
+function on_call(id)
+    assert(inventory.set_rules(0x109, nil))
+    if id == fail then error("failed after clear") end
+    if id == wrong then return "text" end
+    return 1
+end
+"#,
+    );
+    let fixture = WorldFixture::placing(0x109, CODEMOD_RUNTIME_FORM_BASE);
+    let mut game = fixture.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(recording.clone()).unwrap();
+    // Exercise the component's Err alone, as with a Wasm guest that has no
+    // private Luau error notification. Otherwise that notification masks the bug.
+    h.script_linker_v04.allow_shadowing(true);
+    h.script_linker_v04
+        .root()
+        .func_wrap("discard-failed-callback", |_, (): ()| Ok(()))
+        .unwrap();
+    h.script_linker_v04.allow_shadowing(false);
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    let ctx = Ctx {
+        unit: "container rules".into(),
+        opcode: 0,
+        on: None,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let weights = || {
+        recording
+            .actions()
+            .into_iter()
+            .filter_map(|action| match action {
+                Phase2cAction::Command(Phase2cCommand::SetContainerRules { rules, .. }) => {
+                    Some(rules.and_then(|r| r.max_weight))
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(weights(), [Some(4.0)]);
+    for (name, code) in [
+        ("V04T_Fail", ErrorCode::Failed),
+        ("V04T_Wrong", ErrorCode::WrongType),
+    ] {
+        let err = h.call_function(&mut game, name, &ctx, vec![]).unwrap_err();
+        assert_eq!(err.code, code);
+        if code == ErrorCode::Failed {
+            assert!(err.message.contains("failed after clear"), "{err}");
+        }
+        assert_eq!(weights(), [Some(4.0)], "{name}");
+    }
+    assert_eq!(
+        h.call_function(&mut game, "V04T_Clear", &ctx, vec![]).unwrap(),
+        XVal::Num(1.0)
+    );
+    assert_eq!(weights(), [Some(4.0), None]);
+}
+
+#[test]
+fn container_rules_require_write_even_for_the_defining_mod() {
+    assert_eq!(
+        crate::capabilities::import_any_permissions("container-rules", Some("set-rules")),
+        &["game.write"],
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(
+        dir.path(),
+        "reader",
+        r#""content.define", "game.read""#,
+        r#"
+assert(content.define_world_object({key = "rack", kind = "container", name = "Rack"}))
+local function denied(rules)
+    local ok, err = inventory.set_rules(0x109, rules)
+    assert(not ok and err.code == "denied" and string.find(err.message, "game.write", 1, true))
+end
+denied({})
+denied(nil)
+"#,
+    );
+    let fixture = WorldFixture::placing(0x109, CODEMOD_RUNTIME_FORM_BASE);
+    let mut h = host();
+    h.set_phase2c_host(RecordingPhase2cHost::new()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut fixture.game())
+        .unwrap();
+}
+
+#[test]
+fn container_rules_reject_an_item_cloned_as_a_container() {
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    // The engine's clone keeps the source record's signature and data.
+    let mut form = game.world.forms.bases[&fnv_sim::FormId(0x104)].clone();
+    form.id = fnv_sim::FormId(CODEMOD_RUNTIME_FORM_BASE);
+    let base = form.id;
+    game.world.forms.upsert_runtime_base(form);
+    let target = game.world.place(base, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    assert!(game.world.inspect_inventory(target).is_err());
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+assert(content.define_world_object({key = "rack", kind = "container", name = "Rack", clone_from = 0x104}))
+local ok, err = inventory.set_rules(TARGET_ID, {})
+assert(not ok and err.code == "denied")
+"#;
+    let pkg = v04_package(
+        dir.path(),
+        "wrong-kind",
+        r#""content.define", "game.write""#,
+        &script.replace("TARGET_ID", &target.0.to_string()),
+    );
+    let mut h = host();
+    h.set_phase2c_host(RecordingPhase2cHost::new()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+}
+
+#[test]
+fn container_rule_write_limit_resets_each_callback() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(
+        dir.path(),
+        "rack",
+        r#""content.define", "game.write", "input.bind", "save""#,
+        r#"
+assert(content.define_world_object({key = "rack", kind = "container", name = "Rack"}))
+function on_second_action(target)
+    for i = 1, 31 do assert(inventory.set_rules(0x109, { max_weight = i })) end
+    assert(inventory.set_rules(0x109, nil))
+    local ok, err = inventory.set_rules(0x109, {})
+    assert(not ok and err.code == "failed")
+    storage.set("limited", tostring(target))
+end
+"#,
+    );
+    let fixture = WorldFixture::placing(0x109, CODEMOD_RUNTIME_FORM_BASE);
+    let mut game = fixture.game();
+    let recording = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&recording) as Arc<dyn Phase2cHost>)
+        .unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    for target in 1..=2 {
+        h.dispatch_second_action("rack", target, Some(&mut game));
+        assert_eq!(
+            h.snapshot()["rack"].storage["limited"],
+            target.to_string().as_bytes()
+        );
+        let writes = recording
+            .actions()
+            .iter()
+            .filter(|a| matches!(a, Phase2cAction::Command(Phase2cCommand::SetContainerRules { .. })))
+            .count();
+        assert_eq!(writes, 32 * target as usize);
+    }
 }
 
 /// Code Mods 0.4 `second-action-v04` from Luau (#9732): a claim reaches the engine

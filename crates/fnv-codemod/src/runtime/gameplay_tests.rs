@@ -200,6 +200,24 @@ impl WorldFixture {
         }
     }
 
+    pub(super) fn placing(id: u32, base: u32) -> Self {
+        let mut fixture = Self::new();
+        let mut form = fixture.forms.bases[&FormId(ITEM)].clone();
+        form.id = FormId(base);
+        form.sig = *b"CONT";
+        form.data = BaseData::Container(fnv_sim::forms::Container {
+            respawns: false,
+            entries: Vec::new(),
+        });
+        fixture.forms.upsert_runtime_base(form);
+        let mut reference = cold_actor();
+        reference.id = FormId(id);
+        reference.sig = *b"REFR";
+        reference.base = FormId(base);
+        fixture.placed.refs.insert(reference.id, reference);
+        fixture
+    }
+
     pub(super) fn combat() -> Self {
         let mut fixture = Self::new();
         fixture.data.actors.insert(

@@ -30,6 +30,7 @@ mod bindings {
         package nvforever:script-host;
 
         world sandbox {
+            import discard-failed-callback: func();
             include nvforever:api/rust-sdk-v04@0.4.0;
             import callback-failed: func();
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
@@ -134,6 +135,7 @@ mod bindings {
             "nvforever:api/lang-v04@0.4.0": nvforever_codemod::v04::lang_v04,
             "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
             "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
+            "nvforever:api/container-rules@0.4.0": nvforever_codemod::v04::container_rules,
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
             "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
             "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
@@ -270,6 +272,9 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
     if result.is_err() && is_v04() {
         nvforever_codemod::v04::radio_audio::discard_sources();
         nvforever_codemod::v04::crosshair::discard_prompt();
+    }
+    if result.is_err() {
+        bindings::discard_failed_callback();
     }
     result
 }
