@@ -1,0 +1,15 @@
+[[scenario]]
+name = "coop-checkpoint-party"
+source = "docs/spec-notes/coop-weapon-check.md, host and guest at a typed checkpoint"
+note = "A test guest follows the host into the same interior. Use the Fort locker remotely as in fort-gear-returned. The guest must receive both effects in order. Checking the guest's inventory needs a second game."
+areas = ["quests", "scripts", "inventory"]
+paths = ["engine/nvforever/src/coop/checkpoint.rs", "engine/nvforever/src/coop/replication.rs", "engine/nvforever/src/coop/test_service.rs", "crates/fnv-game/src/coop.rs", "crates/fnv-game/src/functions/items.rs", "crates/fnv-game/src/functions/coop_story_strip_tests.rs", "crates/fnv-game/tests/coop_hand_outs_worn.rs", "crates/fnv-game/tests/coop_weapon_check_data.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "28123", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "LockerGuest", NVF_COOP_TEST_GUEST_CHARACTER = "00000000C0FFEE01", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit,22:admit,25:admit", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "28:StopQuest FortEquipmentConfiscationQuest;player.AddItem Weap10mmPistol 1;player.RemoveAllTypedItems NVCCPlayerStorageREF 1 0 40;28.5:close;34:NVCCPlayerStorageREF.RemoveAllTypedItems player 1 1 40;34.5:close" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice", "--no-messages"]
+run_seconds = 42
+order = [[
+  { re = 'co-op test guest: LockerGuest welcomed as player', label = "the guest joins" },
+  { re = 'co-op test guest: LockerGuest checkpoint 0x00139B6B type 40 back false', label = "the guest receives the weapon check" },
+  { re = 'co-op test guest: LockerGuest checkpoint 0x00139B6B type -1 back true', label = "the guest receives the return" },
+]]
+forbid = [{ text = "panicked", label = "no panic" }]

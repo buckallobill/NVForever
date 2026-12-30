@@ -27,6 +27,7 @@ pub(super) const PARTY_BOX_VARS: u32 = 8621;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+pub(super) const WEAPON_CHECK: u32 = 5189;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
@@ -92,6 +93,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        WEAPON_CHECK => Some("Casino Weapon Check"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
@@ -246,6 +248,18 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_peers_with_the_same_locker_selection_agree() {
+        let current = Offer::default();
+        assert!(current.select(&current).unwrap().has(WEAPON_CHECK));
+        for revision in 1..=3 {
+            let mut old = current.clone();
+            old.features.iter_mut().find(|f| f.id == WEAPON_CHECK).unwrap().revision = revision;
+            assert!(!current.select(&old).unwrap().has(WEAPON_CHECK));
+            assert!(!old.select(&current).unwrap().has(WEAPON_CHECK));
+        }
+    }
 
     #[test]
     fn scene_clones_require_matching_optional_offers() {
