@@ -500,6 +500,11 @@ networking was ported onto that seam [design]:
   `SharedSecret` for real games) lets in only the token of the key the sender's session
   proved (`Admission::admits_from`). Ban is by key (`Admission::ban`, `Session::kick`,
   `Msg::Kicked` kind 40). Protocol version 140 (main's 139 + 1).
+- [design] A kick holds for 60 s in the running lobby because a guest restarting
+  for a load may have missed it. The host refuses that key before checking the
+  password, even on a PasswordReply. Let In clears that key's hold. Split screen's
+  second player keeps its token across local port changes. The same hold applies
+  to that token, with no Let In or lasting ban on the shared secret.
 - The game side is on main's Co-op screens (`engine/nvforever/src/coop/connect.rs`,
   `engine/nvf-play/src/lobby.rs`: Let In / Turn Away, Kick, Ban) and the settings rows of
   the branch (the Co-op tab, `coop/net_settings.rs`).
