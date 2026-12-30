@@ -429,7 +429,9 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     calls resolve it to the live reference after placement. Before placement the owner
     can queue up to 64 `actors.equip` or `actors.unequip` changes per spawn (`game.write`).
     `actors.equipped` (`game.read`) returns an empty list until the actor exists.
-    Rolling back the callback discards its changes. Releasing a spawn drops its queue.
+    Rolling back the host transaction discards its queued changes. A logged Luau event
+    error can still commit earlier requests. [Releasing the spawn](../codemods/api-0.3.md#equipping-a-spawned-actor)
+    before placement drops its queue.
   - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
     game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
     when it is playable and its least level is 1 or more, the Pip-Boy lists it once

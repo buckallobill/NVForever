@@ -169,6 +169,7 @@ declare quests: {
 declare actors: {
     get_position: (actor: FormId) -> (Vec3?, HostError?),
     get_heading: (actor: FormId) -> (number?, HostError?),
+    -- game.read (0.3.1+). Before placement this returns nil and a "not-found" error.
     get_equipped_weapon: (actor: FormId) -> (FormId?, HostError?),
     get_av: (id: FormId, av: string) -> number,
     get_base_av: (id: FormId, av: string) -> number,
