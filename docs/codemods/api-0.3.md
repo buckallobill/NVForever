@@ -356,6 +356,10 @@ repeat notices. The game's quest message setting applies.
   mesh/target, unique short name, or zero-based indices for unnamed parts.
   `clear_rig_morph(rig, target)` restores the underlying voice, clip or default.
   Up to 64 targets per primitive; STEP and LINEAR clip weights are supported.
+  If a single target folds a part away completely, set `"nvfHideAtOne": true`
+  in the glTF mesh's `extras`. For example, `anim_ik.set_rig_morph(rig, "fin/fold", 1)`
+  skips drawing that fin. At 0.999 it still draws. The flag applies only when
+  the final weight is exactly 1 and the mesh has exactly one target.
 - **Voice** (`anim.rig` and `audio.play`): `audio.play_voice_with_lip(rig, spec)`
   returns an ordinary sound handle. Set audio to a package WAV/OGG, lip to a
   package LIP and channels to a map of channel names to targets. Set jaw to a
