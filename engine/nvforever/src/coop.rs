@@ -8994,7 +8994,7 @@ mod tests {
         let mut t = Tables::default();
         t.whisper_keys.insert(1, (11, "Ann".into()));
         forget_chat(1, true, Some("Ann"), &mut t, &mut coop.actions_in);
-        coop.restart_peer(1, &mut Fighters::default());
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
         reconcile_chat(&mut coop, &mut t, [(0, (10, "Host".into())), (1, (12, "Cy".into()))].into());
         let mut app = App::new();
         app.insert_resource(coop).insert_resource(t).add_systems(Update, social::pump);
