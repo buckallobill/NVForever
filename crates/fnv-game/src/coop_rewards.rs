@@ -355,10 +355,17 @@ impl RewardLedger {
     /// last [`BEFORE`] frames (held for another quest or not: a result script may pay,
     /// move one quest on and complete another), and those of the next [`AFTER`].
     pub fn completed(&mut self, frame: u64, quest: FormId) {
+        if self.on {
+            self.ended.push((quest, false));
+        }
+        self.completion_gains(frame, quest);
+    }
+
+    /// A reversible completion still shares what its script gave the player.
+    pub(crate) fn completion_gains(&mut self, frame: u64, quest: FormId) {
         if !self.on {
             return;
         }
-        self.ended.push((quest, false));
         let mut r = QuestReward { quest, award: self.next_award(), xp: 0.0, caps: 0 };
         self.held.retain(|h| {
             let mine = h.quest == quest || h.frame.saturating_add(BEFORE) >= frame;
