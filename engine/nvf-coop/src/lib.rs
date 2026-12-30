@@ -21,6 +21,7 @@
 
 pub mod action;
 pub mod acts;
+pub mod cloak;
 pub mod code;
 pub mod codemod_net;
 pub mod guard;

@@ -1,0 +1,18 @@
+[[scenario]]
+name = "coop-guest-cloak"
+source = "#10905 (docs/design/coop-net-core.md, the players' cloaks): a guest's Stealth Boy reaches the host's game, which draws the guest cloaked and, once it ends, plain again"
+note = "the windowless guest tells the cloak (NVF_COOP_TEST_GUEST_CLOAK). That the host's enemies measure it cloaked is the unit test's (fnv-game detection) and a two-game run's. Not in the area coop, whose fallback is full (as coop-story-scene-down-guest)"
+areas = ["quests"]
+paths = ["engine/nvforever/src/coop/cloak.rs", "engine/nvf-coop/src/cloak.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27961", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68075:4800:8352", NVF_COOP_TEST_GUEST_CLOAK = "10:25", NVF_PLAY_TEST_GOD = "1" }
+args = ["--pos=-68375,4800,8700", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 60
+order = [[
+  { re = 'co-op test guest: SmokeGuest welcomed as player', label = "the test guest joins" },
+  { text = "co-op cloak: player 2 is cloaked (Chameleon 75, Invisibility 0)", label = "the host hears of the cloak" },
+  { re = 'stealth field: .* on \(Chameleon 75: another player\)', label = "and draws the guest cloaked" },
+  { text = "co-op cloak: player 2 is no longer cloaked", label = "until it ends" },
+]]
+forbid = [
+  { text = "panicked", label = "no panic" },
+]

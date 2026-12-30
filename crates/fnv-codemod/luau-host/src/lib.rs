@@ -159,7 +159,7 @@ thread_local! {
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
 /// check is "this version or newer" rather than a list a newer version falls
-/// through (#8471). Both `0.4` and `0.4.1` include the 0.4 bindings.
+/// through (#8471). Spellings include `0.3.1`, `0.4` and `0.4.1`.
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
@@ -183,7 +183,7 @@ fn is_v031_or_newer() -> bool {
     api_version_tuple() >= (0, 3, 1)
 }
 
-fn is_v04_or_newer() -> bool {
+fn is_v04() -> bool {
     api_version_tuple() >= (0, 4, 0)
 }
 
@@ -201,7 +201,7 @@ impl ScriptHost {
         if is_v031_or_newer() {
             api_v031::install(&lua).map_err(|e| e.to_string())?;
         }
-        if is_v04_or_newer() {
+        if is_v04() {
             api_v04::install(&lua).map_err(|e| e.to_string())?;
         }
         // Freeze standard libraries and installed API tables before compiling/running
@@ -532,7 +532,7 @@ impl Guest for GuestHost {
     }
 
     fn on_event_v04(e: nvforever_codemod::v04::EventV04) {
-        if is_v04_or_newer() {
+        if is_v04() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_event_v04",
@@ -547,7 +547,7 @@ impl Guest for GuestHost {
     }
 
     fn on_second_action(target: u32) {
-        if is_v04_or_newer() {
+        if is_v04() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_second_action",
@@ -559,7 +559,7 @@ impl Guest for GuestHost {
     }
 
     fn on_coop_revive_event(e: nvforever_codemod::v04::CoopReviveEvent) {
-        if is_v04_or_newer() {
+        if is_v04() {
             log_error(with_host(|host| {
                 host.callback(
                     "on_coop_revive_event",

@@ -739,11 +739,21 @@ pub(crate) fn material_alpha_controlled(file: &NifFile, dec: &Decoded, shape: us
     material_controller(file, dec, shape, false, |kind, _| kind == "NiAlphaController")
 }
 
-/// Whether a material or shader property carries a controller for emissive color or strength.
+/// Whether the material `prop` stores a black emissive colour that its controller `idx` only
+/// holds there ([`fnv_nif::anim::emissive_held_black`]): the shape is as one without the
+/// controller, so an emittance source can light it (#3035).
+pub(crate) fn restates_black(file: &NifFile, dec: &Decoded, prop: i32, idx: i32) -> bool {
+    dec.get(prop).and_then(|m| m.floats("emissive_color")).is_some_and(|e| e.iter().all(|&c| c <= 0.0))
+        && fnv_nif::anim::emissive_held_black(dec, idx, |i| Some(file.blocks.get(usize::try_from(i).ok()?)?.type_name.clone()))
+}
+
+/// Whether a material or shader property carries a controller for emissive color or strength,
+/// other than one that only holds a black colour black ([`restates_black`]).
 pub(crate) fn material_emissive_controlled(file: &NifFile, dec: &Decoded, shape: usize) -> bool {
     material_controller(file, dec, shape, true, |kind, block| {
         kind == "BSMaterialEmittanceMultController"
-            || (kind == "NiMaterialColorController" && dec.get(block).and_then(|c| c.int("target_color")) == Some(3))
+            || (kind == "NiMaterialColorController" && dec.get(block).and_then(|c| c.int("target_color")) == Some(3)
+                && !dec.get(block).and_then(|c| c.block_ref("target")).is_some_and(|p| restates_black(file, dec, p, block)))
     })
 }
 

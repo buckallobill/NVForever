@@ -278,7 +278,7 @@ fn leave_ragdoll(
     let me = FormId::PLAYER_REF.0;
     let lay = pelvis_head(rig, globals);
     commands.entity(*root).remove::<(PlayerRig, Corpse)>();
-    ragdolls.rest.remove(&me);
+    ragdolls.forget(me);
     if let Some(p) = phys {
         p.world.remove_ragdoll(me);
         if let Some((pelvis, _)) = lay {
@@ -344,7 +344,7 @@ fn watch(
                 if let Some(p) = phys.as_deref_mut() {
                     p.world.remove_ragdoll(me.0);
                 }
-                ragdolls.rest.remove(&me.0);
+                ragdolls.forget(me.0);
             }
         }
         info!("player knockdown: over without getting up ({})", if rt.game.is_dead(me) { "the player died" } else { "the knockdown ended" });
@@ -367,7 +367,7 @@ fn watch(
             return;
         }
         let was_first = !kd.outside_before;
-        ragdolls.rest.remove(&me.0);
+        ragdolls.forget(me.0);
         let templates = crate::ragdoll::worn_templates(actor_world.as_deref(), body.worn());
         let mut corpse = body.third_rig().and_then(|(root, rig)| Some((root, data.as_deref().and_then(|d| ragdolls.corpse(d, &rig, &templates))?, rig)));
         let shove = rt.game.take_shove(me);

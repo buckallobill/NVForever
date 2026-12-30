@@ -251,6 +251,8 @@ on screen).
 
 ## 3. AI
 
+- [design] The host skips an undrawn attacker while it is out cold, including
+  the get-up. A remembered target can start another far fight after recovery.
 - `Game::would_attack` already refuses an unconscious (or knocked-out) actor on either
   side; detection and awareness forget a knocked-out target as they forget a dead one
   (`Game::settle_awareness`), so fighters turn to other targets and come back to it only

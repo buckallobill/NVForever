@@ -382,11 +382,7 @@ fn aim(
             }
             // The player's tweak: an unseen (Invisibility, Chameleon) foe does not give
             // itself away [design: docs/design/tweaks.md].
-            let cloaked = hide_cloaked && {
-                let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, r, v);
-                av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0
-            };
-            !cloaked && !g.is_dead(r) && hostile_to_player(g, r)
+            !(hide_cloaked && g.is_cloaked(r)) && !g.is_dead(r) && hostile_to_player(g, r)
         });
         // In order ([`candidates`]).
         let away = |at: Option<[f32; 3]>| at.map_or(f32::INFINITY, |p| ((p[0] - eye[0]).powi(2) + (p[1] - eye[1]).powi(2) + (p[2] - eye[2]).powi(2)).sqrt());

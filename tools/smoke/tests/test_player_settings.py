@@ -172,7 +172,7 @@ class LaunchHomeTests(unittest.TestCase):
             receipt = self.run_child(self.launch({"NVF_PLAY_TEST_SCRIPT_MENUS": "0.3"}))
         listed = " ".join(what for what, _ in player.DIFFERENCES)
         added_env = set(receipt["env"]) - {"NVF_PLAY_TEST_SCRIPT_MENUS", "NVFOREVER_HOME"}
-        self.assertEqual(added_env, {runner.MUTE, runner.FROM_SCRIPTS})
+        self.assertEqual(added_env, {runner.MUTE, runner.FROM_SCRIPTS, runner.FIXED_ROLLS})
         for name in added_env:
             self.assertIn(name, listed)
         switches = [a for a in receipt["argv"] if a.startswith("--") and a != "--play"]
@@ -186,7 +186,7 @@ class LaunchHomeTests(unittest.TestCase):
     def test_the_aids_named_in_the_list_exist(self):
         listed = " ".join(what + " " + why for what, why in player.DIFFERENCES)
         set_here = set(re.findall(r"\b(NVF_PLAY_[A-Z_]+)=", listed))
-        self.assertEqual(set_here, {runner.MUTE, runner.FROM_SCRIPTS})
+        self.assertEqual(set_here, {runner.MUTE, runner.FROM_SCRIPTS, runner.FIXED_ROLLS})
         for prefix in runner.AID_PREFIXES:
             self.assertIn(prefix, listed)
 

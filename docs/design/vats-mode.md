@@ -679,6 +679,8 @@ each frame. The `in_vats` flag in `fnv_combat::damage::Attacker` is the hit side
 - `NVF_PLAY_TEST_VATS_HELPER=stranger|fortune|none` (§18.5).
 - `NVF_PLAY_TEST_VATS_ROLL=hit` (or `miss`) makes every hit roll come out so (§17.4), for
   checks about something other than the chance; unset, the rolls are rolled.
+- `NVF_PLAY_FIXED_ROLLS=1` (the smoke runner's default) starts the rolls from their
+  constants (§17.4).
 - `NVF_PLAY_TEST_KEYS` presses V, the left mouse button and E through the bindings
   (`v`, `mouse-left`, `mouse-right`, `e`), so the real key path is tested.
 - New `NVF_PLAY_TEST_CONTROL` press **`aimvats`**: turn the view (and the third-person
@@ -817,9 +819,15 @@ wanted.
      when the mark is still within reach plus `CLOSE_SLACK` across the ground and the
      first thing on the line from the eye to its point is the marked actor; else the
      swing strikes as an ordinary one would (its fan of rays). The hit counts as a VATS
-     attack (the critical bonus, §9.2). Blocking applies as usual.
+     attack (the critical bonus, §9.2). Blocking applies as usual. A rolled hit whose
+     swing began within that reach lands however far the mark walked while the clip
+     played, the line still clear [design, #10923].
   3. **Next**: once the swing has ended (or `SWING_LIMIT`, 2 game s, has passed), the next
-     mark. No power attacks and no chained swings [design: one plain swing a mark].
+     mark. No power attacks and no chained swings [design: one plain swing a mark]. An
+     actor more than `STEP_AWAY`, 16 units, farther off than when the swing before at it
+     began has walked off: the player is put beside it again before the next [design,
+     #10923: a player's log has the second swing begin at 128 units after a first at 57,
+     and strike no one]. What the original does then was not looked at.
 - `AFTER_LAST` after the last swing the mode ends, as for shots. The player stays where
   the last teleport put them.
 - Log: `vats mode: teleported to <name> <ref> (<part>), <d> units away, now <s>; feet <h> in height` (the feet's change in height, #10424), then
@@ -976,7 +984,11 @@ cone   = the VATS actor spread (below) and the weapon's Min Spread, in degrees, 
 
 - Every round is rolled on its mark's chance at the moment it leaves: a single shot once,
   each round of a burst on its own, each throw, each swing. The rolls come from their
-  own seeded generator, so a run with the same inputs repeats.
+  own generator, started from the clock, as the critical and dismemberment rolls' are
+  (`nvf_play::roll_seed`) [design, #10923: started from a constant, every launch dealt the
+  same list, whose first 12 let a 63 % swing hit 3 times and a 32 % one never].
+  `NVF_PLAY_FIXED_ROLLS=1`, which the smoke runner sets for every game it starts, starts
+  them from the constants, so a run with the same inputs repeats.
 - **A gun's miss** leaves from the eye through a point beside the mark, across the line
   of fire, 45–80 units from it (`MISS_MIN`, `MISS_SPAN`), to a side or above, never more
   than 30° below the side (where the legs are, which would turn a miss into a hit). The

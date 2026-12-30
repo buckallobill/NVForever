@@ -430,11 +430,14 @@ impl Vm<'_, '_> {
             // [documented: GetFormFromMod; observed: "14" and "000014" give the player;
             // observed: `w6d11_08_form_resolution_gffm_buildref_sourcemod`,
             // `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`].
+            // A plugin named without its extension, and an ID typed without quotes (the
+            // compiler's, text by now; any other number is no ID): ext-forms.md §3.
             "getformfrommod" | "gffm" => {
                 let (p, h) = (text(val(self, 0)?).unwrap_or_default(), text(val(self, 1)?).unwrap_or_default());
                 let h = h.trim();
                 let h = h.strip_prefix("0x").unwrap_or(h);
-                Ok(Some(XVal::Ref(self.plugin_form(&p, h).unwrap_or(0))))
+                let f = self.loaded_plugin(&p).and_then(|i| self.form_of(i, h));
+                Ok(Some(XVal::Ref(f.unwrap_or(0))))
             }
             // [documented: StringToRef; observed: "00000014" gives the player] RefToString's
             // "Plugin:hex", or a whole FormID in hex.
@@ -1426,9 +1429,28 @@ impl Vm<'_, '_> {
     /// The form `hex` (without the mod index) of plugin `name`.
     fn plugin_form(&mut self, name: &str, hex: &str) -> Option<u32> {
         let i = self.host.mod_index(name.trim())?;
+        self.form_of(i, hex)
+    }
+
+    /// The form `hex` (without the mod index) of the plugin at index `i`.
+    fn form_of(&mut self, i: u32, hex: &str) -> Option<u32> {
         let low = u32::from_str_radix(hex.trim(), 16).ok()? & 0x00FF_FFFF;
         let f = (i << 24) | low;
         self.host.form_sig(f).map(|_| f)
+    }
+
+    /// The index of the plugin `name`, or, when it names no loaded plugin and carries no
+    /// plugin extension, of `name.esm` or else `name.esp` (ext-forms.md §3).
+    fn loaded_plugin(&mut self, name: &str) -> Option<u32> {
+        let name = name.trim();
+        if let Some(i) = self.host.mod_index(name) {
+            return Some(i);
+        }
+        let low = name.to_ascii_lowercase();
+        if name.is_empty() || low.ends_with(".esm") || low.ends_with(".esp") {
+            return None;
+        }
+        [".esm", ".esp"].iter().find_map(|ext| self.host.mod_index(&format!("{name}{ext}")))
     }
 }
 

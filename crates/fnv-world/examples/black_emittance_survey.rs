@@ -3,10 +3,11 @@
 //! multiplier above 0 and no controller on that colour, on placed references that name a
 //! source (REFR XEMI), with and without a glow map; and those with a glow map and a colour of
 //! their own, whose light is formed in display values too (docs/spec-notes/world.md §8
-//! "External emittance", #10359).
+//! "External emittance", #10359); and the first group's kin whose controller only holds the
+//! black colour black (#3035).
 //!
 //! cargo run --release -p fnv-world --example black_emittance_survey -- <Data dir> <esm schema dir> <nif schema dir> [plugin...]
-//!     models and references of the three groups, by kind of source and by place, then a line per
+//!     models and references of the four groups, by kind of source and by place, then a line per
 //!     model. Without plugins: the base game and its DLC.
 
 use fnv_esm::{LoadOrder, Plugin, Schema};
@@ -27,13 +28,13 @@ const MASTERS: [&str; 10] = [
 type Counts = [u32; 3];
 
 /// The groups a shape falls in.
-const GROUPS: [&str; 3] = ["black, with a glow map", "black, without a glow map", "own colour, with a glow map"];
+const GROUPS: [&str; 4] = ["black, with a glow map", "black, without a glow map", "own colour, with a glow map", "black and held black by a controller, with a glow map"];
 
 /// How many visible shapes of a model the rules could reach, by [`GROUPS`].
-fn reached(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<[u32; 3]> {
+fn reached(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<[u32; 4]> {
     let file = NifFile::parse(bytes, Some(schema)).ok()?;
     let dec = Decoded::new(&file, bytes, schema);
-    let mut out = [0; 3];
+    let mut out = [0; 4];
     for o in scene_objects(&file, &dec).iter().filter(|o| !o.is_node) {
         let Some(shape) = dec.blocks[o.block].as_ref().ok() else { continue };
         if shape.int("flags").unwrap_or(0) & 1 != 0 {
@@ -54,9 +55,14 @@ fn reached(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<[u32; 3]> {
             continue;
         }
         let mut controller = m.int("controller").unwrap_or(-1);
-        let mut driven = false;
+        let (mut driven, mut held) = (false, false);
         while let Some(c) = usize::try_from(controller).ok().and_then(|c| Some((c, dec.blocks.get(c)?.as_ref().ok()?))) {
             let ty = file.blocks[c.0].type_name.as_str();
+            if black && ty == "NiMaterialColorController" && fnv_nif::anim::emissive_held_black(&dec, c.0 as i32, |i| Some(file.blocks.get(usize::try_from(i).ok()?)?.type_name.clone())) {
+                held = true;
+                controller = c.1.int("next_controller").unwrap_or(-1);
+                continue;
+            }
             driven |= ty == "BSMaterialEmittanceMultController" || (ty == "NiMaterialColorController" && c.1.int("target_color") == Some(3));
             controller = c.1.int("next_controller").unwrap_or(-1);
         }
@@ -70,6 +76,7 @@ fn reached(bytes: &[u8], schema: &fnv_nif::Schema) -> Option<[u32; 3]> {
             .and_then(|l| l.get(2).cloned())
             .is_some_and(|v| matches!(v, Value::Str { text: Some(t), .. } if !t.is_empty()));
         match (black, glow) {
+            (true, true) if held => out[3] += 1,
             (true, _) => out[usize::from(!glow)] += 1,
             (false, true) => out[2] += 1,
             (false, false) => {}
@@ -108,7 +115,7 @@ fn main() {
             models.entry(path.to_ascii_lowercase()).or_default()[kind] += 1;
         }
     }
-    let mut total = [(0u32, [0u32; 3]); 3];
+    let mut total = [(0u32, [0u32; 3]); 4];
     let (mut lines, mut unread) = (Vec::new(), 0);
     for (path, n) in &models {
         let Some(shapes) = vfs.read(path).and_then(Result::ok).and_then(|b| reached(&b, &nif_schema)) else {

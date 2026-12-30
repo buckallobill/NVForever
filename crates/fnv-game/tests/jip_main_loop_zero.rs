@@ -672,3 +672,46 @@ fn main_loop_supports_scpt_arrow_lambda_sgmlc_alias_delay_and_menu_flags() {
     assert_eq!(g.world.global(COUNTER).unwrap(), 12.0);
     assert!(script_errors_since(&g, before).is_empty());
 }
+
+/// An add-on that has no master fetches the other mod's function by a bare number and a
+/// plugin name without its extension (#10441, #7592).
+#[test]
+fn a_function_fetched_from_another_plugin_registers_whichever_way_it_is_named() {
+    let f = fixture();
+    for id in ["GetFormFromMod \"OwnedMainLoop\" 820", "GetFormFromMod \"OwnedMainLoop.esm\" \"000820\""] {
+        let mut g = game(&f);
+        let before = g.events.len();
+        g.run_query(&format!("ref fn\nBegin Function {{}}\nlet fn := {id}\nSetGameMainLoopCallback fn 1 1 1\nEnd"), RunCtx::default()).unwrap();
+        g.tick();
+        assert_eq!(g.world.global(COUNTER).unwrap(), 1.0, "{id}");
+        assert!(script_errors_since(&g, before).is_empty(), "{id}");
+    }
+    // The line of smoke scenario jip-form-from-mod-spellings.
+    let mut g = game(&f);
+    g.run_query("Begin Function {}\nset OwnMainLoopCounter to 10 + 20 * ((GetFormFromMod \"OwnedMainLoop\" 820) == OwnedLoopFn)\nEnd", RunCtx::default()).unwrap();
+    assert_eq!(g.world.global(COUNTER).unwrap(), 30.0);
+}
+
+/// A mod's script that asks for a null callback at every run is reported once; a console or
+/// query line each time, and a second script on its own.
+#[test]
+fn a_scripts_refused_registration_is_reported_once() {
+    let f = fixture();
+    let mut g = game(&f);
+    let ask = |g: &mut Game| {
+        let before = g.events.len();
+        let warnings = capture_warnings(|| {
+            g.run_function(&XVal::Ref(REGISTRAR_ZERO), None, Vec::new(), None, RunCtx::default()).unwrap();
+        });
+        (script_errors_since(g, before).len(), warnings.len())
+    };
+    assert_eq!(ask(&mut g), (1, 1));
+    assert_eq!(ask(&mut g), (0, 0));
+    let before = g.events.len();
+    for _ in 0..2 {
+        g.run_query("ref empty\nBegin Function {}\nSetGameMainLoopCallback empty 1 1 1\nEnd", RunCtx::default()).unwrap();
+    }
+    assert_eq!(script_errors_since(&g, before).len(), 2);
+    // A new game (a load) reports it again.
+    assert_eq!(ask(&mut game(&f)), (1, 1));
+}

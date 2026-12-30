@@ -194,7 +194,14 @@ the unknown opcode 0x127C) decodes with values only [observed]. The functions an
 - **enum, form type**: GetIsObjectType's parameter, stored as an animation group is
   (xEdit's `ptFormType`). 27 Container [observed: Project Nevada - Core.esm 2.5,
   `obj.GetIsObjectType Container` compiled to `B1 11 04 00 01 00 1B 00`; no shipped unit
-  calls the function]. Other type names are not read yet: an error in the editor's
+  calls the function]. The argument is "the full type name (e.g. Activator, Container)"
+  [documented: GetIsObjectType, script-functions-catalogue.md], and the codes are the form
+  type table's [documented: Form Type IDs, ext-forms.md appendix; Container agrees], so
+  Activator is 21; the page names Creature, 43, too [documented: GetIsObjectType, as read
+  in the review of #10927]. The other placeable types whose name there is one word are
+  taken by that word (Weapon 40, Furniture 39, Key 46, …) [hypothesis: the editor spells
+  them so, #2268]. GetIsUsedItemType's parameter is of the same kind, so it takes the same
+  names. A name of several words, or any other, is not read yet: an error in the editor's
   compile, a warning and code 65535 in a mod's source (script-compiler.md §7).
 - **enum, sex**: GetIsSex 6, GetPCIsSex 8, SexChange 12 (0 Male, 1 Female).
 - **enum, misc stat**: ModPCMiscStat 6, GetPCMiscStat 4 (the source writes the stat name
