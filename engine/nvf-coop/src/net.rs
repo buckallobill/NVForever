@@ -1088,6 +1088,8 @@ struct Peer {
     /// The host's record of a guest: its address and token. Unused for a guest's peers.
     addr: Option<SocketAddr>,
     token: u64,
+    /// Key proved when admitted, even if another handshake replaces the route.
+    key: Option<[u8; 32]>,
     last_heard: Instant,
     last_seq: Option<u32>,
     /// The newest state's number before its last Hello, until the next state (host only): a
@@ -1112,7 +1114,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, seq_before: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, key: None, last_heard: now, last_seq: None, seq_before: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1250,6 +1252,9 @@ pub struct Session {
     host_agreement: Option<Offer>,
     transport: Box<dyn Transport>,
     admission: Box<dyn Admission>,
+    /// [design] Split screen has one local guest. Its token survives a load,
+    /// but its loopback port changes. Network guests are held by key instead.
+    local_kick: Option<(u64, Instant)>,
     role: Role,
     /// The host's guests, or the other peers a guest has heard of (the host among them).
     peers: Vec<Peer>,
@@ -1350,6 +1355,7 @@ impl Session {
             host_agreement: None,
             transport,
             admission,
+            local_kick: None,
             role,
             peers: Vec::new(),
             state: None,
@@ -1446,7 +1452,7 @@ impl Session {
     /// the loopback guests stay. False when none was open.
     pub fn close_network(&mut self) -> bool {
         let ids: Vec<u8> = self.peers.iter().filter(|p| p.addr.is_some_and(|a| self.transport.via_network(a))).map(|p| p.id).collect();
-        let addrs: Vec<SocketAddr> = self.peers.iter().filter(|p| ids.contains(&p.id)).filter_map(|p| p.addr).collect();
+        let addrs: Vec<SocketAddr> = self.peers.iter().filter(|p| ids.contains(&p.id)).filter_map(|p| self.kick_address(p)).collect();
         for id in ids {
             self.kick(id, false);
         }
@@ -2524,6 +2530,19 @@ impl Session {
         }
     }
 
+    // Older guests accept a non-ban kick only after an answer identifies the host.
+    // The same proof as for an incompatible offer needs no slot or password exchange.
+    fn kick_returning(&self, from: SocketAddr, token: u64, offer: &Offer) {
+        // Use the bounded build string already prepared for the wire.
+        if let Some(DiagPacket::ProfilePage { build, .. }) = self.diag_pages.first() {
+            if !build.is_empty() && self.offer.select(offer).is_ok_and(|a| a.has(features::JOIN_DIAG)) {
+                let proof = self.admission.answer(token, None);
+                self.sock_send(&Msg::JoinDiag(DiagPacket::HostBuild { proof, build: build.clone() }), from);
+            }
+        }
+        self.sock_send(&Msg::Kicked { banned: false }, from);
+    }
+
     /// A guest's message the guard accepted.
     fn host_take(&mut self, msg: Msg, peer: Option<u8>, from: SocketAddr, now: Instant) {
         let response = match &msg {
@@ -2550,7 +2569,15 @@ impl Session {
                         self.sock_send(&Msg::Kicked { banned: true }, from);
                         return;
                     }
+                    Admit::Kicked => {
+                        self.kick_returning(from, token, &offer);
+                        return;
+                    }
                 };
+                if local && self.local_kick.is_some_and(|(held, until)| token == held && now < until) {
+                    self.kick_returning(from, token, &offer);
+                    return;
+                }
                 let agreed = match self.offer.select(&offer) {
                     Ok(agreed) => agreed,
                     Err(reason) => {
@@ -2578,6 +2605,7 @@ impl Session {
                         return;
                     }
                 }
+                let key = if local { None } else { self.admission.key_at(from) };
                 // A known token is a guest coming back, from wherever it now is; a guest
                 // already at this address with a new token is the same guest started again
                 // (it keeps its slot: one address never holds two).
@@ -2592,6 +2620,7 @@ impl Session {
                     let next_run = p.token == token && from.ip().is_loopback() && p.addr.is_some_and(|a| a != from);
                     let restarted = p.token != token || next_run;
                     p.token = token;
+                    p.key = key;
                     p.addr = Some(from);
                     p.last_heard = now;
                     // A game started again counts its states from the start.
@@ -2640,7 +2669,7 @@ impl Session {
                 let epoch = ((token as u16) ^ (new_token() as u16)) | 1;
                 let send_diag = agreed.has(features::JOIN_DIAG);
                 self.guard.drop_guest(id);
-                self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, name: name.clone(), epoch, ..Peer::new(id, now) });
+                self.peers.push(Peer { agreed: Some(agreed.clone()), addr: Some(from), token, key, name: name.clone(), epoch, ..Peer::new(id, now) });
                 self.last_names = None;
                 self.sock_send(&Msg::Welcome { id, proof: self.admission.answer(token, Some(id)), agreed }, from);
                 if send_diag {
@@ -2873,18 +2902,36 @@ impl Session {
         }
     }
 
-    /// The host removes guest `id` (Kick): it is told so ([`BYE_COPIES`] times) and dropped;
-    /// with `ban`, the admission keeps it out while the lobby lasts ([`Admission::ban`]).
+    fn kick_address(&self, p: &Peer) -> Option<SocketAddr> {
+        p.addr.filter(|&a| p.key.is_none() || self.admission.key_at(a) == p.key)
+    }
+
+    /// Drop guest `id` and send the kick burst if its address still belongs to it.
+    /// A ban lasts for this lobby. A temporary hold covers a guest restarting for a load.
     /// False when this is no host or `id` is no guest, and with `ban` when the admission
     /// cannot ban (the guest is kicked all the same).
     pub fn kick(&mut self, id: u8, ban: bool) -> bool {
         if !self.is_host() {
             return false;
         }
-        let Some(addr) = self.peers.iter().find(|p| p.id == id).map(|p| p.addr) else { return false };
-        let banned = match addr {
-            Some(a) if ban => self.admission.ban(a),
-            _ => false,
+        let Some(p) = self.peers.iter().find(|p| p.id == id) else { return false };
+        let (addr, token, key) = (self.kick_address(p), p.token, p.key);
+        let banned = match (key, addr) {
+            (Some(k), _) => self.admission.kick_key(k, ban),
+            (None, Some(a)) => {
+                // Keep address-based admissions, but never target a network key
+                // left at the same address as a split-screen guest.
+                let unkeyed = self.admission.key_at(a).is_none();
+                let banned = unkeyed && ban && self.admission.ban(a);
+                if !banned && unkeyed {
+                    self.admission.kicked(a);
+                }
+                if !banned && a.ip().is_loopback() && !self.transport.via_network(a) {
+                    self.local_kick = Some((token, Instant::now() + crate::stack::KICK_HOLD));
+                }
+                banned
+            }
+            (None, None) => false,
         };
         if let Some(a) = addr {
             for _ in 0..BYE_COPIES {
@@ -2923,7 +2970,7 @@ impl Session {
     }
 
     fn guest_handle(&mut self, msg: Msg, from: SocketAddr, now: Instant) {
-        let Role::Guest { host, token, id, last_heard, host_lost, restarting, gone, lobby, name, pw_proof, .. } = &mut self.role else { return };
+        let Role::Guest { candidates, host, token, id, last_heard, host_lost, restarting, gone, lobby, name, pw_proof, .. } = &mut self.role else { return };
         if *gone {
             return;
         }
@@ -2959,12 +3006,15 @@ impl Session {
         match *host {
             Some(h) if h != from => return,
             Some(_) => {}
+            // Kicked has no proof. A raw split-screen guest only trusts the
+            // address it asked. The network transport authenticates the host.
+            None if matches!(msg, Msg::Kicked { .. }) && !candidates.contains(&from) && !self.admission.authenticated_host() => return,
             None if matches!(
                 msg,
                 Msg::Welcome { .. }
                     | Msg::PasswordRequest { .. } | Msg::WrongPassword { .. } | Msg::Full { .. }
                     | Msg::Incompatible { .. }
-                    | Msg::Kicked { banned: true }
+                    | Msg::Kicked { .. }
                     | Msg::JoinDiag(DiagPacket::HostBuild { .. })
             ) =>
             {
@@ -5386,6 +5436,62 @@ mod tests {
         host.tick(clock);
         let seen = host.take_events();
         assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
+    }
+
+    #[test]
+    fn a_local_kick_follows_the_token_to_the_next_port() {
+        use crate::seam::{Together, TogetherAdmission};
+        let local = |port: u16| SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port));
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(Together::new(Box::new(hub.endpoint(local(1))))), Box::new(TogetherAdmission::new(Box::new(secret()))));
+        host.set_password("secret");
+        let hello = || Msg::Hello { token: 7, lobby: 0, proof: secret().hello(), name: String::new(), offer: Default::default() };
+        host.host_take(hello(), None, local(2), Instant::now());
+        assert!(host.kick(1, false));
+        let now = Instant::now();
+        let mut next = hub.endpoint(local(3));
+        host.host_take(hello(), None, local(3), now);
+        assert!(host.peers.is_empty());
+        let mut buf = [0; 1500];
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::Kicked { banned: false })));
+        // The other path through admission cannot bypass the same hold.
+        let reply = Msg::PasswordReply { token: 7, lobby: 0, proof: secret().hello(), name: String::new(), offer: Default::default(), pw_proof: 0 };
+        host.host_take(reply, None, local(3), now);
+        assert!(host.peers.is_empty());
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::Kicked { banned: false })));
+        // A pre-hold guest ignores Kicked(false) until it has identified its host.
+        host.set_join_profile("0.10.1", &[]);
+        host.host_take(hello(), None, local(3), now);
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::JoinDiag(DiagPacket::HostBuild { proof, build })) if build == "0.10.1" && secret().answered(7, None, proof)));
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::Kicked { banned: false })));
+        let mut older = hello();
+        let Msg::Hello { offer, .. } = &mut older else { unreachable!() };
+        offer.without_join_diag();
+        host.host_take(older, None, local(3), now);
+        let (n, _) = next.recv_from(&mut buf).unwrap().unwrap();
+        assert!(matches!(decode(&buf[..n]), Some(Msg::Kicked { banned: false })));
+        host.host_take(hello(), None, local(3), now + crate::stack::KICK_HOLD);
+        assert_eq!(host.peers.len(), 1);
+        // A shared secret cannot ban. The kick still holds.
+        assert!(!host.kick(1, true));
+        host.host_take(hello(), None, local(4), Instant::now());
+        assert!(host.peers.is_empty());
+    }
+
+    #[test]
+    fn an_unrelated_address_cannot_kick_a_joining_guest() {
+        let hub = Hub::new();
+        let mut guest = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "", 7);
+        let now = Instant::now();
+        let kick = encode(&Msg::Kicked { banned: false });
+        guest.handle(&kick, addr(3), now);
+        assert!(guest.take_events().is_empty() && guest.host_addr().is_none());
+        guest.handle(&kick, addr(1), now);
+        assert_eq!(guest.take_events(), [Event::Kicked { banned: false }]);
     }
 
     /// A known token from another port on this PC is the same game's next run (split
