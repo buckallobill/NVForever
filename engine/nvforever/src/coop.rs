@@ -409,6 +409,8 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
+    /// Changes even when one link replaces another between two script updates.
+    session_number: u64,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// A guest's: the host's newest stealth-field snapshot, waiting for `stealth::take`
@@ -662,6 +664,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
+            session_number: 0,
             uses_heard: Vec::new(),
             stealth_heard: None,
             out_cold_heard: None,
@@ -797,6 +800,12 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
+    fn install_link(&mut self, link: Link) {
+        self.link = Some(link);
+        self.session_seen = true;
+        self.session_number = self.session_number.wrapping_add(1);
+    }
+
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
         runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
@@ -918,6 +927,7 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
+            .add_systems(Update, sync_coop_game.after(lobby).before(send).before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             // Always: this player's own menus pause the world in single player too
             // (`nvf_play::coop_hold`).
@@ -1357,8 +1367,7 @@ impl Coop {
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
         match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
             Ok((link, control)) => {
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.port = port;
                 self.listing_sent = None;
                 let online = test_service::service().is_some();
@@ -1427,8 +1436,7 @@ impl Coop {
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
-        self.link = Some(link);
-        self.session_seen = true;
+        self.install_link(link);
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
         Ok((port, secret.value()))
@@ -1540,8 +1548,7 @@ impl Coop {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
                     self.progress.places.reset_guest();
-                    self.link = Some(link);
-                    self.session_seen = true;
+                    self.install_link(link);
                     self.control = None;
                     self.join_lan_port = None;
                     self.joining = Joining::Finding;
@@ -1557,8 +1564,7 @@ impl Coop {
                 self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1577,8 +1583,7 @@ impl Coop {
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -3708,7 +3713,7 @@ fn take_events(
                     link.send_revive_answer(by, answer);
                 }
                 if let Some(rt) = rt.as_deref_mut().filter(|rt| rt.game.is_dead(FormId::PLAYER_REF)) {
-                    rt.game.resurrect(FormId::PLAYER_REF, false);
+                    rt.game.resurrect_coop_player();
                     // The reviver's co-op perks are the progress side's (piece 3): none
                     // here yet.
                     let _ = perks;
@@ -6415,6 +6420,19 @@ fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut wa
     }
 }
 
+/// Whether this is a co-op game (a lobby hosted or joined), told to the scripts' game each
+/// frame: what fnv-game does only in co-op acts only then (`fnv_game::Game::coop_game`). Its
+/// own system, so a lobby that ends is told also while [`downed`] has no world to read.
+fn sync_coop_game(coop: Res<Coop>, mut session: Local<u64>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        if *session != coop.session_number {
+            rt.game.set_coop_game(false);
+            *session = coop.session_number;
+        }
+        rt.game.set_coop_game(coop.link.is_some());
+    }
+}
+
 /// Down, revived and respawned (module notes): this player down, the others' puppets
 /// lying down while they are, and reviving one in reach.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -6455,9 +6473,6 @@ fn downed(
         }
         return;
     };
-    // A co-op game (a lobby hosted or joined): what fnv-game does only in co-op acts
-    // only then (`fnv_game::Game::coop_game`).
-    rt.game.coop_game = in_coop;
     if !in_coop || at_main_menu(main_menu.as_deref()) {
         coop.downed_at = None;
         if screen.0.is_some() {
@@ -6656,7 +6671,7 @@ fn downed_body(
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
         if respawn_taken(just_downed, pressed) {
-            g.resurrect(FormId::PLAYER_REF, false);
+            g.resurrect_coop_player();
             if let Some((name, q)) = target {
                 let (world, interior) = match q.place {
                     Place::Interior(c) => (None, Some(c)),
@@ -7321,6 +7336,35 @@ mod tests {
         guest.respawned();
         assert!(guest.downed_at.is_none() && !guest.told_respawn);
         assert!(guest.repl.summon.is_none());
+    }
+
+    #[test]
+    fn a_lobby_replaced_between_updates_releases_the_old_hold() {
+        let mut app = App::new();
+        let mut coop = Coop::new(String::new());
+        coop.host_local(None).unwrap();
+        app.insert_resource(coop)
+            .insert_resource(nvf_play::script::ScriptState::over_plugins(&[]))
+            .add_systems(Update, sync_coop_game.run_if(coop_runs));
+        app.update();
+        {
+            let mut scripts = app.world_mut().resource_mut::<nvf_play::script::ScriptState>();
+            let g = &mut scripts.rt.as_mut().unwrap().game;
+            assert!(g.coop_game);
+            let key = fnv_game::game::InstKey::Ref { reference: FormId::PLAYER_REF };
+            g.scripted_holds.insert(key, (None, 10.0));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.scripted_holds.len(), 1);
+        {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.stop_hosting();
+            coop.host_local(None).unwrap();
+        }
+        app.update();
+        let g = &app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert!(g.coop_game);
+        assert!(g.scripted_holds.is_empty());
     }
 
     #[test]
