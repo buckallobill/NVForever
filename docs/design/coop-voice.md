@@ -20,10 +20,10 @@ about audio devices or codecs: a frame is opaque bytes. [design]
   frames never reach the audio half. A gap is not reported; the audio half's jitter buffer
   sees the missing `seq` and conceals it. A sender silent for `VOICE_RESYNC` (2 s) starts a
   new run: the next frame is taken whatever its `seq`. [design]
-- **Host relay:** a guest sends its frames to the host; the host checks them
-  (`nvforever::coop::voice`), then forwards each to every other player. The host's own
-  frames go to every guest. The `player` field of a guest's frame must be its own id; the
-  host forwards it with that id. [design]
+- **Host relay:** a guest sends its frames to the host. The host checks each guest's
+  frame and forwards it to every other player with the guest's own id. A departure
+  or restart drops earlier frames for that id in the same batch before relay and
+  playback. The host's own frames go to every guest. [design]
 - **Host checks** (a frame failing any is dropped and counted against the guest, never
   forwarded; the guard runs them, `nvf_coop::voice::check` and the `Kind::Voice` rate):
   1. `data.len() <= VOICE_FRAME_MAX` (a longer one does not even parse);
@@ -31,8 +31,9 @@ about audio devices or codecs: a frame is opaque bytes. [design]
   3. rate: a token bucket per player, a burst of `VOICE_BURST` = 10 frames, refilled at
      `VOICE_RATE` = 60 frames a second. [design]
 - **Relay:** the session reports a guest's accepted frame as `Event::Voice`; the co-op
-  plugin (`nvforever` `coop/voice.rs`) passes it to every other guest (`Link::relay_voice`)
-  and writes it as `VoiceIn` on the host. Each frame goes once. Legacy wire 201 introduced voice. Negotiated games use optional feature 32 revision 1 (see coop-net-core.md). [design]
+  plugin (`nvforever` `coop/voice.rs`) forwards each surviving frame to the other guests
+  (`Link::relay_voice`) and writes it as `VoiceIn` on the host. Legacy wire 201 introduced
+  voice. Negotiated games use optional feature 32 revision 1 (see coop-net-core.md). [design]
 - **Wire:** one message kind, `player: u8`, `seq: u16` little-endian, then the bytes.
   `voice::encode` / `voice::decode` (decode is None on a cut-short or oversize frame).
 
@@ -92,9 +93,18 @@ original has no voice chat, and nothing here is read from it.
   unbound [design]. **Open Mic** sends while the level is over
   the threshold (default 20% of the meter) and for 10 more frames (200 ms) after. Mic Volume
   multiplies the sound before both the meter and the gate: 50% is the device as it is, 100% twice
-  that. [design]
-- **Jitter buffer** (`jitter.rs`), one per remote player: it holds 3 frames (60 ms) before it starts
-  and plays one frame a 20 ms tick. A frame that arrives after its tick is late and dropped; a
+  that; past 80% of full scale it is bent smoothly towards full scale (`talk::soft_clip`) instead
+  of clipped flat. Frames go out one frame late (`talk::GateEdges`, #7470). Push to Talk
+  uses only frames admitted by the control, fading the first and last 5 ms. Open Mic
+  fades in the preceding frame if available, otherwise the first 5 ms. On close it
+  adds a faded tail, except when that would exceed ten packets in one update. Then
+  it fades the last 5 ms of the held frame instead. Changing talk mode discards the held frame.
+  Changing input devices also clears the gate's hang time. [design]
+- **Jitter buffer** (`jitter.rs`), one per remote player: it holds 4 frames (80 ms) before it starts
+  and can start with fewer after 80 ms without another packet, so a short Push to Talk press
+  can play on its own. After that much quiet, if concealment has passed the next
+  consecutive packet and nothing is held, that packet starts a new run. The lane
+  numbers only sent packets, so a pause uses no numbers. Other late frames are dropped. A
   missing frame is rebuilt from the next frame's in-band redundancy when that is held (Opus FEC),
   else concealed by the decoder (PLC), at most 4 in a row, then the speech is over. More than 8
   frames held (160 ms behind) skips the oldest to catch up. A frame 32 or more ahead of the next
@@ -102,14 +112,34 @@ original has no voice chat, and nothing here is read from it.
   and wrap. [design]
 - **Playback** (`stream.rs`, `lib.rs`): a speaker who is talking, in the same place as the listener and
   within the range, gets a sound at their head: `sfx::Panned` over an endless 48 kHz stream that
-  plays what the tick decoded. So it goes through `audio_out` like any world sound: panned for the
+  plays what the tick decoded. The game thread normally refills the ring to 40 ms,
+  counting samples the device has taken but has yet to play. The audio thread smooths the wave
+  (#7470): it takes the ring in blocks of 20 ms (a lock about every 15 ms), so the game thread filling it never puts a zero in; it
+  starts once 40 ms are queued, checking the sample count without locking while waiting and ramping
+  in over 5 ms; and it ramps out over the last 5 ms it holds
+  when nothing follows, then waits for 40 ms again. The ring's 40 ms come out of the jitter
+  buffer's 80. During playback a game frame of at least 35 ms can reach the release ramp.
+  It raises that speaker's refill target to 100 ms so the next 50–75 ms frame has room.
+  Whole 20 ms packets can take the ring just under 120 ms. Each five seconds of shorter
+  frames lowers the target by 20 ms until it reaches 40 ms. The ring drains at normal
+  speed while refills wait. Extra packets stay in the jitter buffer until needed.
+  Only packets already in hand can fill the extra space. Below 40 ms, a missing packet
+  costs a real tick and cancels older whole ticks, so a hitch spends at most one loss
+  tick. An empty ring can take up to five ready packets immediately. Otherwise at most
+  one ready packet per update can be taken early. Retiring the sound resets the target.
+  The voice goes through `audio_out` like any world sound: panned for the
   listener (`sfx::pan_gains`, the second listener of split screen too), through the room's reverb
   (`reverb::for_voice`, the listener's environment at the voice send; the sound starts again when
   the room changes), in the Voice volume category, not slowed by slow motion. Its loudness is the
   distance falloff (full within 10% of the range, then a squared line to nothing at the range)
   times Voice Volume; a muted player is not played and its frames are not kept. The head is the
   puppet's head bone when known, else the feet and 125 units. A player in another cell or
-  worldspace is not heard. A sound ends 1 s after its speaker stops or goes out of range.
+  worldspace is not heard. A sound retires when its speaker becomes inaudible, leaves, the room
+  changes, or it has been unwanted for 1 s. Its replacement gets a fresh line so the old decoder
+  can finish its fade independently. Packets that precede the first pose are kept for up to 1 s
+  after the last arrival. A reported departure or restart discards that speaker's
+  buffered voice even if a new pose arrives in the same update. A restart keeps
+  the player's mute until departure or the end of the lobby. [design]
   The speaker's sound is a `sfx::SoundAt` at their head, so it goes through Sound occlusion
   (`occlusion::occlude`, #6028) like any placed sound: with the switch on (off by default), a wall,
   floor or closed door between the head and the nearer listener (the second one of split screen

@@ -867,6 +867,7 @@ impl Plugin for CoopPlugin {
             .add_message::<nvf_play::terminal::TerminalLockedOut>()
             .add_message::<nvf_play::coop_voice::VoiceOut>()
             .add_message::<nvf_play::coop_voice::VoiceIn>()
+            .add_message::<nvf_coop_voice::VoiceReset>()
             .add_plugins(nvf_play::coop_progress::CoopProgressPlugin)
             .add_systems(
                 PostStartup,
@@ -896,7 +897,7 @@ impl Plugin for CoopPlugin {
                         take_events,
                         (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
-                        social_mates,
+                        social_mates.before(nvf_coop_voice::VoicePlayback),
                         areas::coop_areas,
                         share_npcs,
                         // Apply a guest's new wreck before its intact model loses smoke and is swapped.
@@ -3285,6 +3286,9 @@ fn take_events(
                 coop.new_runs.push(id);
             }
         }
+        if let Some(reset) = voice::reset_for(&e, &mut coop.voice_heard) {
+            commands.write_message(reset);
+        }
         match e {
             Event::Welcomed(id) => {
                 // Keep this game as the guest's own before the host's world reaches it,
@@ -3694,13 +3698,8 @@ fn take_events(
                 }
                 coop.doors_in.push((id, reference, open));
             }
-            // A voice frame (`voice`): a guest's goes on to the others once the guard took it.
-            Event::Voice(f) => {
-                if is_host {
-                    voice::relay(coop, &f);
-                }
-                coop.voice_heard.push(f);
-            }
+            // Wait for any departure later in this batch before relaying or playing.
+            Event::Voice(f) => coop.voice_heard.push(f),
             // An optional item-use event (`puppet_use`): a guest's goes on to the other
             // guests that negotiated the lane once the guard took it and the guest is live.
             Event::ItemUse(u) => {
