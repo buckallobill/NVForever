@@ -229,6 +229,7 @@ struct Transaction {
     staged_removed_render_cameras: BTreeSet<HandleToken>,
     staged_material_sets: BTreeSet<String>,
     staged_material_clears: BTreeSet<String>,
+    staged_bones: BTreeSet<(u32, String)>,
     staged_ik_sets: BTreeSet<String>,
     staged_ik_clears: BTreeSet<String>,
     staged_ik_cleared_all: bool,
@@ -408,6 +409,10 @@ impl ScopeState {
 
     pub(super) fn set_phase3h(&mut self, host: Arc<dyn Phase3hHost>) {
         self.phase3h = Some(host);
+    }
+
+    pub(super) fn phase3e(&self) -> Option<Arc<dyn Phase3eHost>> {
+        self.phase3e.clone()
     }
 
     pub(super) fn set_phase4a(&mut self, host: Arc<dyn Phase4aHost>) {
@@ -1480,6 +1485,27 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn callback_failed(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            // Audio callbacks share a transaction. Keep earlier requests and all
+            // unrelated actions, and free the failed callback's sample slots.
+            if tx.staged_bones.is_empty() {
+                return;
+            }
+            for action in tx.actions.split_off(tx.callback_start) {
+                match action {
+                    ScopeAction::Phase3e {
+                        command: Phase3eCommand::SampleBone { actor, name },
+                        ..
+                    } => {
+                        tx.staged_bones.remove(&(actor, name));
+                    }
+                    other => tx.actions.push(other),
+                }
+            }
+        }
+    }
+
     pub(super) fn surface_request(
         &mut self,
         owner: &OwnerScope,
@@ -2195,6 +2221,13 @@ impl ScopeState {
                         let name = layer.as_str().to_owned();
                         transaction.staged_ragdoll_sets.remove(&name);
                         transaction.staged_ragdoll_clears.insert(name);
+                    }
+                    Phase3eCommand::SampleBone { actor, name } => {
+                        if transaction.staged_bones.len() >= 16
+                            || !transaction.staged_bones.insert((*actor, name.clone()))
+                        {
+                            return;
+                        }
                     }
                     Phase3eCommand::SpawnSkinnedRig { .. }
                     | Phase3eCommand::SetRigTransform { .. }

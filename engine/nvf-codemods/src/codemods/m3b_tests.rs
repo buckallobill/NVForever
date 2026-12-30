@@ -319,6 +319,24 @@ fn codemod_live_toggle_syncs_session_without_save_reload() {
 }
 
 #[test]
+fn friendly_fire_observation_follows_the_enabled_plan_before_init() {
+    let temp = tempfile::tempdir().unwrap();
+    let home = EngineHome::new(temp.path());
+    installed(&home, "hud-test", &["ui"], &[]);
+    let path = installed(&home, "rule-test", &["net.sync"], &[]).join("codemod.toml");
+    let manifest = fs::read_to_string(&path).unwrap();
+    fs::write(&path, manifest.replace(r#"api = "0.1""#, r#"api = "0.4""#)).unwrap();
+
+    let mut launch = discover(&home);
+    launch.set_enabled("hud-test", Some("ui")).unwrap();
+    assert!(!launch.reads_friendly_fire());
+    launch.set_enabled("rule-test", Some("net.sync")).unwrap();
+    assert!(launch.reads_friendly_fire());
+    launch.set_enabled("rule-test", None).unwrap();
+    assert!(!launch.reads_friendly_fire());
+}
+
+#[test]
 fn codemod_ui_xml_uses_the_menu_loader_only_when_enabled() {
     let temp = tempfile::tempdir().unwrap();
     let home = EngineHome::new(temp.path());

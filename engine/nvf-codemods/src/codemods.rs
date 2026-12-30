@@ -159,6 +159,7 @@ pub use nvf_play::codemod_hooks::SavedCodemods as Saved;
 pub struct Launch {
     discovery: Arc<Discovery>,
     plan: Arc<Plan>,
+    reads_friendly_fire: bool,
     vfs: Arc<Vfs>,
     options: Arc<DiscoveryOptions>,
     root: Option<PathBuf>,
@@ -344,6 +345,7 @@ impl Launch {
         let mut launch = Self {
             discovery: Arc::new(discovery),
             plan: Arc::new(Plan::default()),
+            reads_friendly_fire: false,
             vfs,
             options: Arc::new(options),
             root,
@@ -384,6 +386,11 @@ impl Launch {
         launch.read_developer_keys();
         launch.resolve();
         Some(launch)
+    }
+
+    /// Includes guests about to run on_init, before the runtime is available.
+    pub fn reads_friendly_fire(&self) -> bool {
+        self.reads_friendly_fire
     }
 
     /// Only prewarm offscreen world pipelines for a selected RTT guest.
@@ -874,6 +881,12 @@ impl Launch {
                 }
             }
         }
+        // Recompute on live toggles too, without scanning packages in the network loop.
+        self.reads_friendly_fire = plan.order.iter().any(|id| {
+            let manifest = &self.discovery.packages[id].manifest;
+            manifest.permissions.contains("net.sync")
+                && manifest.api_version().is_ok_and(|api| api >= fnv_codemod::ApiVersion::V04)
+        });
         self.plan = Arc::new(plan);
     }
 

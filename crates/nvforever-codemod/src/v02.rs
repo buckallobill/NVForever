@@ -57,7 +57,7 @@ pub use vfx_render::{
 pub use audio_3d::{MusicLayerSpec, SoundSource};
 pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};
 pub use input_camera::{AxisKind, CameraLayerPatch};
-pub use spatial_query::RayHit;
+pub use spatial_query::{PlacedRef, RayHit};
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
     EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,

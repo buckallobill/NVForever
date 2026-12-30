@@ -919,6 +919,13 @@ impl Plugin for CoopPlugin {
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
             )
+            .add_systems(
+                Update,
+                codemod_sync::publish_friendly_fire
+                    .after(take_events)
+                    .before(nvf_play::PlaySet::Scripts)
+                    .before(codemod_sync::pump),
+            )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             // Always: this player's own menus pause the world in single player too
@@ -1517,6 +1524,7 @@ impl Coop {
     /// [`loopback::Udp`] with its secret, any other code through [`connect::guest_link`],
     /// with the password typed.
     fn start_joining(&mut self, at: &str) {
+        self.codemod.guest_friendly_fire = None;
         if let Some((addr, secret)) = crate::split::parse_join(at) {
             // One token for every run of player 2's game in this lobby (`split::p2_token`).
             let token = crate::split::p2_token(secret);
@@ -1562,6 +1570,7 @@ impl Coop {
     /// host is not asked about this game again. `code` is the lobby's, joined by when the
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
+        self.codemod.guest_friendly_fire = None;
         self.carried = Some((code.to_string(), *r));
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
@@ -3222,6 +3231,7 @@ fn take_events(
     loc: Option<Res<Location>>,
     mut listen: Option<ResMut<nvf_play::coop_listen::Listen>>,
     (mut social, mut audio, mut tables): (Option<ResMut<nvf_play::coop_social::Social>>, Option<ResMut<nvf_play::coop_audio::SharedAudio>>, Option<ResMut<nvf_play::coop_tables::Tables>>),
+    mod_launch: Option<Res<nvf_codemods::codemods::Launch>>,
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -3258,6 +3268,7 @@ fn take_events(
     let is_host = link.is_host();
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
+    let guest_mods = mod_launch.as_deref().filter(|_| !is_host);
     for e in link.events() {
         if !is_host && matches!(e, Event::HostRestarting | Event::RelReset { .. }) {
             if let Some(t) = tables.as_deref_mut() {
@@ -3266,6 +3277,9 @@ fn take_events(
         }
         if let (true, Event::Left(id) | Event::RelReset { id }, Some(t)) = (is_host, &e, tables.as_deref_mut()) {
             forget_pack_replies(*id, t);
+        }
+        if let Some(launch) = guest_mods {
+            coop.codemod.observe_guest_rule(&e, launch.reads_friendly_fire());
         }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             use nvf_play::coop_tables::game::LISTEN;

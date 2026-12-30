@@ -219,6 +219,10 @@ declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
     value: (id: FormId) -> { form: FormId },
+    --- API 0.3+, game.read.
+    weight: (id: FormId) -> number?,
+    -- "Quest Item", "Non-Playable", "Power Armor", "Weapon", "Armor"
+    keywords_or_flags: (id: FormId) -> { string },
     --- API 0.4. The form's displayed name.
     name: (id: FormId) -> string?,
     --- API 0.4.
@@ -662,6 +666,10 @@ declare spatial: {
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
     raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
+    -- The height of the surface of the water a point is in or over, nil where there is none
+    -- (api 0.4, game.read). Dry ground in a cell that has water gets an answer too: compare it
+    -- with the ground. Rays go through water.
+    water_height: (pos: Vec3) -> (number?, HostError?),
 }
 
 declare events_v02: {
@@ -796,6 +804,11 @@ declare dialogue_audio: {
     say_line: (actor: FormId, text: string, audio_asset: string?, duration_secs: number) -> (boolean?, HostError?),
 }
 declare dialogue: typeof(dialogue_audio)
+
+-- API 0.2, game.read.
+declare world: {
+    find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
+}
 
 declare quests_world: {
     register_quest: (spec: { quest_key: string, title: string, description: string?, priority: number?, active: boolean? }) -> (OwnedHandle?, HostError?),
@@ -939,6 +952,8 @@ type ReplicatedEntityState = {
 }
 
 declare coop_net: {
+    -- API 0.4, net.sync.
+    friendly_fire: (() -> (boolean?, HostError?))?,
     get_lobby_status: () -> LobbyStatus,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -1238,6 +1253,9 @@ type ActiveRagdollSpec = {
 }
 
 declare anim_ik: {
+    -- API 0.3, anim.rig.
+    -- Last propagated actor bone in game space. Poll to renew the sample.
+    actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
     cancel_motion: (ticket: number) -> (boolean?, HostError?),

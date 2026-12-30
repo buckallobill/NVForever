@@ -194,6 +194,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    crate::api_v031::install_spatial_v04(lua)?;
     install_forms_and_ui(lua)?;
     install_forms_v04(lua, &nvf)?;
     install_radio_audio(lua, &nvf)?;

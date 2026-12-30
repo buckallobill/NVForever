@@ -301,6 +301,7 @@ fn function_result(
         Err(message) => GuestError::from(message),
     };
     scope.state().discard_sources(&scope.owner);
+    scope.state().callback_failed(&scope.owner);
     Err(error)
 }
 
