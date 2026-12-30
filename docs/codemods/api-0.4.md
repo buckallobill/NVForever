@@ -94,6 +94,30 @@ motion tier design and budgets.
 All API `0.1`–`0.3.1` tokens (including `net.sync` and consent-gated
 `render.shader`) remain available under `api = "0.4"`.
 
+#### Physical rig command results
+
+[design] Create the rig on the gameplay instance. In either motion callback,
+`set-modes`, `set-targets`, `impulse-at`, `set-hit-reactions` and `set-death-hold`
+return the following results for an actor in the call.
+
+| Result | What the mod can do |
+| --- | --- |
+| Success | The command is queued. Losing control or replacing the rig before the step can cancel it. Motors need a powered body and a usable joint. |
+| `not-found` | Check `body-states` for the requested indices. A new rig may need a physics step before its bodies are available. A missing index rejects the entire list. |
+| `denied` | Stop driving the actor. The message identifies dialogue, unconsciousness, death, scripted animation, missing ownership or co-op host control. Resume after suspension ends or release the handle in gameplay. A held death stays under mod control until handoff. |
+| `invalid-arg` | Check the arguments, the current actor batch and the call limits. The 256-command budget includes requests refused by the engine. |
+
+[design] The host drives shared NPCs. A guest can still pose them locally
+and drive its own player. For a powered or limp root, motion distance follows
+the last physics position. Each mod can keep its four nearest controlled roots
+beyond 4,096 units updating every fourth frame. Extra updates require both
+the pose claim and the rig handle that set the root mode. Releasing just
+the pose claim leaves distance measured at the physics root. If another
+handle keeps the rig alive after the driver leaves, the root returns to
+kinematic unless a new driver takes over in that step. Returning the root
+to kinematic restores ordinary distance checks. Suspended distant roots
+use no slot. Only loaded actors qualify. No extra cells are loaded.
+
 ### Luau package
 
 Use a matching engine and `fnvtool` build with Luau API 0.4 support. A build

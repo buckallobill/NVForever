@@ -1954,7 +1954,7 @@ pub(crate) mod tests {
     /// its root upright at the origin) on a loaded cell. Its ragdoll is one sphere on its
     /// pelvis: of radius -1 when `empty` (it converts to no body: a build of no bodies),
     /// else 8. `death`: its clips have a death pose; `refused`: the failing-build aid names it.
-    fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
+    pub(crate) fn killed(empty: bool, death: bool, refused: bool) -> (World, Entity) {
         use fnv_collide::ragdoll::RagdollBody;
         use fnv_collide::{CollisionObject, Motion, Shape};
         let mut world = World::new();
