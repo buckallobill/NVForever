@@ -545,6 +545,10 @@ extender functions listed here. It does not reach the rest of the extender libra
 answers `not-found`, "unknown gameplay function". The typed interfaces above are the fast
 and convenient path for the common verbs.
 
+Two host-only companion queries use the same gate [design]. `IsToldToWait`
+and `GetCoopLeader` are NVForever names outside the extender catalogue.
+See the [examples and argument rules](../codemods/api-0.3.md#gameplay-functions-through-scriptcall).
+
 Extender functions that `script.call` reaches [design; the test
 `script_call_reaches_the_extender_functions_that_the_design_lists` holds this table to
 the code]:
@@ -553,6 +557,10 @@ the code]:
 | Family | Functions |
 | --- | --- |
 | Pip-Boy | `TogglePipBoy` |
+| Player and HUD | `GetDebugModeState`, `IsAiming`, `GetIsActivationPromptShown` |
+| Controls | `GetControl`, `GetKeyName`, `IsControlPressed` |
+| Actors and idles | `GetIsRagdolled`, `StopIdle` |
+| Weapon records | `GetAttackDamage`, `GetWeaponNumProjectiles` |
 | Actor queries | `GetPlayerGrabbedRef`, `GetPackageTarget`, `RemoveMerchantContainer` |
 | Faction reactions | `GetFactionReaction`, `ModFactionReaction` |
 | References | `GetFirstRef`, `GetFirstRefInCell`, `GetNextRef`, `GetNumRefs`, `GetNumRefsInCell`, `GetRefs`, `GetRefsInCell`, `GetParentWorldspace`, `IsPersistent`, `GetOwner` |
