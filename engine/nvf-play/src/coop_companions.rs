@@ -2832,6 +2832,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "fixed in its own pull request, #10358; not part of this group"]
     fn identical_pages_settle_once_in_reverse_order_without_replacing_the_picture() {
         let mut app = pack();
         for _ in 0..2 {

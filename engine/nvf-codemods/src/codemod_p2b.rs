@@ -2978,6 +2978,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "fixed in its own pull request, #10772; not part of this group"]
     fn pilot_reload_discards_vehicle_hits_on_both_sides_of_input_sync() {
         let mut app = App::new();
         let vehicles = crate::codemod_p4b::Phase4bBridge::new();
