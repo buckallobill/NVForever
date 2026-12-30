@@ -1468,21 +1468,35 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
     })
 }
 
-/// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
-/// Cleared automatically every frame in `PreUpdate` AND on owner retirement so no vanilla
-/// control can ever remain permanently suppressed!
+/// Per-frame requests clear after activation. Persistent control blocks last until
+/// explicitly released or their owner retires.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
+    prompts: BTreeMap<(u32, String), crate::reticle::Prompt>,
     /// Controls a mod holds shut until it lets them go or ends (`game-controls.set-blocked`,
     /// #8669): not cleared each frame.
     blocked: Vec<(String, Control)>,
 }
 
 impl ControlConsumeState {
+    /// Whether there is any per-frame state to clear. Persistent blocks survive the clear.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty() && !self.wheel.contains(&true) && self.prompts.is_empty()
+    }
+
+    pub fn request_prompt(
+        &mut self,
+        order: u32,
+        owner: String,
+        prompt: crate::reticle::Prompt,
+    ) {
+        self.prompts.insert((order, owner), prompt);
+    }
+
+    pub fn requested_prompt(&self) -> Option<&crate::reticle::Prompt> {
+        self.prompts.first_key_value().map(|(_, prompt)| prompt)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
@@ -1527,18 +1541,20 @@ impl ControlConsumeState {
         }
     }
 
-    /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
+    /// Clear all per-frame requests after activation.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
+        self.prompts.clear();
         self.entries.clear();
     }
 
-    /// Retire all suppressions owned by `owner`.
+    /// Retire all requests and blocks owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
-        let before = self.entries.len() + self.blocked.len();
+        let before = self.entries.len() + self.blocked.len() + self.prompts.len();
         self.entries.retain(|(o, _)| o != owner);
+        self.prompts.retain(|(_, o), _| o != owner);
         self.blocked.retain(|(o, _)| o != owner);
-        before - self.entries.len() - self.blocked.len()
+        before - self.entries.len() - self.blocked.len() - self.prompts.len()
     }
 }
 

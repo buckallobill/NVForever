@@ -107,6 +107,7 @@ mod bindings {
             "nvforever:api/anim-events@0.4.0": nvforever_codemod::v04::anim_events,
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
+            "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
             "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
@@ -159,7 +160,7 @@ thread_local! {
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
 /// check is "this version or newer" rather than a list a newer version falls
-/// through (#8471). Spellings are `0.1`, `0.2`, `0.3`, `0.3.1`, `0.4`.
+/// through (#8471). Spellings include `0.3.1`, `0.4` and `0.4.1`.
 fn api_version_tuple() -> (u32, u32, u32) {
     let v = nvforever_codemod::codemod::api_version();
     let mut parts = v.split('.');
@@ -184,7 +185,7 @@ fn is_v031_or_newer() -> bool {
 }
 
 fn is_v04() -> bool {
-    nvforever_codemod::codemod::api_version() == "0.4"
+    api_version_tuple() >= (0, 4, 0)
 }
 
 impl ScriptHost {
@@ -253,7 +254,13 @@ impl ScriptHost {
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
-    HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?))
+    let result =
+        HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?));
+    // Event errors are logged and recovered, so the outer transaction can still commit.
+    if result.is_err() && is_v04() {
+        nvforever_codemod::v04::crosshair::discard_prompt();
+    }
+    result
 }
 
 fn log_error(result: Result<(), String>) {

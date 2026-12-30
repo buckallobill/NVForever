@@ -1273,6 +1273,32 @@ interface screen-v04 {
     size: func() -> option<screen-size>;
 }
 
+// Requires ui.overlay.
+interface crosshair {
+    use nvforever:api/types@0.1.0.{error};
+
+    record prompt-line {
+        key: option<string>,
+        hold: bool,
+        action: string,
+    }
+    record prompt-spec {
+        action: string,
+        name: option<string>,
+        key: option<string>,
+        form: option<u32>,
+        weight: option<f32>,
+        value: option<f32>,
+        note: option<string>,
+        grey: bool,
+        lines: list<prompt-line>,
+    }
+    /// Request the local activation prompt for this frame. Lowest load ordinal wins.
+    prompt: func(spec: prompt-spec) -> result<_, error>;
+    /// Drop only this caller’s pending prompt writes in the current callback.
+    discard-prompt: func();
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1284,6 +1310,7 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import crosshair;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;
@@ -1316,6 +1343,7 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import crosshair;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;

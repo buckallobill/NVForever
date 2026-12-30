@@ -190,12 +190,87 @@ fn parse_str_list(t: &Table, key: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+fn parse_prompt(value: Value) -> Result<nvforever_codemod::v04::crosshair::PromptSpec> {
+    use nvforever_codemod::v04::crosshair::{PromptLine, PromptSpec};
+    let Value::Table(t) = value else {
+        return Err(Error::runtime("expected a prompt table"));
+    };
+    let action = |row: &Table| {
+        opt_str(row, "action")?.ok_or_else(|| Error::runtime("missing prompt action"))
+    };
+    let form = match t.get::<Value>("form")? {
+        Value::Nil => None,
+        Value::Integer(i) if i > 0 => Some(i as u32),
+        Value::Number(n) if n.fract() == 0.0 && n > 0.0 => Some(checked_u32(n, "form")?),
+        _ => return Err(Error::runtime("expected a nonzero item form id")),
+    };
+    let mut lines = Vec::new();
+    match t.get::<Value>("lines")? {
+        Value::Nil => {}
+        Value::Table(rows) => {
+            // Reject holes and non-array keys as well as a fifth row.
+            let mut count = 0;
+            for pair in rows.pairs::<Value, Value>() {
+                let (k, _) = pair?;
+                if !matches!(k, Value::Integer(1..=4))
+                    && !matches!(k, Value::Number(n) if n.fract() == 0.0 && (1.0..=4.0).contains(&n))
+                {
+                    return Err(Error::runtime("expected up to four prompt lines"));
+                }
+                count += 1;
+            }
+            for i in 1..=count {
+                let row = rows.raw_get::<Table>(i)?;
+                lines.push(PromptLine {
+                    key: opt_str(&row, "key")?,
+                    hold: opt_bool(&row, "hold")?.unwrap_or(false),
+                    action: action(&row)?,
+                });
+            }
+        }
+        _ => return Err(Error::runtime("expected a prompt lines array")),
+    }
+    Ok(PromptSpec {
+        action: action(&t)?,
+        name: opt_str(&t, "name")?,
+        key: opt_str(&t, "key")?,
+        form,
+        weight: opt_f32(&t, "weight")?,
+        value: opt_f32(&t, "value")?,
+        note: opt_str(&t, "note")?,
+        grey: opt_bool(&t, "grey")?.unwrap_or(false),
+        lines,
+    })
+}
+
 pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
     install_forms_and_ui(lua)?;
     install_forms_v04(lua, &nvf)?;
+    let hud: Table = nvf.get("hud_overlay")?;
+    hud.set(
+        "prompt",
+        lua.create_function(|lua, value: Value| {
+            let spec = match parse_prompt(value) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    return multi_err(
+                        lua,
+                        HostError {
+                            code: nvforever_codemod::types::ErrorCode::InvalidArg,
+                            message: e.to_string(),
+                        },
+                    )
+                }
+            };
+            match nvforever_codemod::v04::crosshair::prompt(&spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     install_radio_audio(lua, &nvf)?;
     install_combat_vats(lua, &nvf)?;
     install_camera_cinematic(lua, &nvf)?;

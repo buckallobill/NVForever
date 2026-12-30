@@ -337,8 +337,13 @@ pub(crate) struct WordsRoot;
 pub(crate) struct LimbRoot;
 #[derive(Component)]
 pub(crate) struct MeterRoot;
+/// The two hand-built pieces a replacement needs and the native tile slots they cover.
 #[derive(Component)]
-pub(crate) struct PromptTexts;
+pub(crate) enum PromptPart {
+    Texts,
+    Filled,
+    Tile,
+}
 /// The hand-built corner messages', quest lines' and subtitles' areas
 /// (`corner_messages.rs`, `quest_messages.rs`, `script_hud.rs`); their queues and clocks
 /// still run, only their nodes are hidden [design].
@@ -366,7 +371,7 @@ pub fn kept_pieces(ui: &Ui) -> Vec<TileId> {
 /// health and action points corners (with the compass, the condition row and the ammo),
 /// the sneak word, the crosshair, the radiation meter. The other pieces' roots carry their
 /// own markers ([`EnemyPiece`], [`WordsRoot`], [`LimbRoot`], [`MeterRoot`],
-/// [`PromptTexts`], [`MessagesArea`], [`QuestArea`], [`SubtitlesArea`], [`BreathRoot`]).
+/// [`PromptPart`], [`MessagesArea`], [`QuestArea`], [`SubtitlesArea`], [`BreathRoot`]).
 #[derive(Component, Clone, Copy, Default)]
 pub(crate) struct DrawnByTiles;
 
@@ -409,16 +414,36 @@ pub fn root_drawn(ui: &Ui, menu: TileId) -> bool {
 pub(crate) fn hide_hand_built(
     menus: Res<TileMenus>,
     script: Res<crate::script::ScriptState>,
-    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<PromptTexts>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>)>,
+    replacement: Option<Res<crate::reticle::ShownModPrompt>>,
+    mut told: Local<bool>,
+    mut prompts: Query<(&PromptPart, &mut Visibility), Without<SubtitlesArea>>,
+    mut nodes: Query<&mut Visibility, (Or<(With<DrawnByTiles>, With<EnemyPiece>, With<WordsRoot>, With<LimbRoot>, With<MeterRoot>, With<MessagesArea>, With<QuestArea>, With<BreathRoot>)>, Without<SubtitlesArea>, Without<PromptPart>)>,
     mut subtitles: Query<&mut Visibility, With<SubtitlesArea>>,
 ) {
     let menu = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).and_then(|rt| rt.game.ui_tree.menu(super::draw::HUD_MENU).map(|m| (&rt.game.ui_tree, m)));
-    let hide = hide(*menus, menu.is_some(), menu.is_some_and(|(ui, m)| root_drawn(ui, m)));
+    let drawn = menu.is_some_and(|(ui, m)| root_drawn(ui, m));
+    let hide = hide(*menus, menu.is_some(), drawn);
     // Before any early return: the area has no drawer of its own to show it again, so
     // it would stay hidden once the tree lost the menu (a load's rebuild).
     subtitles.iter_mut().for_each(|mut v| {
         v.set_if_neq(subtitles_visibility(hide));
     });
+    // Switch the already painted slots too, even while a menu holds the last HUD.
+    let replacing = hide.pieces && drawn && replacement.is_some_and(|p| p.0);
+    if replacing && !*told {
+        info!("tiles: HUDMainMenu uses the code mod's activation prompt");
+        *told = true;
+    }
+    for (part, mut v) in &mut prompts {
+        let hidden = match part {
+            PromptPart::Tile => replacing,
+            // The reticle sets the filled cross's own visibility (movement lock, etc.).
+            PromptPart::Filled if !hide.pieces || replacing => continue,
+            PromptPart::Filled => true,
+            PromptPart::Texts => hide.pieces && !replacing,
+        };
+        v.set_if_neq(if hidden { Visibility::Hidden } else { Visibility::Inherited });
+    }
     if !hide.pieces {
         return;
     }

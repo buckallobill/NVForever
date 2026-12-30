@@ -703,7 +703,14 @@ export type ProjectileSpec = {
 
 export type HudStroke = { x: number, y: number, color: Rgba, width: number?, z_order: number?, ttl_secs: number? }
 export type VanillaHudElement = "crosshair" | "compass" | "hp" | "ap" | "ammo" | "sneak"
+export type PromptLine = { key: string?, hold: boolean?, action: string }
+export type PromptSpec = {
+    action: string, name: string?, key: string?, form: FormId?,
+    weight: number?, value: number?, note: string?, grey: boolean?, lines: { PromptLine }?,
+}
 declare hud_overlay: {
+    -- API 0.4, ui.overlay. Call each tick. Keys name your registered actions, nil uses Activate.
+    prompt: (spec: PromptSpec) -> (boolean?, HostError?),
     set_vanilla_hud_hidden: (element: VanillaHudElement, hidden: boolean) -> (boolean?, HostError?),
     draw_image: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_line: (spec: HudStroke & { x2: number, y2: number }) -> (OwnedHandle?, HostError?),

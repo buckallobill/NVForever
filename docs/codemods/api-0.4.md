@@ -76,6 +76,7 @@ checks.
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
 | `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
+| `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -157,6 +158,7 @@ permissions = ["events", "audio.radio"]
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
 | `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
+| `crosshair` | `nvf.hud_overlay.prompt` | `v04::crosshair` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -461,3 +463,37 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+## Replacing the activation prompt for one frame
+
+In 0.4, `nvf.hud_overlay.prompt(spec)` (`ui.overlay`) returns `true` or
+`nil, err`. Call it each tick while the interaction is available.
+Request the prompt during gameplay before the UI pass. Audio callbacks
+and requests after the HUD collects this frame's prompts return
+`wrong-stage`. Renew the request from the next tick if needed.
+
+```luau
+nvf.hud_overlay.prompt({
+    action = "Take", name = "Coolant Pump", weight = 1.5, value = 7,
+    note = "Auxiliary unit", lines = {{key = "inspect", hold = true, action = "Inspect"}},
+})
+```
+
+Only `action` is required (1–64 UTF-8 bytes). `name` allows 0–96 bytes
+and `note` up to 64 bytes below the name. Text cannot contain control
+characters. `key` names your registered input action. Its current binding
+follows the input device, with `?` for an unavailable binding. Omit it to
+show Activate. `lines` accepts up to four more rows, each with `action`
+under the same limit, optional `key` and optional `hold` (default false).
+
+Supply an item base `form` for the game's WG/VAL figures. These take priority
+over optional finite, nonnegative `weight` and `value`. Omit all three for
+a prompt without the divider. Set `grey = true` to dim the text.
+
+This only changes what the player sees. Handle input and hold timing separately.
+A replacement hides the world prompt, including any secondary action on it.
+Use `second_action_v04` to register a real second action. The first mod in load
+order wins, with its last request for the frame. Requests expire on the next
+frame or unload. The normal HUD and Quick Loot visibility rules still apply.
+The prompt stays hidden while the enemy bar names the current target.
+A hidden replacement does not change the crosshair.
