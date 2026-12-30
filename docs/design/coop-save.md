@@ -84,11 +84,13 @@ one while a lobby is open (docs/design/coop-shared-progress.md, `nvf_coop`).
 | Stages it claimed, reputation from its own acts in them | `PlayerState::claims` (`coop_joint::ClaimLedger`), replayed when its own world next loads, then cleared | `Game::replay_claims`, `nvf_play::save::replay_claims` |
 | Map markers it found while visiting | its save's found set (the engine part's `map_markers_found`): its own game's, plus the markers it claimed (`ClaimLedger::markers`, taken out of the character as it is written) and every marker this game found by walking near it since its own game was kept (`DataState::found_since_kept`, cleared by `keep_solo`), so one found before the game was flagged a guest (the trip beside the host) is kept too; never the live found set as a whole, nor a marker found in the run before this save was loaded (#6221, #7744) | `nvf_play::save::guest_engine` |
 | Which characters were there for each stage the host set | the host's save, `GameSnapshot::coop_presence` (`coop_joint::SessionPresence`) | `Game::coop_joint_stage` |
-| Story gear checked in at a checkpoint (the Sierra Madre's) | the guest's save, `GameSnapshot::coop_checked`, `coop_checkpoint_gear` | `Game::coop_check_in`, `coop_check_out` |
+| Gear checked in at a checkpoint (including the Sierra Madre and Hidden Valley) | the guest's save, `GameSnapshot::coop_checked`, `coop_checkpoint_gear`, `coop_checkpoint_lent`, `coop_checkpoint_handed` | `Game::coop_check_in`, `coop_check_out` |
+| Personal gear still owed after checkout | The guest's `GameSnapshot::coop_pending_returns` keeps each rejected stack's FormID, count and inventory extras. The locker is free for a new visit. Loading retries each return and keeps any that still fail. | `Game::coop_return_stacks`, `Game::coop_restore_checkpoints` |
+| Borrowed checkpoint gear | The guest's `GameSnapshot::coop_loan_stacks` lists individual loan quantities by item FormID, including held rewards from unclaimed stages. Checkout matches each loan by quantity. For items without stack counts, older saves use `coop_checkpoint_lent`. | `Game::coop_loan_stacks_in_save`, `Game::coop_finish_check_out` |
 | A guest's save request | never a save of the host's kind: at most the host's own autosave comes forward, once per two minutes | `nvf_coop::progress::SaveForward` |
 
-The new fields are optional like §2's: `fnv.game.state/1` stays, a solo game never
-writes them, and a load gives it none (test:
+The new fields are optional like §2's: `fnv.game.state/1` stays, empty fields are omitted,
+and missing fields load with their defaults (test:
 `network_co_ops_save_fields_are_absent_solo_and_round_trip_when_set`, beside §3's).
 
 What a guest loots, buys and wears stays in its own save through the file, after leaving and
