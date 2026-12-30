@@ -43,6 +43,15 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   Story wait (6240, revision 1) carries the host's NPC (u32) and one guest ID
   byte per far player, at most five. An empty body clears the offer. Without
   agreement the scene is unchanged and no teleport is offered.
+  Spatial subtitles (10723, revision 1) use one complete host snapshot
+  when agreed and at least one line needs extra data. It has the kind 17
+  sequence (u32), count (u8, at most 24) and 23-byte records, each followed
+  by a u32 activator reference (zero for the speaker, 0xFFFFFFFF for an
+  unshared activator) and a u8 in-range subtitle override (0 or 1). The body
+  is at most 677 bytes. Both encodings share the host-only guard and sequence.
+  Other snapshots, including clears and unnegotiated links, use kind 17.
+  A guest cannot place an unshared activator. It skips spatial sound and
+  spatial text there, retaining announcements and 2D playback.
 * **Required.** Use for any change that must agree across the lobby, including
   authoritative item transfers or incompatible reliable records. Both builds
   must declare the same required ID and revision. This permits independent PRs

@@ -47,6 +47,8 @@ pub(super) const BLAST_TURN: u32 = 10059;
 /// the key's FormID on the lane, guest to host only. A host without it is sent the plain
 /// [`super::Msg::Unlock`], as before, which it refuses for a lock only its key opens.
 pub(super) const KEY_UNLOCK: u32 = 10433;
+/// Host NPC speech with a talking activator or an in-range subtitle override (#10723).
+pub(super) const LINE_SOURCES: u32 = 10723;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -99,6 +101,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         OUT_COLD => Some("Out-Cold Actors"),
         BLAST_TURN => Some("Placed Explosion Turn"),
         KEY_UNLOCK => Some("Key Unlocks"),
+        LINE_SOURCES => Some("Spatial Subtitles"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
     }
@@ -247,6 +250,12 @@ impl Offer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_subtitles_use_the_issue_id_in_packets_and_offers() {
+        assert_eq!(LINE_SOURCES, 10723);
+        assert!(LOCAL.contains(&Feature { id: LINE_SOURCES, revision: 1, required: false }));
+    }
 
     #[test]
     fn scene_clones_require_matching_optional_offers() {
