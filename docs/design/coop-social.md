@@ -94,10 +94,48 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     pickup puts it in the guest's inventory, the guest takes it out again and holds it, and
     the host's answer (`Loose::Granted` to the one that was first, `Loose::Refused` to any
     other) puts it back or drops it, so two players grabbing one item leave it with exactly
-    one. The units held go back in when the host does not answer in 30 s or the link goes;
-    a refusal for nothing held takes exactly the units it names, none if there are none; a
-    pickup in the frame the host's word that it took the item arrives is asked of the host
-    like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+    one. If the link accepted the request, return the held units after 30 seconds without
+    an answer or on disconnect. If a refusal arrives with no hold, remove only the matching
+    units still available. A pickup in the same frame as the host's deletion goes to the
+    host like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+  - [design] Shared placed items and drops use the same pickup queue. On a stream restart
+    or disconnect, discard unsent pickup requests and their held units. Cancel an expired
+    hold before retrying its request. If the queue fills, defer new drops and cancel new
+    pickups. The host still controls whether the item is available. A stream change blocks
+    pickups and carries until the guest receives the reset.
+  - [design] Disabling a drop transfers nothing. A guest asks for a pickup
+    on deletion. Taking back a drop still in the local queue cancels the drop.
+    Once the link accepts the drop, hold the pickup under its local number
+    until `Made` supplies the host number for the request. A departure waits
+    for this hold too. If the wait ends before `Made`, no pickup request
+    entered the link and the held units stay out of the save.
+    Older item and enable messages cannot restore the drop while the guest
+    waits. Even after a timeout returns the held units for a request the link accepted,
+    the guest waits for an answer or a stream restart before showing the item again.
+    This includes a placed item with shared loot on. A repeated
+    answer has no effect until another request uses that number.
+  - [design] Before a guest's departure autosave, wait up to 30 seconds for outstanding
+    holds to settle. When the host has gone or the wait ends, settle them as on disconnect
+    before saving the inventory.
+  - [design] The host repeats its drop assignments (`Made`) before the fresh
+    sweep on a reconnect by the same guest run. A new run or a change of
+    player in that slot starts without the previous assignments.
+  - [design] A guest's old player drops and NPC death drops stay in its solo
+    save. Hide them while visiting so the player cannot take them into the
+    inventory that goes back into that same save. On disconnect re-enable
+    only drops hidden here that still match the saved reference and base.
+  - [design] A guest sends new drops from its saved counter or the start of
+    the guest range, whichever is higher. Local drops and placements skip
+    occupied numbers. A host drop can reuse a deleted dynamic entry once
+    no pickup, pending send or copy needs it. A live saved item keeps its
+    number even if the drop has the same base. The guest uses its sent copy
+    or makes a fresh local copy and uses the host's number on the wire.
+    On disconnect the guest removes every copy of a host drop, mapped or not.
+    This protection covers drops only. A host-made mine or activator can
+    still change a saved item at the same number. After a load the host
+    can reuse a drop number in either range. Until the new stream confirms
+    a drop, its old copy stays hidden. A change of base retires the known
+    host copy and its collision. No new messages are needed.
 
 ## One conversation per NPC (`nvf_play::coop_talk`)
 
