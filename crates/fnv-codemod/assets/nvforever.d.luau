@@ -790,6 +790,8 @@ declare dialogue_audio: {
 declare dialogue: typeof(dialogue_audio)
 
 declare quests_world: {
+    -- content.define. New active objectives and completions use the game's quest notices.
+    -- Stage or text changes alone are silent. Restoring a save does not replay notices.
     register_quest: (spec: { quest_key: string, title: string, description: string?, priority: number?, active: boolean? }) -> (OwnedHandle?, HostError?),
     set_quest_stage: (quest_key: string, stage: number, log_entry: string?) -> (boolean?, HostError?),
     set_quest_objective: (quest_key: string, obj_id: number, text: string, target: any, state: "active" | "completed" | "failed") -> (boolean?, HostError?),
