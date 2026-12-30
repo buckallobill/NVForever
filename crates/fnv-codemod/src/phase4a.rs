@@ -194,6 +194,28 @@ pub enum RigCommand {
     DeathHold { actor: u32, seconds: f32 },
 }
 
+impl RigCommand {
+    pub fn actor(&self) -> u32 {
+        match self {
+            Self::SetModes { actor, .. }
+            | Self::SetTargets { actor, .. }
+            | Self::Impulse { actor, .. }
+            | Self::HitReactions { actor, .. }
+            | Self::DeathHold { actor, .. } => *actor,
+        }
+    }
+}
+
+/// Engine decisions recorded with a motion call, after argument validation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum RigRefusal {
+    Guest,
+    NotOwned,
+    Suspended(SuspendReason),
+    MissingRig,
+    MissingBody(u16),
+}
+
 /// A rig's bodies: their bones' names and each one's joint parent body
 /// (-1 for the root).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -272,6 +294,7 @@ pub struct CallBuffer {
     actors: Vec<u32>,
     pub keys: Vec<(u32, AnimKey)>,
     pub rig: Vec<RigCommand>,
+    rig_attempts: usize,
     /// `motion-debug` shapes, at most [`MAX_DEBUG_LINES`] lines and
     /// [`MAX_DEBUG_LABELS`] labels.
     pub debug: Vec<DebugShape>,
@@ -329,14 +352,20 @@ impl CallBuffer {
     }
 
     pub fn push_rig(&mut self, command: RigCommand) -> Result<(), KeyError> {
-        let actor = match &command {
-            RigCommand::SetModes { actor, modes } => {
+        self.check_rig(&command)?;
+        self.rig.push(command);
+        Ok(())
+    }
+
+    /// Charge even an engine refusal: it takes an answer on the capture tape.
+    pub(crate) fn check_rig(&mut self, command: &RigCommand) -> Result<(), KeyError> {
+        match command {
+            RigCommand::SetModes { modes, .. } => {
                 if modes.len() > MAX_RIG_BODIES {
                     return Err(KeyError::BadRigCommand("too many bodies"));
                 }
-                *actor
             }
-            RigCommand::SetTargets { actor, targets } => {
+            RigCommand::SetTargets { targets, .. } => {
                 if targets.len() > MAX_RIG_BODIES {
                     return Err(KeyError::BadRigCommand("too many bodies"));
                 }
@@ -355,10 +384,8 @@ impl CallBuffer {
                         ));
                     }
                 }
-                *actor
             }
             RigCommand::Impulse {
-                actor,
                 point,
                 impulse,
                 ..
@@ -367,23 +394,22 @@ impl CallBuffer {
                 if !finite3(*point) || !size.is_finite() || size > MAX_RIG_IMPULSE {
                     return Err(KeyError::BadRigCommand("impulse not finite or too large"));
                 }
-                *actor
             }
-            RigCommand::HitReactions { actor, .. } => *actor,
-            RigCommand::DeathHold { actor, seconds } => {
+            RigCommand::HitReactions { .. } => {}
+            RigCommand::DeathHold { seconds, .. } => {
                 if !seconds.is_finite() || !(0.0..=MAX_DEATH_HOLD).contains(seconds) {
                     return Err(KeyError::BadRigCommand("a death hold is 0 to 3 seconds"));
                 }
-                *actor
             }
-        };
+        }
+        let actor = command.actor();
         if !self.actors.contains(&actor) {
             return Err(KeyError::UnknownActor(actor));
         }
-        if self.rig.len() >= MAX_RIG_COMMANDS_PER_CALL {
+        if self.rig_attempts >= MAX_RIG_COMMANDS_PER_CALL {
             return Err(KeyError::TooMany);
         }
-        self.rig.push(command);
+        self.rig_attempts += 1;
         Ok(())
     }
 
@@ -714,7 +740,6 @@ pub trait Phase4aHost: Send + Sync {
         Err("package files are unavailable on this host".into())
     }
 
-    /// `actor`'s rig layout, once the engine has built it.
     /// A cache file of `mod_id` (`mod_cache`); `None` when it is not there.
     fn read_cache_file(&self, _mod_id: &str, _name: &str) -> Result<Option<Vec<u8>>, String> {
         Err("this engine keeps no code-mod cache".into())
@@ -724,6 +749,12 @@ pub trait Phase4aHost: Send + Sync {
         Err("this engine keeps no code-mod cache".into())
     }
 
+    /// May this motion instance queue the whole command this frame?
+    fn check_rig_command(&self, _owner: &OwnerScope, _command: &RigCommand) -> Result<(), RigRefusal> {
+        Err(RigRefusal::MissingRig)
+    }
+
+    /// `actor`'s rig layout, once the engine has built it.
     fn rig_info(&self, _actor: u32) -> Option<RigInfo> {
         None
     }
@@ -1062,6 +1093,17 @@ mod tests {
         }
         assert!(!buf.push_debug(label("a")));
         assert_eq!(buf.debug.len(), MAX_DEBUG_LINES + MAX_DEBUG_LABELS);
+    }
+
+    #[test]
+    fn refused_rig_queries_still_count_toward_the_capture_limit() {
+        let mut buf = CallBuffer::for_call(vec![7]);
+        let command = RigCommand::HitReactions { actor: 7, engine: true };
+        for _ in 0..MAX_RIG_COMMANDS_PER_CALL {
+            buf.check_rig(&command).unwrap();
+        }
+        assert_eq!(buf.push_rig(command), Err(KeyError::TooMany));
+        assert!(buf.rig.is_empty());
     }
 
     #[test]

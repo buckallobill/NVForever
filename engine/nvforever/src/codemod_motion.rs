@@ -470,9 +470,12 @@ fn actor_state(actor: u32, player: &Player, phys: &PhysState, frame: &MotionFram
 #[allow(clippy::too_many_arguments)]
 fn pose_finalize(
     bridge: Option<Res<Phase4aBridge>>,
+    coop: Option<Res<nvf_play::coop_progress::CoopProgress>>,
     script: Option<Res<ScriptState>>,
     player: Option<Res<Player>>,
     phys: Option<ResMut<PhysState>>,
+    idles: Query<(&ActorRig, &crate::idles::ActorIdle)>,
+    furniture: Option<Res<crate::furniture::Furnishings>>,
     skeletons: Query<&LiveSkeleton>,
     mut actors: ResMut<MotionActors>,
     mut overrides: ResMut<BoneOverrides>,
@@ -491,11 +494,26 @@ fn pose_finalize(
         actors.last_writes.clear();
         return;
     };
+    let guest = coop.is_some_and(|p| p.role == nvf_play::coop_progress::Role::Guest);
+    // Update can start an idle or seat an actor after npc_weapons and prepare.
+    if !frame.prepared_root.is_empty() || !frame.held.is_empty() {
+        frame.npc_busy.clear();
+        for (rig, idle) in &idles {
+            if idle.0.cur.is_some() {
+                frame.npc_busy.insert(rig.reference);
+            }
+        }
+        if let Some(f) = furniture.as_deref() {
+            frame.npc_busy.extend(f.users_now());
+        }
+    }
+    frame.refresh_rig_control(&bridge, script.as_deref(), guest);
     if actors.roots.is_empty() {
         actors.last_writes.clear();
         return;
     }
-    let claims = bridge.pose_claims();
+    let mut claims = bridge.pose_claims();
+    frame.retain_in_range(&bridge, &mut claims);
     let dt = frame.dt;
     if dt <= 0.0 {
         let MotionActors {
@@ -610,7 +628,7 @@ fn pose_finalize(
             bridge.set_motion_load(&mod_id, frame.load(&mod_id));
             let result = result.map(|mut f| {
                 frame.take_keys(&mod_id, std::mem::take(&mut f.keys));
-                frame.take_rig(&mod_id, std::mem::take(&mut f.rig));
+                frame.take_rig(&bridge, &mod_id, std::mem::take(&mut f.rig));
                 frame.take_debug(&mod_id, std::mem::take(&mut f.debug));
                 f
             });
@@ -866,6 +884,87 @@ mod tests {
             priority,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn finalize_sees_an_idle_started_after_prepare() {
+        use fnv_actor::idle_play::{IdleKeys, IdlePlay};
+        use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost, RigBodyState, RigCommand, RigRefusal,
+            SuspendReason,
+        };
+
+        let actor = 7;
+        let (mut app, root, _, _data, _package) =
+            motion_test_app(actor, &[("root", Transform::IDENTITY)]);
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[
+            Phase4aAction::Command {
+                owner: owner("m"),
+                command: Phase4aCommand::ClaimPose {
+                    token: HandleToken::new(1).unwrap(), actor, spec: ClaimSpec::default(),
+                },
+            },
+            Phase4aAction::Command {
+                owner: owner("m"),
+                command: Phase4aCommand::CreateRig { token: HandleToken::new(2).unwrap(), actor },
+            },
+        ]);
+        bridge.set_rig_body_states(actor, vec![RigBodyState {
+            body: 0, pos: [0.0; 3], rot: Quat::IDENTITY.to_array(),
+            lin_vel: [0.0; 3], ang_vel: [0.0; 3],
+        }]);
+        let cmd = RigCommand::DeathHold { actor, seconds: 1.0 };
+        let worker = owner("m").with_tier(TierKind::Motion);
+        assert_eq!(bridge.check_rig_command(&worker, &cmd), Ok(()));
+        let mut frame = app.world_mut().resource_mut::<MotionFrame>();
+        frame.prepared_root.insert(actor, [0.0; 3]);
+        frame.take_rig(&bridge, "m", vec![cmd.clone()]);
+
+        let mut idle = crate::idles::ActorIdle::default();
+        idle.0.start_clip(
+            fnv_game::idles::IdleSource::Script,
+            crate::ragdoll::tests::clip(),
+            IdlePlay::new(IdleKeys::read(0.0, 1.0, &[]), Some(1)),
+        );
+        app.world_mut().flush();
+        app.world_mut().entity_mut(root).insert(idle);
+        app.update();
+
+        assert_eq!(bridge.check_rig_command(&worker, &cmd), Err(RigRefusal::Suspended(SuspendReason::Scripted)));
+        assert!(app.world_mut().resource_mut::<MotionFrame>().drain_rig(&bridge).is_empty());
+    }
+
+    #[test]
+    fn late_dialogue_blocks_replay_even_when_every_pose_is_held() {
+        use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+
+        let actor = 7;
+        let (mut app, root, _, _data, _package) =
+            motion_test_app(actor, &[("root", Transform::IDENTITY)]);
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        let claim = PoseClaimInfo { actor, ..claim(ClaimBones::All, &[]) };
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: claim.owner.clone(),
+            command: Phase4aCommand::ClaimPose { token: claim.token, actor, spec: claim.spec.clone() },
+        }]);
+        app.world_mut().resource_mut::<MotionFrame>().held.insert(actor);
+        app.world_mut().resource_mut::<MotionActors>().last_writes.insert(actor, vec![Write {
+            key: motion_key("m"), load_order: 0, root, bone: 0, bone_name: "root".into(),
+            claim, higher_covering: Vec::new(), local: Transform::from_xyz(1.0, 0.0, 0.0),
+        }]);
+        app.update();
+        assert!(app.world().resource::<MotionActors>().written.contains(&motion_key("m")));
+
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.dialogue =
+            Some(fnv_game::dialogue::Conversation {
+                actor: fnv_sim::FormId(actor), through: None, line: None, choices: vec![],
+                topic_list: false, lines: 0, then: None, ending: false,
+            });
+        app.update();
+        assert!(app.world().resource::<MotionActors>().written.is_empty());
     }
 
     #[test]
