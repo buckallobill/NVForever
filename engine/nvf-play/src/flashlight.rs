@@ -182,6 +182,7 @@ pub(crate) fn menu_key(
     mut inventory: MessageWriter<OpenInventory>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     sim: Option<Res<crate::sim::SimState>>,
+    dialogue: Option<Res<crate::codemod_hooks::CodemodDialogueHooks>>,
     modals: Option<Res<crate::codemod_hooks::CodemodModalHooks>>,
     locks: crate::seamless::fade::LockSources,
 ) {
@@ -201,7 +202,12 @@ pub(crate) fn menu_key(
     let may = nv.is_some() || key_may_switch(light.on, script_holds_pipboy(&locks));
     let light_on_hold = may && !input.bindings.split_moved(Control::ToggleLight);
     let threshold = hold_seconds(sim.as_ref().and_then(|s| s.world.setting_f32("fPlayerPipBoyLightTimer")));
-    match hold.step_with_threshold(input.pressed(Control::MenuMode), input.just_pressed(Control::MenuMode), time.delta_secs(), playing, light_on_hold, threshold) {
+    // A complete tap or a zero threshold can fire here, before Scripts consumes Tab.
+    // Only reserve Menu Mode. A separate Toggle Light press still works below.
+    let dialogue_tab = input.keys.just_pressed(KeyCode::Tab)
+        && input.bindings.get(Control::MenuMode).key == Some(KeyCode::Tab)
+        && dialogue.is_some_and(|b| b.0.takes_dialogue_exit());
+    match hold.step_with_threshold(input.pressed(Control::MenuMode), input.just_pressed(Control::MenuMode), time.delta_secs(), playing && !dialogue_tab, light_on_hold, threshold) {
         KeyOutcome::Nothing => {}
         KeyOutcome::OpenInventory => {
             inventory.write(OpenInventory);
@@ -217,6 +223,12 @@ pub(crate) fn menu_key(
             info!("flashlight: Toggle Light ignored, a script has disabled the player's controls (Pip-Boy)");
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+pub fn run_menu_key(world: &mut World) {
+    use bevy::ecs::system::RunSystemOnce;
+    world.run_system_once(menu_key).unwrap();
 }
 
 #[cfg(test)]

@@ -620,6 +620,13 @@ impl Plugin for InputSwitchPlugin {
 pub mod test_support {
     use super::*;
 
+    /// Feed a physical key to the device selector in a standalone play world.
+    pub fn switch_on_key(world: &mut World, key: KeyCode) {
+        world.init_resource::<SwitchingInput>();
+        world.resource_mut::<SwitchingInput>().keyboard_input(key, true);
+        automatic(world);
+    }
+
     pub fn keyboard(app: &mut App, code: KeyCode, down: bool, repeat: bool) {
         use bevy::input::{keyboard::{Key, KeyboardInput}, ButtonState};
         app.world_mut().write_message(KeyboardInput {

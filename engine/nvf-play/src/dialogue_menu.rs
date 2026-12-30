@@ -207,6 +207,8 @@ pub struct MenuView {
 #[derive(Resource, Default)]
 pub struct DialogueMenu {
     pub view: Option<MenuView>,
+    /// [design] Programmatic dialogue in Playing needs native buttons even with touch enabled.
+    pub native_in_play: bool,
     pub selected: usize,
     first: usize,
     /// The screen of the conversation this stands for, which its buttons carry.
@@ -1021,8 +1023,8 @@ fn draw(
     mut buttons: Query<&mut ChoiceButton>,
     (hint, glyphs, touch): (Res<GoodbyeHint>, Res<crate::pad::PadGlyphs>, Res<crate::dialogue_touch::TouchDialogue>),
 ) {
-    // Touch presenters require Dialogue. A listener stays in Playing.
-    if touch.enabled && !crate::coop_listen::holds_input() {
+    // Touch presenters require Dialogue. Listeners and programmatic dialogue stay in Playing.
+    if touch.enabled && !menu.native_in_play && !crate::coop_listen::holds_input() {
         for e in &roots { commands.entity(e).despawn(); }
         *shown = None;
         return;
@@ -1078,6 +1080,12 @@ fn draw(
             b.1.clone_from(&menu.list);
         }
     }
+}
+
+#[cfg(feature = "test-support")]
+pub fn run_draw(world: &mut World) {
+    use bevy::ecs::system::RunSystemOnce;
+    world.run_system_once(draw).unwrap();
 }
 
 #[cfg(test)]

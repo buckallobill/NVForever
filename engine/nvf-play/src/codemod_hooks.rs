@@ -248,6 +248,10 @@ pub struct ActivatorPromptView {
 }
 
 pub trait DialogueHooks: Send + Sync {
+    /// Reserve Menu Mode before the dialogue consumes an exit from the last UI pass.
+    fn takes_dialogue_exit(&self) -> bool {
+        false
+    }
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView>;
     fn resolve_bridge_ref(&self, world_ref: u32) -> u32;
     fn resolve_world_ref(&self, raw_ref: u32) -> u32;

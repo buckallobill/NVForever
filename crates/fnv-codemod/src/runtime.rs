@@ -2732,7 +2732,12 @@ impl Host {
         ))
     }
 
-    /// Invoke `on-dialogue-choice` on the owning API 0.2 mod for a programmatic
+    /// [design] Before API 0.4, goodbye rows closed without calling the owner.
+    pub fn supports_goodbye_replies(&self, owner_mod_id: &str) -> bool {
+        self.mods.iter().any(|m| m.id == owner_mod_id && m.api >= ApiVersion::V04)
+    }
+
+    /// Invoke `on-dialogue-choice` on the owning API 0.2+ mod for a programmatic
     /// dialogue tree. Returns `None` if the mod is absent, lacks `dialogue.write`,
     /// does not export `on-dialogue-choice`, or traps.
     pub fn run_dialogue_choice(

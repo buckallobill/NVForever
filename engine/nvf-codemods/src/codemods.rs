@@ -37,9 +37,13 @@ pub(crate) fn run_dialogue_choice(
     sim: &mut nvf_play::sim::SimState,
     owner_mod_id: &str,
     event: &fnv_codemod::phase2c::DialogueChoiceEvent,
+    goodbye: bool,
 ) -> Option<fnv_codemod::phase2c::DialogueResponse> {
     let host = session_ref(rt).and_then(|s| s.host.clone())?;
     let mut guard = host.try_lock().ok()?;
+    if goodbye && !guard.supports_goodbye_replies(owner_mod_id) {
+        return None;
+    }
     nvf_play::script::with_world(rt, sim, |rt| {
         guard.run_dialogue_choice(owner_mod_id, Some(&mut rt.game), event)
     })

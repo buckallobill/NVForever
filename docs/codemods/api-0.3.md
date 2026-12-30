@@ -290,14 +290,14 @@ decided this frame (a pose's inputs, say), as bytes the mod encodes itself.
 
 ## Dialogue actions and exits
 
-> **Warning [design]:** In `dialogue-audio`, `choice.goodbye = true` closes
-> the conversation immediately and skips `on_dialogue_choice`. Reserve it
-> for exits that have no side effects.
+[design] Through API 0.3.1, choosing a `goodbye = true` row or leaving with
+Tab or Escape closes the dialogue without calling `on_dialogue_choice`.
+API 0.4 adds [goodbye replies](api-0.4.md#goodbye-replies).
 
 For an action such as accepting a quest, set `goodbye = false` on the choice.
 Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
-See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L2364).
+See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs).
 
 ## Gameplay functions through `script.call`
 
