@@ -1617,6 +1617,17 @@ impl Session {
         }
     }
 
+    // A Hello can replace the stream after the game drained its events.
+    // Check for that under the same lock as the push.
+    fn send_pack_reply(&mut self, to: u8, item: Vec<u8>) -> bool {
+        if !self.is_host() || self.events.iter().any(|e| {
+            matches!(e, Event::RelReset { id } | Event::Left(id) if *id == to)
+        }) {
+            return false;
+        }
+        self.peers.iter_mut().find(|p| p.id == to).is_some_and(|p| p.rel.push_reply(item))
+    }
+
     fn radio_sync(&self) -> bool {
         // Pre-stream items survive repeated Welcomes. Wait for the agreed
         // stream so a new host agreement cannot inherit queued radio actions.
@@ -2750,13 +2761,23 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
-                for item in p.rel.receive_at(frame, now) {
+                let incoming = p.rel.receive_at(frame, now);
+                let total = incoming.len();
+                for (index, item) in incoming.into_iter().enumerate() {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
                         continue;
                     }
                     // Each item passes the host's rules for its kind before the game has it.
                     match self.guard.admit_item(id, &item, now) {
                         Verdict::Accept => self.push_event(Event::Reliable { id, item }),
+                        Verdict::Drop(Reason::Rate) if crate::action::is_pack_page(&item) => {
+                            // The guest already moved these items. Retry this page
+                            // and everything behind it through the same guard.
+                            if let Some(p) = self.peers.iter_mut().find(|p| p.id == id) {
+                                p.rel.defer_tail(total - index);
+                            }
+                            break;
+                        }
                         // A thrown mine dropped here (no state yet, too far, too fast) is the
                         // guest's mine lost: the game side is told which, to give it back.
                         Verdict::Drop(reason) if reason != Reason::Bounds => {
@@ -3712,6 +3733,12 @@ impl Link {
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&self, to: Option<u8>, item: Vec<u8>) -> bool {
         self.with(|s| s.send_reliable(to, item))
+    }
+
+    /// Queue a pack reply unless the guest stream ended or both queues filled.
+    #[must_use]
+    pub fn send_pack_reply(&self, to: u8, item: Vec<u8>) -> bool {
+        self.with(|s| s.send_pack_reply(to, item))
     }
 
     /// [`Session::send_codemod_unreliable`].
@@ -5376,6 +5403,26 @@ mod tests {
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
     }
 
+    #[test]
+    fn a_new_guest_stream_cannot_inherit_a_deferred_pack_reply() {
+        let (hub, mut host, guest, mut now) = host_with_raw_guest();
+        for _ in 0..crate::rel::MAX_UNACKED {
+            assert!(host.send_reliable(Some(1), vec![1]));
+        }
+        assert!(host.send_pack_reply(1, vec![11]));
+        let Role::Guest { token, .. } = &guest.role else { panic!("a guest") };
+        let hello = Msg::Hello { token: *token, lobby: 0, proof: guest.admission.hello(), name: "A".into(), offer: Default::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        now += Duration::from_millis(10);
+        host.tick(now);
+        assert!(!host.send_pack_reply(1, vec![10]));
+        assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert!(host.send_pack_reply(1, vec![42]));
+        let stream = &mut host.peers[0].rel;
+        stream.acked(1);
+        assert_eq!(stream.pending(), 0);
+    }
+
     /// A known token's Hello (the host was silent a while) starts the stream again but is
     /// not a game started again; a new token at the guest's address is.
     #[test]
@@ -6325,6 +6372,38 @@ mod tests {
         assert_eq!(items, vec![vec![5, 1], vec![6, 7], vec![5, 2]]);
         assert!(host.guard_stats().dropped.contains(&(Kind::Item(5), Reason::Rule("no sevens"), 1)));
         assert_eq!(host.bad_messages(1), 1);
+    }
+
+    #[test]
+    fn a_rate_limited_pack_page_and_its_tail_arrive_once_in_order() {
+        use crate::action::{Action, Actions, AnyBlob, ANYONE};
+        let (h, g) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        let mut rules = Actions::default();
+        rules.register(61, Rate { burst: 6.0, per_sec: 3.0 }, Box::new(AnyBlob));
+        host.add_rule(Actions::kind(), Box::new(rules));
+        let mut guest = Session::join_on(Box::new(g), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let mut now = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut guest], &mut now, step, |seen| welcomed(&seen[1]));
+        assert!(host.send_reliable(Some(1), vec![1]));
+        run(&mut [&mut host, &mut guest], &mut now, step, |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        let mut sent: Vec<_> = (1..=7).map(|i| Action {
+            game: 61, from: ANYONE, table: 0, blob: vec![9, 1, 0, 0, 0, 1, i, 0, 0, 0, 1, 0, 1],
+        }.encode().unwrap()).collect();
+        sent.push(vec![5, 1]);
+        for item in &sent {
+            assert!(guest.send_reliable(None, item.clone()));
+        }
+        let seen = run(&mut [&mut host, &mut guest], &mut now, step, |seen| {
+            seen[0].iter().any(|e| matches!(e, Event::Reliable { item, .. } if item.as_slice() == [5, 1]))
+        });
+        let got: Vec<_> = seen[0].iter().filter_map(|e| match e {
+            Event::Reliable { item, .. } => Some(item.clone()),
+            _ => None,
+        }).collect();
+        assert_eq!(got, sent);
+        assert!(host.guard_stats().dropped.iter().any(|&(k, r, _)| k == Actions::kind() && r == Reason::Rate));
     }
 
     /// The per-address byte counts keep to [`TRAFFIC_ADDRS`] however many addresses send,

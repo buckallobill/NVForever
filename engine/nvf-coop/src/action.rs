@@ -34,6 +34,11 @@ pub(crate) fn is_audio(item: &[u8]) -> bool {
     item.starts_with(&[ACTION, AUDIO])
 }
 
+/// Companion inventory moves (game 61, InvMoves tag 9).
+pub fn is_pack_page(item: &[u8]) -> bool {
+    item.starts_with(&[ACTION, 61]) && item.get(HEAD) == Some(&9)
+}
+
 /// The most an action's blob takes [design: one stock page of a trade, with room].
 pub const BLOB_MAX: usize = 1024;
 /// The sender byte of a guest's action: the host stamps the real one.
