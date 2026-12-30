@@ -1037,10 +1037,28 @@ impl Game<'_> {
         actor: FormId,
         info: FormId,
     ) -> Result<bool, Refusal> {
+        let guest = self.party.acting.or_else(|| self.party.direct_guest(leader, actor));
+        self.coop_companion_line_from(guest, leader, actor, info)
+    }
+
+    /// The companions' wire supplies the sender even before its stand-in is known.
+    pub fn coop_companion_line_from(
+        &mut self,
+        guest: Option<u8>,
+        leader: CharacterId,
+        actor: FormId,
+        info: FormId,
+    ) -> Result<bool, Refusal> {
+        if guest.is_some_and(|id| self.party_companion_interrupted(id, actor)) {
+            return Err(Refusal::Conditions(format!("the conversation with {actor} was interrupted")));
+        }
         // A Party-mode talk the host ran up to its last choices said the lines before them
         // already, and what they changed may have closed the way for a new talk.
         let lead = self.party_led_to(leader, actor, info).map_or(Lead::Unknown, Lead::Choice);
         let joined = self.coop_companion_run(leader, actor, lead, info)?;
+        if let Some(id) = guest {
+            self.party_companion_answered(id, actor);
+        }
         // The companion's reply is heard and read by the guest: said at its stand-in, the
         // lines the host sends the guests (`nvforever::coop`) carry it.
         if let Some(topic) = self.dialogue_view().info(&info).and_then(|d| d.topic) {

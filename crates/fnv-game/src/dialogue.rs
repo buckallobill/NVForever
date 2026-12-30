@@ -2262,12 +2262,16 @@ impl<'a> Game<'a> {
     /// script runs again when it is said again.
     fn keep_unanswered_line(&mut self, speaker: FormId) {
         let Some(info) = self.last_line_said else { return };
-        let dv = self.dialogue_view();
-        let unanswered = dv.info(&info).is_some_and(|d| d.say_once && !d.choices.is_empty() && !d.has(info_flag::GOODBYE));
-        if unanswered && self.said.contains(&(speaker, info)) {
+        if self.unanswered_info(speaker, info) {
             self.said.remove_info(info);
             tracing::info!("dialogue: {} {info} was cut off before its choices were answered: it may be said again", self.data.name(speaker));
         }
+    }
+
+    /// A stored Party offer has its own last line and keeps its completed results.
+    pub(crate) fn unanswered_info(&self, speaker: FormId, info: FormId) -> bool {
+        self.dialogue_view().info(&info).is_some_and(|d| d.say_once && !d.choices.is_empty() && !d.has(info_flag::GOODBYE))
+            && self.said.contains(&(speaker, info))
     }
 
     /// The line being said is about to be cut by an end that is ours alone
@@ -2329,8 +2333,7 @@ impl<'a> Game<'a> {
         // Its Dialogue package is done with the conversation (#6807), unless that went
         // through a talking activator (#10301) or the world cut it short (#10678).
         let cut = matches!(reason, ended::BROKEN | ended::COMBAT | ended::ACTOR_GONE);
-        if !(cut && self.offer_cut_talk_again(c.actor, c.through)) {
-            self.cut_talks.remove(&c.actor);
+        if !(cut && self.offer_cut_talk_again(c.actor, c.through, crate::ai::CutTalk::Local)) {
             self.let_go_talked_package(c.actor, c.through);
         }
         // A force greet held by the last line's end script ([`Game::hold_force_greet`]),
