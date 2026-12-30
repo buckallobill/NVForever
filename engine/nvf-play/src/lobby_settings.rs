@@ -25,9 +25,9 @@
 //!
 //! **Moved rows.** `kill-in-conversation`, `extra-coop-games` and `coop-ask` used to be rows
 //! of the Settings page and `[Settings]` lines of `NVForever.ini`. When the lobby file has no
-//! line for a row, the row's old `[Settings]` line is read as its starting value, once (the
-//! first write of the lobby file then holds it); after that the lobby file owns it and
-//! `NVForever.ini` is neither read nor written for these rows (they are not Settings rows).
+//! line for a row, the row starts from its old `[Settings]` line until the first save of lobby
+//! rows. Saving the Join Lobby preference leaves these rows alone. Once a row is in the
+//! lobby file, its old line has no effect. Lobby changes never write `NVForever.ini`.
 //!
 //! **A session.** The host's own values count: a guest's game shows the host's values,
 //! read-only ([`LobbySettings::set_host`], set by nvforever's replication from the host's
@@ -80,6 +80,17 @@ use std::path::PathBuf;
 /// The file beside `NVForever.ini`, and its INI section.
 pub const FILE_NAME: &str = "coop-lobby.ini";
 pub const SECTION: &str = "Lobby";
+// [design] Local to Join Lobby, outside ROWS so the host never sends or sets it.
+const LAST_CODE: &str = "last-online-code";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Remember {
+    #[default]
+    Off,
+    On,
+    Last(nvf_coop::online::Code),
+}
+
 /// A row's old place, for the migration.
 const LEGACY_SECTION: &str = crate::settings::SECTION;
 /// What a guest's rows say while the host's values are shown.
@@ -319,6 +330,7 @@ lobby_rows! {
 /// guest in its session.
 #[derive(Resource, Default, Clone, Debug, PartialEq, Eq)]
 pub struct LobbySettings {
+    pub(crate) remember: Remember,
     /// Row key -> kept text, for the rows that were set (or read from a file); the others
     /// are at their default.
     own: BTreeMap<String, String>,
@@ -511,7 +523,12 @@ impl LobbySettings {
     /// there takes its old `[Settings]` line of `legacy` (the settings INI's text, or empty),
     /// else its default. The second value says what was wrong: lines that are not valid.
     pub fn parse_in(rows: &[RowSpec], text: &str, legacy: &str) -> (LobbySettings, Vec<String>) {
-        let mut out = LobbySettings::default();
+        let remember = match ini_get(text, SECTION, LAST_CODE).as_deref() {
+            Some("on") => Remember::On,
+            Some(code) => nvf_coop::online::Code::parse(code).map_or(Remember::Off, Remember::Last),
+            None => Remember::Off,
+        };
+        let mut out = LobbySettings { remember, ..default() };
         let mut bad = Vec::new();
         for r in rows {
             match ini_get(text, SECTION, r.key) {
@@ -544,6 +561,16 @@ impl LobbySettings {
     /// `[Lobby]`, its other lines kept. A row never set has no line, so it follows its default
     /// (and, for the rows that moved, the old settings line) until it is.
     pub fn render_in(&self, rows: &[RowSpec], base: &str) -> String {
+        let text = self.render_rows(rows, base);
+        match self.remember {
+            Remember::Off if ini_get(base, SECTION, LAST_CODE).is_none() => text,
+            Remember::Off => ini_set(&text, SECTION, LAST_CODE, "off"),
+            Remember::On => ini_set(&text, SECTION, LAST_CODE, "on"),
+            Remember::Last(code) => ini_set(&text, SECTION, LAST_CODE, &code.to_string()),
+        }
+    }
+
+    fn render_rows(&self, rows: &[RowSpec], base: &str) -> String {
         rows.iter().filter(|r| self.own.contains_key(r.key)).fold(base.to_string(), |t, r| ini_set(&t, SECTION, r.key, &self.raw_in(rows, r.key, false)))
     }
 }
@@ -557,15 +584,20 @@ pub fn file_for(settings_ini: &std::path::Path) -> PathBuf {
     settings_ini.with_file_name(FILE_NAME)
 }
 
-fn read(path: &std::path::Path) -> String {
+fn read_base(path: &std::path::Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            warn!("lobby settings: {} not read: {e}", path.display());
-            String::new()
-        }
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("{} not read: {e}", path.display())),
     }
+}
+
+// Loading can fall back to defaults. A write needs the actual contents.
+fn read(path: &std::path::Path) -> String {
+    read_base(path).unwrap_or_else(|e| {
+        warn!("lobby settings: {e}");
+        String::new()
+    })
 }
 
 /// Read the lobby settings once at the start (module notes), after the settings INI's rows.
@@ -603,28 +635,89 @@ pub fn load(world: &mut World) {
     world.insert_resource(settings);
 }
 
-/// Write the lobby settings, keeping the file's other lines.
-fn save(world: &World) {
-    let Some(path) = world.get_resource::<LobbySettingsFile>().and_then(|f| f.0.clone()) else { return };
-    let Some(settings) = world.get_resource::<LobbySettings>() else { return };
+/// Apply the choice for this run even if the file cannot be updated. A failed opt-out
+/// must stay off while the Join screen offers to retry it.
+pub(crate) fn set_remember(world: &mut World, remember: Remember) -> bool {
+    let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
+    // A welcome can match this run's cache while another run has changed the file.
+    settings.remember = remember;
+    save(world, Change::Preference)
+}
+
+/// [design] Only a host's welcome can replace a remembered online code.
+pub fn welcomed(world: &mut World, code: nvf_coop::online::Code) {
+    if world.get_resource::<LobbySettings>().is_some_and(|s| s.remember != Remember::Off) {
+        set_remember(world, Remember::Last(code));
+    }
+}
+
+enum Change {
+    Rows,
+    Preference,
+}
+
+/// Save only the part that changed, keeping the file's other lines.
+fn save(world: &mut World, change: Change) -> bool {
+    let Some(path) = world.get_resource::<LobbySettingsFile>().and_then(|f| f.0.clone()) else { return true };
+    let Some(mut settings) = world.get_resource_mut::<LobbySettings>() else { return false };
     let written = guard_write(&path, None).map_err(|e| e.to_string()).and_then(|()| {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
-        std::fs::write(&path, settings.render_in(ROWS, &read(&path))).map_err(|e| format!("{}: {e}", path.display()))
-    });
-    match written {
-        Ok(()) => {
-            // Read the file back as the next start reads it: it must hold what was written.
-            let (back, _) = LobbySettings::parse_in(ROWS, &read(&path), "");
-            if back.own == settings.own {
-                info!("lobby settings: {} row(s) written to {} and read back", settings.own.len(), path.display());
-            } else {
-                warn!("lobby settings: {} read back differs from what was written", path.display());
+        // Both writers must read, edit and verify under the same OS lock. Keep the
+        // lock file in place so a waiting game and a new arrival lock the same file.
+        let lock_path = path.with_extension("ini.lock");
+        guard_write(&lock_path, None).map_err(|e| e.to_string())?;
+        let lock = std::fs::File::options().read(true).write(true).create(true).truncate(false)
+            .open(&lock_path).map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        lock.lock().map_err(|e| format!("{}: {e}", lock_path.display()))?;
+        let base = read_base(&path)?;
+        let saved = LobbySettings::parse_in(&[], &base, "").0.remember;
+        let text = match change {
+            Change::Rows => {
+                // Respect a newer opt-out without opting this run in on a row edit.
+                if saved == Remember::Off {
+                    settings.remember = Remember::Off;
+                }
+                settings.render_rows(ROWS, &base)
             }
+            Change::Preference => {
+                // A welcome cannot opt back in. Enabling an already enabled preference
+                // must not erase a code saved by another run.
+                let keep_saved = matches!(
+                    (settings.remember, saved),
+                    (Remember::Last(_), Remember::Off) | (Remember::On, Remember::Last(_))
+                );
+                // A retry after a partial write must clear a malformed value too.
+                let unchanged = match settings.remember {
+                    Remember::Off => ini_get(&base, SECTION, LAST_CODE).is_none_or(|v| v == "off"),
+                    choice => choice == saved,
+                };
+                if keep_saved || unchanged {
+                    settings.remember = saved;
+                    return Ok(());
+                }
+                settings.render_in(&[], &base)
+            }
+        };
+        std::fs::write(&path, &text).map_err(|e| format!("{}: {e}", path.display()))?;
+        let back = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        match change {
+            Change::Rows if LobbySettings::parse_in(ROWS, &back, "").0.own == settings.own => {
+                info!("lobby settings: {} row(s) written to {} and read back", settings.own.len(), path.display());
+            }
+            // A truncated or invalid preference would also parse as Off.
+            Change::Preference if back == text => {
+                info!("lobby settings: join preference read back from {}", path.display());
+            }
+            _ => return Err(format!("{} read back differs from what was written", path.display())),
         }
-        Err(e) => warn!("lobby settings: not saved: {e}"),
+        Ok(())
+    });
+    if let Err(e) = &written {
+        warn!("lobby settings: not saved: {e}");
     }
+    written.is_ok()
 }
 
 /// Row `key`'s own text, or the default: what a choice row's list shows.
@@ -714,7 +807,7 @@ pub fn set_text(world: &mut World, key: &str, text: &str) -> bool {
     if before.as_ref() != settings.own.get(key) {
         info!("lobby settings: {key} {}", settings.own[key]);
     }
-    save(world);
+    save(world, Change::Rows);
     true
 }
 
@@ -775,6 +868,136 @@ mod tests {
         app.add_plugins(LobbySettingsPlugin);
         app.world_mut().run_system_once(load).unwrap();
         app
+    }
+
+    #[test]
+    fn last_online_code_is_local_opt_in_and_can_be_forgotten() {
+        let dir = temp_dir("last-code");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut app = app_with_file(Some(ini.clone()));
+        let code = nvf_coop::online::Code::parse("k7qm2x").unwrap();
+        welcomed(app.world_mut(), code);
+        assert!(!path.exists());
+        set_remember(app.world_mut(), Remember::On);
+        welcomed(app.world_mut(), code);
+        let mut next = app_with_file(Some(ini));
+        let settings = next.world().resource::<LobbySettings>();
+        assert_eq!(settings.remember, Remember::Last(code));
+        assert!(!settings.host_rows().iter().any(|(key, _)| key == LAST_CODE));
+        set_remember(next.world_mut(), Remember::Off);
+        assert!(!read(&path).contains("K7Q-M2X"));
+        assert_eq!(LobbySettings::parse_in(ROWS, &read(&path), "").0.remember, Remember::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn opting_in_does_not_replace_an_unreadable_lobby_file() {
+        let dir = temp_dir("unreadable-code");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let original = b"[Lobby]\nfriendly-fire=1\n;\xff\n";
+        std::fs::write(&path, original).unwrap();
+        let mut app = app_with_file(Some(ini));
+        set_remember(app.world_mut(), Remember::On);
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        assert!(set_text(app.world_mut(), "coop-ask", "0"));
+        assert_eq!(std::fs::read(&path).unwrap().as_slice(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overlapping_row_save_and_opt_out_wait_for_the_same_lock_and_reread_the_file() {
+        use std::sync::{mpsc, Barrier};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let original = "[Lobby]\nlast-online-code=K7Q-M2X\n";
+        std::fs::write(&path, original).unwrap();
+        let ready = Barrier::new(3);
+        let (done, finished) = mpsc::channel();
+        std::thread::scope(|scope| {
+            // Hold both games at the lock, each with the same cached code.
+            let lock = std::fs::File::create(path.with_extension("ini.lock")).unwrap();
+            lock.lock().unwrap();
+            for change in [Change::Rows, Change::Preference] {
+                let mut world = World::new();
+                world.insert_resource(LobbySettingsFile(Some(path.clone())));
+                world.insert_resource(LobbySettings::parse_in(&[], original, "").0);
+                let ready = &ready;
+                let done = done.clone();
+                scope.spawn(move || {
+                    ready.wait();
+                    match change {
+                        Change::Rows => assert!(set_text(&mut world, "friendly-fire", "1")),
+                        Change::Preference => {
+                            set_remember(&mut world, Remember::Off);
+                        }
+                    }
+                    done.send(()).unwrap();
+                });
+            }
+            ready.wait();
+            assert_eq!(finished.recv_timeout(Duration::from_millis(250)), Err(mpsc::RecvTimeoutError::Timeout));
+            // A writer that read before locking would lose this intervening edit.
+            std::fs::write(&path, format!("{original}other=keep\n")).unwrap();
+            drop(lock);
+        });
+        let back = read(&path);
+        assert_eq!(ini_get(&back, SECTION, "other").as_deref(), Some("keep"));
+        assert_eq!(ini_get(&back, SECTION, "friendly-fire").as_deref(), Some("1"));
+        assert_eq!(ini_get(&back, SECTION, LAST_CODE).as_deref(), Some("off"));
+    }
+
+    #[test]
+    fn an_older_run_cannot_restore_a_forgotten_code_or_revert_a_lobby_row() {
+        let dir = temp_dir("shared-home");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut first = app_with_file(Some(ini.clone()));
+        set_remember(first.world_mut(), Remember::On);
+        welcomed(first.world_mut(), nvf_coop::online::Code::parse("K7QM2X").unwrap());
+        assert!(set_text(first.world_mut(), "friendly-fire", "0"));
+        let mut guest = app_with_file(Some(ini.clone()));
+        assert!(set_text(first.world_mut(), "friendly-fire", "1"));
+        welcomed(guest.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, "friendly-fire").as_deref(), Some("1"));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("ABC-123"));
+        // The first game's next welcome can match its cache, but differ from the file.
+        welcomed(first.world_mut(), nvf_coop::online::Code::parse("K7QM2X").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+        let mut other = app_with_file(Some(ini));
+        set_remember(first.world_mut(), Remember::Off);
+        assert!(set_text(other.world_mut(), "coop-ask", "0"));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("off"));
+        welcomed(guest.world_mut(), nvf_coop::online::Code::parse("DEF456").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("off"));
+        assert_eq!(guest.world().resource::<LobbySettings>().remember, Remember::Off);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_unrelated_row_cannot_opt_in_and_enabling_does_not_erase_a_newer_code() {
+        let dir = temp_dir("stale-off");
+        let ini = dir.join("NVForever.ini");
+        let path = file_for(&ini);
+        let mut first = app_with_file(Some(ini.clone()));
+        let mut other = app_with_file(Some(ini.clone()));
+        let mut enabling = app_with_file(Some(ini));
+        let code = nvf_coop::online::Code::parse("K7QM2X").unwrap();
+        set_remember(first.world_mut(), Remember::On);
+        welcomed(first.world_mut(), code);
+
+        set_remember(enabling.world_mut(), Remember::On);
+        assert_eq!(enabling.world().resource::<LobbySettings>().remember, Remember::Last(code));
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+
+        assert!(set_text(other.world_mut(), "coop-ask", "0"));
+        assert_eq!(other.world().resource::<LobbySettings>().remember, Remember::Off);
+        welcomed(other.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(ini_get(&read(&path), SECTION, LAST_CODE).as_deref(), Some("K7Q-M2X"));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
