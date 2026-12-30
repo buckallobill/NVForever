@@ -9462,6 +9462,117 @@ mod tests {
         assert!(!sneaks(state, true, false));
     }
 
+    fn far_fight_app() -> (App, FormId, FormId) {
+        use nvf_play::{script::ScriptState, sim::SimState};
+
+        let (actor, target, cell) = (FormId(0x721), FormId(0xFF00_0042), FormId(0x720));
+        let mut table = fnv_sim::RefTable::default();
+        let mut p = placed(actor.0, false);
+        p.sig = *b"ACHR";
+        p.cell = Some(cell);
+        p.pos = [20.0; 3];
+        table.refs.insert(actor, p);
+        let refs: &fnv_sim::RefTable = Box::leak(Box::new(table));
+        let forms: &fnv_sim::FormStore = Box::leak(Box::default());
+        let mut script = ScriptState::over_plugins(&[]);
+        let game = &mut script.rt.as_mut().unwrap().game;
+        *game = crate::outfits::tests::game(fnv_sim::World::new(forms, refs, default()));
+        let world = crate::outfits::tests::empty_world_data();
+        let residents = crate::residents::tests::with_undrawn_walker(&world, game, actor);
+        let mut streamer = crate::distant_objects::tests::test_streamer();
+        streamer.coop_areas.push(fnv_ai::LoadedArea { space: fnv_nav::Space::Interior(cell.0), cells: default() });
+        let mut coop = Coop::new(String::new());
+        let session = Session::host_on(Box::new(NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        coop.link = Some(Link::new(session).unwrap());
+        let mut peer = Peer { actor: Some(target), ..default() };
+        peer.samples.push_back((0.0, PlayerState::at(Place::Interior(cell.0), [30.0; 3], 0.0)));
+        coop.peers.insert(1, peer);
+        // The walker has no equipment, so its blow always lands in reach.
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(world).insert_resource(streamer).insert_resource(residents)
+            .insert_resource(script).insert_resource(SimState { forms, refs, world: fnv_sim::World::new(forms, refs, default()) })
+            .insert_resource(nvf_play::combat::Combat::for_test_sighted_gun(FormId(0x722), 1.0))
+            .init_resource::<CombatStats>().init_resource::<Time>().add_systems(Update, far_combat::far_fights);
+        (app, actor, target)
+    }
+
+    #[test]
+    fn a_far_fight_respects_the_pre_start_handler() {
+        use nvf_play::script::ScriptState;
+
+        for (action, out_cold, hits) in [
+            ("SetFunctionValue 1", false, 1),
+            ("SetFunctionValue 0", false, 0),
+            ("actor.SetUnconscious 1\nSetFunctionValue 1", true, 0),
+        ] {
+            let (mut app, actor, target) = far_fight_app();
+            {
+                let mut script = app.world_mut().resource_mut::<ScriptState>();
+                let game = &mut script.rt.as_mut().unwrap().game;
+                game.coop_actors.insert(target, "Guest".into());
+                // An order to attack the host covers guests too, but the walker
+                // has not started combat with this guest yet.
+                assert!(game.start_combat(actor, FormId::PLAYER_REF));
+                game.run_source(&format!(r#"SetEventHandler "ITR:OnPreStartCombat" (Begin Function {{ref actor, ref target}}
+PrintC "asked"
+{action}
+End)"#), default()).unwrap();
+            }
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(2));
+            app.update();
+            let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert_eq!(game.console_out, ["asked"]);
+            assert_eq!(game.is_out_cold(actor), out_cold);
+            assert_eq!(app.world().resource::<CombatStats>().coop_hits.len(), hits, "{action}");
+            let coop = app.world().resource::<Coop>();
+            assert_eq!(coop.npc_attacks.contains_key(&actor.0), hits != 0);
+            assert_eq!(coop.far.fighters.contains_key(&actor.0), hits != 0);
+            assert_eq!(game.awareness.engage.contains_key(&actor), hits != 0);
+        }
+    }
+
+    #[test]
+    fn a_far_fighter_with_a_target_cannot_hit_while_down() {
+        use nvf_play::script::ScriptState;
+
+        let (mut app, actor, target) = far_fight_app();
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            assert!(script.rt.as_mut().unwrap().game.start_combat(actor, target));
+        }
+        let step = |app: &mut App, hits: usize| {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(2));
+            app.update();
+            assert_eq!(app.world().resource::<CombatStats>().coop_hits.len(), hits);
+            assert_eq!(usize::from(app.world().resource::<Coop>().npc_attacks[&actor.0].attacks), hits);
+        };
+        step(&mut app, 1);
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert!(game.knock_out(actor, fnv_game::unconscious::Cause::KnockedDown, None));
+            assert_eq!(game.combat_target_of(actor), Some(target));
+        }
+        step(&mut app, 1);
+        assert!(!app.world().resource::<Coop>().far.fighters.contains_key(&actor.0));
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            assert!(!game.awareness.engage.contains_key(&actor));
+            game.time += fnv_game::unconscious::KNOCKDOWN_DOWN;
+            assert_eq!(game.tick_knockouts(0.0), vec![actor]);
+        }
+        step(&mut app, 1);
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.time += fnv_game::unconscious::GETUP_MAX;
+            let _ = game.tick_knockouts(0.0);
+            assert!(!game.is_out_cold(actor));
+        }
+        step(&mut app, 2);
+    }
+
     #[test]
     fn an_undrawn_guest_companion_keeps_its_sneak_flag() {
         let mut scripts = nvf_play::script::ScriptState::over_plugins(&[]);
