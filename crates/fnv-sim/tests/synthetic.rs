@@ -1059,6 +1059,7 @@ fn enable_parent_chains() {
     assert!(!w.is_enabled(id(CHILD_SAME)).unwrap());
     assert!(w.is_enabled(id(CHILD_OPPOSITE)).unwrap());
     assert!(w.is_enabled(id(GRANDCHILD)).unwrap());
+    assert_eq!(w.enable_source(id(GRANDCHILD)), Some(id(KEY_REF)));
     // Item activation ignores the enabled state (observed in game), the state stays.
     assert!(matches!(w.activate(p, id(CHILD_SAME)).unwrap().outcome, Outcome::PickedUp { .. }));
     assert!(!w.is_enabled(id(CHILD_SAME)).unwrap());
@@ -1073,6 +1074,21 @@ fn enable_parent_chains() {
     let fresh = World::new(&f.forms, &f.refs, SimConfig::default());
     fresh.is_enabled(id(GRANDCHILD)).unwrap();
     assert_eq!(fresh.changed().count(), 0);
+}
+
+#[test]
+fn only_a_resolved_parent_chain_controls_the_child() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (child, parent) = (id(CHILD_SAME), id(KEY_REF));
+    w.keep_own_enable(child);
+    assert_eq!(w.enable_source(child), None);
+    w.set_enable_parent(child, Some(parent));
+    assert_eq!(w.enable_source(child), Some(parent));
+    w.set_enable_parent(parent, Some(child));
+    assert_eq!(w.enable_source(child), None, "a cycle uses the child's flag");
+    w.set_enable_parent(parent, Some(FormId(0xdead)));
+    assert_eq!(w.enable_source(child), None, "a missing ancestor does too");
 }
 
 /// `World::presence_serial` moves with every change that can change whether a reference
