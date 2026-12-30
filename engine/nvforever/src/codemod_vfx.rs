@@ -791,11 +791,12 @@ pub fn drive_vfx(
     mut point_lights: Query<&mut PointLight>,
     mut spot_lights: Query<&mut SpotLight>,
     mut transforms: Query<(&mut Transform, &mut Visibility)>,
-    (sky, travels, swaps, play, script): (
+    (sky, travels, swaps, play, hold, script): (
         Option<Res<crate::sky::SkyState>>,
         Option<MessageReader<nvf_play::Travel>>,
         Option<MessageReader<nvf_play::seamless::PlaceSwap>>,
         Option<Res<State<nvf_play::PlayState>>>,
+        Option<Res<nvf_play::coop_hold::CoopHold>>,
         Option<Res<nvf_play::script::ScriptState>>,
     ),
 ) {
@@ -820,17 +821,15 @@ pub fn drive_vfx(
     // queued puffs belong to the old place.
     let travelled = travels.is_some_and(|mut events| events.read().count() > 0);
     let swapped = swaps.is_some_and(|mut events| events.read().count() > 0);
-    let reset_dust = travelled || swapped
-        || play.is_some_and(|s| {
-            matches!(
-                s.get(),
-                nvf_play::PlayState::Loading | nvf_play::PlayState::Menu
-            )
-        });
+    let play = play.map_or(nvf_play::PlayState::Playing, |s| *s.get());
+    let reset_dust = travelled || swapped || play == nvf_play::PlayState::Loading;
     if state.dust.running() {
         if reset_dust {
             state.dust.retire(&mut commands, None);
-        } else {
+        } else if nvf_play::coop_hold::world_goes_on(
+            play,
+            hold.as_deref().copied().unwrap_or_default(),
+        ) {
             let eye = cam
                 .single()
                 .map_or(Vec3::INFINITY, GlobalTransform::translation);
@@ -2136,9 +2135,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn idle_dust_is_free_and_only_nearby_puffs_take_a_slot() {
-        use nvf_play::seamless::{PlaceSwap, SwapMode};
+    fn setup_dust_test_app() -> (App, impl Fn(f32)) {
+        use nvf_play::seamless::PlaceSwap;
         let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
         app.add_message::<nvf_play::Travel>().add_message::<PlaceSwap>();
         app.world_mut().spawn((
@@ -2149,7 +2147,7 @@ mod tests {
             },
             Transform::IDENTITY,
         ));
-        let emit = |x| {
+        let emit = move |x| {
             let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
             spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
             spec.lifetime = 0.12;
@@ -2161,6 +2159,57 @@ mod tests {
             }));
         };
         app.update();
+        (app, emit)
+    }
+
+    #[test]
+    fn menu_dust_waits_for_the_shared_world_to_step() {
+        use nvf_play::{coop_hold::CoopHold, PlayState};
+
+        let (mut app, emit) = setup_dust_test_app();
+        let cards = |app: &App| app.world().resource::<CodemodVfxState>().dust.len();
+        app.insert_resource(State::new(PlayState::Playing));
+        emit(1.0);
+        app.update();
+        assert_eq!(cards(&app), 3);
+
+        // Each frame is 50 ms. Both puffs must outlast their 120 ms lifetime
+        // while the menu holds the world, including the one emitted in it.
+        app.insert_resource(State::new(PlayState::Menu));
+        emit(2.0);
+        for _ in 0..4 {
+            app.update();
+            assert_eq!(cards(&app), 6);
+        }
+        app.insert_resource(State::new(PlayState::Playing));
+        app.update();
+        assert_eq!(cards(&app), 6);
+
+        app.insert_resource(State::new(PlayState::Menu));
+        app.insert_resource(CoopHold::of(&[true], true));
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(cards(&app), 6);
+        app.insert_resource(CoopHold::of(&[false], true));
+        app.update();
+        assert_eq!(cards(&app), 6);
+        app.update();
+        assert_eq!(cards(&app), 0);
+
+        emit(1.0);
+        app.update();
+        assert_eq!(cards(&app), 3);
+        app.insert_resource(State::new(PlayState::Loading));
+        emit(2.0);
+        app.update();
+        assert_eq!(cards(&app), 0);
+    }
+
+    #[test]
+    fn idle_dust_is_free_and_only_nearby_puffs_take_a_slot() {
+        use nvf_play::seamless::{PlaceSwap, SwapMode};
+        let (mut app, emit) = setup_dust_test_app();
         emit(9000.0);
         app.update();
         let state = app.world().resource::<CodemodVfxState>();
@@ -2220,6 +2269,7 @@ mod tests {
             assert!(!app.world().resource::<CodemodVfxState>().dust.running());
         }
         emit(1.0);
+        let bridge = app.world().resource::<Phase2aBridge>();
         bridge.apply_action(Phase2aAction::Scope(ScopeEvent::OwnerRetired {
             owner: owner("dust", 1),
             reason: fnv_codemod::RetireReason::Unload,

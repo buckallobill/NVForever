@@ -464,6 +464,181 @@ fn dynamic_weather_example_runs_reloads_and_retires_cleanly() {
 }
 
 #[test]
+fn wrong_function_return_discards_only_dust_and_allows_the_next_call() {
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "dust-return"
+name = "Dust return"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Dust function result"
+permissions = ["script.functions", "vfx.draw"]
+function-prefix = "Dust_"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.path().join("main.luau"),
+        r#"
+local first = true
+function on_init()
+    assert(script.register_function("Dust_Return", {}, "int"))
+end
+function on_call()
+    local pos = {x=0,y=0,z=0}
+    assert(vfx.emit_dust({pos=pos, vel=pos, color={r=1,g=1,b=1},
+                          strength=1, size=4, lifetime=1}))
+    if first then
+        first = false
+        assert(vfx.burst_particles({position=pos, lifetime=1, burst_count=1}))
+        return "wrong type"
+    end
+    return 7
+end
+"#,
+    )
+    .unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let effects = Arc::new(RecordingPhase2aHost::default());
+    let mut h = host();
+    h.set_phase2a_host(effects.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+
+    let err = h
+        .call_function(&mut game, "Dust_Return", &ctx(), vec![])
+        .unwrap_err();
+    assert!(matches!(err.code, ErrorCode::WrongType));
+    assert!(matches!(
+        effects.take_commands().as_slice(),
+        [Phase2aCommand::BurstParticles { .. }]
+    ));
+    let value = h
+        .call_function(&mut game, "Dust_Return", &ctx(), vec![])
+        .unwrap();
+    assert_eq!(value, XVal::Num(7.0));
+    assert!(matches!(
+        effects.take_commands().as_slice(),
+        [Phase2aCommand::EmitDust { .. }]
+    ));
+}
+
+#[test]
+fn explicit_guest_function_error_discards_dust_without_luau_recovery() {
+    use fnv_game::functions::codemod::{ParamKind, Signature};
+
+    // Like the reentry test guest, export call-function directly. Fail only
+    // after the host accepted the puff, without calling discard-dust.
+    let wasm = wat::parse_str(
+        r#"
+      (component $root
+        (import "nvforever:api/types@0.1.0" (instance $types
+          (type $val (variant (case "none") (case "int" s32) (case "number" f64) (case "form" u32) (case "text" string)))
+          (export "value" (type (eq $val)))
+          (type $code (enum "not-found" "wrong-type" "not-loaded" "invalid-arg" "denied" "wrong-stage" "failed"))
+          (export "error-code" (type $export-code (eq $code)))
+          (type $err (record (field "code" $export-code) (field "message" string)))
+          (export "error" (type (eq $err)))
+          (type $vec (record (field "x" f32) (field "y" f32) (field "z" f32)))
+          (export "vec3" (type (eq $vec)))))
+        (alias export $types "value" (type $value))
+        (alias export $types "error" (type $error))
+        (alias export $types "vec3" (type $vec3))
+        (import "nvforever:api/weather-sky@0.2.0" (instance $weather
+          (type $color (record (field "r" f32) (field "g" f32) (field "b" f32)))
+          (export "rgb" (type (eq $color)))))
+        (alias export $weather "rgb" (type $rgb))
+        (import "nvforever:api/dust@0.4.0" (instance $dust
+          (alias outer $root $vec3 (type $v))
+          (alias outer $root $rgb (type $c))
+          (alias outer $root $error (type $e))
+          (type $spec (record (field "pos" $v) (field "vel" $v) (field "strength" f32)
+            (field "color" $c) (field "size" f32) (field "lifetime" f32) (field "facing-light" bool)))
+          (export "dust-spec" (type $puff (eq $spec)))
+          (export "emit-dust" (func (param "spec" $puff) (result (result (error $e)))))))
+        (alias export $dust "emit-dust" (func $emit))
+        (core module $abi
+          (memory (export "mem") 1)
+          (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096))
+        (core instance $a (instantiate $abi))
+        (alias core export $a "mem" (core memory $mem))
+        (alias core export $a "realloc" (core func $realloc))
+        (core func $lower (canon lower (func $emit) (memory $mem) (realloc $realloc)))
+        (core module $guest
+          (import "host" "mem" (memory 1))
+          (import "host" "emit" (func $emit (param f32 f32 f32 f32 f32 f32 f32 f32 f32 f32 f32 f32 i32 i32)))
+          (data (i32.const 64) "cancel")
+          (func (export "init") (result i32) i32.const 0)
+          (func (export "config") (param i32 i32))
+          (func (export "visual") (param f32))
+          (func (export "shutdown"))
+          (func (export "dispatch") (param i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+            f32.const 0 f32.const 0 f32.const 0
+            f32.const 0 f32.const 0 f32.const 1
+            f32.const 1 f32.const 1 f32.const 1 f32.const 1
+            f32.const 4 f32.const 1 i32.const 0 i32.const 256 call $emit
+            i32.const 256 i32.load8_u if unreachable end
+            ;; result<value, string>::err("cancel"), payload aligned like value.
+            i32.const 1024 i32.const 1 i32.store8
+            i32.const 1032 i32.const 64 i32.store
+            i32.const 1036 i32.const 6 i32.store
+            i32.const 1024))
+        (core instance $host (export "mem" (memory $mem)) (export "emit" (func $lower)))
+        (core instance $g (instantiate $guest (with "host" (instance $host))))
+        (type $ctx (record (field "calling-ref" (option u32)) (field "self-ref" (option u32)) (field "unit" string)))
+        (export $named-ctx "call-ctx" (type $ctx))
+        (func (export "init") (result (result (error string)))
+          (canon lift (core func $g "init") (memory $mem)))
+        (func (export "on-config-changed") (param "key" string)
+          (canon lift (core func $g "config") (memory $mem) (realloc $realloc)))
+        (func (export "on-visual-tick") (param "dt" f32) (canon lift (core func $g "visual")))
+        (func (export "on-shutdown") (canon lift (core func $g "shutdown")))
+        (func (export "call-function")
+          (param "id" u32) (param "args" (list $value)) (param "ctx" $named-ctx)
+          (result (result $value (error string)))
+          (canon lift (core func $g "dispatch") (memory $mem) (realloc $realloc))))
+    "#,
+    )
+    .unwrap();
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"script.functions\", \"vfx.draw\"]",
+        super::tests::MANIFEST.replace("api = \"0.1\"", "api = \"0.4\"")
+    ))
+    .unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let effects = Arc::new(RecordingPhase2aHost::default());
+    let mut h = host();
+    h.set_phase2a_host(effects.clone()).unwrap();
+    h.load_in_game(&manifest, &wasm, &mut game).unwrap();
+    h.registry
+        .register(
+            &game.data.table,
+            0,
+            "Hello_",
+            "Hello_Cancel",
+            Signature {
+                params: vec![],
+                returns: ParamKind::Int,
+            },
+        )
+        .unwrap();
+    let err = h
+        .call_function(&mut game, "Hello_Cancel", &ctx(), vec![])
+        .unwrap_err();
+    assert!(matches!(err.code, ErrorCode::Failed));
+    assert_eq!(err.message, "cancel");
+    assert!(effects.commands().is_empty());
+}
+
+#[test]
 fn finished_one_shot_sounds_recycle_handles_past_1024_quota() {
     let dir = tempfile::tempdir().unwrap();
     fs::write(

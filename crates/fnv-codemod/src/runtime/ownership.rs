@@ -3634,9 +3634,13 @@ mod tests {
     fn dropped_puffs_warn_once_per_transaction() {
         use crate::phase2a::{ParticleEmitterSpec, Rgb, VfxAnchor};
 
-        let mut state = ScopeState::new(Box::<RecordingScopeAdapter>::default());
+        let note = include_str!("../../../../docs/spec-notes/codemod-dust.md");
+        assert!(note.contains("warns once per transaction"));
+        assert!(!note.contains("once per callback"));
+
+        let state = ScopeState::new(Box::<RecordingScopeAdapter>::default());
         let m = owner(1);
-        state.register(&m);
+        let scope = TierScope::new(Arc::new(Mutex::new(state)), m.clone());
         let puff = Phase2aCommand::EmitDust {
             owner: m.clone(),
             spec: ParticleEmitterSpec {
@@ -3666,17 +3670,27 @@ mod tests {
                 .count()
         };
         for previous in 0..2 {
-            state.begin(&m);
-            for _ in 0..4096 {
-                state.record_command(&m, puff.clone());
+            scope.begin();
+            {
+                let mut state = scope.state();
+                for _ in 0..4096 {
+                    state.record_command(&m, puff.clone());
+                }
             }
             assert_eq!(warnings(), previous);
-            for _ in 0..100 {
-                state.record_command(&m, puff.clone());
+            // Sound start, stop and tick can all overflow the same transaction.
+            for callback in 0..3 {
+                if callback != 0 {
+                    scope.next_callback();
+                }
+                let mut state = scope.state();
+                for _ in 0..100 {
+                    state.record_command(&m, puff.clone());
+                }
+                assert_eq!(state.open[&m].actions.len(), 4096);
+                assert_eq!(warnings(), previous + 1);
             }
-            assert_eq!(state.open[&m].actions.len(), 4096);
-            assert_eq!(warnings(), previous + 1);
-            state.rollback(&m);
+            scope.rollback();
         }
     }
 
