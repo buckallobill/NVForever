@@ -3106,7 +3106,9 @@ impl Core {
             let creature = matches!(game.world.forms.sig(base), Some(sig) if &sig == b"CREA" || &sig == b"LVLC");
             let label = format!("{} {id}", game.data.name(base));
             info!("ai [{}] {label}: created by a script (PlaceAtMe) at ({:.0}, {:.0}, {:.0}): a resident from there", self.clock_text, pos[0], pos[1], pos[2]);
-            let draw_base = game.data.runtime_template_base(base).unwrap_or(base.0);
+            let draw_base = game.extra.get(&id).and_then(|e| e.codemod_face).map(|f| f.0)
+                .or_else(|| game.data.runtime_template_base(base))
+                .unwrap_or(base.0);
             self.add_resident(id, draw_base, creature, 1.0, pos, label, true);
             if let Some(r) = self.list.last_mut().filter(|r| r.actor == id) {
                 r.first_steps = Some(FirstSteps::new("its creation by a script"));
@@ -7698,6 +7700,30 @@ pub(crate) mod tests {
         super::record_turn_rate(&mut fastest_turn, &mut snaps, "Ganger", &mut last_drawn, true, (shared_xy, 0.0, dt));
         assert_eq!(snaps, 1);
         assert!(fastest_turn.0 > super::SNAP_TURN);
+    }
+
+    #[test]
+    fn created_guest_copy_keeps_its_donor_until_resident_registration() {
+        use super::{Clock, Residents};
+        use crate::outfits::tests::{actor_forms, empty_world_data, game, OTHER};
+
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(actor_forms(vec![])));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let base = FormId(fnv_save::CODEMOD_RUNTIME_FORM_BASE);
+        let mut npc = forms.bases[&OTHER].clone();
+        npc.id = base;
+        forms.upsert_runtime_base(npc);
+        let mut g = game(fnv_sim::World::new(forms, refs, Default::default()));
+        g.data.set_runtime_face_donor(base, Some(OTHER.0));
+        let id = FormId(0xFF00_1234);
+        g.create_as(id, base, Some(FormId(0x500)), [0.0; 3], [0.0; 3], None).unwrap();
+        // The definition changes before the first resident pass.
+        g.data.set_runtime_face_donor(base, None);
+        let mut residents = Residents::build(&empty_world_data(), &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
+        residents.core.take_created(&g);
+        let actor = residents.core.list.iter().find(|r| r.actor == id).unwrap();
+        assert_eq!(actor.base, OTHER.0);
+        assert_eq!(g.world.peek(id).unwrap().base, base);
     }
 
     /// On a co-op host, another player's stand-in (a created actor of this world,

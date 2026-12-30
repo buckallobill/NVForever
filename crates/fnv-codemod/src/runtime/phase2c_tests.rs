@@ -223,6 +223,8 @@ fn phase2c_permission_denial_and_v01_non_leak() {
         r#"
 local r, err = content.define_misc({ key = "denied_item", name = "Denied" })
 assert(r == nil and err.code == "denied", "expected denied for content.define")
+local npc, why = content.define_npc({key = "guard", name = "Guard", face_from = 42})
+assert(npc == nil and why.code == "denied")
 local h, err2 = ai_patrols.order_follow(0x14, 0x14, 100.0)
 assert(h == nil and err2.code == "denied", "expected denied for ai.control")
 local d, err3 = dialogue_audio.say_line(0x14, "hi", nil, 1.0)
@@ -476,6 +478,7 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
     assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(NpcDef {
         key: "n".into(),
         clone_from: None,
+        face_from: None,
         name: "N".into(),
         race: Some(0),
         female: false,
@@ -489,6 +492,7 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
     assert!(validate_runtime_form_spec(&RuntimeFormSpec::Npc(NpcDef {
         key: "n".into(),
         clone_from: None,
+        face_from: None,
         name: "N".into(),
         race: None,
         female: false,
@@ -498,6 +502,211 @@ fn phase2c_validation_rejects_bad_nif_paths_and_zero_form_ids() {
         inventory: Vec::new(),
     }))
     .is_err());
+}
+
+#[test]
+fn luau_npc_face_is_optional_and_zero_is_rejected_before_allocation() {
+    use crate::phase2c::RuntimeFormSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(
+        dir.path(),
+        ID,
+        r#""content.define", "input.bind""#,
+        r#"
+local bad, err = content.define_npc({key = "bad", name = "Bad", face_from = 0})
+assert(not bad and err)
+local huge, why = content.define_npc({
+    key = "huge", name = "Huge", clone_from = 42, face_from = 43,
+    inventory = {{item = 12, count = 2147483648}},
+})
+assert(not huge and why.code == "invalid-arg")
+local stack = {{item = 12, count = 2147483648}}
+assert(content.define_npc({key = "first", name = "First", clone_from = 42, inventory = stack}))
+stack[1].count = 2147483647
+assert(content.define_npc({
+    key = "second", name = "Second", clone_from = 42, face_from = 43, inventory = stack,
+}))
+function on_second_action(target)
+    assert(content.define_npc({key = "third", name = "Third", face_from = 44}))
+    if target == 1 then error("discard the new form") end
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>)
+        .unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(p2c.resolve_runtime_form(ID, "bad").is_none());
+    assert!(p2c.resolve_runtime_form(ID, "huge").is_none());
+    h.dispatch_second_action(ID, 1, Some(&mut game));
+    assert!(!p2c.actions().iter().any(|action| matches!(
+        action,
+        Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            spec: RuntimeFormSpec::Npc(npc), ..
+        }) if npc.key == "third"
+    )));
+    h.dispatch_second_action(ID, 2, Some(&mut game));
+    let sources: Vec<_> = p2c
+        .actions()
+        .iter()
+        .filter_map(|action| match action {
+            Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                spec: RuntimeFormSpec::Npc(npc),
+                ..
+            }) => Some((npc.clone_from, npc.face_from)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        sources,
+        [(Some(42), None), (Some(42), Some(43)), (None, Some(44))]
+    );
+}
+
+#[test]
+fn donor_and_spawn_check_capacity_before_reserving_ids() {
+    use super::v02::content::{Host as _, NpcFaceDef, SpawnRefSpec};
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define""#, "-- empty");
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    data.scope.begin();
+    for _ in 1..ownership::MAX_TRANSACTION_ACTIONS {
+        data.clear_form_layer("unused".into()).unwrap();
+    }
+    let npc = |key: &str| NpcFaceDef {
+        key: key.into(), clone_from: None, face_from: Some(42), name: "Scout".into(),
+        race: None, female: false, level: 1, health: None, factions: vec![], inventory: vec![],
+    };
+    let last = data.define_npc_with_face(npc("last")).unwrap();
+    assert_eq!(data.define_npc_with_face(npc("overflow")).unwrap_err().code, ErrorCode::Failed);
+    assert!(p2c.resolve_runtime_form(ID, "overflow").is_none());
+    let zero = || types::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let spawn = SpawnRefSpec {
+        base: last.form_id, cell: None, position: zero(), rotation: zero(), scale: 1.0,
+    };
+    assert_eq!(data.spawn_world_ref(spawn).unwrap_err().code, ErrorCode::Failed);
+    let counts = |kind| data.scope.state().handles().owner_kind_len(&data.scope.owner, kind);
+    assert_eq!(counts(crate::owned_handles::HandleKind::RuntimeForm), 1);
+    assert_eq!(counts(crate::owned_handles::HandleKind::WorldReference), 0);
+    data.scope.commit();
+    assert_eq!(p2c.allocate_world_ref(last.form_id).unwrap(), 0xFF00_1000);
+    assert!(matches!(p2c.actions().last(), Some(Phase2cAction::Command(
+        Phase2cCommand::DefineRuntimeForm { form_id, .. }
+    )) if *form_id == last.form_id));
+}
+
+#[test]
+fn failed_audio_tick_keeps_the_successful_stop_definition_and_handle() {
+    use crate::owned_handles::HandleKind;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define", "audio.control""#, r#"
+function on_sounds_stop(ids)
+    assert(content.define_npc({key = "stop", name = "Stop", face_from = 42}))
+end
+function on_audio_tick(dt)
+    assert(content.define_misc({key = "tick", name = "Tick"}))
+    error("unrelated tick failure")
+end
+"#);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.lift_audio_time_limit();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let _ = h.run_audio_decide(0.016, vec![], vec![1]);
+    let stop = p2c.resolve_runtime_form(ID, "stop").unwrap();
+    assert!(p2c.resolve_runtime_form(ID, "tick").is_some());
+    let actions = p2c.actions();
+    let [Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm { token, form_id, .. })] =
+        actions.as_slice() else { panic!("only the stop definition should commit") };
+    assert_eq!(*form_id, stop);
+    let scope = &h.mods[0].gameplay.as_ref().unwrap().store.data().scope;
+    assert_eq!(
+        scope.state().handles().owner_kind_backends(&scope.owner, HandleKind::RuntimeForm),
+        [(*token, u64::from(stop))]
+    );
+}
+
+#[test]
+fn failed_redefinition_without_a_face_keeps_the_committed_donor_until_success() {
+    use crate::owned_handles::HandleKind;
+    use crate::phase2c::RuntimeFormSpec;
+
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define", "input.bind""#, r#"
+assert(content.define_npc({key = "scout", name = "Scout", face_from = 42}))
+function on_second_action(target)
+    assert(content.define_npc({key = "scout", name = "Replacement"}))
+    if target ~= 2 then error("replacement failed") end
+end
+"#);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let id = p2c.resolve_runtime_form(ID, "scout").unwrap();
+    let definitions = || p2c.actions().into_iter().filter_map(|action| match action {
+        Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+            form_id, spec: RuntimeFormSpec::Npc(npc), ..
+        }) => Some((form_id, npc.face_from)),
+        _ => None,
+    }).collect::<Vec<_>>();
+
+    h.dispatch_second_action(ID, 1, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42))]);
+    let scope = &h.mods[0].gameplay.as_ref().unwrap().store.data().scope;
+    assert_eq!(scope.state().handles().owner_kind_len(&scope.owner, HandleKind::RuntimeForm), 1);
+    h.dispatch_second_action(ID, 2, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42)), (id, None)]);
+    // With the donor cleared, a legacy-only call keeps its previous error behaviour.
+    h.dispatch_second_action(ID, 3, Some(&mut game));
+    assert_eq!(definitions(), [(id, Some(42)), (id, None), (id, None)]);
+}
+
+#[test]
+fn two_failing_luau_audio_callbacks_publish_neither_donor() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = v04_package(dir.path(), ID, r#""content.define", "audio.control""#, r#"
+function on_sounds_stop(ids)
+    assert(content.define_npc({key = "stop", name = "Stop", face_from = 42}))
+    error("stop failed")
+end
+function on_audio_tick(dt)
+    assert(content.define_npc({key = "tick", name = "Tick", face_from = 43}))
+    error("tick failed")
+end
+"#);
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let p2c = RecordingPhase2cHost::new();
+    let mut h = host();
+    h.lift_audio_time_limit();
+    h.set_phase2c_host(Arc::clone(&p2c) as Arc<dyn Phase2cHost>).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    let _ = h.run_audio_decide(0.016, vec![], vec![1]);
+    // Reservations survive rollback, so these prove both callbacks ran.
+    assert!(p2c.resolve_runtime_form(ID, "stop").is_some());
+    assert!(p2c.resolve_runtime_form(ID, "tick").is_some());
+    assert!(!p2c.actions().iter().any(|action| matches!(
+        action, Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm { .. })
+    )));
 }
 
 #[test]

@@ -9,17 +9,17 @@ use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, V
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
     hud_overlay, input_camera, mod_scope, physics_movement, quests_world, rpg_economy,
-    spatial_query, status_effects, vehicles, vfx_render, weather_sky,
-    ActivatorTarget, AmmoDef, ArmorDef, AxisKind, BeamAnchor, BeamSpec, BlendMode,
-    CameraLayerPatch, ConsumableDef, DamageDecision, DamageKind, DecalSpec, DialogueCheck,
-    DialogueChoice, DialogueChoiceEvent, DialogueResponse, DialogueTarget, EncounterSpawnerSpec,
-    EventKindV02, EventV02, FactionDef, FactionDisposition, FactionRelation, FalloffMode,
-    FormLayerPatch, HandleKind, HudBarSpec, HudIconSpec, HudRectSpec, HudTextSpec, LayerSpec,
-    LightKind, LightSpec, MeshInstanceSpec, MiscDef, MoveSpeed, MusicLayerSpec, NpcDef,
-    NpcFactionRank, NpcItem, OwnedHandle, ParticleEmitterSpec, PerkDef, PostProcessPatch,
-    PreDamageEvent, PrecipitationKind, PrecipitationSpec, ProjectileSpec, ProjectileVisual,
-    RadialEntry, RadialMenuSpec, Rgb, Rgba, SoundSource, SpawnRefSpec, SwingMode, TextAlign,
-    VfxAnchor, WeaponDef, WeatherLayerPatch, WorldObjectDef, WorldObjectKind,
+    spatial_query, status_effects, vehicles, vfx_render, weather_sky, ActivatorTarget, AmmoDef,
+    ArmorDef, AxisKind, BeamAnchor, BeamSpec, BlendMode, CameraLayerPatch, ConsumableDef,
+    DamageDecision, DamageKind, DecalSpec, DialogueCheck, DialogueChoice, DialogueChoiceEvent,
+    DialogueResponse, DialogueTarget, EncounterSpawnerSpec, EventKindV02, EventV02, FactionDef,
+    FactionDisposition, FactionRelation, FalloffMode, FormLayerPatch, HandleKind, HudBarSpec,
+    HudIconSpec, HudRectSpec, HudTextSpec, LayerSpec, LightKind, LightSpec, MeshInstanceSpec,
+    MiscDef, MoveSpeed, MusicLayerSpec, NpcFaceDef, NpcFactionRank, NpcItem, OwnedHandle,
+    ParticleEmitterSpec, PerkDef, PostProcessPatch, PreDamageEvent, PrecipitationKind,
+    PrecipitationSpec, ProjectileSpec, ProjectileVisual, RadialEntry, RadialMenuSpec, Rgb, Rgba,
+    SoundSource, SpawnRefSpec, SwingMode, TextAlign, VfxAnchor, WeaponDef, WeatherLayerPatch,
+    WorldObjectDef, WorldObjectKind,
 };
 
 /// Opaque handle userdata. Scripts can only pass it back to host APIs.
@@ -2379,9 +2379,10 @@ fn install_content(lua: &Lua) -> Result<()> {
                     });
                 }
             }
-            let spec = NpcDef {
+            let spec = NpcFaceDef {
                 key: req_str(&t, "key")?,
                 clone_from: opt_u32(&t, "clone_from")?,
+                face_from: opt_u32(&t, "face_from")?,
                 name: req_str(&t, "name")?,
                 race: opt_u32(&t, "race")?,
                 female: opt_bool(&t, "female")?.unwrap_or(false),
@@ -2390,7 +2391,7 @@ fn install_content(lua: &Lua) -> Result<()> {
                 factions,
                 inventory,
             };
-            match content::define_npc(&spec) {
+            match content::define_npc_with_face(&spec) {
                 Ok(res) => wrap_runtime_form(lua, res),
                 Err(e) => multi_err(lua, e),
             }

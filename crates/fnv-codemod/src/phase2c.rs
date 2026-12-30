@@ -295,6 +295,8 @@ pub struct NpcFactionRank {
 pub struct NpcDef {
     pub key: String,
     pub clone_from: Option<u32>,
+    /// A loaded NPC base to use for appearance only. The clone remains the fallback.
+    pub face_from: Option<u32>,
     pub name: String,
     pub race: Option<u32>,
     pub female: bool,
@@ -703,6 +705,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             }
         }
         RuntimeFormSpec::Npc(d) => {
+            if d.face_from == Some(0) {
+                return Err("face_from must be a non-zero NPC base".to_string());
+            }
             if d.race == Some(0) {
                 return Err("npc race must be non-zero when provided".to_string());
             }
@@ -726,6 +731,9 @@ pub fn validate_runtime_form_spec(spec: &RuntimeFormSpec) -> Result<(), String> 
             for item in &d.inventory {
                 if item.item == 0 || item.count == 0 {
                     return Err("npc inventory item and count must be non-zero".to_string());
+                }
+                if d.face_from.is_some() && i32::try_from(item.count).is_err() {
+                    return Err("npc inventory count exceeds i32::MAX".to_string());
                 }
             }
         }

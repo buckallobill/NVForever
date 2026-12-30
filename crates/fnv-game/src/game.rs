@@ -574,6 +574,10 @@ pub struct RefExtra {
     /// In no save.
     #[serde(skip)]
     pub codemod_held: bool,
+    /// Visual base selected at creation by a code mod's explicit face request.
+    /// Keep it separate from AgeRace and SexChange overrides.
+    #[serde(skip)]
+    pub codemod_face: Option<FormId>,
     /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
     /// actor whose package is a Sleep on furniture beside it then lies on that furniture
     /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).

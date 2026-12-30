@@ -74,7 +74,7 @@ pub use combat_pipeline::{
 };
 pub use content::{
     AmmoDef, ArmorDef, ConsumableDef, FactionDef, FactionDisposition, FactionRelation,
-    FormLayerPatch, MiscDef, NpcDef, NpcFactionRank, NpcItem, PerkDef, RuntimeFormResult,
+    FormLayerPatch, MiscDef, NpcDef, NpcFaceDef, NpcFactionRank, NpcItem, PerkDef, RuntimeFormResult,
     SpawnRefSpec, SpawnedRefResult, WeaponDef, WorldObjectDef, WorldObjectKind,
 };
 pub use ai_patrols::{EncounterSpawnerSpec, MoveSpeed};

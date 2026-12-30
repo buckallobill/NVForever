@@ -25,6 +25,7 @@ mod bindings {
         package nvforever:script-host;
 
         world sandbox {
+            import discard-failed-callback: func();
             include nvforever:api/rust-sdk-v04@0.4.0;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
@@ -253,7 +254,12 @@ impl ScriptHost {
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
-    HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?))
+    let result =
+        HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?));
+    if result.is_err() {
+        bindings::discard_failed_callback();
+    }
+    result
 }
 
 fn log_error(result: Result<(), String>) {

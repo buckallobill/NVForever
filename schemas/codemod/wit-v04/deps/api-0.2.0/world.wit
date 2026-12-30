@@ -817,6 +817,19 @@ interface content {
         inventory: list<npc-item>,
     }
 
+    record npc-face-def {
+        key: string,
+        clone-from: option<form-id>,
+        name: string,
+        face-from: option<form-id>,
+        race: option<form-id>,
+        female: bool,
+        level: u16,
+        health: option<f32>,
+        factions: list<npc-faction-rank>,
+        inventory: list<npc-item>,
+    }
+
     record world-object-def {
         key: string,
         clone-from: option<form-id>,
@@ -868,6 +881,7 @@ interface content {
     define-perk: func(spec: perk-def) -> result<runtime-form-result, error>;
     define-faction: func(spec: faction-def) -> result<runtime-form-result, error>;
     define-npc: func(spec: npc-def) -> result<runtime-form-result, error>;
+    define-npc-with-face: func(spec: npc-face-def) -> result<runtime-form-result, error>;
     define-world-object: func(spec: world-object-def) -> result<runtime-form-result, error>;
     resolve-runtime-form: func(key: string) -> option<form-id>;
     spawn-world-ref: func(spec: spawn-ref-spec) -> result<spawned-ref-result, error>;

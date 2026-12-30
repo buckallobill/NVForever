@@ -755,7 +755,9 @@ declare content: {
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
-    define_npc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- API 0.2+, content.define. face_from selects a loaded NPC base for appearance.
+    -- With face_from, only NPC clones apply. Their inventory overrides the supplied inventory.
+    define_npc: (spec: { clone_from: FormId?, face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     resolve_runtime_form: (key: string) -> FormId?,
     spawn_world_ref: (spec: { base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number? }) -> (SpawnedRefResult?, HostError?),
