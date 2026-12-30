@@ -199,10 +199,15 @@ enum ScopeAction {
 
 type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
+const MAX_TRANSACTION_ACTIONS: usize = 4096;
+const MAX_CONTAINER_WRITES: u8 = 32;
+
 /// Changes staged by one guest call. Commit publishes the events; rollback
 /// restores the registries and drops the events.
 #[derive(Default)]
 struct Transaction {
+    rollback_on_script_error: bool,
+    container_writes: u8,
     weather: crate::surface_weather::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
@@ -1744,6 +1749,17 @@ impl ScopeState {
         released_count
     }
 
+    /// Luau reports recoverable script errors before returning normally to the host.
+    pub(super) fn discard_failed_callback(&mut self, owner: &OwnerScope) {
+        if self
+            .open
+            .get(owner)
+            .is_some_and(|tx| tx.rollback_on_script_error)
+        {
+            self.rollback(owner);
+        }
+    }
+
     /// Undo `owner`'s staged changes; the adapter never sees them.
     pub(super) fn rollback(&mut self, owner: &OwnerScope) {
         let Some(transaction) = self.open.remove(owner) else {
@@ -1840,7 +1856,6 @@ impl ScopeState {
     }
 
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        const MAX_TRANSACTION_ACTIONS: usize = 4096;
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             transaction.actions.push(action);
         } else if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
@@ -1871,6 +1886,98 @@ impl ScopeState {
                 }
             }
         }
+    }
+
+    pub(super) fn stage_container_rules(
+        &mut self,
+        owner: &OwnerScope,
+        container: u32,
+        reference: Option<HandleToken>,
+        base: u32,
+        rules: Option<crate::phase2c::ContainerRules>,
+    ) -> Result<(), super::types::Error> {
+        use super::{gameplay::error, ErrorCode};
+        use crate::phase2c::{RuntimeFormKind, MAX_CONTAINER_RULES};
+
+        let host = self
+            .phase2c
+            .as_ref()
+            .ok_or_else(|| error(ErrorCode::NotLoaded, "no container host"))?;
+        let tx = self
+            .open
+            .get(owner)
+            .ok_or_else(|| error(ErrorCode::WrongStage, "no active guest transaction"))?;
+        if tx.container_writes >= MAX_CONTAINER_WRITES || tx.actions.len() >= MAX_TRANSACTION_ACTIONS {
+            return Err(error(ErrorCode::Failed, "container rules quota exceeded"));
+        }
+        let mut definition = host.container_token(owner, base);
+        let mut active: BTreeSet<_> = host.ruled_containers().into_iter().collect();
+        // A nested call can commit before its caller. Reserve the caller's additions,
+        // but don't depend on its removals until it actually commits.
+        for (other, pending) in &self.open {
+            if other != owner {
+                for action in &pending.actions {
+                    if let ScopeAction::Phase2c(Phase2cCommand::SetContainerRules {
+                        container,
+                        rules: Some(_),
+                        ..
+                    }) = action
+                    {
+                        active.insert(*container);
+                    }
+                }
+            }
+        }
+        for action in &tx.actions {
+            match action {
+                ScopeAction::Phase2c(Phase2cCommand::DefineRuntimeForm {
+                    form_id,
+                    token,
+                    spec,
+                    ..
+                }) if *form_id == base => {
+                    definition = (spec.kind() == RuntimeFormKind::WorldContainer).then_some(*token);
+                }
+                ScopeAction::Phase2c(Phase2cCommand::SetContainerRules {
+                    container,
+                    rules,
+                    ..
+                }) => {
+                    if rules.is_some() {
+                        active.insert(*container);
+                    } else {
+                        active.remove(container);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let live = |token, kind| self.handles.get(owner, token, kind).is_ok();
+        if !definition.is_some_and(|token| live(token, HandleKind::RuntimeForm))
+            || reference.is_some_and(|token| !live(token, HandleKind::WorldReference))
+        {
+            return Err(error(
+                ErrorCode::Denied,
+                "expected a live container defined by this mod",
+            ));
+        }
+        if rules.is_some() && active.len() >= MAX_CONTAINER_RULES && !active.contains(&container) {
+            return Err(error(ErrorCode::Failed, "container rules quota exceeded"));
+        }
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.rollback_on_script_error = true;
+            tx.container_writes += 1;
+        }
+        self.record_phase2c_command(
+            owner,
+            Phase2cCommand::SetContainerRules {
+                owner: owner.clone(),
+                container,
+                base,
+                rules,
+            },
+        );
+        Ok(())
     }
 
     pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {
@@ -2997,6 +3104,85 @@ mod tests {
                 value: 1.0,
             },
         }
+    }
+
+    #[test]
+    fn full_queue_rejects_rules_before_looking_for_a_definition() {
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        state.set_phase2c(crate::phase2c::RecordingPhase2cHost::new());
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let tx = state.open.get_mut(&m).unwrap();
+        tx.actions.resize_with(MAX_TRANSACTION_ACTIONS, || {
+            ScopeAction::Scope(ScopeEvent::HandlesReleased {
+                owner: m.clone(),
+                released: Vec::new(),
+            })
+        });
+        let err = state.stage_container_rules(&m, 1, None, 2, None).unwrap_err();
+        assert!(matches!(err.code, super::super::ErrorCode::Failed));
+        assert_eq!(state.open[&m].container_writes, 0);
+    }
+
+    #[test]
+    fn rule_capacity_counts_pending_adds_replacements_and_removals() {
+        use crate::phase2c::{
+            ContainerRules, RecordingPhase2cHost, RuntimeFormSpec, WorldObjectDef, WorldObjectKind,
+            CODEMOD_RUNTIME_FORM_BASE, MAX_CONTAINER_RULES,
+        };
+
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        let recording = RecordingPhase2cHost::new();
+        state.set_phase2c(recording.clone());
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let base = CODEMOD_RUNTIME_FORM_BASE;
+        let resource = OwnedResource::new(HandleKind::RuntimeForm, u64::from(base));
+        let token = state.insert_handle(&m, resource, BTreeSet::new()).unwrap();
+        state.record_phase2c_command(
+            &m,
+            Phase2cCommand::DefineRuntimeForm {
+                owner: m.clone(),
+                token,
+                form_id: base,
+                spec: RuntimeFormSpec::WorldObject(WorldObjectDef {
+                    key: "rack".into(),
+                    clone_from: None,
+                    kind: WorldObjectKind::Container,
+                    name: "Rack".into(),
+                    model: None,
+                    light_radius: None,
+                    light_color: None,
+                }),
+            },
+        );
+        for container in 1..=MAX_CONTAINER_RULES as u32 {
+            state.record_phase2c_command(
+                &m,
+                Phase2cCommand::SetContainerRules {
+                    owner: m.clone(),
+                    container,
+                    base,
+                    rules: Some(ContainerRules::default()),
+                },
+            );
+        }
+        let extra = MAX_CONTAINER_RULES as u32 + 1;
+        let mut set = |id, rules| state.stage_container_rules(&m, id, None, base, rules);
+        assert!(set(extra, Some(ContainerRules::default())).is_err());
+        set(1, Some(ContainerRules::default())).unwrap();
+        set(2, None).unwrap();
+        set(extra, Some(ContainerRules::default())).unwrap();
+        state
+            .release_handle(&m, token, HandleKind::RuntimeForm)
+            .unwrap();
+        assert!(state
+            .stage_container_rules(&m, 1, None, base, None)
+            .is_err());
+        state.rollback(&m);
+        assert!(recording.actions().is_empty());
     }
 
     #[test]

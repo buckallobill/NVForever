@@ -12,6 +12,14 @@ use fnv_esm::{LoadOrder, Plugin, Schema};
 use bevy::app::{App, Update};
 use bevy::state::app::AppExtStates;
 use fnv_sim::SimConfig;
+use crate::codemod_p2c::Phase2cBridge;
+use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierKind};
+use fnv_codemod::owned_handles::{HandleKind, HandleToken, OwnedResource};
+use fnv_codemod::phase2c::{
+    Phase2cAction, Phase2cCommand, Phase2cHost, RuntimeFormKind, RuntimeFormSpec,
+    WorldObjectDef, WorldObjectKind,
+};
+use fnv_codemod::ScopeEvent;
 
 fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
     Subrecord { sig: *sig, data, extended: false }
@@ -2170,6 +2178,286 @@ fn store_all_gives_a_teammate_what_fits() {
     assert_eq!(m.status.as_deref(), Some("Stored everything (2 items)"));
 }
 
+
+fn restricted_box(item: u32, most: Option<u32>) -> Arc<ContainerRules> {
+    Arc::new(ContainerRules {
+        only: Some(vec![fnv_codemod::phase2c::ContainerItemRule {
+            item,
+            most,
+            text: Some("Full.".into()),
+        }]),
+        text: Some("Not in here.".into()),
+        ..Default::default()
+    })
+}
+
+#[test]
+fn refused_deposits_leave_equipment_alone_and_allow_withdrawals() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.equip(PLAYER, FormId(PISTOL)).unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    let before = w.inspect_inventory(PLAYER).unwrap().clone();
+    m.container_rules = Some(restricted_box(AID, Some(1)));
+    select(&mut m, Side::Player, "Pistol");
+    for cmd in [Command::One, Command::OneSingle, Command::Stack] {
+        let a = m.apply(&mut w, cmd);
+        assert!(a.refused && !a.changed);
+        assert_eq!(super::super::note(&m).as_deref(), Some("Not in here."));
+        assert_eq!(*w.inspect_inventory(PLAYER).unwrap(), before);
+    }
+    assert!(m.selected_row(Side::Player).unwrap().equipped);
+    m.apply(&mut w, Command::Hover(Side::Player, 0));
+    assert!(m.refusal.is_some());
+    m.apply(&mut w, Command::Down);
+    assert!(m.refusal.is_none());
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert!(m.quantity.is_none());
+    select(&mut m, Side::Player, "Aid");
+    let a = m.apply(&mut w, Command::Stack);
+    assert!(a.changed && a.refused);
+    assert_eq!(m.refusal.as_deref(), Some("Full."));
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    select(&mut m, Side::Container, "Varnish Rifle");
+    assert!(m.apply(&mut w, Command::One).changed);
+    m.container_rules = None;
+    select(&mut m, Side::Player, "Pistol");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert_eq!(count(&mut w, BOX_REF, PISTOL), 1);
+}
+
+#[test]
+fn quantity_confirmation_uses_the_latest_deposit_limit() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(BULLETS, Some(4)));
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| (q.max, q.amount)), Some((4, 4)));
+    m.apply(&mut w, Command::Amount(3));
+    assert!(m.apply(&mut w, Command::AmountOk).changed);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).changed);
+    assert!(m.quantity.is_none());
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+    select(&mut m, Side::Player, "Ammo");
+    assert!(m.apply(&mut w, Command::One).refused);
+    m.container_rules = Some(restricted_box(BULLETS, None));
+    m.apply(&mut w, Command::One);
+    assert_eq!(m.quantity.map(|q| q.max), Some(6));
+    m.container_rules = Some(restricted_box(BULLETS, Some(5)));
+    assert!(m.apply(&mut w, Command::AmountOk).refused);
+    assert_eq!(count(&mut w, BOX_REF, BULLETS), 4);
+}
+
+fn runtime_box(forms: &FormStore) -> (Phase2cBridge, u32, OwnerScope, HandleToken) {
+    let bridge = Phase2cBridge::default();
+    let owner = OwnerScope::new(SessionEpoch(1), "rack", InstanceGeneration(1), TierKind::Gameplay);
+    let token = HandleToken::new(1).unwrap();
+    let base = bridge.allocate_runtime_form("rack", "box", RuntimeFormKind::WorldContainer).unwrap();
+    bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+        owner: owner.clone(),
+        token,
+        form_id: base,
+        spec: RuntimeFormSpec::WorldObject(WorldObjectDef {
+            key: "box".into(),
+            clone_from: Some(BOX),
+            kind: WorldObjectKind::Container,
+            name: "Box".into(),
+            model: None,
+            light_radius: None,
+            light_color: None,
+        }),
+    })]);
+    let mut form = forms.bases[&FormId(BOX)].clone();
+    form.id = FormId(base);
+    forms.upsert_runtime_base(form);
+    (bridge, base, owner, token)
+}
+
+#[test]
+fn pending_deposit_allows_a_clear_but_requires_a_live_definition() {
+    let f = fixture();
+    let (bridge, base, owner, token) = runtime_box(&f.forms);
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    let mut m = MenuModel::open_container(&mut w, c).unwrap();
+    let set = |rules| {
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+            owner: owner.clone(),
+            container: c.0,
+            base,
+            rules,
+        })]);
+    };
+    let refresh = |m: &mut MenuModel, w: &World<'_>| {
+        super::super::refresh_container_rules(m, w, c, Some(&bridge))
+    };
+    set(Some(ContainerRules::default()));
+    assert!(refresh(&mut m, &w) && m.container_rules.is_some());
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert!(m.quantity.is_some());
+    set(None);
+    assert!(refresh(&mut m, &w) && m.container_rules.is_none());
+    let mut cleared = m.clone();
+    set(Some(ContainerRules::default()));
+    assert!(refresh(&mut m, &w) && m.container_rules.is_some());
+    bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+        owner,
+        released: vec![(token, OwnedResource::new(HandleKind::RuntimeForm, u64::from(base)))],
+    })]);
+    assert!(!w.peek(c).unwrap().deleted());
+    assert!(bridge.container_rules(c.0, base).is_none());
+    assert!(!refresh(&mut m, &w));
+    assert!(cleared.quantity.is_some());
+    assert!(!refresh(&mut cleared, &w));
+}
+
+#[test]
+fn deposit_weight_follows_cloned_ammo_in_both_modes() {
+    let f = fixture();
+    let ammo = FormId(0xFF00_0176);
+    for hardcore in [false, true] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig { hardcore, ..Default::default() });
+        assert!(w.add_clone_item(ammo, FormId(BULLETS)));
+        w.add_item(PLAYER, ammo, 1).unwrap();
+        let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+        m.container_rules = Some(Arc::new(ContainerRules {
+            max_weight: Some(0.0),
+            ..Default::default()
+        }));
+        m.focus = Side::Player;
+        m.selected[Side::Player as usize] = m.list(Side::Player).rows.iter()
+            .position(|r| r.item == ammo).unwrap();
+        assert_eq!(m.selected_row(Side::Player).unwrap().kind, None);
+        assert_eq!(w.effective_weight(ammo), Some(0.1));
+        let result = m.apply(&mut w, Command::One);
+        assert_eq!((result.changed, result.refused), (!hardcore, hardcore));
+        assert_eq!(count(&mut w, BOX_REF, ammo.0), i32::from(!hardcore));
+    }
+}
+
+#[test]
+fn retired_spawn_cannot_receive_a_pending_transfer() {
+    let f = fixture();
+    let (bridge, base, owner, _) = runtime_box(&f.forms);
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let c = w.place(FormId(base), None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.mark_transient_reference(c).unwrap();
+    // An unruled transient (e.g. an encounter) need not have a spawn alias.
+    let mut unruled = MenuModel::open_container(&mut w, c).unwrap();
+    assert!(super::super::refresh_container_rules(&mut unruled, &w, c, Some(&bridge)));
+    let alias = bridge.allocate_world_ref(base).unwrap();
+    let token = HandleToken::new(2).unwrap();
+    bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+        owner: owner.clone(),
+        token,
+        ref_id: alias,
+        spec: fnv_codemod::phase2c::SpawnRefSpec {
+            base,
+            cell: None,
+            position: [0.0; 3],
+            rotation: [0.0; 3],
+            scale: 1.0,
+        },
+    })]);
+    bridge.link_spawn_for_test(alias, c.0);
+    let set = |rules| {
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SetContainerRules {
+            owner: owner.clone(),
+            container: c.0,
+            base,
+            rules,
+        })]);
+    };
+    let refresh = |m: &mut MenuModel, w: &World<'_>| {
+        super::super::refresh_container_rules(m, w, c, Some(&bridge))
+    };
+    let mut m = MenuModel::open_container(&mut w, c).unwrap();
+    set(Some(ContainerRules::default()));
+    assert!(refresh(&mut m, &w) && m.container_rules.is_some());
+    let mut ruled = m.clone();
+    select(&mut ruled, Side::Player, "Ammo");
+    ruled.apply(&mut w, Command::One);
+    assert!(ruled.quantity.is_some());
+    set(None);
+    assert!(refresh(&mut m, &w) && m.container_rules.is_none());
+    select(&mut m, Side::Player, "Ammo");
+    m.apply(&mut w, Command::One);
+    assert!(m.quantity.is_some());
+    bridge.apply_actions(&[Phase2cAction::Scope(ScopeEvent::HandlesReleased {
+        owner,
+        released: vec![(token, OwnedResource::new(HandleKind::WorldReference, u64::from(alias)))],
+    })]);
+    assert!(bridge.has_container_definition(base));
+    assert!(w.peek(c).unwrap().enabled());
+    assert!(!refresh(&mut m, &w));
+    w.set_enabled(c, false).unwrap();
+    assert!(!refresh(&mut ruled, &w));
+    assert!(ruled.container_rules.is_some());
+}
+
+#[test]
+fn guest_quest_items_and_counts_above_signed_capacity_stay_with_the_player() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    w.add_item(FormId(BOX_REF), FormId(CAPS), i32::MAX - 201)
+        .unwrap();
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.guest = true;
+    m.container_rules = Some(Arc::new(ContainerRules::default()));
+    select(&mut m, Side::Player, "Plywood Token");
+    assert!(m.apply(&mut w, Command::One).refused);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+    m.container_rules = Some(restricted_box(CAPS, Some(u32::MAX)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), i32::MAX);
+    assert_eq!(count(&mut w, 0x14, CAPS), 4);
+}
+
+#[test]
+fn store_all_respects_existing_counts_and_weight_and_quest_rules() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut m = MenuModel::open_container(&mut w, FormId(BOX_REF)).unwrap();
+    m.container_rules = Some(restricted_box(CAPS, Some(202)));
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, CAPS), count(&mut w, 0x14, CAPS)),
+        (202, 3)
+    );
+    assert_eq!(count(&mut w, 0x14, AID), 2);
+    w.add_item(PLAYER, FormId(CHIP), 1).unwrap();
+    m.refresh(&mut w).unwrap();
+    m.container_rules = Some(Arc::new(ContainerRules {
+        quest_text: Some("Keep it.".into()),
+        max_weight: Some(260.5),
+        weight_text: Some("Too heavy.".into()),
+        ..Default::default()
+    }));
+    for (name, line) in [("Pistol", "Too heavy."), ("Plywood Token", "Keep it.")] {
+        select(&mut m, Side::Player, name);
+        assert!(!m.apply(&mut w, Command::One).changed);
+        assert_eq!(m.refusal.as_deref(), Some(line));
+    }
+    let a = m.apply(&mut w, Command::StoreAll);
+    assert!(a.changed && a.refused);
+    assert_eq!(
+        (count(&mut w, BOX_REF, AID), count(&mut w, 0x14, AID)),
+        (1, 1)
+    );
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 205);
+    assert_eq!(count(&mut w, 0x14, CHIP), 1);
+}
 
 #[test]
 fn switching_cancels_quantity_meter_drag_and_preserves_the_mouse_release() {

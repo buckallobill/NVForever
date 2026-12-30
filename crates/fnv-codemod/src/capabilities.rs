@@ -117,7 +117,18 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script", "coop-revive-v04", "actor-control-v04", "player-weapons"],
+        &[
+            "refs",
+            "actors",
+            "inventory",
+            "quests",
+            "globals",
+            "script",
+            "coop-revive-v04",
+            "actor-control-v04",
+            "player-weapons",
+            "container-rules",
+        ],
     ),
     v01(
         "events",
@@ -442,6 +453,7 @@ const V04_GATED: &[&str] = &[
     "world-read-v04",
     "split-premades-v04",
     "actor-control-v04",
+    "container-rules",
     "screen-v04",
     "events-v04",
 ];
@@ -646,7 +658,7 @@ pub(crate) fn import_any_permissions(
         "forms-v04" => &["game.read"],
         "content-v04" | "split-premades-v04" => &["content.define"],
         "second-action-v04" => &["input.bind"],
-        "actor-control-v04" => &["game.write"],
+        "actor-control-v04" | "container-rules" => &["game.write"],
         "screen-v04" => &["ui.overlay"],
         "world-read-v04" => &["game.read"],
         "coop-revive-v04" => match function {
