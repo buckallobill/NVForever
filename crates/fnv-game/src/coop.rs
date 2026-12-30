@@ -1132,6 +1132,8 @@ impl crate::game::GameSnapshot {
             }
             self.sim.refs.insert(p, actor);
         }
+        // A dose used since joining may have replaced a coating or run out.
+        self.player.weapon_poisons.clone_from(&now.player.weapon_poisons);
         match now.extra.get(&p) {
             Some(e) => {
                 self.extra.insert(p, e.clone());

@@ -9,6 +9,9 @@ NVForever's own design: the original has one player [design]. Companion to
    lobby or quitting, a lost connection past the grace time, a kick. Nothing restores the XP
    and level it had when it joined (`GameSnapshot::with_character_of` takes them from the
    game as it is now).
+   [design] A player-applied weapon poison belongs to that character. Copy the live
+   coatings and remaining hits with the inventory, including the removal of spent
+   coatings. Script-applied poisons remain session-only (`weapon_poison.rs`).
 2. **Leave from the lobby screen** [design]. It used to drop the link and leave the guest in a
    copy of the host's world, where a later main menu or quit saved nothing. It now autosaves
    the guest's own game with its character, then loads that save (as the host-ended path
