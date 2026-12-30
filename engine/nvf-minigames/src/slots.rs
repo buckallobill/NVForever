@@ -1253,7 +1253,8 @@ mod tests {
         app.update();
         let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
         assert_eq!((s.spins, s.line()), (1, [1; REELS]));
-        assert_eq!(s.chips, 95 + 5 * rules::multiple([1; REELS]));
+        // A win gives the bet back with the prize on top.
+        assert_eq!(s.chips, 95 + 5 + 5 * rules::multiple([1; REELS]));
         assert_eq!(app.world().resource::<SlotsStats>().wins, 1);
     }
 
