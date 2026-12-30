@@ -832,6 +832,8 @@ impl Plugin for CodemodPhase2bPlugin {
                     .run_if(crate::codemods::host_active_or_standalone),
             )
             .add_systems(OnExit(PlayState::Playing), clear_body_visibility_on_exit);
+        let play_input = app.world().resource::<Phase2bBridge>().play_input.clone();
+        app.insert_resource(play_input);
     }
 }
 
@@ -1580,6 +1582,7 @@ pub type TerrainSculptProvider = Arc<dyn Fn(f32, f32, f32) -> f32 + Send + Sync>
 pub struct Phase2bBridge {
     queues: Arc<Mutex<Phase2bBridgeQueues>>,
     input: Arc<RwLock<InputSnapshotMirror>>,
+    pub(crate) play_input: nvf_play::codemod_hooks::CodemodInputHooks,
     nav_provider: Arc<RwLock<Option<NavPathProvider>>>,
     terrain_sculpt_provider: Arc<RwLock<Option<TerrainSculptProvider>>>,
     phase3g: Arc<RwLock<Option<crate::codemod_p3g::Phase3gBridge>>>,
@@ -1665,6 +1668,15 @@ impl Phase2bBridge {
 }
 
 impl Phase2bHost for Phase2bBridge {
+    fn light_toggle(&self) -> fnv_codemod::phase2b::LightToggle {
+        let toggle = self.play_input.light_toggle();
+        fnv_codemod::phase2b::LightToggle { fired: toggle.fired, hint: toggle.hint }
+    }
+
+    fn commit_light_toggle(&self, _owner: &OwnerScope) {
+        self.play_input.claim_light_toggle();
+    }
+
     fn get_velocity(&self, target: u32) -> Result<[f32; 3], String> {
         Ok(with_lent_queries(|q| q.get_velocity(target))
             .flatten()
@@ -1762,6 +1774,10 @@ impl Phase2bHost for Phase2bBridge {
             .unwrap_or_else(PoisonError::into_inner)
             .pad
             .clone()
+    }
+
+    fn crosshair_visible(&self) -> bool {
+        self.play_input.crosshair_visible()
     }
 
     fn actors_in_radius(
@@ -1877,6 +1893,17 @@ impl Phase2bHost for Phase2bBridge {
     }
 
     fn apply_action(&self, action: Phase2bAction) {
+        // The bridge can outlive a host or a restore of that host. A single mod
+        // unloading leaves the current decision available to the remaining mods.
+        if matches!(
+            &action,
+            Phase2bAction::Scope(ScopeEvent::OwnerRetired {
+                reason: fnv_codemod::RetireReason::Restore | fnv_codemod::RetireReason::Shutdown,
+                ..
+            })
+        ) {
+            self.play_input.clear_light_frame();
+        }
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
             Phase2bAction::Command(cmd) => match cmd {
@@ -2851,6 +2878,28 @@ mod tests {
         assert!(!c.is_blocked(Control::MenuMode), "gone with its mod");
         assert!(c.is_blocked(Control::Hotkey1), "another mod's block stays");
         assert!(c.is_empty(), "nothing consumed for the frame");
+    }
+
+    #[test]
+    fn a_shot_and_the_crosshair_are_held_for_one_frame() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.consume_control("", "gunfire") && !c.holds_gunfire());
+        assert!(c.consume_control("aim", " GunFire ") && c.consume_control("aim", "crosshair"));
+        assert!(c.holds_gunfire() && c.holds_crosshair_off() && !c.is_empty());
+        assert!(
+            [Control::Use, Control::Block]
+                .iter()
+                .all(|&k| !c.is_consumed(k)),
+            "the trigger stands"
+        );
+        c.clear_frame();
+        assert!(!c.holds_gunfire() && !c.holds_crosshair_off() && c.is_empty());
+        // A mod that is retired lets go at once; another's hold stands.
+        assert!(c.consume_control("aim", "gunfire") && c.consume_control("other", "crosshair"));
+        c.set_blocked("aim", Control::MenuMode, true);
+        assert_eq!(c.retire_owner("aim"), 2);
+        assert!(!c.is_blocked(Control::MenuMode));
+        assert!(!c.holds_gunfire() && c.holds_crosshair_off());
     }
 
     #[test]

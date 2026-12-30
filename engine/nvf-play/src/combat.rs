@@ -5310,7 +5310,18 @@ pub(crate) fn fire(
     mut sounds: MessageWriter<PlaySound>,
     mut casings: MessageWriter<CasingFx>,
     mut loops: MessageWriter<LoopSound>,
-    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam): (Option<ResMut<HudMessage>>, Option<ResMut<crate::vats_mode::VatsMode>>, Option<Res<crate::aim_zoom::LensSway>>, Option<Res<crate::inertia::MovementInertia>>, MessageWriter<ScaledSound>, Option<Res<crate::tweaks::TweakSettings>>, Option<Res<crate::Location>>, Option<Res<crate::world_sounds::WorldSounds>>, Option<Res<crate::camera_hooks::KillCamState>>),
+    (mut hud, mut vats, lens_sway, inertia, mut scaled, tweaks, location, ws, kill_cam, consumed): (
+        Option<ResMut<HudMessage>>,
+        Option<ResMut<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::aim_zoom::LensSway>>,
+        Option<Res<crate::inertia::MovementInertia>>,
+        MessageWriter<ScaledSound>,
+        Option<Res<crate::tweaks::TweakSettings>>,
+        Option<Res<crate::Location>>,
+        Option<Res<crate::world_sounds::WorldSounds>>,
+        Option<Res<crate::camera_hooks::KillCamState>>,
+        Option<Res<crate::codemod_hooks::ControlConsumeState>>,
+    ),
 ) {
     let keep_chosen = tweaks.as_deref().is_some_and(|t| t.keep_chosen_ammo);
     let dt = time.delta_secs();
@@ -5549,7 +5560,15 @@ pub(crate) fn fire(
     // The player's tweak: no reload until the magazine is empty [design: docs/design/tweaks.md].
     let empty_only = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.reload_only_when_empty);
     let reload = (reload && !(empty_only && cycle.magazine > 0)) || vats_reload;
-    if c.self_ammo && control.trigger {
+    // Keep VATS shots independent. A hold suppresses pulls even during reload.
+    let held_back = consumed.is_some_and(|m| m.holds_gunfire())
+        && c.vats_throw.is_none()
+        && vats_shot.is_none()
+        && !vats.as_deref().is_some_and(|v| {
+            !c.self_ammo && v.rt_aimed_shot(id, was_winding, control.trigger)
+        });
+    let trigger = control.trigger && !held_back;
+    if c.self_ammo && trigger {
         if !c.grenade_held {
             (c.grenade_hold, c.grenade_held) = (0.0, true);
         }
@@ -5568,7 +5587,13 @@ pub(crate) fn fire(
     // The player's Hold and Release Throwables tweak: a throw wound up to its release waits
     // there while the trigger is held, and leaves when it is let go [design:
     // docs/design/tweaks.md]. Not VATS mode's throws.
-    let hold_throw = c.self_ammo && control.trigger && c.vats_throw.is_none() && script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.hold_release_throws);
+    let hold_throw = c.self_ammo
+        && trigger
+        && c.vats_throw.is_none()
+        && script
+            .as_ref()
+            .and_then(|s| s.rt.as_ref())
+            .is_some_and(|rt| rt.game.tweaks.hold_release_throws);
     let held_left = match cycle.phase {
         fnv_combat::attack::Phase::WindUp { left } if hold_throw && left <= own_dt => Some(left),
         _ => None,
@@ -5590,8 +5615,14 @@ pub(crate) fn fire(
         vats_dismember = None;
     }
     let own_dt = held_left.map_or(own_dt, |left| (left - 1e-4).max(0.0));
-    let trigger = control.trigger && !broken_in_hand(&sim, id);
-    let input = Input { trigger, reload: reload && !god, dt: own_dt, carried };
+    let physical_trigger = control.trigger && !broken_in_hand(&sim, id);
+    let trigger = physical_trigger && !held_back;
+    let input = Input {
+        trigger: physical_trigger,
+        reload: reload && !god,
+        dt: own_dt,
+        carried,
+    };
     // ITR `ForceReload` requires a weapon in hand [documented: ForceReload]; keeping the
     // player request across draw/recovery and forcing the weapon's own reload cycle even
     // when the magazine is already full or god mode is active are [design].
@@ -5604,8 +5635,15 @@ pub(crate) fn fire(
     } else {
         false
     };
-    let mut before_rt = vats.as_deref().filter(|v| v.real_time_active()).map(|_| cycle.clone());
-    let mut events = cycle.step(&c.tuning, input);
+    let mut before_rt = vats
+        .as_deref()
+        .filter(|v| v.real_time_active())
+        .map(|_| cycle.clone());
+    let mut events = if held_back {
+        cycle.step_held(&c.tuning, input)
+    } else {
+        cycle.step(&c.tuning, input)
+    };
     if forced_reload_started {
         events.insert(0, Event::ReloadStarted);
     }

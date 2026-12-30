@@ -194,6 +194,24 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    let input: Table = globals.get("input")?;
+    input.set(
+        "take_light_toggle",
+        lua.create_function(
+            |lua, ()| match nvforever_codemod::v04::light_input::take_light_toggle() {
+                Ok(toggle) => Ok(MultiValue::from_iter([
+                    Value::Boolean(toggle.fired),
+                    match toggle.label {
+                        Some(label) => Value::String(lua.create_string(label)?),
+                        None => Value::Nil,
+                    },
+                    toggle.hold.map_or(Value::Nil, Value::Boolean),
+                ])),
+                Err(e) => multi_err(lua, e),
+            },
+        )?,
+    )?;
+
     install_forms_and_ui(lua)?;
     install_forms_v04(lua, &nvf)?;
     install_radio_audio(lua, &nvf)?;

@@ -384,7 +384,7 @@ impl GuestCall<'_> {
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
                 // Reject the result before run_gameplay commits. A function error is
-                // recoverable, so keep the guest and its non-dust actions live.
+                // recoverable, so keep the guest and its other actions live.
                 let result = match value.map(from_wit) {
                     Ok(value) if returns.accepts(&value) => Ok(value),
                     Ok(_) => Err(GuestError::new(
@@ -395,7 +395,9 @@ impl GuestCall<'_> {
                 };
                 if result.is_err() {
                     let scope = &tier.store.data().scope;
-                    scope.state().discard_dust(&scope.owner);
+                    let mut state = scope.state();
+                    state.discard_dust(&scope.owner);
+                    state.callback_failed(&scope.owner);
                 }
                 return Ok(GuestOutput::Function(result));
             }

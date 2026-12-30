@@ -27,6 +27,8 @@ mod bindings {
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
             import discard-callback-pivots: func(count: u32);
+            import callback-failed: func();
+            import camera-allowed: func() -> bool;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -129,6 +131,8 @@ mod bindings {
             "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
             "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
+            "nvforever:api/light-input@0.4.0": nvforever_codemod::v04::light_input,
+            "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
@@ -275,6 +279,7 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
         if pivots != 0 {
             bindings::discard_callback_pivots(pivots);
         }
+        bindings::callback_failed();
     }
     result
 }

@@ -30,6 +30,7 @@ pub(super) use wit_v04::nvforever::api0_4_0::{
     vehicle_pivots, vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
+use wit_v04::nvforever::api0_4_0::{light_input, crosshair};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
 /// `on-event-v04`: `(event) -> ()`.
@@ -2746,6 +2747,46 @@ impl split_premades_v04::Host for Data {
             .state()
             .record_phase2c_command(&owner, crate::phase2c::Phase2cCommand::RegisterPremade { owner: owner.clone(), premade });
         Ok(())
+    }
+}
+
+impl light_input::Host for Data {
+    fn take_light_toggle(&mut self) -> Result<light_input::LightToggle, types::Error> {
+        use super::LightTick;
+        self.v04_claim_stage("light-input", "input.bind")?;
+        if self.light_tick == LightTick::Closed {
+            return Ok(light_input::LightToggle {
+                fired: false,
+                label: None,
+                hold: None,
+            });
+        }
+        let toggle = self
+            .phase2b_host()
+            .map(|h| h.light_toggle())
+            .unwrap_or_default();
+        let fired = toggle.fired && self.light_tick == LightTick::Ready;
+        if fired {
+            self.light_tick = LightTick::Taken;
+        }
+        let (label, hold) = toggle.hint.unzip();
+        Ok(light_input::LightToggle { fired, label, hold })
+    }
+}
+
+impl crosshair::Host for Data {
+    fn visible(&mut self) -> Result<bool, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
+    }
+
+    fn hud_color(&mut self) -> Result<crosshair::Rgb, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        let host = self
+            .phase2b1_host()
+            .ok_or_else(|| failed("no HUD to read"))?;
+        let [r, g, b] = host.hud_color();
+        Ok(crosshair::Rgb { r, g, b })
     }
 }
 

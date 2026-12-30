@@ -940,6 +940,11 @@ impl script::Host for Data {
             return Ok(Err(e));
         }
         let lower = name.trim().to_ascii_lowercase();
+        if lower == "togglefirstperson" {
+            if let Err(e) = self.permit("script.functions") {
+                return Ok(Err(e));
+            }
+        }
         let falloff = matches!(lower.as_str(),
             "nvfsetsoundfalloff" | "nvfsetsoundfalloffbands" | "nvfsetsoundfalloffalpha" |
             "nvfsetsoundclassfalloff" | "nvfsetsoundclassfalloffbands" | "nvfsetsoundclassfalloffalpha" |

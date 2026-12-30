@@ -2282,6 +2282,50 @@ pub fn install(lua: &Lua) -> Result<()> {
         })?,
     )?;
 
+    // camera.set_pov("first" | "third") and camera.get_pov(): the player's view, through the
+    // engine's scripted-view request. Both helpers and the raw setter require
+    // script.functions and game.write. The raw getter needs only game.write.
+    // If refused, set_pov returns false and get_pov returns nil.
+    let camera: Table = lua.globals().get("camera")?;
+    camera.set(
+        "set_pov",
+        lua.create_function(|_, view: LuaString| {
+            let first = match &*view.to_str()? {
+                "first" => 1,
+                "third" => 0,
+                other => {
+                    return Err(Error::runtime(format!(
+                        "camera.set_pov expects \"first\" or \"third\", got {other:?}"
+                    )))
+                }
+            };
+            if !crate::bindings::camera_allowed() {
+                return Ok(false);
+            }
+            Ok(nvforever_codemod::script::call(
+                "ToggleFirstPerson",
+                None,
+                &[nvforever_codemod::Value::Int(first)],
+            )
+            .is_ok())
+        })?,
+    )?;
+    camera.set(
+        "get_pov",
+        lua.create_function(|_, ()| {
+            use nvforever_codemod::Value as Host;
+            if !crate::bindings::camera_allowed() {
+                return Ok(None);
+            }
+            let first = match nvforever_codemod::script::call("IsPC1stPerson", None, &[]) {
+                Ok(Host::Int(n)) => n != 0,
+                Ok(Host::Number(n)) => n != 0.0,
+                _ => return Ok(None),
+            };
+            Ok(Some(if first { "first" } else { "third" }))
+        })?,
+    )?;
+
     let globals = lua.globals();
     globals.set("coop_net", coop)?;
     globals.set("world_builder", wb)?;

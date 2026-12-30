@@ -1214,6 +1214,10 @@ impl Session {
             if let Some(bridge) = launch.phase4a_bridge() {
                 bridge.set_draw_clock(0.0);
             }
+            // The bridge survives save loads. Clear local input before guest init.
+            if let Some(bridge) = &launch.phase2b {
+                bridge.play_input.clear_light_frame();
+            }
             game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()
