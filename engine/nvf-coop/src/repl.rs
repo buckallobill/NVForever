@@ -1352,6 +1352,10 @@ impl Shadow {
         if self.held.get(&key) == Some(value) {
             return false;
         }
+        // The next pose may arrive several ticks after the new life.
+        if matches!(value, Value::Life { .. }) {
+            self.forget_pose(reference);
+        }
         self.owed.remove(&key);
         self.held.insert(key, value.clone());
         true
@@ -1387,6 +1391,11 @@ impl Shadow {
     /// go again among them.
     pub fn told(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
         self.held.iter().chain(&self.owed).filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
+    }
+
+    /// A rise or a new push can end a rest without changing life.
+    pub fn forget_pose(&mut self, reference: u32) {
+        self.held.remove(&(reference, comp::POSE));
     }
 
     /// The references the guest holds a value of component `comp` for, as sent.
@@ -1631,6 +1640,22 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn a_pose_after_a_life_change_is_new_even_on_a_later_tick() {
+        let mut s = Shadow::default();
+        let pose = Value::Pose { bones: vec![] };
+        assert!(s.take(1, &Value::Life { dead: false }));
+        assert!(s.take(1, &pose));
+        assert!(!s.take(1, &Value::Life { dead: false }));
+        assert!(!s.take(1, &pose));
+        s.forget_pose(1);
+        assert!(s.take(1, &pose));
+        assert!(!s.take(1, &pose));
+        assert!(s.take(1, &Value::Life { dead: true }));
+        assert!(!s.take(1, &Value::Life { dead: true }));
+        assert!(s.take(1, &pose));
+    }
 
     /// Piece 1's kinds are 0x00-0x0F and the world's 0x10-0x2F; every one is a kind the
     /// guard lets through, and none shares a number.

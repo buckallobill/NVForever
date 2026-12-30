@@ -191,6 +191,7 @@ mod codemod_sync;
 mod far_combat;
 mod sneak;
 pub(crate) mod leave;
+mod lies;
 mod opening_kit;
 mod out_cold;
 mod places;
@@ -516,6 +517,10 @@ pub(crate) struct Coop {
     killed: HashMap<u32, acts::Killed>,
     /// A guest's: the lying bodies this game's own shots shoved, and when (seconds of `Time`).
     shoved: HashMap<u32, f32>,
+    /// A guest's: the falls of the host's knocked-down NPCs here ([`lies`]).
+    falls: HashMap<u32, lies::Fall>,
+    /// A host's: its knocked-down NPCs as the guests were told where they lie ([`lies`]).
+    lying: HashMap<u32, lies::Told>,
     /// A host's: the kills told once, and when, to be told again ([`acts::kills_out`]).
     kills_again: Vec<(nvf_coop::acts::Act, f32)>,
     /// A host's: what its NPCs were asked to play last frame, told this frame ([`acts`]).
@@ -721,6 +726,8 @@ impl Coop {
             reactions: Vec::new(),
             killed: HashMap::new(),
             shoved: HashMap::new(),
+            falls: HashMap::new(),
+            lying: HashMap::new(),
             kills_again: Vec::new(),
             npc_begun: Vec::new(),
             npc_turns: Vec::new(),
@@ -956,11 +963,13 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
+            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves.after(replication::corpses_in)).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws).before(crate::ragdoll::lie_still)).run_if(coop_runs))
+            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws)).run_if(coop_runs))
+            // After what the host told of the fall, its throw and its whole pose.
+            .add_systems(Update, (lies::lies_out.after(share_npcs).before(replication::replicate), lies::lies_in.after(replication::corpses_in).before(crate::ragdoll::lie_still)).run_if(coop_runs))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate).run_if(coop_runs))
             // On the slide marker before the camera is placed, so the frame shows its view.
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
@@ -5032,7 +5041,7 @@ fn follow_npcs(
     (mut told, mut drift_traced_at): (Local<usize>, Local<HashMap<u32, f32>>),
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
-    arm: Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>,
+    (arm, mut phys): (Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>, Option<ResMut<nvf_play::phys::PhysState>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -5097,6 +5106,12 @@ fn follow_npcs(
             coop.reactions.clear();
             coop.killed.clear();
             coop.shoved.clear();
+            // One in flight falls on by itself.
+            for (r, _) in coop.falls.drain() {
+                if let Some(p) = phys.as_deref_mut() {
+                    p.world.stop_steering(r);
+                }
+            }
             info!("co-op: this game runs its own NPCs again");
         }
         return;
@@ -5392,7 +5407,12 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
+    follow_falls(g, coop, now);
+}
+
+fn follow_falls(g: &mut fnv_game::Game, coop: &mut Coop, now: f32) {
     for id in coop.host_disabled.end_knockdowns(g) {
+        coop.repl.forget_fall(id.0);
         info!("co-op: the host disabled {} while it lay knocked down: its knockdown ends with no get-up", g.data.name(id));
     }
     let knocked = follow_knockdowns(g, &coop.npcs, &coop.host_disabled.current);
@@ -5401,6 +5421,17 @@ fn follow_npcs(
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
+            // Freeze both answers on the knockout before lies_in can retire this fall.
+            if let (Some(t), Some(k)) = (coop.npcs.get(&id.0), g.extra.get_mut(&id).and_then(|e| e.knocked_out.as_mut())) {
+                t.acts.lies.get_up(k, coop.falls.get(&id.0), g.time, now);
+            }
+            coop.repl.forget_fall(id.0);
+            // A drawn fall keeps its last sample for the get-up log in lies_in.
+            if !coop.falls.contains_key(&id.0) {
+                if let Some(t) = coop.npcs.get_mut(&id.0) {
+                    t.acts.lies.restart(false, now);
+                }
+            }
             info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
         }
     }
@@ -5419,7 +5450,7 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
             None => true,
             // Consume a delayed initial launch already included in the host's
             // pose. A second push goes through the knockout's shove as usual.
-            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains(&r)) => true,
+            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains_key(&r)) => true,
             Some(v) if body.live => phys.as_deref_mut().is_some_and(|p| p.world.launch_ragdoll(r, v)),
             Some(v) => {
                 body.velocity = v;
@@ -5428,6 +5459,21 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
         }
     });
     for (id, v, whole) in thrown {
+        // It falls anew: steered again once the host tells where to ([`lies`]).
+        if let Some(p) = phys.as_deref_mut() {
+            p.world.stop_steering(id.0);
+        }
+        if !whole {
+            if phys.as_deref().is_some_and(|p| p.world.ragdoll_held(id.0)) {
+                // Keep the last host pose to compare with the first one after release.
+                coop.repl.forget_pose(id.0);
+            } else {
+                coop.repl.forget_fall(id.0);
+            }
+            if let Some(fall) = coop.falls.get_mut(&id.0) {
+                fall.pushed();
+            }
+        }
         let how = if whole { "thrown" } else { "pushed again" };
         info!("knockout: {:08X} {how} at ({:.0}, {:.0}, {:.0}) units/s (told after the fall)", id.0, v[0], v[1], v[2]);
     }
@@ -9035,6 +9081,41 @@ mod tests {
         t.heard(now, ede_state([0.0, 0.0, 100.0], flags));
         if let Some(count) = count {
             t.acts.told(&nvf_coop::acts::Act { who: nvf_coop::acts::Who::Npc(EDE), count, what: nvf_coop::acts::thrown(THROW) }, now);
+        }
+    }
+
+    #[test]
+    fn the_host_picks_the_getup_side_once_per_npc_fall() {
+        use nvf_coop::acts::Lie;
+        use nvf_coop::repl::PoseBone;
+        let mut g = bare_game();
+        g.coop_guest = true;
+        let mut coop = Coop::new(String::new());
+        let id = FormId(EDE);
+        let lie = |up| Lie { pelvis: PoseBone::new([0.0; 3], Quat::IDENTITY.to_array()), chest: None, at_rest: true, face_up: Some(up), left_up: Some(!up) };
+        // Opposite sides both ways, then no lie, a late one and another fall.
+        for (i, host) in [Some(true), Some(false), None, None, None].into_iter().enumerate() {
+            let now = i as f32;
+            g.time = f64::from(now);
+            hear(&mut coop.npcs, now, npc_flag::KNOCKED, None);
+            follow_falls(&mut g, &mut coop, now);
+            let local = !host.unwrap_or(true);
+            g.set_knocked_side(id, local);
+            g.set_knocked_left_up(id, !local);
+            if let Some(up) = host {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(up), i as u16, now + 0.1);
+            }
+            hear(&mut coop.npcs, now + 0.2, 0, None);
+            follow_falls(&mut g, &mut coop, now + 0.2);
+            if i == 3 {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(true), 3, now + 0.3);
+                follow_falls(&mut g, &mut coop, now + 0.3);
+            }
+            let k = g.knockout(id).unwrap();
+            let up = host.unwrap_or(local);
+            assert_eq!((k.facing_up, k.left_up), (Some(up), Some(!up)));
+            assert_eq!(crate::knockouts::getup_sides(&g, id, Some(local), Some(!local)), (Some(up), Some(!up)));
+            g.finish_getting_up(id);
         }
     }
 
