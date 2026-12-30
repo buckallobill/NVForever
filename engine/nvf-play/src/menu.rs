@@ -699,7 +699,19 @@ pub fn open_menus(
             // container is authored empty (#9608).
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
             let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
-            MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+            let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
+            MenuModel::barter_screen(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+                if guest {
+                    m.wait_for_vendor();
+                    if let Some(t) = &mut m.trade {
+                        t.hidden = barter_hidden;
+                        t.value_vectors = value_vectors;
+                        t.sells = sells;
+                    }
+                    m.refresh(&mut sim.world)?;
+                    return Ok(m);
+                }
+                m.refresh(&mut sim.world)?;
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
                 }
@@ -1053,10 +1065,11 @@ pub(crate) fn close_menu(
         Some(crate::pause::OverMenu::BackToTalk) => return,
         _ => {}
     }
-    if let Some(m) = active.0.take() {
+    if let Some(mut m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());
         if let Some(sim) = sim.as_deref_mut() {
+            m.cancel_vendor(&mut sim.world);
             review_companion(&m, script.as_deref_mut(), sim);
         }
         crate::script::engine_menu_closed_in_world(script, sim, m.mode);

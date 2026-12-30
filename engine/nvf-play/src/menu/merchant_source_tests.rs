@@ -26,16 +26,38 @@ fn fixture() -> Vec<u8> {
     ]);
     let refs = [placed(b"ACHR", 0x301, 0x801), placed(b"ACHR", 0x302, 0x811),
         placed(b"ACRE", 0x303, 0x802), placed(b"ACRE", 0x304, 0x812),
-        placed(b"REFR", 0x310, 0x820), placed(b"REFR", 0x311, 0x821)].concat();
+        placed(b"REFR", 0x310, 0x820), placed(b"REFR", 0x311, 0x821),
+        record(b"ACHR", 0x305, &[sub(b"NAME", 0x805u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]),
+        record(b"REFR", 0x312, &[sub(b"NAME", 0x821u32.to_le_bytes().to_vec()), sub(b"XOWN", 0x805u32.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])].concat();
+    let repair = sub(b"AIDT", [&[0u8; 8][..], &fnv_game::services::REPAIR.to_le_bytes(), &[0u8; 8]].concat());
     let cell = [record(b"CELL", 0x200, &[sub(b"DATA", vec![1])]), group(0x200u32.to_le_bytes(), 6, &group(0x200u32.to_le_bytes(), 8, &refs))].concat();
     let item = |id: u32| record(b"MISC", id, &[sub(b"EDID", z(&format!("Item{id:X}"))), sub(b"FULL", z(&format!("Item {id:X}"))), sub(b"DATA", [5i32.to_le_bytes(), 1f32.to_le_bytes()].concat())]);
     [record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
-        top(b"NPC_", &[actor(b"NPC_", FormId::PLAYER_BASE.0), actor(b"NPC_", 0x801)].concat()),
+        top(b"NPC_", &[actor(b"NPC_", FormId::PLAYER_BASE.0), actor(b"NPC_", 0x801), record(b"NPC_", 0x805, &[repair])].concat()),
         top(b"CREA", &actor(b"CREA", 0x802)), top(b"LVLN", &list(b"LVLN", 0x811, 0x801)), top(b"LVLC", &list(b"LVLC", 0x812, 0x802)),
         top(b"CONT", &[record(b"CONT", 0x820, &[inventory(0x902)]), record(b"CONT", 0x821, &[inventory(0x903)])].concat()),
         top(b"MISC", &[item(0x901), item(0x902), item(0x903)].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
     ].concat()
+}
+
+#[test]
+fn shared_vendor_an_owned_box_does_not_make_a_repairman_a_merchant() {
+    let bytes = fixture();
+    let plugins = [Plugin::parse(&bytes, "MerchantSource.esm".into()).unwrap()];
+    let mut script = crate::script::ScriptState::over_plugins(&plugins);
+    let rt = script.rt.as_mut().unwrap();
+    let forms = rt.game.world.forms;
+    let refs = rt.game.world.placed;
+    let mut sim = SimState { forms, refs, world: std::mem::replace(&mut rt.game.world, fnv_sim::World::new(forms, refs, Default::default())) };
+    let repairman = FormId(0x305);
+    assert_eq!(crate::script::with_world(rt, &mut sim, |rt| rt.game.services(repairman)), fnv_game::services::REPAIR);
+    assert!(model::vendor::host_menu(&mut script, &mut sim, repairman).is_none());
+    sim.world.set_container_respawns(FormId(0x821), true);
+    sim.world.lock(FormId(0x312), Some(50)).unwrap();
+    assert_eq!(model::owned_shop(&sim.world, repairman), Some(FormId(0x312)));
+    assert!(model::vendor::host_menu(&mut script, &mut sim, repairman).is_none());
+    assert!(model::vendor::host_menu(&mut script, &mut sim, FormId(0x301)).is_some(), "explicit shop, no service bits");
 }
 
 fn source(app: &mut App, text: &str) {
