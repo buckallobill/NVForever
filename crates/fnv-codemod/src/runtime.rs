@@ -692,8 +692,16 @@ impl Host {
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
         let mut script_linker_v04 = v04_linker(script_engine)?;
-        // Private to the bundled interpreter. Recovered Luau errors otherwise look
+        // These are private to the bundled interpreter. Recovered Luau errors otherwise look
         // like successful returns, and a script can also log a warning on success.
+        script_linker_v04.root().func_wrap(
+            "discard-dust",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                let scope = &store.data().scope;
+                scope.state().discard_dust(&scope.owner);
+                Ok(())
+            },
+        )?;
         script_linker_v04.root().func_wrap(
             "discard-callback-pivots",
             |store, (count,): (u32,)| {
@@ -701,7 +709,6 @@ impl Host {
                 Ok(())
             },
         )?;
-        // A warned callback still returns normally.
         script_linker_v04.root().func_wrap(
             "callback-failed",
             |store: wasmtime::StoreContextMut<'_, Data>, ()| {

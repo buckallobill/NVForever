@@ -394,10 +394,7 @@ impl GuestCall<'_> {
                     Err(message) => Err(GuestError::from(message)),
                 };
                 if result.is_err() {
-                    let scope = &tier.store.data().scope;
-                    let mut state = scope.state();
-                    state.discard_dust(&scope.owner);
-                    state.callback_failed(&scope.owner);
+                    tier.store.data().scope.fail_function();
                 }
                 return Ok(GuestOutput::Function(result));
             }

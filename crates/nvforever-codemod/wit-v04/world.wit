@@ -1331,8 +1331,6 @@ interface dust {
     }
     /// A dust puff that moves and spreads as asked.
     emit-puff: func(spec: dust-spec, motion: puff-motion) -> result<_, error>;
-    /// Drop only this caller’s pending dust writes in the current callback.
-    discard-dust: func();
 }
 
 // Gated by `input.bind` (api = "0.4"). Gameplay ticks only.

@@ -1268,10 +1268,6 @@ impl Data {
 }
 
 impl dust::Host for Data {
-    fn discard_dust(&mut self) {
-        self.scope.state().discard_dust(&self.scope.owner);
-    }
-
     fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
         self.puff(d, None)
     }

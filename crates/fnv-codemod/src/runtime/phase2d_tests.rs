@@ -562,6 +562,16 @@ fn load_vehicle_script(
     body: &str,
     extra_permissions: &str,
 ) -> (Host, Arc<RecordingPhase2dHost>, tempfile::TempDir) {
+    load_vehicle_script_on(host(), game, api, body, extra_permissions)
+}
+
+fn load_vehicle_script_on(
+    mut h: Host,
+    game: &mut Game<'_>,
+    api: &str,
+    body: &str,
+    extra_permissions: &str,
+) -> (Host, Arc<RecordingPhase2dHost>, tempfile::TempDir) {
     let spawn = r#"
 function on_init()
     assert(vehicles.define_vehicle({
@@ -595,7 +605,6 @@ function-prefix = "Pivot_"
     .unwrap();
     fs::write(dir.path().join("main.luau"), format!("{spawn}{body}\nend\n")).unwrap();
     let pkg = Package::open(dir.path()).unwrap();
-    let mut h = host();
     let rec = Arc::new(RecordingPhase2dHost::default());
     h.set_phase2d_host(rec.clone()).unwrap();
     h.load_package_in_game(&pkg, dir.path(), None, game).unwrap();
@@ -697,6 +706,78 @@ fn recovered_event_error_leaves_the_previous_pivot_target_in_effect() {
     assert!(h.gameplay_active("pivot"));
     assert_eq!(h.snapshot()["pivot"].storage["retargeted"], b"yes");
     assert_eq!(pivot_targets(&rec), [0.5]);
+}
+
+#[test]
+fn a_failed_function_drops_its_dust_pivots_and_holds_whatever_the_failure() {
+    use crate::phase2a::{Phase2aCommand, RecordingPhase2aHost};
+    use crate::phase2b::{Phase2bCommand, RecordingPhase2bHost};
+
+    let script = r#"
+    local calls = 0
+    local zero = {x=0, y=0, z=0}
+    assert(script.register_function("Pivot_Aim", {}, "int"))
+    function on_call()
+        calls += 1
+        assert(vehicles.set_pivot_target(a, "p0", {pitch=false, lower=-1, upper=1, rate=1, target=0.5}) == 0.25)
+        assert(vehicles.set_part_transform(a, "part" .. calls))
+        assert(vfx.emit_dust({pos=zero, vel=zero, color={r=1,g=1,b=1}, strength=1, size=4, lifetime=1}))
+        assert(vfx.burst_particles({position=zero, lifetime=1, burst_count=1}))
+        assert(input.hold_fire())
+        assert(input.consume_control("jump"))
+        if calls == 1 then return "wrong type" end
+        if calls == 2 then error("uncaught") end
+        return 7
+    end
+"#;
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let effects = Arc::new(RecordingPhase2aHost::default());
+    let input = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.set_phase2a_host(effects.clone()).unwrap();
+    h.set_phase2b_host(input.clone()).unwrap();
+    let (mut h, rec, _dir) = load_vehicle_script_on(
+        h,
+        &mut game,
+        "0.4",
+        script,
+        r#", "script.functions", "vfx.draw", "input.bind""#,
+    );
+    let ctx = Ctx {
+        unit: "pivot parity".into(),
+        opcode: 0,
+        on: Some(FormId(0x14)),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    for call in 1..=3 {
+        let good = call == 3;
+        let result = h.call_function(&mut game, "Pivot_Aim", &ctx, vec![]);
+        assert_eq!(result.is_ok(), good, "call {call}");
+        assert_eq!(pivot_targets(&rec).len(), usize::from(good), "call {call}");
+        assert!(
+            normalize_commands(&rec.snapshot()).contains(&format!("part:part{call}:0,0,0")),
+            "call {call}: a direct write stays"
+        );
+        let drawn = effects.take_commands();
+        let dust = |c: &&Phase2aCommand| matches!(c, Phase2aCommand::EmitDust { .. });
+        assert_eq!(drawn.iter().filter(dust).count(), usize::from(good), "call {call}");
+        assert_eq!(drawn.len(), 1 + usize::from(good), "call {call}: the burst stays");
+        let held: Vec<_> = input
+            .commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                Phase2bCommand::ConsumeControl { control_name, .. } => Some(control_name),
+                _ => None,
+            })
+            .collect();
+        let _ = input.take_actions();
+        assert_eq!(held, if good { vec!["gunfire", "jump"] } else { vec!["jump"] }, "call {call}");
+    }
 }
 
 #[test]

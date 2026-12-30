@@ -26,6 +26,7 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import discard-dust: func();
             import discard-callback-pivots: func(count: u32);
             import callback-failed: func();
             import camera-allowed: func() -> bool;
@@ -273,9 +274,7 @@ fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<
     let pivots = CALLBACK_PIVOTS.replace(0);
     // Event errors are logged and recovered, so the outer transaction can still commit.
     if result.is_err() {
-        if supports_dust() {
-            nvforever_codemod::v04::dust::discard_dust();
-        }
+        bindings::discard_dust();
         if pivots != 0 {
             bindings::discard_callback_pivots(pivots);
         }

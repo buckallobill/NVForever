@@ -2764,6 +2764,16 @@ impl TierScope {
         tx.staged_parts.clear();
     }
 
+    /// The script host does the same for a callback that fails inside it. A guest's
+    /// function also fails here, by an error it returns or a result of the wrong type.
+    /// It has a transaction of its own, so every pivot in it is its own.
+    pub(super) fn fail_function(&self) {
+        self.discard_callback_pivots(usize::MAX);
+        let mut state = self.state();
+        state.discard_dust(&self.owner);
+        state.callback_failed(&self.owner);
+    }
+
     /// Light and view requests are published outside the adapter action queue.
     pub(super) fn commit_gameplay(&self) -> bool {
         let mut state = self.state();

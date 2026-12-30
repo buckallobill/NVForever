@@ -11,7 +11,8 @@ change. A new pivot starts at zero, constrained to its stops on application.
 capped at 0.25 seconds per frame. Spans within 0.00001 radians of a full turn
 in either direction take the shortest route.
 A direct transform on the node releases the pivot. Travel resets driven rotations.
-Releasing a vehicle removes its pivots.
+Releasing a vehicle removes its pivots. An uncaught Luau error, an explicit function
+error or a return value of the wrong type discards that callback's pending targets.
 
 [design] The compiled motion tier reads the number of completed physics steps
 minus one plus the render fraction. The result is nonnegative and defaults to

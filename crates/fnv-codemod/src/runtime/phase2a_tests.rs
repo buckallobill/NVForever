@@ -535,7 +535,7 @@ fn explicit_guest_function_error_discards_dust_without_luau_recovery() {
     use fnv_game::functions::codemod::{ParamKind, Signature};
 
     // Like the reentry test guest, export call-function directly. Fail only
-    // after the host accepted the puff, without calling discard-dust.
+    // after the host accepted the puff, without a call to discard it.
     let wasm = wat::parse_str(
         r#"
       (component $root

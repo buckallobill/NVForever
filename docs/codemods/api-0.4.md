@@ -78,6 +78,8 @@ checks.
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
 | `input.bind` *(0.2+)* | `light-input` | Claim the personal light toggle during a gameplay tick |
 | `ui.overlay` *(0.2+)* | `crosshair` | Read crosshair visibility and the HUD colour |
+| `vfx.draw` *(0.2+)* | `dust` | [Dust puffs](README.md#dust-puffs-api-04) that drift with the wind |
+| `vehicles.control` *(0.2+)* | `vehicle-pivots` | Turn a named vehicle part to an angle at a set rate |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -185,12 +187,26 @@ permissions = ["events", "audio.radio"]
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
 | `light-input` | `input.take_light_toggle` | `v04::light_input` |
 | `crosshair` | `hud_overlay.crosshair`, `hud_overlay.color` | `v04::crosshair` |
+| `dust` | `vfx.emit_dust` | `v04::dust` |
+| `vehicle-pivots` | `vehicles.set_pivot_target` | `v04::vehicle_pivots` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
 in Rust). Motion-tier interfaces (`pose-control`, `movement-control`,
 `physical-rig`, `anim-assets`, `motion-kernels`, `anim-events`, `motion-debug`)
 are Wasm-only.
+
+### When a callback fails
+
+A Luau callback fails when it raises an uncaught error or returns a value of the
+wrong type. A registered function also fails when it returns an error. The mod
+stays loaded and later events still run, but some of what the failed callback
+asked for is dropped: its dust, its pivot targets, its gunfire and crosshair
+holds, its light claim and its view request. Its other commands still apply.
+
+The sound callbacks and `on_audio_tick` of one frame share a transaction. When one of
+them fails, the gunfire and crosshair holds of all of them are dropped, those of
+the earlier good ones too. Dust and pivot targets of the good ones stay.
 
 ## Extensions overview
 
@@ -490,53 +506,7 @@ with no mod at all. A mod can do two things around it.
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
 
-## Turning a named vehicle part
-
-Use `vehicles.control` on the gameplay tier. Once the vehicle has spawned,
-set a local target in radians and a positive rate in radians per second.
-The result is the current angle before the new target takes effect, initially
-zero. The engine moves the part on playing frames without another script call.
-
-```luau
-local angle, err = vehicles.set_pivot_target(vehicle, "hinge", {
-    pitch = false, lower = -math.pi, upper = math.pi, rate = 1.5, target = 0.8,
-})
-```
-
-Use pitch for X rotation or yaw for Z. A span within 0.00001 radians of a
-full turn takes the shortest route across the seam. A smaller range outside
-that tolerance clamps the target to its stops. Use a nonempty node name of up to
-44 bytes without control characters, finite limits within ±1000 radians spanning
-at most one turn plus the tolerance, and a rate up to 500.
-Each vehicle has up to 16 pivots within its 64 part overrides. Pending writes
-count in call order. A pivot request beyond either limit returns an error.
-A direct `vehicles.set_part_transform` on that node ends the pivot. As in 0.2,
-a direct write to a new node at the part limit succeeds and has no effect.
-If a Luau callback raises an uncaught error, its pending pivot targets are
-discarded. Targets from earlier successful callbacks still apply.
-Travel resets the driven rotations. In Rust use
-`vehicle_pivots::set_pivot_target` and `PivotTarget`.
-
-## Drawing between movement samples
-
-Compiled motion mods can read `motion_types::draw_clock()` in
-`on_pose_finalize`. It returns movement steps completed minus one plus the
-engine's render fraction. The step count follows the player through seamless
-doors, excluding steps taken independently in a staged place.
-Playing frames with a pose or movement claim update the clock even when the
-actor has no loaded skeleton. Prepare sees the previous measurement. The clock
-returns zero before the first measurement and outside the motion tier.
-
-```rust
-let t = motion_types::draw_clock();
-let fraction = (t - previous_step as f64).clamp(0.0, 1.0) as f32;
-let angle = previous_angle + (current_angle - previous_angle) * fraction;
-```
-
-This example assumes consecutive steps. Capture and replay preserve the clock
-answer when queried. Without a query no clock answer is added to the tape.
-
-### The local HUD and controls
+### 21. The local HUD and controls (`light-input`, `crosshair`, `input.bind` / `ui.overlay`)
 
 With `ui.overlay`, use `local c, err = hud_overlay.color()` when drawing.
 The current HUD colour has `r`, `g`, `b` channels from 0 to 1.
@@ -562,7 +532,54 @@ When the key controls a scope's night vision, `fired` is false and the
 scope handles the switch.
 Only the first successful tick taking a fired toggle claims it. Otherwise the
 engine handles the switch. A Menu Mode tap still opens the inventory.
-An uncaught event error logs a warning and discards that callback's light
-claim, gunfire and crosshair holds, and view request. The callback can still
-consume other controls, set or release control blocks, and mark actions as
-consumed or unconsumed. Later events still run.
+A failed callback loses its light claim, both holds and its view request (see
+[When a callback fails](#when-a-callback-fails)). It can still consume other
+controls, set or release control blocks, and mark actions as consumed or
+unconsumed.
+
+## Turning a named vehicle part
+
+Use `vehicles.control` on the gameplay tier. Once the vehicle has spawned,
+set a local target in radians and a positive rate in radians per second.
+The result is the current angle before the new target takes effect, initially
+zero. The engine moves the part on playing frames without another script call.
+
+```luau
+local angle, err = vehicles.set_pivot_target(vehicle, "hinge", {
+    pitch = false, lower = -math.pi, upper = math.pi, rate = 1.5, target = 0.8,
+})
+```
+
+Use pitch for X rotation or yaw for Z. A span within 0.00001 radians of a
+full turn takes the shortest route across the seam. A smaller range outside
+that tolerance clamps the target to its stops. Use a nonempty node name of up to
+44 bytes without control characters, finite limits within ±1000 radians spanning
+at most one turn plus the tolerance, and a rate up to 500.
+Each vehicle has up to 16 pivots within its 64 part overrides. Pending writes
+count in call order. A pivot request beyond either limit returns an error.
+A direct `vehicles.set_part_transform` on that node ends the pivot. As in 0.2,
+a direct write to a new node at the part limit succeeds and has no effect.
+A failed callback's pending targets are discarded (see
+[When a callback fails](#when-a-callback-fails)). Targets from earlier
+successful callbacks still apply.
+Travel resets the driven rotations. In Rust use
+`vehicle_pivots::set_pivot_target` and `PivotTarget`.
+
+## Drawing between movement samples
+
+Compiled motion mods can read `motion_types::draw_clock()` in
+`on_pose_finalize`. It returns movement steps completed minus one plus the
+engine's render fraction. The step count follows the player through seamless
+doors, excluding steps taken independently in a staged place.
+Playing frames with a pose or movement claim update the clock even when the
+actor has no loaded skeleton. Prepare sees the previous measurement. The clock
+returns zero before the first measurement and outside the motion tier.
+
+```rust
+let t = motion_types::draw_clock();
+let fraction = (t - previous_step as f64).clamp(0.0, 1.0) as f32;
+let angle = previous_angle + (current_angle - previous_angle) * fraction;
+```
+
+This example assumes consecutive steps. Capture and replay preserve the clock
+answer when queried. Without a query no clock answer is added to the tape.
