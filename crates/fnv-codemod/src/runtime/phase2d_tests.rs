@@ -780,6 +780,27 @@ fn a_failed_function_drops_its_dust_pivots_and_holds_whatever_the_failure() {
     }
 }
 
+/// The mod of the smoke scenario `codemod-pivot` spawns its vehicle and asks for a target
+/// past the stop, which the host clamps.
+#[test]
+fn the_smoke_scenarios_mod_turns_its_arm_to_the_stop() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/smoke/fixtures/codemod-pivot");
+    let pkg = Package::open(&folder).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    let mut h = host();
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+    h.gameplay_stage(&mut game, Some(4.0));
+    assert!(pivot_targets(&rec).is_empty());
+    h.gameplay_stage(&mut game, Some(1.5));
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(pivot_targets(&rec), [1.2]);
+}
+
 #[test]
 fn failed_audio_retarget_keeps_earlier_pivots_and_frees_its_slot() {
     use crate::phase3_1_audio::{SoundInfo, SoundStartItem};

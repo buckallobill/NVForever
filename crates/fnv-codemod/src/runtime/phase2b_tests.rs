@@ -538,6 +538,55 @@ end
     );
 }
 
+/// The mod of the smoke scenario `codemod-held-fire` holds gunfire and hides the crosshair
+/// until half a second after the first press is let go. The data has no game plugin, so its
+/// ammunition is the test world's item.
+#[test]
+fn the_smoke_scenarios_mod_holds_fire_through_one_press() {
+    use crate::phase2b::ControlState;
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tools/smoke/fixtures/codemod-held-fire");
+    let dir = tempfile::tempdir().unwrap();
+    fs::copy(folder.join("codemod.toml"), dir.path().join("codemod.toml")).unwrap();
+    let source = fs::read_to_string(folder.join("main.luau")).unwrap();
+    let ammo = r#"forms.resolve("FalloutNV.esm", 0x08ED03)"#;
+    assert!(source.contains(ammo));
+    let source = source.replace(ammo, r#"forms.resolve("Synthetic.esm", 0x104)"#);
+    fs::write(dir.path().join("main.luau"), source).unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    game.world.add_item(FormId::PLAYER_REF, FormId(0x104), 5).unwrap();
+    let input = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.set_phase2b_host(input.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+
+    let up = ControlState::default();
+    let down = ControlState { pressed: true, just_pressed: true, just_released: false };
+    let let_go = ControlState { pressed: false, just_pressed: false, just_released: true };
+    for (state, dt, holds) in [
+        (up, 0.016, true),
+        (down, 0.016, true),
+        (let_go, 0.016, true),
+        (up, 0.6, true),
+        (up, 0.016, false),
+    ] {
+        input.set_control("Use", state);
+        let _ = input.take_actions();
+        h.gameplay_stage(&mut game, Some(dt));
+        let held: Vec<_> = input
+            .commands()
+            .into_iter()
+            .filter_map(|c| match c {
+                Phase2bCommand::ConsumeControl { control_name, .. } => Some(control_name),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(held, if holds { vec!["gunfire", "crosshair"] } else { vec![] }, "{state:?} {dt}");
+    }
+}
+
 #[test]
 fn a_luau_mod_reads_which_device_looks() {
     const SRC: &str = r#"

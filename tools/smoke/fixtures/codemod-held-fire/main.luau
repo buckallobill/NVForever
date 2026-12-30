@@ -1,6 +1,6 @@
 -- SPDX-License-Identifier: GPL-3.0-or-later
 -- The ammunition the scenario gives the player: each round that leaves takes one.
-local AMMO = forms.resolve("FalloutNV.esm", 0x08ED03)
+local ammo = nil
 local holding = true
 local before = nil
 local since_release = nil
@@ -8,7 +8,7 @@ local said_fired = false
 local light_taken = false
 
 local function rounds()
-    return inventory.count(refs.player(), AMMO)
+    return inventory.count(refs.player(), ammo)
 end
 
 local function hold_step(dt)
@@ -35,6 +35,7 @@ local function hold_step(dt)
 end
 
 function on_init()
+    ammo = forms.resolve("FalloutNV.esm", 0x08ED03)
     events.subscribe("tick")
 end
 
