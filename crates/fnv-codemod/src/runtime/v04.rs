@@ -25,9 +25,9 @@ use fnv_sim::{forms::ItemKind, FormId};
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
-    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
-    world_destruct,
+    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels,
+    motion_types, movement_control, physical_rig, pose_control, procedural_gfx, radio_audio,
+    vehicle_shot_boxes, vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -1400,6 +1400,34 @@ impl radio_audio::Host for Data {
         })
         .map_err(failed)?;
         Ok(true)
+    }
+}
+
+impl vehicle_shot_boxes::Host for Data {
+    fn set_shot_boxes(
+        &mut self,
+        vehicle_key: String,
+        boxes: Vec<vehicle_shot_boxes::ShotBox>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("vehicle-shot-boxes", "vehicles.control")?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        if boxes.len() > crate::phase2d::MAX_SHOT_BOXES {
+            return Err(invalid_arg("a vehicle has at most four shot boxes"));
+        }
+        let boxes: Vec<_> = boxes
+            .into_iter()
+            .map(|b| crate::phase2d::ShotBox {
+                center: [b.center.x, b.center.y, b.center.z],
+                half_extents: [b.half_extents.x, b.half_extents.y, b.half_extents.z],
+            })
+            .collect();
+        crate::phase2d::validate_shot_boxes(&boxes).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope.state().record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetShotBoxes { vehicle_key, boxes },
+        );
+        Ok(())
     }
 }
 

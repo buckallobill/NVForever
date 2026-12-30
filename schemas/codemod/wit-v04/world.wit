@@ -1290,6 +1290,19 @@ interface screen-v04 {
     size: func() -> option<screen-size>;
 }
 
+interface vehicle-shot-boxes {
+    use nvforever:api/types@0.1.0.{error, vec3};
+
+    /// In the vehicle's own axes (x right, y ahead, z up) about its origin, in game units, as
+    /// `vehicle-spec.half-extents` is.
+    record shot-box { center: vec3, half-extents: vec3 }
+
+    /// Set up to four boxes for weapon rays on this mod's vehicles of `vehicle-key`.
+    /// Scripted projectiles and movement use ordinary collision geometry.
+    /// An empty list clears the definition.
+    set-shot-boxes: func(vehicle-key: string, boxes: list<shot-box>) -> result<_, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1302,6 +1315,7 @@ world code-mod-host-v04 {
     import physical-rig;
     import motion-debug;
     import radio-audio;
+    import vehicle-shot-boxes;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1334,6 +1348,7 @@ world code-mod-v04 {
     import physical-rig;
     import motion-debug;
     import radio-audio;
+    import vehicle-shot-boxes;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;

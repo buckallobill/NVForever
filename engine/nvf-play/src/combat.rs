@@ -192,7 +192,7 @@ mod weapon_sound_bridge_tests;
 mod bullet_snap_tests;
 #[cfg(test)]
 mod showoff_combat_tests;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 mod destruction_blast_tests;
 #[cfg(test)]
 mod idle_no_attacking_tests;
@@ -1736,6 +1736,8 @@ struct VatsThrow {
 
 /// A hit waiting for its delivery time (hitscan: distance ÷ speed).
 struct Pending {
+    // A body slot can be recycled while a hitscan round is in flight.
+    vehicle: Option<VehicleShot>,
     due: f32,
     actor: Option<ActorId>,
     /// The body part hit (step C8).
@@ -1758,6 +1760,32 @@ struct Pending {
     speed_mult: f32,
     /// Its flight is one co-op sends whole ([`launch_worth`], [`SharedImpact::flown`]).
     flown: bool,
+}
+
+#[derive(Clone, Copy)]
+struct VehicleShot {
+    reference: u32,
+    token: crate::codemod_hooks::HandleId,
+    projectile: FormId,
+    hitscan: bool,
+}
+
+impl Pending {
+    fn report_vehicle_hit(&self, queue: Option<&mut crate::codemod_hooks::Phase2bEventQueue>, damage: f32) {
+        let (Some(vehicle), Some(queue)) = (self.vehicle, queue) else { return };
+        queue.push(crate::codemod_hooks::Phase2bEvent::VehicleHit(
+            vehicle.token.get(),
+            crate::codemod_hooks::VehicleContact {
+                point: self.point,
+                normal: self.normal,
+                damage,
+                weapon: self.by.weapon.0,
+                projectile: vehicle.projectile.0,
+                shooter: self.by.actor.0,
+                hitscan: vehicle.hitscan,
+            },
+        ));
+    }
 }
 
 /// What is drawn of a projectile whose hit was found at once: a bullet flying from the
@@ -4637,6 +4665,7 @@ struct PhysView<'a> {
     /// What the player's grab holds (`crate::grab`): the player's own rays pass it, as
     /// they pass the player (#6943).
     held: Option<Key>,
+    shot_by: Option<u32>,
 }
 
 impl PhysView<'_> {
@@ -4716,7 +4745,11 @@ impl CombatWorld for PhysView<'_> {
                 f.exclude.extend(self.player);
             }
         }
-        let h = physics.queries_for_ray(from, d, len, &f).ray(from, d, len, &f)?;
+        let queries = physics.queries_for_ray(from, d, len, &f);
+        let h = match self.shot_by {
+            Some(by) => queries.shot_ray(from, d, len, &f, Some(by)),
+            None => queries.ray(from, d, len, &f),
+        }?;
         // A surface without a finite normal or place stops what rolls onto it
         // (fnv-combat `Projectile::stop_at`): say which one it was (#10431).
         if !(vec::finite(h.point) && vec::finite(h.normal) && h.distance.is_finite()) {
@@ -4903,7 +4936,20 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
+    PhysView {
+        physics: std::cell::RefCell::new(&mut phys.world),
+        player,
+        npcs,
+        actors,
+        actor_block_radii: &phys.actor_block_radii,
+        corpses,
+        ghosts,
+        protected: Vec::new(),
+        passes: layers::shot_ignores(),
+        only: std::cell::Cell::new(None),
+        held,
+        shot_by: None,
+    }
 }
 
 fn coop_blocks_hit(script: Option<&ScriptState>, by: Option<FormId>, target: FormId) -> bool {
@@ -9030,11 +9076,13 @@ fn fly_remote(
     {
         let mut world = view(&mut phys, script.as_deref(), Some(&sim));
         for f in &mut c.remote.flying {
+            world.shot_by = Some(f.shooter.0);
             world.protect(script.as_deref(), f.shooter);
             let l = f.step(&world, dt);
             landed.push((f.weapon, l));
         }
         for (mut f, lead) in started {
+            world.shot_by = Some(f.shooter.0);
             world.protect(script.as_deref(), f.shooter);
             // Run up to the present, with this frame's step, so it is drawn where it is.
             let mut l = crate::remote_shot::advance(&mut f, &world, lead);
@@ -9309,6 +9357,7 @@ fn fly(
         let mut world = view(&mut phys, script.as_deref(), Some(&sim));
         let hold = c.tracer_hold;
         let suppress_tracer = kill_cam.as_deref().is_some_and(crate::camera_hooks::KillCamState::no_tracer) && hold.is_none();
+        let watch_vehicles = p2b_hooks.as_deref().is_some_and(|q| q.wants(crate::codemod_hooks::Phase2bHook::VehicleHit));
         for f in &mut c.flying {
             let before = f.p.pos;
             // Where it is drawn: from the muzzle, closing on its path (`Seen`).
@@ -9345,7 +9394,9 @@ fn fly(
             let first = f.p.age == 0.0;
             world.protect(script.as_deref(), owner);
             world.only.set(f.by.sure.map(|t| if t == FormId::PLAYER_REF { PLAYER } else { t.0 as ActorId }));
+            world.shot_by = Some(owner.0);
             let events = f.p.step(&world, dt);
+            world.shot_by = None;
             world.only.set(None);
             if snap_active && !at_once {
                 if let Some(s) = snap.as_deref_mut() {
@@ -9493,7 +9544,32 @@ fn fly(
                         let d = vec::sub(point, from);
                         let dir = if vec::len(d) > 1e-3 { vec::scale(d, 1.0 / vec::len(d)) } else { [0.0; 3] };
                         let since = c.time - f.p.age;
-                        c.pending.push(Pending { due: c.time + delay, actor, part, object, point, dir, normal, material, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
+                        // A listener can subscribe during the delivery delay. VATS also
+                        // needs the query reference when no mod listens for contacts.
+                        let vehicle = object.filter(|_| stats.relay.is_none()
+                            && (watch_vehicles || delay > 0.0 || f.by.vats_weakpoint.is_some()))
+                            .and_then(|id| c.phase4b.as_ref()?.0.vehicle_binding_for_hit(id as u32))
+                            .map(|(reference, token)| VehicleShot {
+                                reference, token, projectile: f.proj, hitscan: f.p.hitscan,
+                            });
+                        c.pending.push(Pending {
+                            vehicle,
+                            due: c.time + delay,
+                            actor,
+                            part,
+                            object,
+                            point,
+                            dir,
+                            normal,
+                            material,
+                            projectiles: f.projectiles_per_shot,
+                            force: f.force,
+                            by: f.by,
+                            rref: f.rref.take(),
+                            since,
+                            speed_mult: f.speed_mult,
+                            flown: launch_worth(&f.p),
+                        });
                         if let Some(weapon) = lands {
                             let struck = actor.map(|a| if a == PLAYER { FormId::PLAYER_REF } else { FormId(a as u32) });
                             c.landed.push(LandedThrow { weapon, proj: f.proj, point, normal: Some(normal), dir: f.dir, struck, by: f.by.actor });
@@ -9530,7 +9606,24 @@ fn fly(
                             let dir = if vec::len(d) > 1e-3 { vec::scale(d, 1.0 / vec::len(d)) } else { f.dir };
                             let normal = vec::scale(dir, -1.0);
                             let since = c.time - f.p.age;
-                            c.pending.push(Pending { due: c.time, actor: Some(aid), part: None, object: None, point: center, dir, normal, material: None, projectiles: f.projectiles_per_shot, force: f.force, by: f.by, rref: f.rref.take(), since, speed_mult: f.speed_mult, flown: launch_worth(&f.p) });
+                            c.pending.push(Pending {
+                                vehicle: None,
+                                due: c.time,
+                                actor: Some(aid),
+                                part: None,
+                                object: None,
+                                point: center,
+                                dir,
+                                normal,
+                                material: None,
+                                projectiles: f.projectiles_per_shot,
+                                force: f.force,
+                                by: f.by,
+                                rref: f.rref.take(),
+                                since,
+                                speed_mult: f.speed_mult,
+                                flown: launch_worth(&f.p),
+                            });
                             if let Some(weapon) = lands {
                                 c.landed.push(LandedThrow { weapon, proj: f.proj, point: center, normal: Some(normal), dir: f.dir, struck: f.by.sure, by: f.by.actor });
                             }
@@ -10023,6 +10116,14 @@ fn fly(
         d
     };
     for mut p in due {
+        // Never retarget a delayed contact to a new occupant of the same slot.
+        if let Some(shot) = p.vehicle {
+            let current = p.object.and_then(|id| c.phase4b.as_ref()?.0.vehicle_binding_for_hit(id as u32));
+            if current != Some((shot.reference, shot.token)) {
+                p.vehicle = None;
+                p.by.vats_weakpoint = None;
+            }
+        }
         // What scripts set on the shot (`fnv_extender::nvse_proj`): its base damage and its
         // source, who the hit counts as [observed: proj1, set values held to the hit].
         let struck = match (p.actor, p.object) {
@@ -10135,6 +10236,7 @@ fn fly(
             let hit = p.actor.map(|a| if a == PLAYER { FormId::PLAYER_REF } else { FormId(a as u32) }).or(p.object.map(|o| FormId(o as u32)));
             // (A co-op guest's world is the host's: its hit blocks run there.)
             if let Some(target) = hit.filter(|_| stats.relay.is_none()) {
+                p.report_vehicle_hit(p2b_hooks.as_deref_mut(), 0.0);
                 let info = HitInfo { attacker: Some(shooter), weapon: Some(id), projectile: p.rref, location: -1, ..HitInfo::default() };
                 let ran = script.as_deref_mut().and_then(|s| s.rt.as_mut()).is_some_and(|rt| with_world(rt, &mut sim, |rt| rt.game.harmless_hit(target, info)));
                 stats.harmless_scripts += u32::from(ran);
@@ -10199,7 +10301,8 @@ fn fly(
                 // A destructible object takes the hit's damage (no armour) (step C7).
                 let (ap, _) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, None);
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                let mut dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, r, d.dealt);
+                let target = p.vehicle.map_or(r, |hit| FormId(hit.reference));
+                let mut dealt = resolve_projectile_vats_weakpoint_damage(c.phase4b.as_ref(), &p.by, target, d.dealt);
                 if let Some((scaled, _)) = c
                     .phase4c_world
                     .as_ref()
@@ -10208,6 +10311,9 @@ fn fly(
                     dealt = scaled;
                 }
                 credit_scripted_changes(c, &sim, script.as_deref_mut(), before, Cause::of(&p.by));
+                if stats.relay.is_none() {
+                    p.report_vehicle_hit(p2b_hooks.as_deref_mut(), dealt);
+                }
                 damage_destructible(c, &mut sim, script.as_deref_mut(), r, dealt, Some(Cause::of(&p.by)));
                 // A loose object is knocked away.
                 let impulse = vec::scale(p.dir, p.force * OBJECT_PUSH * phys.world.params.units_per_metre);
@@ -13894,6 +14000,7 @@ mod undrawn_death_drop_tests {
 
 #[cfg(feature = "test-support")]
 pub mod codemod_test_support {
+    pub use super::destruction_blast_tests::vehicle_hits;
     use super::*;
 
     use crate::codemod_hooks::CodemodCombatHooks;

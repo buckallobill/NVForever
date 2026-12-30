@@ -104,6 +104,7 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                         spec.seats.len()
                     )
                 }
+                Phase2dCommand::SetShotBoxes { boxes, .. } => format!("boxes:{}", boxes.len()),
                 Phase2dCommand::SpawnVehicle { vehicle_key, pos, .. } => {
                     format!("spawn:{}:{:.0},{:.0},{:.0}", vehicle_key, pos[0], pos[1], pos[2])
                 }
@@ -392,6 +393,48 @@ function-prefix = "P2d_"
 }
 
 #[test]
+fn shot_boxes_validate_before_commit_in_luau_v04() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(path, ID, Guest::Luau, "\"vehicles.control\"");
+    let manifest = path.join("codemod.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
+    fs::write(path.join("main.luau"), r#"
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    local box = { center = { x=0, y=0, z=60 }, half_extents = { x=10, y=20, z=5 } }
+    assert(vehicles.set_shot_boxes("b", table.create(5, box)) == nil)
+    assert(vehicles.set_shot_boxes("b", {box}))
+    assert(vehicles.set_shot_boxes("b", {}))
+end
+"#).unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut world.game())
+        .unwrap();
+    let commands = normalize_commands(&rec.snapshot());
+    let boxes: Vec<_> = commands
+        .iter()
+        .filter(|c| c.starts_with("boxes:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(boxes, ["boxes:1", "boxes:0"]);
+}
+
+#[test]
 fn phase2d_teardown_calls_succeed_during_on_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let src = r#"local vh = nil
@@ -472,6 +515,101 @@ function-prefix = "P2dSd_"
         trace.iter().any(|e| e == "detach-joint"),
         "expected detach-joint recorded during on_shutdown, got {trace:?}"
     );
+}
+
+#[test]
+fn vehicle_hit_only_reaches_a_subscribed_live_owner_without_combat_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(
+        path,
+        ID,
+        Guest::Luau,
+        r#""vehicles.control", "events", "save""#,
+    );
+    let source = r#"
+local vehicle
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    vehicle = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    assert(events_v02.subscribe("vehicle-hit"))
+end
+function on_event_v02(kind, hit)
+    assert(kind == "vehicle-hit" and hit.damage == 17.5)
+    assert(hit.point.y == 2 and hit.normal.z == 1)
+    assert(hit.weapon == 10 and hit.projectile == 20 and hit.shooter == 30)
+    storage.set("received", hit.kind)
+    if unsubscribe_on_hit then
+        assert(events_v02.unsubscribe("vehicle-hit"))
+    end
+    if hit.kind == "projectile" then
+        assert(mod_scope.release_handle(vehicle))
+    end
+end
+"#;
+    fs::write(path.join("main.luau"), format!("local unsubscribe_on_hit = false\n{source}")).unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.set_phase2b_host(Arc::new(crate::phase2b::RecordingPhase2bHost::default()))
+        .unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut game).unwrap();
+    // A live vehicle belonging to another subscriber must also be rejected.
+    const OTHER: &str = "other-owner";
+    let other = tempfile::tempdir().unwrap();
+    let manifest = fs::read_to_string(path.join("codemod.toml")).unwrap();
+    fs::write(other.path().join("codemod.toml"), manifest.replace(ID, OTHER).replace("P2d_", "Other_")).unwrap();
+    fs::write(other.path().join("main.luau"), format!("local unsubscribe_on_hit = true\n{source}")).unwrap();
+    let other_pkg = Package::open(other.path()).unwrap();
+    h.load_package_in_game(&other_pkg, other.path(), None, &mut game).unwrap();
+    let tokens: Vec<_> = rec
+        .snapshot()
+        .iter()
+        .filter_map(|action| match action {
+            Phase2dAction::Command {
+                command: Phase2dCommand::SpawnVehicle { token, .. },
+                ..
+            } => Some(token.get()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens.len(), 2);
+    let token = tokens[0];
+    let hit = |vehicle, hitscan| EventV02::VehicleHit {
+        vehicle,
+        point: [1.0, 2.0, 3.0],
+        normal: [0.0, 0.0, 1.0],
+        damage: 17.5,
+        weapon: 10,
+        projectile: 20,
+        shooter: 30,
+        hitscan,
+    };
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1].wrapping_add(1), true));
+    assert!(!h.snapshot()[ID].storage.contains_key("received"));
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1], true));
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1], false));
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
+    assert!(!h.snapshot()[ID].storage.contains_key("received"));
+    h.dispatch_event_v02(Some(&mut game), hit(token, true));
+    assert_eq!(h.snapshot()[ID].storage["received"], b"hitscan");
+    h.dispatch_event_v02(Some(&mut game), hit(token, false));
+    h.dispatch_event_v02(Some(&mut game), hit(token, true));
+    assert_eq!(h.snapshot()[ID].storage["received"], b"projectile");
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
 }
 
 #[test]

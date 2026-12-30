@@ -271,6 +271,39 @@ struct PendingForce {
     local_point_units: [f32; 3],
 }
 
+/// A box of a vehicle that only weapon fire meets ([`PhysWorld::set_vehicle_shot_boxes`]): in
+/// the vehicle's own axes (x right, y ahead, z up) about its origin, game units.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShotBox {
+    pub center: [f32; 3],
+    pub half_extents: [f32; 3],
+}
+
+/// Where a ray from `o` along `d` enters the box of half extents `half` about the origin: how
+/// far along, and the side's outward normal. `None` when it misses, or starts inside.
+fn enters_box(o: Vector, d: Vector, half: Vector) -> Option<(f32, Vector)> {
+    let (mut near, mut far, mut normal) = (f32::NEG_INFINITY, f32::INFINITY, Vector::ZERO);
+    for (axis, o, d, half) in [
+        (Vector::X, o.x, d.x, half.x),
+        (Vector::Y, o.y, d.y, half.y),
+        (Vector::Z, o.z, d.z, half.z),
+    ] {
+        if d.abs() < 1e-9 {
+            if o.abs() > half {
+                return None;
+            }
+            continue;
+        }
+        let (a, b) = ((-half - o) / d, (half - o) / d);
+        if a.min(b) > near {
+            near = a.min(b);
+            normal = axis * -d.signum();
+        }
+        far = far.min(a.max(b));
+    }
+    (near >= 0.0 && near <= far).then_some((near, normal))
+}
+
 #[derive(Clone)]
 pub(crate) struct VehicleBody {
     pub body: RigidBodyHandle,
@@ -458,6 +491,7 @@ impl PhysWorld {
             return false;
         };
         self.vehicle_bodies.remove(&v.body);
+        self.shot_boxes.remove(&vehicle_id);
         self.before.forget(v.body);
         self.w.remove_body(v.body);
         self.mark_dirty(crate::world::DirtyBy::Other);
@@ -466,6 +500,100 @@ impl PhysWorld {
 
     pub(crate) fn is_vehicle_body(&self, h: RigidBodyHandle) -> bool {
         self.vehicle_bodies.contains_key(&h)
+    }
+
+    pub fn set_vehicle_shot_boxes(&mut self, vehicle_id: u32, boxes: &[ShotBox]) -> bool {
+        if !self.vehicles.contains_key(&vehicle_id) || boxes.len() > 4 {
+            return false;
+        }
+        if boxes.is_empty() {
+            self.shot_boxes.remove(&vehicle_id);
+        } else if boxes.iter().all(|b| {
+            b.center.iter().all(|c| c.abs() <= 1000.0)
+                && b.half_extents.iter().all(|h| *h > 0.0 && *h <= 1000.0)
+        }) {
+            self.shot_boxes.insert(vehicle_id, boxes.to_vec());
+        } else {
+            return false;
+        }
+        true
+    }
+
+    /// `found`, or the shot box `ray` (physics units, `reach` game units long) meets before it.
+    /// All boxes of a vehicle are passed by the fire of who sits in it, by a ray that starts in
+    /// one of them, and by one that would strike somebody sitting there: they shield nobody.
+    pub(crate) fn meet_shot_boxes(
+        &self,
+        ray: &Ray,
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+        found: Option<crate::RayHit>,
+    ) -> Option<crate::RayHit> {
+        let struck = found.and_then(|h| match h.owner {
+            Owner::Actor { form_id, .. } => Some(form_id),
+            // The player's own capsule.
+            Owner::Character { id: 0 } => Some(0x14),
+            Owner::Character { id } => Some(id),
+            _ => None,
+        });
+        let mut best = found;
+        for (&id, boxes) in &self.shot_boxes {
+            let Some(v) = self.vehicles.get(&id) else {
+                continue;
+            };
+            if !self
+                .w
+                .colliders
+                .get(v.collider)
+                .is_some_and(|c| filter.accepts(c, &self.w.bodies))
+                || v.occupants
+                    .iter()
+                    .any(|o| shooter == Some(*o) || struck == Some(*o))
+            {
+                continue;
+            }
+            let Some(pose) = self.w.bodies.get(v.body).map(|b| *b.position()) else {
+                continue;
+            };
+            let back = pose.rotation.inverse();
+            let (o, d) = (back * (ray.origin - pose.translation), back * ray.dir);
+            let place = |b: &ShotBox| {
+                (
+                    o - crate::convert::vec3(b.center) * self.k,
+                    crate::convert::vec3(b.half_extents) * self.k,
+                )
+            };
+            let inside = boxes
+                .iter()
+                .map(place)
+                .any(|(o, half)| o.x.abs() <= half.x && o.y.abs() <= half.y && o.z.abs() <= half.z);
+            if inside {
+                continue;
+            }
+            for (o, half) in boxes.iter().map(place) {
+                let Some((t, normal)) = enters_box(o, d, half) else {
+                    continue;
+                };
+                let distance = t / self.k;
+                if distance > reach || best.is_some_and(|b| b.distance <= distance) {
+                    continue;
+                }
+                best = Some(crate::RayHit {
+                    owner: Owner::Ref {
+                        form_id: id,
+                        object: 0,
+                        layer: layers::PROPS,
+                    },
+                    distance,
+                    point: crate::convert::arr3(ray.point_at(t) / self.k),
+                    normal: crate::convert::arr3(pose.rotation * normal),
+                    material: self.material_of(v.collider, 0),
+                    shell: self.shell_of(v.collider),
+                });
+            }
+        }
+        best
     }
 
     pub fn set_vehicle_controls(&mut self, vehicle_id: u32, controls: VehicleControls) -> bool {
@@ -1658,6 +1786,55 @@ mod tests {
             mk(-46.0, -68.0, false, true),
             mk(46.0, -68.0, false, true),
         ]
+    }
+
+    #[test]
+    fn shot_boxes_do_not_change_movement_or_ordinary_queries() {
+        let mut w = flat_ground_world();
+        let vid = VEHICLE_PHYS_ID_BASE + 1;
+        w.add_vehicle(
+            vid,
+            VehicleSpawnSpec {
+                drive_kind: DriveKind::Wheeled,
+                mass: 900.0,
+                half_extents: [52.0, 96.0, 28.0],
+                com_offset: [0.0, 0.0, -8.0],
+                wheels: buggy_wheels(),
+                tuning: VehicleTuning::default(),
+                position: [0.0, 0.0, 60.0],
+                rotation: [0.0, 0.0, 0.0, 1.0],
+            },
+        )
+        .expect("spawn buggy");
+        let any = Filter::default();
+        let from = [600.0, 0.0, 155.0];
+        let dir = [-1.0, 0.0, 0.0];
+        let shot = |w: &mut PhysWorld| w.queries().shot_ray(from, dir, 1200.0, &any, None);
+        assert!(shot(&mut w).is_none());
+        let before = w.w.colliders.len();
+        let cabin = ShotBox {
+            center: [0.0, 0.0, 95.0],
+            half_extents: [50.0, 80.0, 14.0],
+        };
+        assert!(!w.set_vehicle_shot_boxes(vid, &[cabin; 5]));
+        assert!(w.set_vehicle_shot_boxes(vid, &[cabin]));
+        assert_eq!(w.w.colliders.len(), before);
+        let hit = shot(&mut w).unwrap();
+        assert_eq!(hit.owner.key(), Key::Ref(vid));
+        assert!((hit.distance - 550.0).abs() < 0.1);
+        assert!(w.queries().ray(from, dir, 1200.0, &any).is_none());
+        let ball = fnv_collide::Shape::Sphere { radius: 5.0 };
+        let at = fnv_collide::Iso {
+            translation: from,
+            ..fnv_collide::Iso::IDENTITY
+        };
+        assert!(w
+            .queries()
+            .sweep(&ball, &at, dir.map(|d| d * 1200.0), &any)
+            .unwrap()
+            .is_none());
+        assert!(w.set_vehicle_shot_boxes(vid, &[]));
+        assert!(shot(&mut w).is_none());
     }
 
     #[test]

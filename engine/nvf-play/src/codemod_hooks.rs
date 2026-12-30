@@ -13,12 +13,26 @@ pub use super::codemod_second_action::{SECOND, ShownSecond};
 #[derive(Resource)]
 pub struct FailingMods(pub fn() -> Vec<(String, String)>);
 
+/// Drop bridge bindings and contacts awaiting guest dispatch on pilot reload.
+#[derive(Resource)]
+pub struct ResetVehicleContacts(pub fn(&World));
+
+/// Pilot keeps the app and its event queues, but the new host reuses handle numbers.
+pub fn reset_vehicle_contacts(world: &mut World) {
+    if let Some(mut hooks) = world.get_resource_mut::<Phase2bEventQueue>() {
+        hooks.discard_vehicle_hits();
+    }
+    if let Some(reset) = world.get_resource::<ResetVehicleContacts>() {
+        (reset.0)(world);
+    }
+}
+
 pub use p2b_state::{
     actors_in_radius, collect_spatial_candidates, filter_and_sort_spatial, get_biome,
     parse_control_name, refs_in_radius, sample_terrain_height, set_ragdoll, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
-    TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
+    TimeScaleLayerState, TraumaShake, VehicleContact, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
     MAX_FOV_OFFSET_DEG, MAX_TIME_SCALE, MAX_TRAUMA_ENTRIES, MAX_TRAUMA_TURN_RAD,
     MIN_EFFECTIVE_VFOV_DEG, MIN_TIME_SCALE,
 };
@@ -580,6 +594,8 @@ pub trait CombatVatsAudioHooks: Send + Sync {
     fn bound_vats_objects(&self) -> Vec<(u32, [f32; 3])>;
     fn bound_object_pose(&self, ref_id: u32) -> Option<[f32; 3]>;
     fn vehicle_token_for_ref(&self, ref_id: u32) -> Option<HandleId>;
+    /// Resolve a physics body or a query reference to the same live vehicle.
+    fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleId)>;
     fn rig_token_for_ref(&self, ref_id: u32) -> Option<HandleId>;
     fn apply_vats_hit_with_effective(
         &self,

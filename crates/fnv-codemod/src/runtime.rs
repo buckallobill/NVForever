@@ -1784,6 +1784,10 @@ impl Host {
             .get_func(&mut store, "on-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        let on_vehicle_hit = instance
+            .get_func(&mut store, "on-vehicle-hit")
+            .map(|f| f.typed(&store))
+            .transpose()?;
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1915,6 +1919,7 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_vehicle_hit,
             on_event_v02,
             on_event_v03,
             on_pipboy_input,
@@ -2394,7 +2399,10 @@ impl Host {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
                 continue;
             };
-            if tier.on_event_v02.is_none() {
+            if match &wit_event {
+                v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
+                v02::EventCallback::VehicleHit(_) => tier.on_vehicle_hit.is_none(),
+            } {
                 continue;
             }
             let data = tier.store.data();
@@ -2408,6 +2416,21 @@ impl Host {
             }
             if (data.extensions.events_v02_mask & kind_bit) == 0 {
                 continue;
+            }
+            if let v02::EventCallback::VehicleHit(hit) = &wit_event {
+                use crate::owned_handles::{HandleKind, HandleToken};
+                let Some(token) = HandleToken::new(hit.vehicle) else {
+                    continue;
+                };
+                if data
+                    .scope
+                    .state()
+                    .handles()
+                    .get(&data.scope.owner, token, HandleKind::Vehicle)
+                    .is_err()
+                {
+                    continue;
+                }
             }
             let _ = self.run_gameplay(
                 index,
@@ -3594,6 +3617,7 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_vehicle_hit: Option<TypedFunc<(v02::events_v02::VehicleHitInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_pipboy_input: Option<TypedFunc<(String,), ()>>,
