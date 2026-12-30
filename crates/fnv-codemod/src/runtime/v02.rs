@@ -4499,11 +4499,7 @@ impl vehicles::Host for Data {
         )
         .map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
-        let mut state = self.scope.state();
-        state
-            .reserve_part(&owner, token, &part_name, None)
-            .map_err(p2b_host_err)?;
-        state.record_phase2d_command(
+        self.scope.state().record_phase2d_command(
             &owner,
             crate::phase2d::Phase2dCommand::SetPartTransform {
                 token,

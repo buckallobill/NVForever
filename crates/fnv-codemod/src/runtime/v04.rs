@@ -256,7 +256,7 @@ impl vehicle_pivots::Host for Data {
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
         let angle = state
-            .reserve_part(&owner, token, &node, Some((lower, upper)))
+            .reserve_pivot(&owner, token, &node, (lower, upper))
             .map_err(super::v02::p2b_host_err)?;
         state.record_phase2d_command(
             &owner,

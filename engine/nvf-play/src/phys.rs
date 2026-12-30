@@ -87,6 +87,9 @@ pub struct PhysState {
     /// waits for it ([`deferred::DeferredWorld`], the Debug row `phys-step-off-chain`).
     pub world: deferred::DeferredWorld,
     pub stepper: Stepper,
+    /// [design] Difference between the player's completed steps and this place's.
+    /// Only the motion draw clock uses it. A staged world steps independently.
+    player_step_offset: f64,
     /// The player's character, once placed.
     pub player: Option<Character>,
     /// One-frame per-axis velocity override queued for the player by scripts
@@ -312,6 +315,7 @@ impl PhysState {
             world: world.into(),
             sinks_owed: false,
             stepper: Stepper::default(),
+            player_step_offset: 0.0,
             player: None,
             player_script_vel: ScriptVelocity::default(),
             npcs: BTreeMap::new(),
@@ -1119,6 +1123,11 @@ impl PhysState {
     /// wrecks and swing traps. Worked out in one place, `fnv_phys::Stepper::alpha`.
     pub fn draw_alpha(&self) -> f32 {
         self.stepper.alpha(self.world.params.dt)
+    }
+
+    /// Completed steps on the player's timeline, continuous across seamless doors.
+    pub fn player_steps(&self) -> f64 {
+        self.world.steps() as f64 + self.player_step_offset
     }
 
     /// The reference pose (position, row-major rotation) to draw reference `id` at this
@@ -3477,7 +3486,9 @@ impl PhysState {
     /// holding the player is the caller's to let go (`crate::furniture::PlayerSeat::travelled`)
     /// [design, #5771].
     pub fn swap_place(&mut self, staged: &mut PhysState, a: SwapArrival) -> [f32; 3] {
+        let player_steps = self.player_steps();
         std::mem::swap(self, staged);
+        self.player_step_offset = player_steps - self.world.steps() as f64;
         std::mem::swap(&mut self.stepper, &mut staged.stepper);
         std::mem::swap(&mut self.player_sink, &mut staged.player_sink);
         std::mem::swap(&mut self.sinks_owed, &mut staged.sinks_owed);

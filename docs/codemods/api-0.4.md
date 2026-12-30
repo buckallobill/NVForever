@@ -661,19 +661,23 @@ that tolerance clamps the target to its stops. Use a nonempty node name of up to
 44 bytes without control characters, finite limits within ±1000 radians spanning
 at most one turn plus the tolerance, and a rate up to 500.
 Each vehicle has up to 16 pivots within its 64 part overrides. Pending writes
-count in call order. A write beyond either limit returns an error. A direct
-`vehicles.set_part_transform` on that node ends the pivot. Other parts keep
-their direct transforms. Travel resets the driven rotations. In Rust use
+count in call order. A pivot request beyond either limit returns an error.
+A direct `vehicles.set_part_transform` on that node ends the pivot. As in 0.2,
+a direct write to a new node at the part limit succeeds and has no effect.
+If a Luau callback raises an uncaught error, its pending pivot targets are
+discarded. Targets from earlier successful callbacks still apply.
+Travel resets the driven rotations. In Rust use
 `vehicle_pivots::set_pivot_target` and `PivotTarget`.
 
 ## Drawing between movement samples
 
 Compiled motion mods can read `motion_types::draw_clock()` in
 `on_pose_finalize`. It returns movement steps completed minus one plus the
-engine's render fraction. Playing frames with a pose or movement claim update
-the clock even when the actor has no loaded skeleton. Prepare sees the previous
-measurement. The clock returns zero before the first measurement and outside
-the motion tier.
+engine's render fraction. The step count follows the player through seamless
+doors, excluding steps taken independently in a staged place.
+Playing frames with a pose or movement claim update the clock even when the
+actor has no loaded skeleton. Prepare sees the previous measurement. The clock
+returns zero before the first measurement and outside the motion tier.
 
 ```rust
 let t = motion_types::draw_clock();

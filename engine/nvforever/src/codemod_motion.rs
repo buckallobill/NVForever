@@ -497,7 +497,7 @@ fn pose_finalize(
         return;
     };
     if actors.has_motion_claims && frame.dt > 0.0 && nvf_play::coop_hold::world_steps(state, hold) {
-        bridge.set_draw_clock(phys.world.steps() as f64 - 1.0 + f64::from(phys.draw_alpha()));
+        bridge.set_draw_clock(phys.player_steps() - 1.0 + f64::from(phys.draw_alpha()));
     }
     if actors.roots.is_empty() {
         actors.last_writes.clear();
@@ -945,6 +945,52 @@ mod tests {
         app.insert_resource(State::new(nvf_play::PlayState::Playing));
         app.update();
         assert_eq!(bridge.draw_clock(), Some(expected + 1.0));
+    }
+
+    #[test]
+    fn draw_clock_follows_the_player_across_seamless_doors() {
+        use nvf_codemods::codemod_p4a::fnv_codemod::phase4a::{
+            Phase4aAction, Phase4aCommand, Phase4aHost,
+        };
+        use nvf_play::phys::SwapArrival;
+
+        let (mut app, _, _, _data, _package) =
+            motion_test_app(42, &[("Bip01", Transform::IDENTITY)]);
+        let bridge = app.world().resource::<Phase4aBridge>().clone();
+        bridge.apply_actions(&[Phase4aAction::Command {
+            owner: owner("player"),
+            command: Phase4aCommand::ClaimPose {
+                token: HandleToken::new(1).unwrap(),
+                actor: PLAYER,
+                spec: ClaimSpec::default(),
+            },
+        }]);
+        {
+            let mut phys = app.world_mut().resource_mut::<PhysState>();
+            for _ in 0..8 {
+                phys.world.step();
+            }
+            phys.stepper.accumulated = f64::from(phys.world.params.dt) * 0.5;
+        }
+        app.update();
+        assert_eq!(bridge.draw_clock(), Some(7.5));
+
+        let mut other = PhysState::default();
+        other.world.step();
+        for expected in [7.5, 8.5] {
+            app.world_mut().resource_mut::<PhysState>().swap_place(
+                &mut other,
+                SwapArrival { feet: [0.0; 3], heading_deg: 0.0 },
+            );
+            app.update();
+            assert_eq!(bridge.draw_clock(), Some(expected));
+            app.world_mut().resource_mut::<PhysState>().world.step();
+            app.update();
+            assert_eq!(bridge.draw_clock(), Some(expected + 1.0));
+            // Independent steps in the place left behind must not count on return.
+            other.world.step();
+            other.world.step();
+        }
     }
 
     #[test]

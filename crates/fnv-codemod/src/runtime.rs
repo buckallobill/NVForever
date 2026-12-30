@@ -683,6 +683,15 @@ impl Host {
                 scope.state().discard_failed_callback(&scope.owner);
                 Ok(())
             })?;
+        // Private to the bundled interpreter. Recovered Luau errors otherwise look
+        // like successful returns, and a script can also log a warning on success.
+        script_linker_v04.root().func_wrap(
+            "discard-callback-pivots",
+            |store, (count,): (u32,)| {
+                store.data().scope.discard_callback_pivots(count as usize);
+                Ok(())
+            },
+        )?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {

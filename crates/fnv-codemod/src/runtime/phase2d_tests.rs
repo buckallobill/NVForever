@@ -939,9 +939,13 @@ function-prefix = "P2d1_"
     );
 }
 
-#[test]
-fn pivot_returns_the_angle_and_only_stages_valid_targets() {
-    let script = r#"
+fn load_vehicle_script(
+    game: &mut Game<'_>,
+    api: &str,
+    body: &str,
+    extra_permissions: &str,
+) -> (Host, Arc<RecordingPhase2dHost>, tempfile::TempDir) {
+    let spawn = r#"
 function on_init()
     assert(vehicles.define_vehicle({
         vehicle_key = "b",
@@ -954,9 +958,67 @@ function on_init()
         seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
     }))
     local a = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("codemod.toml"),
+        format!(r#"id = "pivot"
+name = "Pivot"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Pivot target fixture"
+permissions = ["vehicles.control", "events", "save"{extra_permissions}]
+function-prefix = "Pivot_"
+"#),
+    )
+    .unwrap();
+    fs::write(dir.path().join("main.luau"), format!("{spawn}{body}\nend\n")).unwrap();
+    let pkg = Package::open(dir.path()).unwrap();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, game).unwrap();
+    (h, rec, dir)
+}
+
+fn pivot_targets(rec: &RecordingPhase2dHost) -> Vec<f32> {
+    rec.snapshot()
+        .iter()
+        .filter_map(|action| match action {
+            Phase2dAction::Command {
+                command: Phase2dCommand::SetPivot { target, .. },
+                ..
+            } => Some(*target),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn legacy_direct_writes_succeed_past_the_part_limit() {
+    let script = r#"
+    assert(vehicles.set_pivot_target == nil)
+    for i = 1, 64 do assert(vehicles.set_part_transform(a, "d" .. i)) end
+    assert(vehicles.set_part_transform(a, "overflow"))
+    assert(vehicles.set_part_transform(a, "d1", { x = 3, y = 0, z = 0 }))
+"#;
+    let world = WorldFixture::new();
+    let (_h, rec, _dir) = load_vehicle_script(&mut world.game(), "0.2", script, "");
+    let commands = normalize_commands(&rec.snapshot());
+    assert_eq!(commands.last().unwrap(), "part:d1:3,0,0");
+}
+
+#[test]
+fn pivot_returns_the_angle_and_only_stages_valid_targets() {
+    let script = r#"
     events.subscribe("tick")
     function on_event()
         local p = {pitch=false, lower=-1, upper=1, rate=1, target=2}
+        assert(vehicles.set_part_transform(a, "d1"))
         assert(vehicles.set_pivot_target(a, "p0", p) == 0.25)
         assert(vehicles.set_pivot_target(a, "mount", p) == 0)
         assert(vehicles.set_pivot_target(a, "excess", p) == nil)
@@ -964,8 +1026,8 @@ function on_init()
         assert(vehicles.set_pivot_target(a, "excess", p) == 0)
         assert(vehicles.set_part_transform(a, "excess"))
         assert(vehicles.set_pivot_target(a, "p0", p) == 0)
-        for i = 1, 47 do assert(vehicles.set_part_transform(a, "d" .. i)) end
-        assert(vehicles.set_part_transform(a, "overflow") == nil)
+        for i = 2, 47 do assert(vehicles.set_part_transform(a, "d" .. i)) end
+        assert(vehicles.set_part_transform(a, "overflow"))
         assert(vehicles.set_part_transform(a, "mount"))
         assert(vehicles.set_pivot_target(a, "overflow", p) == nil)
         assert(vehicles.set_pivot_target(a, "d1", p) == 0)
@@ -976,46 +1038,94 @@ function on_init()
         assert(vehicles.set_pivot_target(a, "d1", p) == nil)
         storage.set("done", "yes")
     end
-end
 "#;
-    let dir = tempfile::tempdir().unwrap();
-    fs::write(
-        dir.path().join("codemod.toml"),
-        r#"id = "pivot"
-name = "Pivot"
-version = "1.0.0"
-api = "0.4"
-runtime = "luau"
-scripts = ["main.luau"]
-authors = ["Test"]
-license = "MIT"
-description = "Pivot target fixture"
-permissions = ["vehicles.control", "events", "save"]
-function-prefix = "Pivot_"
-"#,
-    )
-    .unwrap();
-    fs::write(dir.path().join("main.luau"), script).unwrap();
-    let pkg = Package::open(dir.path()).unwrap();
     let world = WorldFixture::new();
     let mut game = world.game();
-    let mut h = host();
-    let rec = Arc::new(RecordingPhase2dHost::default());
-    h.set_phase2d_host(rec.clone()).unwrap();
-    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
-        .unwrap();
+    let (mut h, rec, _dir) = load_vehicle_script(&mut game, "0.4", script, "");
     h.gameplay_stage(&mut game, Some(0.016));
     assert_eq!(h.snapshot()["pivot"].storage["done"], b"yes");
-    let actions = rec.snapshot();
-    let pivots: Vec<_> = actions
-        .iter()
-        .filter_map(|action| match action {
-            Phase2dAction::Command {
-                command: Phase2dCommand::SetPivot { target, .. },
-                ..
-            } => Some(*target),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(pivots, [1.0; 5]);
+    assert_eq!(pivot_targets(&rec), [1.0; 5]);
+}
+
+#[test]
+fn luau_pivot_is_callable_on_both_04_versions() {
+    let script = r#"
+    local p = {pitch=false, lower=-1, upper=1, rate=1, target=0.5}
+    assert(vehicles.set_pivot_target(a, "hinge", p) == 0)
+"#;
+    for api in ["0.4", "0.4.1"] {
+        let world = WorldFixture::new();
+        let (_h, rec, _dir) = load_vehicle_script(&mut world.game(), api, script, "");
+        assert_eq!(pivot_targets(&rec), [0.5], "api {api}");
+    }
+}
+
+#[test]
+fn recovered_event_error_leaves_the_previous_pivot_target_in_effect() {
+    let script = r#"
+    local p = {pitch=false, lower=-1, upper=1, rate=1, target=0.5}
+    assert(vehicles.set_pivot_target(a, "p0", p) == 0)
+    events.subscribe("tick")
+    function on_event()
+        p.target = -0.75
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0.25)
+        storage.set("retargeted", "yes")
+        error("after retarget")
+    end
+"#;
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let (mut h, rec, _dir) = load_vehicle_script(&mut game, "0.4", script, "");
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(h.gameplay_active("pivot"));
+    assert_eq!(h.snapshot()["pivot"].storage["retargeted"], b"yes");
+    assert_eq!(pivot_targets(&rec), [0.5]);
+}
+
+#[test]
+fn failed_audio_retarget_keeps_earlier_pivots_and_frees_its_slot() {
+    use crate::phase3_1_audio::{SoundInfo, SoundStartItem};
+
+    let script = r#"
+    assert(audio_live.register_sound_hook({"shot"}))
+    local p = {pitch=false, lower=0.5, upper=1, rate=1, target=0.75}
+    function on_sounds_start()
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0.25)
+    end
+    function on_sounds_stop()
+        p.lower, p.upper, p.target = -1, 0, -0.5
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0.5)
+        assert(vehicles.set_pivot_target(a, "failed", p) == 0)
+        assert(vehicles.set_part_transform(a, "fixed"))
+        error("after two pivots")
+    end
+    function on_audio_tick()
+        p.lower, p.upper, p.target = -1, 1, 0.25
+        assert(vehicles.set_pivot_target(a, "p0", p) == 0.5)
+        assert(vehicles.set_pivot_target(a, "last", p) == 0)
+    end
+"#;
+    let world = WorldFixture::new();
+    let (mut h, rec, _dir) =
+        load_vehicle_script(&mut world.game(), "0.4", script, r#", "audio.control""#);
+    let start = SoundStartItem {
+        info: SoundInfo {
+            id: 5,
+            form: None,
+            path: "sound/fx/x.wav".into(),
+            category: "shot".into(),
+            source: None,
+            position: None,
+            looping: false,
+            reverb_control: 0,
+            min_distance: 0.0,
+            max_distance: 0.0,
+            distance_gain: 1.0,
+        },
+        built_in: Default::default(),
+    };
+    h.disable_audio_epoch_limit();
+    assert!(h.run_audio_decide(0.016, vec![start], vec![6]).is_empty());
+    assert_eq!(pivot_targets(&rec), [0.75, 0.25, 0.25]);
+    assert!(normalize_commands(&rec.snapshot()).iter().any(|c| c == "part:fixed:0,0,0"));
 }
