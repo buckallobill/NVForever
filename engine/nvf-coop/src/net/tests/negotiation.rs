@@ -314,6 +314,25 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
 }
 
 #[test]
+fn lock_ownership_is_negotiated_separately_with_each_guest() {
+    for host_has in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+        old.offer.without_feature(OWN_LOCKS_FEATURE);
+        if !host_has {
+            host.offer.without_feature(OWN_LOCKS_FEATURE);
+        }
+        let mut clock = Instant::now();
+        run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |s| welcomed(&s[1]) && welcomed(&s[2]));
+        assert_eq!(host.supports_peer(new.id().unwrap(), OWN_LOCKS_FEATURE), host_has);
+        assert_eq!(new.supports_peer(0, OWN_LOCKS_FEATURE), host_has);
+        assert!(!host.supports_peer(old.id().unwrap(), OWN_LOCKS_FEATURE));
+        assert!(!old.supports_peer(0, OWN_LOCKS_FEATURE));
+    }
+}
+
+#[test]
 fn mixed_lobby_supports_peer_distinguishes_patched_and_unpatched_guests() {
     let hub = Hub::new();
     let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
