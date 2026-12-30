@@ -2397,7 +2397,9 @@ impl ui_menus::Host for Data {
         let token = state
             .insert_handle(
                 &owner,
-                OwnedResource::new(owned_handles::HandleKind::UiPanel, 0),
+                // Modality is fixed for the panel's lifetime. Keep it with the handle
+                // so even a same-transaction upsert knows which renderer will run.
+                OwnedResource::new(owned_handles::HandleKind::UiPanel, u64::from(validated.modal)),
                 std::collections::BTreeSet::new(),
             )
             .map_err(scope_error)?;
@@ -2513,10 +2515,26 @@ impl ui_menus::Host for Data {
         let validated = self.gate_assets(|| phase3f::validate_widget_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        state
+        let panel = state
             .handles()
             .get(&owner, token, owned_handles::HandleKind::UiPanel)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        if panel.resource.backend != 0 {
+            if let UiWidgetKind::Preview3d(preview) = &validated.kind {
+                let (_, framing) = phase3f::split_preview_asset_path(&preview.asset_path)
+                    .map_err(invalid_arg)?;
+                if let Some(raw) = framing.vehicle {
+                    self.permit("input.bind")?;
+                    self.permit("vehicles.control")?;
+                    let vehicle = HandleToken::new(raw)
+                        .ok_or_else(|| invalid_arg("invalid vehicle token"))?;
+                    state
+                        .handles()
+                        .get(&owner, vehicle, owned_handles::HandleKind::Vehicle)
+                        .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+                }
+            }
+        }
         state
             .check_ui_widget_quotas(
                 &owner,

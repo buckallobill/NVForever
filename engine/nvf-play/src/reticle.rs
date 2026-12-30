@@ -872,7 +872,7 @@ fn draw(
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
     (mut spread, mut tile_logged, mut info_logged): (Local<f32>, Local<Option<bool>>, Local<Option<bool>>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats): (
+    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, menus): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
@@ -882,6 +882,7 @@ fn draw(
         Option<Res<crate::camera_hooks::KillCamState>>,
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::hud::MenuHidesHud>>,
     ),
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -932,7 +933,7 @@ fn draw(
     let targeting = vats.is_some_and(|v| v.classic_target().is_some() || v.playing_back());
     // Nor while this player listens to another's conversation (`crate::coop_listen`): the
     // dialogue menu has the screen, as in a conversation of its own.
-    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input() && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !wheel.is_some_and(|w| w.is_open());
+    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input() && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !menus.is_some_and(|m| m.0) && !wheel.is_some_and(|w| w.is_open());
     // What the idle keeps off the screen, once per target.
     let kept = held.then(|| target.0.as_ref().map(|t| t.name.clone())).flatten();
     if kept != logged.3 {

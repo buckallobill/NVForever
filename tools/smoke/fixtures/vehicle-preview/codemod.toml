@@ -1,0 +1,12 @@
+id = "vehicle-preview"
+name = "Vehicle preview smoke"
+version = "0.1.0"
+api = "0.3"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Opens a modal split panel looking at a procedural vehicle."
+permissions = ["vehicles.control", "input.bind", "ui.menus"]
+script-permissions = ["vehicles.control", "input.bind", "ui.menus"]
+function-prefix = "PreviewSmoke_"

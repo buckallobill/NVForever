@@ -69,6 +69,7 @@ mod codemod_destruct;
 mod codemod_procedural;
 mod codemod_rig;
 mod codemod_ui_menus;
+mod codemod_ui_live_camera;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
@@ -3249,6 +3250,7 @@ fn install_code_mods(
         launch.set_phase3f_bridge(bridge3f.clone());
         app.insert_resource(bridge3f);
         app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        codemod_ui_live_camera::install(app);
         let bridge3g = app
             .world()
             .get_resource::<nvf_codemods::codemod_p3g::Phase3gBridge>()
