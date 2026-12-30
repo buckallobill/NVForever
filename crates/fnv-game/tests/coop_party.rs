@@ -419,6 +419,95 @@ fn shown(g: &Game) -> Vec<FormId> {
 }
 
 #[test]
+fn interrupted_guest_delivery_cannot_run_a_new_line() {
+    let f = fixture();
+    for dead in [true, false] {
+        let (mut host, guest) = host_with_guest(&f, 100.0);
+        host.coop_game = true;
+        let carried = [(KEY, 1)];
+        let r = open(&mut host, guest, &carried);
+        let at = choices(&r).iter().position(|&i| i == FormId(I_DELIVER)).unwrap();
+        if dead {
+            host.extra.entry(clerk()).or_default().dead = true;
+        } else {
+            host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        }
+        let r = host.party_pick(1, Some(guest), &items(&carried), at, FormId(I_DELIVER));
+        assert_eq!(r.then, Then::Refused(Refusal::NoTalk));
+        assert!(r.items.is_empty() && r.lines.is_empty());
+        assert!(!host.party.talks.contains_key(&1));
+        assert!(!host.party.echo.contains_key(&1));
+        assert_eq!(host.quests.get(&FormId(QC)).map(|q| q.stage()).unwrap_or(0), 0);
+    }
+}
+
+#[test]
+fn combat_restores_only_the_guests_unanswered_say_once_offer() {
+    let mut f = fixture_with(info_flag::SAY_ONCE, false);
+    f.data.infos.get_mut(&FormId(I_HELLO)).unwrap().choices = vec![FormId(T_DELIVER)];
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    let carried = [(KEY, 1)];
+    assert_eq!(choices(&open(&mut host, guest, &carried)), [FormId(I_DELIVER)]);
+    assert!(host.said_once(FormId(I_HELLO)));
+    host.party_echo_tick();
+    assert!(host.speech.iter().any(|s| s.info == FormId(I_HELLO)));
+
+    // Another speaker has since changed the game's last line.
+    let other = host.world.place(FormId(CLERK), Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+    assert_eq!(host.start_script_dialogue(other, Some(FormId(T_CHAT))), Ok(FormId(I_CHAT)));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    let refused = host.party_pick(1, Some(guest), &items(&carried), 0, FormId(I_DELIVER));
+    assert_eq!(refused.then, Then::Refused(Refusal::NoTalk));
+    assert_eq!(host.dialogue.as_ref().unwrap().actor, other);
+    assert!(!host.speech.iter().any(|s| s.speaker == clerk()));
+    assert_eq!(stage(&host), 0);
+    assert!(!host.said_once(FormId(I_HELLO)));
+    host.stop_combat(clerk());
+    assert_eq!(choices(&open(&mut host, guest, &carried)), [FormId(I_DELIVER)]);
+    assert!(host.party_leave(1));
+    assert!(host.said_once(FormId(I_HELLO)), "leaving voluntarily spends it");
+}
+
+#[test]
+fn a_refused_pick_keeps_only_a_still_valid_player_greeting_pending() {
+    use fnv_game::package::{PackageCheck, PackageDef, PackageType, Target, TargetKind};
+    let package = FormId(0xB01);
+    for invalidated in [false, true] {
+        let mut f = fixture();
+        let target = Target { kind: TargetKind::Reference(Some(FormId::PLAYER_REF)), count_distance: 100 };
+        let conditions = stage_zero();
+        f.data.package_defs.insert(package, PackageDef { ty: PackageType::Dialogue, target: Some(target), conditions, ..Default::default() });
+        f.data.actors.get_mut(&FormId(CLERK)).unwrap().packages = vec![package];
+        let (mut host, guest) = host_with_guest(&f, 100.0);
+        host.coop_game = true;
+        host.cfg.package_interval = Some(10.0);
+        assert_eq!(host.evaluate_package(clerk()), Some(package));
+        let r = open(&mut host, guest, &[]);
+        if invalidated {
+            assert!(host.set_stage(FormId(QC), 10));
+        }
+        host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        assert_eq!(pick_chat(&mut host, guest, &r).then, Then::Refused(Refusal::NoTalk));
+        let e = &host.extra[&clerk()];
+        if invalidated {
+            assert_eq!(e.current_package, None, "the story has moved on");
+            assert!(!host.talk_just_cut(clerk()));
+        } else {
+            assert_eq!((e.current_package, e.talked_package, e.package_goal_met), (Some(package), None, false));
+            assert!(host.talk_just_cut(clerk()));
+            assert!(host.cut_talk_waits(clerk()));
+            assert_eq!(host.check_package(clerk(), package), PackageCheck::Valid);
+            host.stop_combat(clerk());
+            assert!(choices(&open(&mut host, guest, &[])).contains(&FormId(I_CHAT)));
+            assert!(host.party_leave(1));
+            assert!(!host.talk_just_cut(clerk()));
+            assert_eq!(host.check_package(clerk(), package), PackageCheck::Talked);
+        }
+    }
+}
+
+#[test]
 fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let f = fixture();
     let (mut host, guest) = host_with_guest(&f, 100.0);
@@ -1506,6 +1595,88 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn combat_blocks_the_companion_line_in_either_message_order() {
+    let f = companion_fixture();
+    for leave_first in [false, true] {
+        let (mut host, hirer, _) = host_with_two_guests(&f);
+        host.coop_game = true;
+        let mut guest = talking(&f, &mut host, hirer);
+        let hire = FormId(I_HIRE);
+        let at = shown(&guest).iter().position(|&i| i == hire).unwrap();
+        guest.coop_view.offers.insert(clerk(), host.coop_offers_for(HIRER, clerk()));
+        guest.choose(at).unwrap();
+        assert_eq!(guest.coop_view.out, [fnv_game::coop_companions::Request::Line { actor: clerk(), info: hire }]);
+        assert!(guest.party.out.contains(&Request::Leave));
+        assert_eq!(host.party_led_to(HIRER, clerk(), hire), Some(hire));
+        host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        let before = host.events.len();
+        if leave_first {
+            assert!(host.party_leave(1));
+            host.stop_combat(clerk());
+        }
+        assert!(host.coop_companion_line(HIRER, clerk(), hire).is_err());
+        assert!(!host.party_leave(1));
+        assert!(!host.events[before..].iter().any(|e| matches!(e.kind, EventKind::ResultScript { .. })));
+        assert_eq!(host.coop_party.leader_of(clerk()), None);
+        assert!(!host.is_teammate(clerk()));
+        assert_eq!(host.party_led_to(HIRER, clerk(), hire), None);
+        host.stop_combat(clerk());
+        assert!(host.coop_companion_line(HIRER, clerk(), hire).is_err());
+        assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+        assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
+    }
+}
+
+#[test]
+fn a_pose_without_a_stand_in_still_identifies_the_interrupted_talk() {
+    let f = companion_fixture();
+    let mut host = game(&f, false);
+    host.coop_game = true;
+    let spot = (FormId(CELL), [100.0, 0.0, 0.0]);
+    host.party.spots.insert(1, spot);
+    host.coop_party.set_spots(BTreeMap::from([(HIRER, spot)]));
+    let hire = FormId(I_HIRE);
+    assert!(choices(&host.party_open(1, None, &items(&[]), clerk())).contains(&hire));
+    assert!(host.coop_offers_for(HIRER, clerk()).contains(&hire));
+    assert!(host.party_leave(1));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Alert;
+    assert!(host.coop_companion_line_from(Some(1), HIRER, clerk(), hire).is_err());
+    assert!(!host.is_teammate(clerk()));
+    host.party.retain_talks(|_| false);
+    host.stop_combat(clerk());
+    assert_eq!(host.coop_companion_line_from(Some(1), HIRER, clerk(), hire), Ok(true));
+}
+
+#[test]
+fn combat_after_a_successful_companion_answer_does_not_restore_the_introduction() {
+    let f = intro_fixture(false);
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    host.coop_game = true;
+    let hire = FormId(I_HIRE);
+    assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    assert!(host.party_leave(1));
+    assert!(host.said_once(FormId(I_INTRO)));
+}
+
+#[test]
+fn a_companion_offer_through_an_intercom_keeps_its_own_rules() {
+    let f = fixture_opts(Opts { companion: true, intercom: true, ..Opts::default() });
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    host.coop_game = true;
+    wire_intercom(&mut host);
+    let hire = FormId(I_HIRE);
+    assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+    assert_eq!(host.party.talks[&1].conv.through, Some(FormId(TACT_REF)));
+    // The companion request still has its own reach check, measured to the actor.
+    host.world.get(clerk()).unwrap().pos = [0.0; 3];
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    assert!(host.party_leave(1));
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
 }
 
 // ---- Listen to Conversation in Party mode (#5218) -------------------------------------

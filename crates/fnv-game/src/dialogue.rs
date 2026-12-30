@@ -2267,6 +2267,11 @@ impl<'a> Game<'a> {
     /// script runs again when it is said again.
     fn keep_unanswered_line(&mut self, speaker: FormId) {
         let Some(info) = self.last_line_said else { return };
+        self.keep_unanswered_info(speaker, info);
+    }
+
+    /// A stored Party conversation has its own last offer, independent of the host's line.
+    pub(crate) fn keep_unanswered_info(&mut self, speaker: FormId, info: FormId) {
         let dv = self.dialogue_view();
         let unanswered = dv.info(&info).is_some_and(|d| d.say_once && !d.choices.is_empty() && !d.has(info_flag::GOODBYE));
         if unanswered && self.said.contains(&(speaker, info)) {
@@ -2320,8 +2325,7 @@ impl<'a> Game<'a> {
         // Its Dialogue package is done with the conversation (#6807), unless that went
         // through a talking activator (#10301) or the world cut it short (#10678).
         let cut = matches!(reason, ended::BROKEN | ended::COMBAT | ended::ACTOR_GONE);
-        if !(cut && self.offer_cut_talk_again(c.actor, c.through)) {
-            self.cut_talks.remove(&c.actor);
+        if !(cut && self.offer_cut_talk_again(c.actor, c.through, crate::ai::CutTalk::Local)) {
             self.let_go_talked_package(c.actor, c.through);
         }
         // A force greet held by the last line's end script ([`Game::hold_force_greet`]),

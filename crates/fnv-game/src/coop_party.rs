@@ -253,6 +253,15 @@ pub struct HostTalk {
     pub listen_offered: Option<(FormId, FormId, FormId)>,
 }
 
+/// A companion Line may follow Leave. The sender is known even when the host
+/// has only a pose for the guest and cannot find its character by a stand-in.
+#[derive(Debug)]
+struct DirectOffer {
+    speaker: FormId,
+    leader: Option<CharacterId>,
+    interrupted: bool,
+}
+
 /// The host's list a chain of the guest's own lines started from ([`GuestTalk::home`]), and
 /// what the guest's own game said of its own lines then: the exchange may change that
 /// ([`Game::party_home_now`]).
@@ -519,6 +528,8 @@ pub struct PartyState {
     pub(crate) sourced: Sourced,
     /// The host: each guest's conversation.
     pub talks: BTreeMap<u8, HostTalk>,
+    /// The last direct offer per guest, kept across Leave like the hire leads.
+    direct: BTreeMap<u8, DirectOffer>,
     /// The host: the line whose choices the last guest run offered ([`HostTalk::listen_offered`]),
     /// from [`Game::party_swap`] to [`HostTalk`].
     pub(crate) listen_offered: Option<(FormId, FormId, FormId)>,
@@ -602,6 +613,23 @@ impl PartyState {
     /// A Party choice cannot carry over to ordinary dialogue.
     pub fn clear_hires(&mut self) {
         self.hires.clear();
+        self.direct.clear();
+    }
+
+    /// A departing guest takes both the open talk and any pending companion pick with it.
+    pub fn retain_talks(&mut self, present: impl Fn(&u8) -> bool) {
+        self.talks.retain(|id, _| present(id));
+        self.direct.retain(|id, _| present(id));
+    }
+
+    fn forget_direct(&mut self, guest: u8) {
+        if let Some(leader) = self.direct.remove(&guest).and_then(|o| o.leader) {
+            self.hires.remove(&leader);
+        }
+    }
+
+    pub(crate) fn direct_guest(&self, leader: CharacterId, actor: FormId) -> Option<u8> {
+        self.direct.iter().find(|(_, o)| o.leader == Some(leader) && o.speaker == actor).map(|(&id, _)| id)
     }
 
     /// The talk is being closed by the host's own answer.
@@ -982,7 +1010,12 @@ impl Game<'_> {
             c.choices.retain(|ch| !hidden.contains(&ch.info));
             c
         });
-        if let Some(leader) = self.party_leader(at) {
+        self.party.forget_direct(guest);
+        let leader = self.party_leader(at);
+        if conv.as_ref().is_some_and(|c| c.through.is_none() && !c.choices.is_empty()) {
+            self.party.direct.insert(guest, DirectOffer { speaker, leader, interrupted: false });
+        }
+        if let Some(leader) = leader {
             let mut hires = std::mem::take(&mut self.party.leads);
             hires.retain(|(choice, _)| conv.as_ref().is_some_and(|c| c.choices.iter().any(|ch| ch.info == *choice)));
             self.party.hires.insert(leader, (speaker, hires));
@@ -1219,6 +1252,7 @@ impl Game<'_> {
             return Reply::refused(Refusal::Busy);
         }
         self.party.talks.remove(&guest);
+        self.party.forget_direct(guest);
         if let Some(leader) = self.party_leader(at) {
             self.party.hires.remove(&leader);
         }
@@ -1313,6 +1347,12 @@ impl Game<'_> {
     /// the line cannot be said now with the guest's items.
     pub fn party_pick(&mut self, guest: u8, at: Option<FormId>, items: &BTreeMap<FormId, i32>, index: usize, info: FormId) -> Reply {
         let Some(talk) = self.party.talks.get(&guest).cloned() else { return Reply::refused(Refusal::NoTalk) };
+        // The world kept running while the guest chose. An activator can speak
+        // through another actor, so only check a direct speaker here.
+        if talk.conv.through.is_none() && self.party_speaker_interrupted(talk.speaker) {
+            self.party_interrupt(guest);
+            return Reply::refused(Refusal::NoTalk);
+        }
         let through = talk.conv.through;
         let place = through.unwrap_or(talk.speaker);
         if let Err(why) = self.party_reach(guest, at, place, PICK_REACH) {
@@ -1524,9 +1564,57 @@ impl Game<'_> {
         }
     }
 
-    /// Guest `guest`'s conversation is over (it left, or walked away): forgotten. No result
-    /// script runs, as for a player who leaves a conversation.
+    fn party_speaker_interrupted(&self, actor: FormId) -> bool {
+        self.is_dead(actor) || self.awareness.state(actor).in_combat()
+    }
+
+    /// Remember the refusal even after combat ends. Dropping only the hire lead
+    /// would let a late Line find a new route through the greeting.
+    fn party_interrupt(&mut self, guest: u8) {
+        if let Some(offer) = self.party.direct.get_mut(&guest) {
+            offer.interrupted = true;
+            if let Some(leader) = offer.leader {
+                self.party.hires.remove(&leader);
+            }
+        }
+        self.party_echo_stop(guest);
+        let Some(talk) = self.party.talks.remove(&guest) else { return };
+        if let Some((actor, _, info)) = talk.listen_offered.filter(|_| !self.is_dead(talk.speaker)) {
+            self.keep_unanswered_info(actor, info);
+        }
+        if !self.offer_cut_talk_again(talk.conv.actor, talk.conv.through, crate::ai::CutTalk::Guest) {
+            self.let_go_talked_package(talk.conv.actor, talk.conv.through);
+        }
+    }
+
+    /// Check the same offer whether the companion Line or Leave arrives first.
+    pub(crate) fn party_companion_interrupted(&mut self, guest: u8, actor: FormId) -> bool {
+        let Some(offer) = self.party.direct.get(&guest).filter(|o| o.speaker == actor) else { return false };
+        if offer.interrupted {
+            return true;
+        }
+        if !self.party_speaker_interrupted(actor) {
+            return false;
+        }
+        self.party_interrupt(guest);
+        true
+    }
+
+    /// The Line already ran. Combat starting before Leave cannot undo that answer.
+    pub(crate) fn party_companion_answered(&mut self, guest: u8, actor: FormId) {
+        if self.party.direct.get(&guest).is_some_and(|o| o.speaker == actor) {
+            self.party.direct.remove(&guest);
+        }
+    }
+
+    /// A guest may also leave when its own game sees combat between replies.
     pub fn party_leave(&mut self, guest: u8) -> bool {
+        if self.party.talks.contains_key(&guest)
+            && self.party.direct.get(&guest).is_some_and(|o| self.party_speaker_interrupted(o.speaker))
+        {
+            self.party_interrupt(guest);
+            return true;
+        }
         // The line being said ends as it would; the rest is not said.
         if let Some(e) = self.party.echo.get_mut(&guest) {
             e.queue.clear();
