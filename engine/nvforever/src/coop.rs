@@ -3294,6 +3294,9 @@ fn take_events(
                 // Keep this game as the guest's own before the host's world reaches it,
                 // and leave the story to the host (`Game::coop_guest`).
                 if !is_host {
+                    if let Some(nvf_signal::code::JoinForm::Online(code)) = coop.joined_code.as_deref().and_then(nvf_signal::code::JoinForm::parse) {
+                        commands.queue(move |world: &mut World| nvf_play::lobby_settings::welcomed(world, code));
+                    }
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
@@ -7463,6 +7466,42 @@ mod tests {
         assert_eq!(menu_join_step(true, &Joining::Failed("x".into())), MenuJoin::Forget);
         for j in [Joining::Idle, Joining::Finding, Joining::Found, Joining::Failed("x".into())] {
             assert_eq!(menu_join_step(false, &j), MenuJoin::Wait);
+        }
+    }
+
+    #[test]
+    fn a_welcome_remembers_only_the_guests_online_code() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::lobby_settings::LobbySettings;
+
+        let settings = |value: &str| LobbySettings::parse_in(&[], &format!("[Lobby]\nlast-online-code={value}\n"), "").0;
+        let lan = nvf_coop::code::Lobby::ip(std::net::Ipv4Addr::LOCALHOST, nvf_coop::code::DEFAULT_PORT).encode();
+        for (joined, expected) in [
+            (Some("k7qm2x"), "K7Q-M2X"),
+            (Some("127.0.0.1:27015"), "ABC-123"),
+            (Some(lan.as_str()), "ABC-123"),
+            (Some("L-ABCDE"), "ABC-123"), // Code::parse alone would read the L as 1.
+            (None, "ABC-123"),
+        ] {
+            // Use a real welcome on loopback, supplying the original join text separately.
+            let mut host = Coop::new("Host".into());
+            let (port, secret) = host.host_local(None).unwrap();
+            let mut guest = Coop::new("Guest".into());
+            guest.start_joining(&crate::split::join_text(port, secret));
+            guest.joined_code = joined.map(str::to_owned);
+            let mut app = App::new();
+            app.insert_resource(guest).insert_resource(settings("ABC-123"))
+                .init_resource::<Time>().init_resource::<Time<Virtual>>().init_resource::<Fighters>()
+                .add_message::<RemoteHit>().add_message::<LockOpened>()
+                .add_message::<nvf_play::lockpick::KeyUsed>().add_message::<nvf_play::terminal::TerminalLockedOut>();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.world().resource::<Coop>().joining == Joining::Finding {
+                assert!(std::time::Instant::now() < deadline, "no welcome");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.world_mut().run_system_once(take_events).unwrap();
+            }
+            assert_eq!(app.world().resource::<Coop>().joining, Joining::Found);
+            assert_eq!(app.world().resource::<LobbySettings>(), &settings(expected), "{joined:?}");
         }
     }
 

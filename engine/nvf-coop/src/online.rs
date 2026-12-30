@@ -32,7 +32,7 @@ use nvf_nat::report::{self, Connect};
 use nvf_nat::relay::{self, Answer, GiveUp, Helper, Planner, Policy, Refusal};
 use nvf_nat::stun::{self, Gather, Mapping};
 use nvf_signal::client::{GuestClient, GuestEvent, HostClient, HostEvent};
-use nvf_signal::code::Code;
+pub use nvf_signal::code::Code;
 use nvf_signal::wire::{key_hex, CreateLobby, PeerNo, WIRE_VERSION};
 
 use crate::portmap::{MapEvent, PortMap};
