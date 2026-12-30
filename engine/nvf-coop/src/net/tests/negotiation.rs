@@ -9,6 +9,65 @@ fn voice(events: &[Event]) -> bool {
 }
 
 #[test]
+fn line_sources_travel_only_by_agreement() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::LINE_SOURCES);
+    let mut clock = Instant::now();
+    let step = Duration::from_millis(10);
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+    let spoken = LineView { source: LineSource { through: 42, local_subtitles: true }, ..line() };
+    host.set_lines(vec![spoken]);
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| {
+        seen[1].contains(&Event::Lines(vec![spoken])) && seen[2].contains(&Event::Lines(vec![line()]))
+    });
+    assert!(!seen[1].contains(&Event::Lines(vec![line()])));
+    assert!(!seen[2].contains(&Event::Lines(vec![spoken])));
+    let unagreed = encode(&Msg::Lines { seq: host.world.lines_seq.wrapping_add(1), lines: vec![spoken] });
+    old.handle(&unagreed, addr(1), clock);
+    assert!(!old.take_events().contains(&Event::Lines(vec![spoken])));
+    // A guest cannot send lines to the host, even if it negotiated the feature.
+    let id = new.id().unwrap();
+    let before = host.bad_messages(id);
+    host.handle(&unagreed, addr(2), clock);
+    assert_eq!(host.bad_messages(id), before + 1);
+    assert!(host.guard_stats().dropped.contains(&(Kind::Lines, Reason::HostOnly, 1)));
+    assert!(!host.take_events().contains(&Event::Lines(vec![spoken])));
+    // A late join learns the current source from the next full snapshot.
+    let mut late = guest(&hub, 4);
+    run(&mut [&mut host, &mut new, &mut old, &mut late], &mut clock, step, |seen| {
+        welcomed(&seen[3]) && seen[3].contains(&Event::Lines(vec![spoken]))
+    });
+    let stale = encode(&Msg::Lines { seq: host.world.lines_seq, lines: vec![spoken] });
+    host.set_lines(vec![line()]);
+    clock += step;
+    host.tick(clock);
+    new.tick(clock);
+    assert!(new.take_events().contains(&Event::Lines(vec![line()])));
+    new.handle(&stale, addr(1), clock);
+    assert!(!new.take_events().contains(&Event::Lines(vec![spoken])));
+    host.set_lines(Vec::new());
+    run(&mut [&mut host, &mut new, &mut old, &mut late], &mut clock, step, |seen| {
+        seen[1..].iter().all(|events| events.contains(&Event::Lines(Vec::new())))
+    });
+}
+
+#[test]
+fn a_guest_accepts_plain_lines_from_an_older_host() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.offer.without_feature(features::LINE_SOURCES);
+    let mut g = guest(&hub, 2);
+    let mut clock = Instant::now();
+    let step = Duration::from_millis(10);
+    run(&mut [&mut host, &mut g], &mut clock, step, |seen| welcomed(&seen[1]));
+    assert!(!g.supports(addr(1), features::LINE_SOURCES));
+    host.set_lines(vec![LineView { source: LineSource { through: 37, local_subtitles: true }, ..line() }]);
+    run(&mut [&mut host, &mut g], &mut clock, step, |seen| seen[1].contains(&Event::Lines(vec![line()])));
+}
+
+#[test]
 fn radio_actions_follow_each_links_agreement() {
     use crate::action::{Action, ANYONE, AUDIO};
     let radio = |from, blob| Action { game: AUDIO, from, table: 0, blob }.encode().unwrap();
