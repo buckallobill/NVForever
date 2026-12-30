@@ -828,8 +828,8 @@ pub struct ExplosionFx {
     pub emitter: Option<FormId>,
     /// Its cause is this game's player (a splash takes its blast's).
     pub own: bool,
-    /// Another co-op player's game set it off and this one only shows it
-    /// (`nvforever::coop::replication::blasts_in`): not sent on again.
+    /// Shown here only (a blast from another game or a returned quest strike).
+    /// Never sent on again.
     pub remote: bool,
     /// A body part's own blast as it is blown apart or severed (its BPTD's explodable or
     /// severable explosion, nvforever `dismember`), not a weapon's or a mine's, whatever
@@ -2403,6 +2403,23 @@ impl Combat {
     }
 }
 
+/// A quest strike returned to a guest has no live reference. It shares the normal
+/// presentation and frame budget, but never reaches the simulation.
+#[derive(Clone, Copy, Debug)]
+enum ScriptBlast {
+    Placed(FormId),
+    Returned,
+}
+
+impl ScriptBlast {
+    fn reference(self) -> Option<FormId> {
+        match self {
+            Self::Placed(r) => Some(r),
+            Self::Returned => None,
+        }
+    }
+}
+
 /// An explosion queued for detonation this frame.
 #[derive(Clone, Copy, Debug)]
 struct QueuedBlast {
@@ -2414,9 +2431,8 @@ struct QueuedBlast {
     /// The destructible reference whose stage change emitted this explosion, excluded
     /// from its own blast damage [hypothesis, #4798].
     emitter: Option<FormId>,
-    /// The reference a script's PlaceAtMe made for it, which is the blast's own and goes
-    /// with it (`Game::placed_explosion_goes_off`, #9550).
-    placed: Option<FormId>,
+    /// A script's placement or the host's return of a guest's quest weapon strike.
+    placed: Option<ScriptBlast>,
     /// The angles of the reference a script placed it at ([`ExplosionFx::turn`]).
     turn: Option<V3>,
 }
@@ -8845,7 +8861,7 @@ fn leave_space_shots(
         return;
     }
     let gone: Vec<FormId> = c.flying.iter().filter_map(|f| f.rref).chain(c.pending.iter().filter_map(|p| p.rref)).collect();
-    let unblown: Vec<FormId> = c.boom.iter().filter_map(|b| b.placed).collect();
+    let unblown: Vec<FormId> = c.boom.iter().filter_map(|b| b.placed.and_then(ScriptBlast::reference)).collect();
     c.flying.clear();
     c.pending.clear();
     c.boom.clear();
@@ -9039,7 +9055,11 @@ fn fly(
                     continue;
                 }
                 CombatRequest::Explode { explosion, at, source, placed, turn } => {
-                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(placed), turn });
+                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(ScriptBlast::Placed(placed)), turn });
+                    continue;
+                }
+                CombatRequest::ShowBlast { explosion, at } => {
+                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source: None, emitter: None, placed: Some(ScriptBlast::Returned), turn: None });
                     continue;
                 }
                 // A creature shot dead sets off its destruction stage (#8149, #9129); a
@@ -9574,8 +9594,12 @@ fn fly(
             c.boom.push(blast_req);
             break;
         }
-        // A mine's blast is shared like any other; its mark is only cleared here.
-        take_mine_mark(&mut c.mine_blasts, id, at);
+        let returned = matches!(placed, Some(ScriptBlast::Returned));
+        let placed = placed.and_then(ScriptBlast::reference);
+        if !returned {
+            // A mine's blast is shared like any other; its mark is only cleared here.
+            take_mine_mark(&mut c.mine_blasts, id, at);
+        }
         // A blast at no place reaches nothing and is not shown (#10431).
         if !vec::finite(at) {
             warn!("combat: explosion {id} at a place that is not finite {at:?} left out (cause {:?})", cause.map(|c| (c.actor, c.weapon)));
@@ -9584,7 +9608,9 @@ fn fly(
             }
             continue;
         }
-        stats.explosions += 1;
+        if !returned {
+            stats.explosions += 1;
+        }
         let Some(mut x) = c.forms.explosions.get(&id).cloned() else {
             if let Some((r, rt)) = placed.zip(script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
                 with_world(rt, &mut sim, |rt| rt.game.remove_placed_explosion(r));
@@ -9615,19 +9641,21 @@ fn fly(
         let look = if water.is_some() { ExplosionLook::Hidden } else { ExplosionLook::Own };
         // A blast without a cause (a script's) goes as any other, and so does a placed
         // mine's: it goes off in the host's world alone [design].
-        let shared = blast_is_shared(emitter.is_some());
+        let shared = !returned && blast_is_shared(emitter.is_some());
         let own = cause.is_some_and(|c| c.actor == FormId::PLAYER_REF);
         // A script may set off a body part's own blast.
         let gore = c.forms.body_part_blast(id);
-        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), turn, look, gore, shared, emitter, own, remote: false, stump: None });
+        effects.2.write(ExplosionFx { explosion: id, point: at, cause: cause.map(|c| c.actor), normal: ground.as_ref().map(|g| g.normal), turn, look, gore, shared, emitter, own, remote: returned, stump: None });
         if let Some((surface, receiver)) = water {
             let point = [at[0], at[1], surface];
             let blast = SurfaceBlast { radius: x.radius, depth: surface - at[2], reach };
             visuals.water_entries.push(ShotWaterEntry { point, direction: [0.0; 3], receiver, kind: WaterImpact::Blast(blast) });
-            stats.water_blasts += 1;
+            if !returned {
+                stats.water_blasts += 1;
+            }
             info!("combat: explosion {} throws up water at ({:.0}, {:.0}, {:.0}), {:.0} units from the surface", x.edid.as_deref().unwrap_or("?"), point[0], point[1], point[2], (at[2] - surface).abs());
             // No one's: it is not heard as a second blast (detection hears the blast's).
-            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, turn: None, look: ExplosionLook::WaterSurface, gore: false, shared, emitter, own, remote: false, stump: None });
+            effects.2.write(ExplosionFx { explosion: WATER_EXPLOSION, point, cause: None, normal: None, turn: None, look: ExplosionLook::WaterSurface, gore: false, shared, emitter, own, remote: returned, stump: None });
             if let Some(splash) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&WATER_EXPLOSION)) {
                 for sound in splash.sound_1.into_iter().chain(splash.sound_2) {
                     effects.0.write(PlaySound { sound, at: Some(point) });
@@ -9636,7 +9664,7 @@ fn fly(
         }
         // A blast whose object effect burns sets the grass under it alight
         // (`crate::grass_fire`); not one that threw up water.
-        if let (Some(item), Some(g), None) = (x.enchantment, ground.as_ref(), water) {
+        if let (false, Some(item), Some(g), None) = (returned, x.enchantment, ground.as_ref(), water) {
             c.fire_landed.push(crate::grass_fire::Landed { point: g.point, item: Some(item), by: cause.map(|k| k.actor) });
         }
         if let Some(e) = sfx.as_deref().and_then(|s| s.forms.explosions.get(&id)) {
@@ -9658,6 +9686,9 @@ fn fly(
                     }
                 }
             }
+        }
+        if returned {
+            continue;
         }
         // The blast's live reference for the scripts (ShowOff's GetExplosionRefRadius and
         // GetExplosionRefSource, and JIP's GetHitProjectile), gone after the frame

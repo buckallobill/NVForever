@@ -201,6 +201,8 @@ pub struct Tables {
     pub actors: HashMap<u8, u32>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Host real time of each guest's last accepted quest weapon blast, for this session.
+    pub quest_blasts: HashMap<u8, f64>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link
     /// (for a host, host supports chat; for a guest, host agreed on feature 8124).
     pub chat: bool,

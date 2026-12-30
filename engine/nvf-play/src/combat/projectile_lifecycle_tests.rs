@@ -386,6 +386,46 @@ fn explosions_placed_every_frame_go_with_their_blasts() {
     assert_eq!(created(&a) - start, FRAMES, "one reference for each blast, not two");
 }
 
+#[test]
+fn a_returned_quest_blast_is_shown_without_hitting_the_guest() {
+    let mut data = vec![0; 52];
+    data[4..8].copy_from_slice(&20f32.to_le_bytes());
+    data[8..12].copy_from_slice(&512f32.to_le_bytes());
+    data[20..24].copy_from_slice(&16u32.to_le_bytes()); // Ignore LOS Check
+    let mut a = lifecycle_app_from(lifecycle_plugin_with_explosion(0, 1, 5000.0, data), 0);
+    let at = [10.0, 20.0, 30.0];
+    {
+        let mut phys = a.world_mut().resource_mut::<PhysState>();
+        let body = phys.world.add_character(0, Default::default(), at);
+        phys.player = Some(body);
+        phys.world.set_water(fnv_phys::WaterArea::Interior, Some(80.0));
+    }
+    let mut fx = fnv_combat::fx::FxForms::default();
+    fx.explosions.insert(BLAST, fnv_combat::fx::ExplosionFx { sound_1: Some(FormId(7)), sound_2: Some(FormId(8)), ..Default::default() });
+    a.insert_resource(Sfx::new(fx));
+    a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
+    {
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_guest = true;
+        g.combat_requests.push(CombatRequest::ShowBlast { explosion: BLAST, at });
+    }
+    step(&mut a, 1.0 / 60.0);
+    let shown: Vec<_> = a.world_mut().resource_mut::<Messages<ExplosionFx>>().drain().map(|b| (b.explosion, b.point, b.look, b.remote, b.shared)).collect();
+    assert_eq!(shown, [(BLAST, at, ExplosionLook::Hidden, true, false), (WATER_EXPLOSION, [10.0, 20.0, 80.0], ExplosionLook::WaterSurface, true, false)]);
+    let sounds: Vec<_> = a.world_mut().resource_mut::<Messages<PlaySound>>().drain().map(|s| (s.sound, s.at)).collect();
+    assert_eq!(sounds, [(FormId(7), Some(at)), (FormId(8), Some(at))]);
+    let stats = a.world().resource::<CombatStats>();
+    assert_eq!(stats.player_hits, 0);
+    assert_eq!(stats.explosions, 0);
+    assert!(stats.relay.as_ref().unwrap().is_empty());
+    assert_eq!(live_blasts(&a), 0);
+    // The same record placed normally reaches the player, even on a guest.
+    query(&mut a, "Player.PlaceAtMe OwnedExplosion 1");
+    step(&mut a, 1.0 / 60.0);
+    assert!(a.world().resource::<CombatStats>().player_hits > 0);
+}
+
 /// #10059: what is drawn of a placed explosion has the angles of the reference it was placed
 /// at; one placed at a reference that is not turned has none and follows the ground.
 #[test]
@@ -409,7 +449,7 @@ fn a_crossing_takes_a_queued_placed_explosions_reference() {
     let placed = a.world().resource::<SimState>().world.created().find(|(_, s)| s.base == BLAST).map(|(id, _)| id).unwrap();
     a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
         script.rt.as_mut().unwrap().game.combat_requests.clear();
-        world.resource_mut::<Combat>().boom.push(QueuedBlast { id: BLAST, at: [0.0; 3], cause: None, normal: None, source: None, emitter: None, placed: Some(placed), turn: None });
+        world.resource_mut::<Combat>().boom.push(QueuedBlast { id: BLAST, at: [0.0; 3], cause: None, normal: None, source: None, emitter: None, placed: Some(ScriptBlast::Placed(placed)), turn: None });
     });
     a.world_mut().resource_mut::<Messages<crate::Travel>>().write(crate::Travel { world: None, interior: Some(CELL.0), feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None });
     a.world_mut().run_system_cached(leave_space_shots).unwrap();

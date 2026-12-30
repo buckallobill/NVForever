@@ -180,9 +180,10 @@ const BYE_GAP: Duration = Duration::from_millis(15);
 /// Addresses whose bytes are counted ([`Session::traffic`]), at most: past it, those not
 /// of a current peer are forgotten [design: the peers and a few the guest still tries].
 pub const TRAFFIC_ADDRS: usize = MAX_GUESTS + 4;
-/// Events waiting for the game, at most [design: a game takes them every frame; a stalled
-/// one still has room for a long load]. A state or a look replaces the same player's one
-/// still waiting; past the bound other events are dropped (and counted), and reliable
+/// The event queue's high-water mark [design: room for a long load]. A state or
+/// look replaces one still waiting. A host keeps a bounded tail for guest changes
+/// and their new poses. Excess events outside that tail
+/// are counted and dropped, and reliable
 /// frames are not taken (nor acknowledged) until the game takes its events, so the
 /// sender keeps them.
 pub const EVENTS_MAX: usize = 4096;
@@ -1065,6 +1066,14 @@ impl Event {
         }
     }
 
+    /// A host must retire the previous occupant's pending replies at this point.
+    fn guest_change(&self) -> Option<u8> {
+        match *self {
+            Event::Joined { id, .. } | Event::Left(id) | Event::Restarted { id } => Some(id),
+            _ => None,
+        }
+    }
+
     /// One the game needs only the newest of: a newer replaces the one still waiting.
     fn newest_only(&self) -> bool {
         matches!(self, Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Sneak(_) | Event::Stealth(_) | Event::OutCold(_))
@@ -1270,6 +1279,8 @@ pub struct Session {
     own_name: String,
     last_names: Option<Instant>,
     events: Vec<Event>,
+    /// Host only, after the last admitted reliable frame until the next drain.
+    guest_changes: Vec<Event>,
     /// Events dropped past [`EVENTS_MAX`].
     events_dropped: u64,
     /// A guest's reliable stream with the host, and the host's number for it once heard.
@@ -1363,6 +1374,7 @@ impl Session {
             own_name: String::new(),
             last_names: None,
             events: Vec::new(),
+            guest_changes: Vec::new(),
             events_dropped: 0,
             rel: Reliable::new(),
             host_epoch: None,
@@ -1609,6 +1621,20 @@ impl Session {
         } else {
             !spawn && self.rel.push(item)
         }
+    }
+
+    fn send_to_current_guest(&mut self, id: u8, item: Vec<u8>) -> Option<bool> {
+        // A departure or restart may have followed the game's last drain. Discard
+        // the old reply just as send_reliable does for a guest that has left.
+        if !self.is_host() || self.events.iter().chain(&self.guest_changes).any(|e| e.guest_change() == Some(id)) {
+            return Some(true);
+        }
+        // A known token can also start a new run. Only its next state or ping
+        // tells us, even if the game already took the stream reset.
+        if self.peers.iter().any(|p| p.id == id && p.seq_before.is_some()) {
+            return None;
+        }
+        Some(self.send_reliable(Some(id), item))
     }
 
     fn radio_sync(&self) -> bool {
@@ -2099,7 +2125,9 @@ impl Session {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.events)
+        let mut events = std::mem::take(&mut self.events);
+        events.append(&mut self.guest_changes);
+        events
     }
 
     /// Read every waiting packet, send this game's state when it is due, say Hello while
@@ -2434,6 +2462,35 @@ impl Session {
         }
     }
 
+    // Once full, no new reliable frame can intervene. Keep the last leave,
+    // join, stream reset and restart per slot, then its latest state, look and
+    // connection status. A state must never replace one before a slot change.
+    fn keep_guest_change(&mut self, e: &Event) -> bool {
+        let Some(id) = e.about() else { return false };
+        let status = matches!(e, Event::Lost(_) | Event::Back(_));
+        if e.guest_change().is_none() && !matches!(e, Event::RelReset { .. }) {
+            if !(status || matches!(e, Event::State { .. } | Event::Look { .. })) {
+                return false;
+            }
+            if !self.guest_changes.iter().any(|old| old.about() == Some(id)) {
+                return false;
+            }
+        }
+        self.guest_changes.retain(|old| {
+            if old.about() != Some(id) {
+                return true;
+            }
+            if matches!(e, Event::Left(_)) || (matches!(e, Event::Restarted { .. }) && matches!(old, Event::State { .. })) {
+                return false;
+            }
+            if status {
+                return !matches!(old, Event::Lost(_) | Event::Back(_));
+            }
+            std::mem::discriminant(old) != std::mem::discriminant(e)
+        });
+        true
+    }
+
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
         // A player that left starts its voice and item-use runs from the start when it comes back.
@@ -2441,6 +2498,10 @@ impl Session {
             self.voice_in.forget(*id);
             self.item_use_in.forget(*id);
             self.acts_in.forget(*id);
+        }
+        if self.events.len() >= EVENTS_MAX && self.is_host() && self.keep_guest_change(&e) {
+            self.guest_changes.push(e);
+            return;
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -3701,6 +3762,14 @@ impl Link {
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&self, to: Option<u8>, item: Vec<u8>) -> bool {
         self.with(|s| s.send_reliable(to, item))
+    }
+
+    /// Check the guest run and enqueue under one lock. As for [`Self::send_reliable`],
+    /// a stale target counts as done and a full stream refuses. Retry `None` after
+    /// the next event drain, when a known token's run may have been identified.
+    #[must_use = "retry an unresolved run and handle a full stream"]
+    pub fn send_to_current_guest(&self, id: u8, item: Vec<u8>) -> Option<bool> {
+        self.with(|s| s.send_to_current_guest(id, item))
     }
 
     /// [`Session::send_codemod_unreliable`].
@@ -6395,6 +6464,76 @@ mod tests {
         }
         assert_eq!(s.events.len(), EVENTS_MAX);
         assert!(s.events_dropped() > 0);
+    }
+
+    #[test]
+    fn a_reply_cannot_cross_a_guest_restart_between_events_and_send() {
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        host.take_events();
+        let hello = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert_eq!(host.send_to_current_guest(1, vec![7]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+        host.push_event(Event::Left(2));
+        host.push_event(Event::Back(1));
+        assert_eq!(host.send_to_current_guest(1, vec![8]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        for _ in 0..EVENTS_MAX {
+            host.push_event(Event::Lost(2));
+        }
+        host.push_event(Event::Restarted { id: 1 });
+        assert_eq!(host.send_to_current_guest(1, vec![9]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1, "a restart in overflow also blocks the reply");
+    }
+
+    #[test]
+    fn a_reply_waits_for_a_known_tokens_first_state_or_ping() {
+        let (_hub, mut host, _a, clock) = host_with_raw_guest();
+        host.take_events();
+        let hello = Msg::Hello { token: 1, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() };
+        host.host_take(hello.clone(), Some(1), addr(2), clock);
+        assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(host.send_to_current_guest(1, vec![7]), None);
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        host.host_take(Msg::State { id: 1, seq: 5000, state: state(1.0) }, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![7]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        host.host_take(hello, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![8]), None);
+        host.host_take(Msg::Ping, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![8]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+    }
+
+    #[test]
+    fn a_full_event_queue_keeps_guest_changes_after_the_old_items() {
+        let (_hub, mut host, _a, _) = host_with_raw_guest();
+        host.take_events();
+        host.push_event(Event::Reliable { id: 1, item: vec![7] });
+        host.push_event(Event::State { id: 1, seq: 5000, state: state(1.0) });
+        for _ in 2..EVENTS_MAX {
+            host.push_event(Event::Lost(2));
+        }
+        for _ in 0..10 {
+            host.push_event(Event::Left(1));
+            host.push_event(Event::Joined { id: 1, name: String::new() });
+            host.push_event(Event::RelReset { id: 1 });
+            host.push_event(Event::Restarted { id: 2 });
+            host.push_event(Event::State { id: 1, seq: 1, state: state(2.0) });
+            host.push_event(Event::State { id: 1, seq: 2, state: state(3.0) });
+        }
+        let events = host.take_events();
+        assert!(matches!(events[0], Event::Reliable { id: 1, .. }));
+        assert!(matches!(events[1], Event::State { id: 1, seq: 5000, .. }));
+        assert!(matches!(&events[EVENTS_MAX..], [
+            Event::Left(1), Event::Joined { id: 1, .. }, Event::RelReset { id: 1 },
+            Event::Restarted { id: 2 }, Event::State { id: 1, seq: 2, .. },
+        ]));
+        assert!(host.take_events().is_empty());
     }
 
     /// The reliable streams: the host's items reach a guest once and in order, the
