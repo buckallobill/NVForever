@@ -63,6 +63,7 @@
 //! `kick` / `ban` (its first guest).
 
 use crate::interface::{amber, bc_supported, u};
+use crate::lobby_settings::Remember;
 use crate::start_menu::{color, highlight, text, wrapped, Faces, Shade, ITEM, LINE};
 use crate::ui_pointer::{Button, PointerState};
 use crate::PlaySet;
@@ -435,6 +436,9 @@ pub fn toggle_coop(world: &mut World) {
 pub struct LobbyScreen {
     mode: Option<Mode>,
     typed: String,
+    remember: Remember,
+    remember_ask: Option<Remember>,
+    forget_failed: bool,
     selected: usize,
     /// The frame count as of the screen's last run, and when it opened and closed: the
     /// keys of those frames were the menu's (or are the menu's again).
@@ -594,6 +598,8 @@ enum Act {
     TabCode,
     TabBrowse,
     CodeBox,
+    RememberCode,
+    UseLastCode,
     JoinPasswordBox,
     Refresh,
     HideEmpty,
@@ -752,7 +758,12 @@ fn acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
 /// row opened.
 fn join_acts(screen: &LobbyScreen, state: &LobbyState) -> Vec<Act> {
     if screen.tab == Tab::Code {
-        return vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::Back];
+        let mut buttons = vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::RememberCode];
+        if matches!(screen.remember, Remember::Last(_)) {
+            buttons.push(Act::UseLastCode);
+        }
+        buttons.push(Act::Back);
+        return buttons;
     }
     match opened_row(screen, state) {
         Some(_) if screen.reporting => vec![Act::ReportYes, Act::ReportNo],
@@ -983,6 +994,9 @@ fn input(
         commands.queue(move |world: &mut World| {
             crate::lobby_settings::set_text(world, &k, &v);
         });
+    }
+    if let Some(settings) = lobby.as_deref() {
+        screen.remember = settings.remember;
     }
     // The rows as the menu shows them.
     let hosting = matches!(state.hosting, Hosting::Open { .. });
@@ -1265,6 +1279,8 @@ fn input(
                 Key::Backspace => {
                     text_of(&mut screen, to).pop();
                 }
+                // Holding Enter on Use last code must not also submit the filled box.
+                Key::Enter if k.repeat && to == Sink::Code => {}
                 Key::Enter => match enter_in(&screen, to) {
                     Some(act) => chosen = Some(act),
                     None => screen.selected = (screen.selected + 1) % list.len(),
@@ -1316,6 +1332,13 @@ fn input(
     }
     if let Some(act) = chosen {
         take(&mut screen, &state, act, &mut asks);
+    }
+    // Resolve the press before the next frame can turn a retry into an opt-in.
+    if let Some(choice) = screen.remember_ask.take() {
+        commands.queue(move |world: &mut World| {
+            let saved = crate::lobby_settings::set_remember(world, choice);
+            world.resource_mut::<LobbyScreen>().forget_failed = choice == Remember::Off && !saved;
+        });
     }
 }
 
@@ -1478,6 +1501,17 @@ fn take(screen: &mut LobbyScreen, state: &LobbyState, act: Act, asks: &mut Messa
             Some(on) => screen.split_ask = Some(!on),
             None => info!("lobby: split screen cannot start here"),
         },
+        Act::RememberCode => {
+            screen.remember = if screen.remember == Remember::Off && !screen.forget_failed { Remember::On } else { Remember::Off };
+            screen.remember_ask = Some(screen.remember);
+        }
+        Act::UseLastCode => {
+            if let Remember::Last(code) = screen.remember {
+                screen.typed = code.to_string();
+                screen.join_password.clear();
+                screen.selected = CODE_AT;
+            }
+        }
         Act::Join => {
             let code = screen.typed.trim().to_string();
             if !code.is_empty() {
@@ -2003,6 +2037,15 @@ fn pieces(screen: &LobbyScreen, state: &LobbyState) -> Vec<Piece> {
                         v.push(Line(why.clone(), Shade::Bright));
                     }
                     v.push(Button(Act::Join, tr("Join").into()));
+                    if screen.forget_failed {
+                        v.push(Line(tr("Off for this session. Could not remove the saved code.").into(), Shade::Bright));
+                        v.push(Button(Act::RememberCode, tr("Try again").into()));
+                    } else {
+                        v.push(Button(Act::RememberCode, trf("Remember last online code: {state}", &[("state", &on_off(screen.remember != Remember::Off))])));
+                    }
+                    if let Remember::Last(code) = screen.remember {
+                        v.push(Button(Act::UseLastCode, trf("Use last code ({code})", &[("code", &code)])));
+                    }
                 }
                 Joining::Finding => v.push(Line(tr("Looking for the host...").into(), Shade::Bright)),
                 Joining::Found => in_lobby(&mut v, state),
@@ -2696,6 +2739,105 @@ mod tests {
         assert_eq!(acts(&screen, &alone), vec![Act::Coop, Act::Public, Act::TitleBox, Act::PasswordBox, Act::ShowPassword, Act::Create, Act::Back]);
     }
 
+    #[test]
+    fn using_the_last_code_waits_for_join_and_discards_the_previous_password() {
+        let mut screen = opened(Mode::Join);
+        let idle = LobbyState::default();
+        assert!(!acts(&screen, &idle).contains(&Act::UseLastCode));
+        screen.remember = Remember::Last(nvf_coop::online::Code::parse("K7Q-M2X").unwrap());
+        screen.join_password = "another lobby".into();
+        assert!(pieces(&screen, &idle).iter().any(|p| matches!(p, Piece::Button(Act::UseLastCode, _))));
+        assert!(run_take(&mut screen, &idle, &[Act::UseLastCode]).is_empty());
+        assert_eq!(sink(&screen, &idle), Some(Sink::Code));
+        assert_eq!(run_take(&mut screen, &idle, &[Act::Join]), vec![LobbyRequest::Find { code: "K7Q-M2X".into(), password: String::new() }]);
+        run_take(&mut screen, &idle, &[Act::RememberCode]);
+        assert!(!acts(&screen, &idle).contains(&Act::UseLastCode));
+    }
+
+    fn join_input_app(screen: LobbyScreen) -> App {
+        let mut app = App::new();
+        app.add_plugins(bevy::input::InputPlugin)
+            .insert_resource(screen)
+            .insert_resource(CoopSwitch { on: true })
+            .init_resource::<LobbyState>()
+            .init_resource::<LobbyAid>()
+            .init_resource::<Time<Real>>()
+            .add_message::<bevy::window::CursorMoved>()
+            .add_message::<LobbyRequest>()
+            .add_systems(Update, input);
+        app
+    }
+
+    #[test]
+    fn failed_opt_out_stays_off_and_offers_retry_until_the_code_is_removed() {
+        use crate::lobby_settings::{self, LobbySettings, LobbySettingsFile};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(lobby_settings::FILE_NAME);
+        let original = "[Lobby]\nlast-online-code=K7Q-M2X\n";
+        std::fs::write(&path, original).unwrap();
+        // Keep the INI readable but make saving fail even for a privileged test runner.
+        let blocker = path.with_extension("ini.lock");
+        std::fs::create_dir(&blocker).unwrap();
+        let mut app = join_input_app(opened(Mode::Join));
+        app.insert_resource(LobbySettingsFile(Some(path.clone())))
+            .insert_resource(LobbySettings::parse_in(&[], original, "").0);
+        app.update();
+        let idle = LobbyState::default();
+        assert!(acts(app.world().resource::<LobbyScreen>(), &idle).contains(&Act::UseLastCode));
+        let press = |app: &mut App| {
+            app.world_mut().spawn((PointerState::Pressed, Act::RememberCode));
+            app.update();
+            app.update(); // Include the next refresh from LobbySettings.
+        };
+        for _ in 0..2 {
+            press(&mut app);
+            let screen = app.world().resource::<LobbyScreen>();
+            assert!(!acts(screen, &idle).contains(&Act::UseLastCode));
+            let shown = pieces(screen, &idle);
+            assert!(shown.contains(&Piece::Line(tr("Off for this session. Could not remove the saved code.").into(), Shade::Bright)));
+            assert!(shown.contains(&Piece::Button(Act::RememberCode, tr("Try again").into())));
+            assert_eq!(app.world().resource::<LobbySettings>().remember, Remember::Off);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        }
+
+        std::fs::remove_dir(blocker).unwrap();
+        lobby_settings::welcomed(app.world_mut(), nvf_coop::online::Code::parse("ABC123").unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        press(&mut app);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Lobby]\nlast-online-code=off\n");
+        let shown = pieces(app.world().resource::<LobbyScreen>(), &idle);
+        assert!(shown.contains(&Piece::Button(Act::RememberCode, "Remember last online code: Off".into())));
+    }
+
+    #[test]
+    fn holding_enter_on_use_last_code_does_not_join() {
+        use bevy::input::ButtonState;
+
+        let mut screen = opened(Mode::Join);
+        screen.remember = Remember::Last(nvf_coop::online::Code::parse("K7Q-M2X").unwrap());
+        screen.selected = acts(&screen, &LobbyState::default()).iter().position(|a| *a == Act::UseLastCode).unwrap();
+        let mut app = join_input_app(screen);
+        app.update(); // Skip the opening frame.
+        let enter = |state, repeat| KeyboardInput {
+            key_code: KeyCode::Enter, logical_key: Key::Enter, state,
+            text: None, repeat, window: Entity::PLACEHOLDER,
+        };
+        app.world_mut().write_message(enter(ButtonState::Pressed, false));
+        app.update();
+        assert_eq!(app.world().resource::<LobbyScreen>().typed, "K7Q-M2X");
+        assert!(app.world().resource::<Messages<LobbyRequest>>().is_empty());
+        app.world_mut().write_message(enter(ButtonState::Pressed, true));
+        app.update();
+        assert!(app.world().resource::<Messages<LobbyRequest>>().is_empty());
+        app.world_mut().write_message(enter(ButtonState::Released, false));
+        app.update();
+        app.world_mut().write_message(enter(ButtonState::Pressed, false));
+        app.update();
+        let mut asks = app.world_mut().resource_mut::<Messages<LobbyRequest>>();
+        assert_eq!(asks.drain().collect::<Vec<_>>(), vec![LobbyRequest::Find { code: "K7Q-M2X".into(), password: String::new() }]);
+    }
+
     /// The join screen: the code, then the search, then the lobby joined.
     #[test]
     fn the_join_screen_types_a_code_then_shows_the_lobby() {
@@ -2703,7 +2845,7 @@ mod tests {
         screen.typed = "192.168.1.20:47960".into();
         let idle = LobbyState::default();
         assert!(typing(&screen, &idle));
-        assert_eq!(acts(&screen, &idle), vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::Back]);
+        assert_eq!(acts(&screen, &idle), vec![Act::TabCode, Act::TabBrowse, Act::CodeBox, Act::JoinPasswordBox, Act::Join, Act::RememberCode, Act::Back]);
         assert_eq!(acts(&screen, &idle)[screen.selected], Act::CodeBox, "the code box is chosen as the screen opens");
         assert_eq!(sink(&screen, &idle), Some(Sink::Code));
         assert!(pieces(&screen, &idle).contains(&Piece::Input(Act::CodeBox, "192.168.1.20:47960".into())));
