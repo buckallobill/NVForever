@@ -3,7 +3,7 @@
 Co-op [design]: while a player talks to an NPC, the others' normal interact prompt on that
 NPC (and on the player) turns to "Listen to Conversation". A listener watches from the
 speaker's perspective, with the zoomed-in dialogue camera and its blur, sees the line and the
-choices, and votes on what to pick with a Vault Boy head and their name under it, shown to
+choices, and votes on what to pick with a Vault Boy head and their name, shown to
 the speaker. The pick is the speaker's. While someone listens, their skills count as the
 speaker's: any skill they have higher counts in the speaker's skill checks.
 
@@ -147,6 +147,8 @@ Not a big change. The zoom (`dialogue_zoom::track`) and the depth of field
 - `coop_listen::place_camera` runs after `control::place_camera` and `free_cam::fly`. It
   moves the camera to the eye and aims it at the face, eased by `zoom.blend()` both ways,
   so going in and coming out look the way the speaker's own do.
+- The face framed is the actor's drawn head, as in a conversation of the player's own: the
+  top of the hit volume is not where a seated or leaning actor's head is.
 - The DOF focus is the distance from the camera to the face, so it follows on its own.
 - The speaker's puppet is not drawn on the listener's screen while the camera stands at its
   eye (`ListenCamera.last`, held while the zoom eases out and empty without a zoom; nvforever
@@ -160,9 +162,16 @@ activation is off (`coop_listen::holds_input`).
 
 ## 6. Votes and heads
 
-`ChoiceRow::votes` (`dialogue_menu.rs`). Each vote is drawn at the right end of its row: the
-plain Vault Boy head (the same picture for every voter), three quarters of the row high and at
-least 34 units, with the name under it in font 3. Several voters stand side by side, leftward.
+`ChoiceRow::votes` (`dialogue_menu.rs`). Votes are drawn beside the box, to its right and level
+with their row, on the band's shade: the plain Vault Boy head (the same picture for every
+voter), as high as a row of one line, and the name after it in font 3 (`vote_spots`). There
+they never cover the choice's words, and a vote moves nothing in the list. Several voters
+stand side by side; if their names do not fit, only the heads are drawn. On a screen with no
+room beside the box (4:3) and in the touch layout, the heads stand at the row's right end.
+
+Where the speaker has "[Tab] Goodbye", a listener has the menu key and "Leave" (the same
+setting hides it).
+
 Every screen showing the list shows the heads: the speaker's, and every listener's own
 copy. Only the speaker's choice is made. The listener's cursor is its own and is never sent.
 
