@@ -545,6 +545,9 @@ impl Game<'_> {
         if self.coop_source.filter(|_| self.coop_replaying).is_some_and(|s| !self.player.claims.replay_karma(s)) {
             return before;
         }
+        if let Some(source @ crate::coop_joint::Source::Stage { .. }) = self.coop_source.filter(|_| self.coop_rewards.choice.unit.is_some() && !self.coop_replaying) {
+            self.player.claims.note_local_karma(source);
+        }
         let v = self.within_karma_limits(before + change);
         // Party mode's host runs a guest's line: the karma is the guest's stand-in value, so
         // the next call reads it, and the note is the guest's own game's (`crate::coop_party`).

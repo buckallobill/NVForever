@@ -305,26 +305,39 @@ pub fn items(g: &mut Game, reference: FormId, base: FormId) -> Vec<usize> {
     if g.coop_guest && g.party.remote && !g.reads_host {
         return g.with_host_reads(|g| items(g, reference, base));
     }
-    let slots = slots(g, base);
-    let mut out = Vec::new();
-    for i in 0..item_count(g, base) {
-        let Some(item) = item(g, base, i) else { continue };
-        let conds = match slots.get(i).copied().flatten() {
-            Some(k) => g.condition_list(crate::ext_state::nvse_one111::ListKey::Two(base, k as i32), &item.conditions),
-            None => std::borrow::Cow::Borrowed(item.conditions.as_slice()),
-        };
-        let label = format!("terminal 0x{:08X} item {i}", base.0);
-        if g.conditions_pass(&conds, Some(reference), Some(FormId::PLAYER_REF), &label) {
-            out.push(i);
-        }
+    (0..item_count(g, base)).filter(|&i| listed(g, reference, base, i, false)).collect()
+}
+
+/// Whether item `i` of terminal `base` is listed now ([`items`]). `any_notes`: a condition on
+/// the player's notes (GetHasNote) holds whatever they are, for a co-op guest whose notes this
+/// game does not know (`crate::coop_terminal`).
+pub(crate) fn listed(g: &mut Game, reference: FormId, base: FormId, i: usize, any_notes: bool) -> bool {
+    const GET_HAS_NOTE: u16 = 0x117E;
+    let Some(item) = item(g, base, i) else { return false };
+    let slot = original_slot(g, base, i);
+    let conds = match slot {
+        Some(k) => g.condition_list(crate::ext_state::nvse_one111::ListKey::Two(base, k as i32), &item.conditions),
+        None => std::borrow::Cow::Borrowed(item.conditions.as_slice()),
+    };
+    let label = format!("terminal 0x{:08X} item {i}", base.0);
+    let mut results = g.eval_conditions(&conds, Some(reference), Some(FormId::PLAYER_REF), &label);
+    for (c, r) in conds.iter().zip(&mut results) {
+        r.passed |= any_notes && c.opcode() == GET_HAS_NOTE;
     }
-    out
+    crate::cond::combine_results(&results)
+}
+
+/// Original record slot of a current row, if it came from the record.
+pub(crate) fn original_slot(g: &Game, base: FormId, row: usize) -> Option<usize> {
+    g.other.jg9.terminal_slots.get(&base).map_or(Some(row), |s| s.get(row).copied().flatten())
 }
 
 /// What stands at each menu position of terminal `base` for the session: the record's
 /// item by its index, or `None` for an item a script added (AddTerminalMenuItem,
 /// `crate::nvse_jg9`). Without a script's change, the record's items in order.
 pub fn slots(g: &Game, base: FormId) -> Vec<Option<usize>> {
+    #[cfg(test)]
+    tests::SLOT_COPIES.set(tests::SLOT_COPIES.get() + 1);
     match g.other.jg9.terminal_slots.get(&base) {
         Some(s) => s.clone(),
         None => (0..g.data.terminals.get(&base).map_or(0, |t| t.items.len())).map(Some).collect(),
@@ -399,8 +412,15 @@ pub fn choose(g: &mut Game, reference: FormId, base: FormId, item: usize) -> Opt
     g.terminals.back = false;
     let asked = it.unit.and_then(|u| g.party_ask_terminal(reference, base, item, u));
     if let Some(u) = it.unit.filter(|_| asked.is_none()) {
+        // A local choice must stay local even if a link opens before the queue drains.
+        let shared = g.coop_guest && g.party.terminals_shared && g.coop_ask_terminal(reference, base, item);
+        let previous = g.coop_rewards.choice.unit.take();
+        if shared {
+            g.coop_rewards.choice.unit = Some(data.unit(u).shared_key().clone());
+        }
         g.emit(EventKind::ResultScript { unit: data.unit(u).key(), on: Some(reference) });
         g.run_result(u, RunCtx { self_ref: Some(reference), action_ref: Some(FormId::PLAYER_REF), quest: None });
+        g.coop_rewards.choice.unit = previous;
     }
     if it.flags & 1 != 0 {
         if let Some(n) = it.note {
@@ -421,6 +441,25 @@ pub fn server_text(server: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    thread_local! {
+        pub(super) static SLOT_COPIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    #[test]
+    fn listing_items_does_not_copy_the_menu_per_row() {
+        let mut f = crate::combat_style_session_tests::fixture();
+        let base = FormId(0x921);
+        f.data.terminals.insert(base, crate::data::TerminalDef {
+            items: vec![crate::data::TerminalItem::default(); 64], ..Default::default()
+        });
+        let mut g = crate::combat_style_session_tests::game(&f);
+        SLOT_COPIES.set(0);
+        assert_eq!(items(&mut g, FormId(0x922), base).len(), 64);
+        g.other.jg9.terminal_slots.insert(base, vec![Some(20), None, Some(1)]);
+        assert_eq!(items(&mut g, FormId(0x922), base), [0, 1, 2]);
+        assert!(SLOT_COPIES.get() <= 2);
+    }
 
     #[test]
     fn servers_count_from_one() {
