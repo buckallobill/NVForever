@@ -1177,7 +1177,8 @@ impl<'a> Game<'a> {
     /// over the line ends ([`Game::finish_line`]). An actor that died, was disabled or
     /// deleted ends the conversation [hypothesis]: between lines at once; while a line is
     /// being said, after that line, which finishes first with its end script
-    /// ([`Game::speaker_gone`], issue #7220).
+    /// ([`Game::speaker_gone`], issue #7220). In co-op a speaker someone kills says no more
+    /// of its line ([`Game::killed_mid_line`]).
     pub(crate) fn update_dialogue(&mut self, dt: f64) {
         /// What is left of a response the No Auto Continue Dialog tweak holds: next to
         /// nothing, so a click ends it at once.
@@ -1201,6 +1202,11 @@ impl<'a> Game<'a> {
         // also says the line to its end is observer check 7220-speaker-killed-by-own-line].
         if self.speaker_gone(c) && (c.line.is_none() || c.ending) {
             self.end_dialogue_as(ended::ACTOR_GONE);
+            return;
+        }
+        // Co-op: someone killed the speaker in the middle of its line.
+        if self.killed_mid_line(c) {
+            self.end_killed_talk();
             return;
         }
         let dv = self.dialogue_view();
@@ -1262,8 +1268,55 @@ impl<'a> Game<'a> {
     /// Whether the player's conversation `c` has lost its speaker: the reference it goes
     /// through (the talking activator, else the actor) is disabled or deleted, or the actor
     /// died (not one already dead when it opened, which talks through its activator).
-    fn speaker_gone(&self, c: &Conversation) -> bool {
+    pub(crate) fn speaker_gone(&self, c: &Conversation) -> bool {
         !self.present(c.through.unwrap_or(c.actor)) || (self.dead_through != Some(c.actor) && self.extra.get(&c.actor).is_some_and(|e| e.dead))
+    }
+
+    /// Co-op: the speaker of `c` was killed while it was saying a line, by something other
+    /// than the line. The world does not stop behind a co-op conversation, so another player
+    /// or an enemy can do that; a dead speaker says none of its other responses (#10854)
+    /// [design]. In single player only a script can, and the line is said to its end
+    /// ([`Game::update_dialogue`], #7220); so is one that kills its own speaker in co-op,
+    /// and one said through a talking activator.
+    fn killed_mid_line(&self, c: &Conversation) -> bool {
+        self.coop_game
+            && c.through.is_none()
+            && c.line.is_some()
+            && !c.ending
+            && self.is_dead(c.actor)
+            && !self.killed_by_own_line(c.actor)
+            && !self.party.guest.as_ref().is_some_and(|t| t.kills_by_script())
+    }
+
+    /// The conversation whose speaker was killed in the middle of its line
+    /// ([`Game::killed_mid_line`]) ends now: the rest of the line is not said, its end script
+    /// runs as it would have after it ([`Game::finish_line`]), and nothing is offered. The
+    /// scripts of a talk the host runs for this guest ran there already.
+    fn end_killed_talk(&mut self) {
+        let Some((actor, line)) = self.dialogue.as_ref().and_then(|c| Some((c.actor, c.line.clone()?))) else { return };
+        tracing::info!("co-op: {} was killed while it said {}: the conversation ends", self.data.name(actor), line.info);
+        if self.party.guest.as_ref().is_none_or(|t| t.is_local()) {
+            self.finish_line(actor, line.topic, line.info);
+        }
+        if self.dialogue.as_ref().is_some_and(|c| c.actor == actor) {
+            self.end_dialogue_as(ended::ACTOR_GONE);
+        }
+    }
+
+    /// `r` died: remembered when a script of the line it is saying in the player's own
+    /// conversation did it ([`Game::killed_by_own_line`]). Not in a guest's talk the host
+    /// runs, whose lines are said on that guest's game.
+    pub(crate) fn note_killed_by_line(&mut self, r: FormId) {
+        let Some((script, _)) = self.coop_line.filter(|_| self.party.acting.is_none()) else { return };
+        if self.dialogue.as_ref().is_some_and(|c| c.actor == r && c.line.as_ref().is_some_and(|l| l.info == script)) {
+            self.killed_by_line = Some((r, script));
+        }
+    }
+
+    /// Whether `actor` is saying a line of the player's conversation whose own script killed
+    /// it (Benny's, #7220): that line goes on to its end.
+    pub fn killed_by_own_line(&self, actor: FormId) -> bool {
+        self.killed_by_line.is_some_and(|(r, info)| r == actor && self.dialogue.as_ref().is_some_and(|c| c.actor == r && c.line.as_ref().is_some_and(|l| l.info == info)))
     }
 
     /// Tell [`Game::ui_dialogue_hook`] of a conversation that has moved on: the line or
@@ -2316,6 +2369,9 @@ impl<'a> Game<'a> {
         self.barter_after_line.clear();
         self.container_after_line.clear();
         self.dead_through = None;
+        if self.party.acting.is_none() {
+            self.killed_by_line = None;
+        }
         // A talk the host runs: it is told this one is over unless it ended it itself.
         if self.party.guest.take().is_some() && !self.party.closing_now() {
             self.party.out.push(crate::coop_party::Request::Leave);

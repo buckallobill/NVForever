@@ -294,6 +294,8 @@ pub struct GuestTalk {
     /// The line the pending pick asked for, and whether it was a Goodbye (the talk closes on
     /// any answer, a refusal or [`GOODBYE_WAIT`]).
     picked: Option<(FormId, bool)>,
+    /// A script of the reply's lines, which ran on the host, calls KillActor.
+    kills: bool,
 }
 
 /// What a guest's game says on screen about a request the host did not run as asked
@@ -596,6 +598,13 @@ impl GuestTalk {
     pub fn is_local(&self) -> bool {
         self.local.is_some()
     }
+
+    /// The lines of the host's being said may have killed their own speaker: its scripts ran
+    /// before the lines are heard here, and they are said to the end all the same
+    /// (`Game::killed_mid_line`).
+    pub(crate) fn kills_by_script(&self) -> bool {
+        self.kills && !self.is_local()
+    }
 }
 
 impl PartyState {
@@ -660,6 +669,9 @@ const SCREEN_MENUS: [u16; 11] = [0x117A, 0x1250, 0x1254, 0x1256, 0x1252, 0x11F1,
 pub(crate) fn opens_screen_menu(calls: &BTreeMap<u16, u64>) -> bool {
     SCREEN_MENUS.iter().any(|o| calls.contains_key(o))
 }
+
+/// KillActor ([`GuestTalk::kills_by_script`]).
+const KILL_ACTOR: u16 = 0x108B;
 
 /// [`Game::party_host_only`]: the lines whose scripts call one of [`SCREEN_MENUS`]. A
 /// doctor's service lines (heal, cure, rad removal, an implant: [`Game::coop_services`]) are
@@ -1780,7 +1792,14 @@ impl Game<'_> {
             self.emit(EventKind::DialogueStarted { actor, topic });
             self.consume_wake_talk(actor);
         }
+        let data = self.data;
+        let kills = reply.lines.iter().filter_map(|(_, info)| data.infos.get(info)).flat_map(|d| d.begin.into_iter().chain(d.end)).any(|u| {
+            let mut calls = BTreeMap::new();
+            crate::intro::calls(&data.unit(u).program, &mut calls);
+            calls.contains_key(&KILL_ACTOR)
+        });
         let Some(talk) = self.party.guest.as_mut() else { return };
+        talk.kills = kills;
         talk.waiting = None;
         talk.held = None;
         talk.picked = None;
@@ -1869,6 +1888,12 @@ impl Game<'_> {
         if leaves {
             // The host still holds this guest's talk: ending it here tells the host (Leave).
             self.end_dialogue_as(ended::GOODBYE);
+            return;
+        }
+        // The speaker died or went while it said the line: nothing more is offered, as in
+        // [`Game::finish_line`].
+        if self.dialogue.as_ref().is_some_and(|c| self.speaker_gone(c)) {
+            self.end_dialogue_as(ended::ACTOR_GONE);
             return;
         }
         // The line's own choices, where it has any and no menu its script opened holds the
