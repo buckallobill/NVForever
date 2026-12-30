@@ -51,7 +51,7 @@ fn quest_or_own(g: &Game, ctx: &Ctx, a: &Args) -> Result<FormId, String> {
 pub fn set_stage(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let q = quest(g, a, 0)?;
     let stage = a.int(1)?;
-    g.set_stage(q, stage);
+    g.terminal_stage(q, stage);
     none()
 }
 

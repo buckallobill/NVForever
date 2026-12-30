@@ -66,6 +66,9 @@ pub struct HandOut {
 pub struct CoopStory {
     /// What the host's quests handed out and this guest took, in order.
     pub hand_outs: Vec<HandOut>,
+    /// Direct grants in a shared terminal stage. Their inventory changes
+    /// are already in `items`, with the exact condition needed for undo.
+    pub terminal_grants: Vec<(HandOut, Extra)>,
     /// Items by base form and extra data (not equipped), net count added (taken: < 0).
     pub items: Vec<(FormId, Extra, i32)>,
     /// Perks changed, with the rank the player had before the first change.
@@ -144,6 +147,18 @@ impl CoopStory {
     pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.hand_outs.clear();
+        // A local AddItem can run before the host's Gift, which is then
+        // ignored because this game has done the stage. Keep only the
+        // claimed part of a positive net change. Never create a refund.
+        for (h, extra) in std::mem::take(&mut s.terminal_grants) {
+            if !earned(&h) {
+                continue;
+            }
+            if let Some((_, _, n)) = s.items.iter_mut().find(|(i, e, _)| *i == h.item && *e == extra) {
+                *n -= h.count.min((*n).max(0));
+            }
+        }
+        s.items.retain(|g| g.2 != 0);
         for h in &self.hand_outs {
             if earned(h) {
                 continue;
