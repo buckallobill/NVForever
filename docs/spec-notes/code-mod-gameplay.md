@@ -57,3 +57,24 @@ that instance's outstanding boxes and queued replies.
 The host opens UI XML relative to the same verified package directory, reads
 at most 32 XML files of 256 KiB each, and examines at most 512 directory
 entries. Files are presented in filename order.
+
+## Local co-op poses and secondary cameras
+
+[design] A gameplay mod with `net.sync` can read remote feet and yaw from
+the last local lobby update. Use the puppet's interpolation clock and game
+axes. Omit self, lost or loading peers and peers outside the current place.
+Only the host can report a guest's local stand-in ID, when available.
+Replace the snapshot each update and clear it on disconnect. The pose read
+adds no packets or save data.
+
+[design] With `render.rtt`, a mod can give its own camera a fixed full
+width and height in game units. Width, height and far range from 1 to
+1,000,000. Near ranges from 0 to far minus 1. Keep distance fog outside
+this box. Apply pose, lens and enable changes in call order, including
+before the first frame. Clearing the lens restores the latest perspective
+FOV. Binding an orthographic camera with negative HUD order puts its image
+behind ordinary Code Mod overlays.
+
+[design] Orthographic post effects use parallel rays. Zero in
+`mod_camera.forward.w` identifies these views. With a depth prepass, expose
+linear reverse depth from 1 at the near plane to 0 at the far plane.

@@ -882,6 +882,15 @@ type PeerInfo = {
     ping_ms: number,
 }
 
+type PeerPose = {
+    peer_id: number,
+    is_host: boolean,
+    feet: Vec3,
+    yaw_rad: number,
+    -- A guest's stand-in on the host, when available. Self is never listed.
+    actor_ref: FormId?,
+}
+
 type ModSyncEntry = {
     peer_id: number,
     mod_id: string,
@@ -919,6 +928,7 @@ type ReplicatedEntityState = {
 }
 
 declare coop_net: {
+    get_peer_poses: () -> ({ PeerPose }?, HostError?),
     get_lobby_status: () -> LobbyStatus,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -1101,6 +1111,13 @@ type RenderCameraSpec = {
     update_hz: number,
 }
 
+type OrthographicLens = {
+    width: number,
+    height: number,
+    near: number,
+    far: number,
+}
+
 type HudRttSpec = {
     x: number,
     y: number,
@@ -1135,6 +1152,7 @@ declare render_fx: {
     update_post_shader_uniforms: (handle: RenderFxOwnedHandle, params: { number }, enabled: boolean) -> (boolean?, HostError?),
     remove_post_shader: (handle: RenderFxOwnedHandle) -> (boolean?, HostError?),
     create_render_camera: (spec: RenderCameraSpec) -> (RenderFxOwnedHandle?, HostError?),
+    set_render_camera_orthographic: (handle: RenderFxOwnedHandle, lens: OrthographicLens?) -> (boolean?, HostError?),
     update_render_camera: (handle: RenderFxOwnedHandle, pos: Vec3, rot: Quat, fov_deg: number, enabled: boolean) -> (boolean?, HostError?),
     bind_render_camera_to_hud: (cam_handle: RenderFxOwnedHandle, rect: HudRttSpec) -> (RenderFxOwnedHandle?, HostError?),
     -- Prefix a node name with "viewmodel:" for first-person depth, or use the prefix alone for the whole mesh.

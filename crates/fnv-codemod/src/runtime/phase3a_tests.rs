@@ -48,6 +48,17 @@ impl Phase3aHost for RecordingPhase3aHost {
         self.actions.lock().unwrap().extend_from_slice(actions);
     }
 
+    fn peer_poses(&self) -> Vec<crate::phase3a::PeerPose> {
+        let local_host = self.is_host.load(Ordering::Relaxed);
+        vec![crate::phase3a::PeerPose {
+            peer_id: u32::from(local_host),
+            is_host: !local_host,
+            feet: [1.0, 2.0, 3.0],
+            yaw_rad: 0.5,
+            actor_ref: local_host.then_some(0xFF00_0001),
+        }]
+    }
+
     fn lobby_status(&self) -> LobbyStatus {
         LobbyStatus {
             connected: self.connected.load(Ordering::Relaxed),
@@ -308,6 +319,8 @@ fn phase3a_enforces_net_sync_permission_host_authority_rate_limit_and_trap_rollb
     // 1. Missing net.sync permission -> denied.
     let denied_luau = r#"
 function on_init()
+    local poses, reason = coop_net.get_peer_poses()
+    assert(poses == nil and reason.code == "denied")
     local ok, err = coop_net.broadcast("ch", "hi", true)
     assert(ok == nil and err.code == "denied", "expected denied without net.sync")
 end
@@ -322,6 +335,9 @@ end
     // 2. Non-host client calling host-authoritative state/entity APIs -> denied!
     let client_luau = r#"
 function on_init()
+    local poses = assert(coop_net.get_peer_poses())
+    assert(#poses == 1 and poses[1].is_host and poses[1].peer_id == 0)
+    assert(poses[1].feet.z == 3 and poses[1].yaw_rad == 0.5 and poses[1].actor_ref == nil)
     local ok1, err1 = coop_net.set_replicated_state("w", "k", "v")
     assert(ok1 == nil and err1.code == "denied", "client set_replicated_state must be denied")
     local ok2, err2 = coop_net.delete_replicated_state("w", "k")
@@ -356,6 +372,9 @@ end
     let flood_luau = format!(
         r#"
 function on_init()
+    local poses = assert(coop_net.get_peer_poses())
+    assert(#poses == 1 and not poses[1].is_host and poses[1].peer_id == 1)
+    assert(poses[1].actor_ref == 0xFF000001)
     local rejected = 0
     for i = 1, {} do
         local ok, err = coop_net.broadcast("spam", "x", false)
@@ -526,6 +545,8 @@ function on_init()
     assert(ok == nil and err.code == "failed")
     assert(string.find(err.message, "backend is unavailable", 1, true))
     assert(not coop_net.get_lobby_status().connected)
+    local poses, reason = coop_net.get_peer_poses()
+    assert(poses == nil and reason.code == "failed")
 end
 "#;
     let package = write_p3a_package(

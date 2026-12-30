@@ -55,6 +55,9 @@ fn mod_depth(uv: vec2<f32>) -> f32 {
     let dims = vec2<i32>(textureDimensions(depth_tex));
     let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
     let raw = textureLoad(depth_tex, coord, 0);
+    if mod_camera.forward.w == 0.0 {
+        return raw;
+    }
     // Opaque sky dome sits at >= 175k units (`0.75 * SKY_DEPTH_FROM == 118125.0`); normalize sky to 0.0.
     let sky_cut = mod_camera.position.w / 118125.0;
     return select(raw, 0.0, raw <= sky_cut);
@@ -62,7 +65,7 @@ fn mod_depth(uv: vec2<f32>) -> f32 {
 
 fn mod_view_ray(uv: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tf = max(mod_camera.forward.w, 0.05);
+    let tf = mod_camera.forward.w;
     let asp = max(mod_camera.right.w, 0.1);
     return normalize(
         mod_camera.forward.xyz
@@ -105,13 +108,16 @@ fn mod_depth(uv: vec2<f32>) -> f32 {
     let coord = clamp(vec2<i32>(uv * vec2<f32>(dims)), vec2<i32>(0), max(dims - vec2<i32>(1), vec2<i32>(0)));
     let last = max(i32(textureNumSamples(depth_tex)) - 1, 0);
     let raw = max(textureLoad(depth_tex, coord, 0), textureLoad(depth_tex, coord, last));
+    if mod_camera.forward.w == 0.0 {
+        return raw;
+    }
     let sky_cut = mod_camera.position.w / 118125.0;
     return select(raw, 0.0, raw <= sky_cut);
 }
 
 fn mod_view_ray(uv: vec2<f32>) -> vec3<f32> {
     let ndc = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
-    let tf = max(mod_camera.forward.w, 0.05);
+    let tf = mod_camera.forward.w;
     let asp = max(mod_camera.right.w, 0.1);
     return normalize(
         mod_camera.forward.xyz
@@ -776,6 +782,17 @@ fn mod_post(uv: vec2<f32>, scene: vec4<f32>, u: ModPostUniforms) -> vec4<f32> {
         assert!(wrapped.contains("fn mod_post"));
         assert!(wrapped.contains("fn mod_depth"));
         assert!(wrapped.contains("fn mod_view_ray"));
+    }
+
+    #[test]
+    fn orthographic_helpers_keep_zero_spread_and_skip_perspective_sky_cut() {
+        for prelude in [WGSL_PRELUDE_SINGLE, WGSL_PRELUDE_MSAA] {
+            let compact = prelude.split_whitespace().collect::<Vec<_>>().join(" ");
+            let (depth, ray) = compact.split_once("fn mod_view_ray").unwrap();
+            let (before_cut, _) = depth.split_once("let sky_cut").unwrap();
+            assert!(before_cut.contains("if mod_camera.forward.w == 0.0 { return raw; }"));
+            assert!(ray.contains("let tf = mod_camera.forward.w;"));
+        }
     }
 
     #[test]

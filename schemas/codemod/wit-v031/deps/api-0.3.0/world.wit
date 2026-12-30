@@ -75,6 +75,15 @@ interface coop-net {
         seq: u32,
     }
 
+    // Current remote bodies in the local place. Feet use game axes and units.
+    record peer-pose {
+        peer-id: u32,
+        is-host: bool,
+        feet: vec3,
+        yaw-rad: f32,
+        actor-ref: option<u32>,
+    }
+    get-peer-poses: func() -> result<list<peer-pose>, error>;
     get-lobby-status: func() -> lobby-status;
     send-to-peer: func(peer-id: u32, channel: string, payload: list<u8>, reliable: bool) -> result<_, error>;
     send-to-host: func(channel: string, payload: list<u8>, reliable: bool) -> result<_, error>;
@@ -252,6 +261,15 @@ interface render-fx {
     update-post-shader-uniforms: func(handle: owned-handle, params: list<f32>, enabled: bool) -> result<_, error>;
     remove-post-shader: func(handle: owned-handle) -> result<_, error>;
 
+    // Fixed view extent and distances along the view ray in game units.
+    record orthographic-lens {
+        width: f32,
+        height: f32,
+        near: f32,
+        far: f32,
+    }
+    // None restores a perspective camera using its latest FOV.
+    set-render-camera-orthographic: func(handle: owned-handle, lens: option<orthographic-lens>) -> result<_, error>;
     create-render-camera: func(spec: render-camera-spec) -> result<owned-handle, error>;
     update-render-camera: func(handle: owned-handle, pos: vec3, rot: quat, fov-deg: f32, enabled: bool) -> result<_, error>;
     bind-render-camera-to-hud: func(cam-handle: owned-handle, rect: hud-rtt-spec) -> result<owned-handle, error>;
