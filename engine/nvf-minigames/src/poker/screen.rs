@@ -99,7 +99,7 @@ pub fn seat_lines(s: &Session, i: usize) -> (String, String) {
         "OUT".to_string()
     } else if seat.folded {
         "FOLDED".to_string()
-    } else if s.table.street == Street::Over && s.table.showdown && seat.in_hand() {
+    } else if !s.watching() && s.table.street == Street::Over && s.table.showdown && seat.in_hand() {
         s.table.best_hand(i).map(|v| v.describe().to_uppercase()).unwrap_or_default()
     } else if s.table.to_act == Some(i) {
         "...".to_string()
@@ -112,13 +112,13 @@ pub fn seat_lines(s: &Session, i: usize) -> (String, String) {
 /// The choices the bottom row offers: label, what it does, usable.
 pub fn choices(s: &Session) -> Vec<(String, PokerInput, bool)> {
     let turn = s.players_turn();
-    let legal = s.table.legal(PLAYER);
     let mut out = Vec::new();
     // The keys, with a controller the buttons that press them (`nvf_play::pad::menu_buttons`)
     // [#1662].
     let at = s.hint_at();
     let h = |k: KeyCode| nvf_play::pad::hint(&[k], at);
-    if s.table.street != Street::Over {
+    if !s.watching() && s.table.street != Street::Over {
+        let legal = s.table.legal(PLAYER);
         let e = h(KeyCode::KeyE);
         let call = if legal.to_call == 0 { format!("{e} CHECK") } else { format!("{e} CALL {}", legal.to_call) };
         out.push((call, PokerInput::CheckCall, turn));
@@ -163,7 +163,7 @@ fn view_key(s: &Session, view: Option<&PokerView>, view_w: f32) -> String {
         s.status,
         seats.join(";"),
         choices(s).iter().map(|c| (&c.0, c.2)).collect::<Vec<_>>(),
-        s.table.best_hand(PLAYER),
+        if s.watching() { None } else { s.table.best_hand(PLAYER) },
         view.is_some(),
         anchors.join(";"),
         s.leaving.is_some()
@@ -248,13 +248,18 @@ fn spawn(commands: &mut Commands, c: &Ctx, s: &Session, view: Option<&PokerView>
             crate::casino_hud::glass(r, (view_w - w) / 2.0, STATUS_Y + 4.0, w, LINE - 8.0);
             c.text(r, Font::Glow, &st, view_w / 2.0, STATUS_Y, 0.5, bright);
         }
-        // The player's chips, the call and the best hand, bottom left.
-        let p = s.player();
+        // A watcher sees the bottom seat's public label in place of the player's panel.
         let bottom = 960.0 - EDGE;
-        let chips = format!("CHIPS {}", p.stack);
-        let legal = t.legal(PLAYER);
-        let call_line = if t.street != Street::Over && p.in_hand() && legal.to_call > 0 { format!("TO CALL {}", legal.to_call) } else { String::new() };
-        let hand = if p.in_hand() { t.best_hand(PLAYER).map(|v| v.describe().to_uppercase()).unwrap_or_default() } else { String::new() };
+        let (chips, call_line, hand) = if s.watching() {
+            let (name, state) = seat_lines(s, PLAYER);
+            (name, state, String::new())
+        } else {
+            let p = s.player();
+            let legal = t.legal(PLAYER);
+            let call = if t.street != Street::Over && p.in_hand() && legal.to_call > 0 { format!("TO CALL {}", legal.to_call) } else { String::new() };
+            let hand = if p.in_hand() { t.best_hand(PLAYER).map(|v| v.describe().to_uppercase()).unwrap_or_default() } else { String::new() };
+            (format!("CHIPS {}", p.stack), call, hand)
+        };
         let w = c.width(Font::Glow, &chips).max(c.width(Font::Plain, &call_line)).max(c.width(Font::Plain, &hand));
         // Only as tall as the lines that show (the call and the hand come and go).
         let lines = if !hand.is_empty() { 3.0 } else if !call_line.is_empty() { 2.0 } else { 1.0 };

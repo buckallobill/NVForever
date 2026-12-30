@@ -1239,6 +1239,25 @@ fn a_build_without_the_casino_tables_is_refused_cleanly() {
     }
 }
 
+#[test]
+fn casino_revision_one_cannot_join_revision_two_in_either_direction() {
+    const CASINO: u32 = 5213;
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let old = if old_host { &mut host.offer } else { &mut guest.offer };
+        old.without(CASINO);
+        old.require(CASINO); // Revision 1.
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(CASINO))]);
+        assert!(guest.id().is_none() && host.peers.is_empty());
+    }
+}
+
 fn sneak_views(events: &[Event]) -> Vec<crate::sneak::SneakView> {
     events
         .iter()
