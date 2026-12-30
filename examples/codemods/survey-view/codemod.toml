@@ -1,0 +1,12 @@
+id = "survey-view"
+name = "Survey View"
+version = "0.1.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever experimental build"]
+license = "MIT OR Apache-2.0"
+description = "A north-up orthographic camera with indoor framing and remote player markers."
+permissions = ["events", "game.read", "weather.write", "render.rtt", "net.sync", "ui.overlay"]
+script-permissions = ["events", "game.read", "weather.write", "render.rtt", "net.sync", "ui.overlay"]
+function-prefix = "SurveyView_"

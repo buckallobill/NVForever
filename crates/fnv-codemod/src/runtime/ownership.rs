@@ -2056,6 +2056,7 @@ impl ScopeState {
                         transaction.staged_material_clears.insert(name);
                     }
                     Phase3cCommand::UpdatePostShaderUniforms { .. }
+                    | Phase3cCommand::SetOrthographic { .. }
                     | Phase3cCommand::UpdateRenderCamera { .. }
                     | Phase3cCommand::BindRenderCameraToHud { .. }
                     | Phase3cCommand::CameraShader { .. }

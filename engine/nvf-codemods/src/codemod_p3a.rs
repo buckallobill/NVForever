@@ -6,8 +6,9 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3a::{
     EventV03, LobbyStatus, LocalModManifest, ModRateBucket, ModSyncEntry, ModSyncStatus, PeerInfo,
-    Phase3aAction, Phase3aCommand, Phase3aHost, ReplicatedEntityKind, ReplicatedEntityState,
-    MAX_REPLICATED_ENTITIES_PER_MOD, MAX_REPLICATED_ENTRIES_PER_MOD, MAX_UNRELIABLE_PAYLOAD_BYTES,
+    PeerPose, Phase3aAction, Phase3aCommand, Phase3aHost, ReplicatedEntityKind,
+    ReplicatedEntityState, MAX_REPLICATED_ENTITIES_PER_MOD, MAX_REPLICATED_ENTRIES_PER_MOD,
+    MAX_UNRELIABLE_PAYLOAD_BYTES,
 };
 use fnv_codemod::ScopeEvent;
 use nvf_coop::codemod_net::{CodemodWireMsg, ModManifestWire, CODEMOD_REL_MAX_MSG};
@@ -73,6 +74,7 @@ struct Phase3aInner {
     connected: bool,
     is_host: bool,
     local_peer_id: u32,
+    poses: Vec<PeerPose>,
     peers: Vec<PeerInfo>,
     local_manifests: Vec<LocalModManifest>,
     /// Peer manifests received during handshake, keyed by peer_id.
@@ -429,11 +431,33 @@ impl Phase3aBridge {
     }
 
     pub fn set_local_manifests(&self, manifests: Vec<LocalModManifest>) {
-        self.lock().local_manifests = manifests;
+        let mut inner = self.lock();
+        if manifests.is_empty() {
+            inner.poses.clear();
+        }
+        inner.local_manifests = manifests;
     }
 
     pub fn local_manifests(&self) -> Vec<LocalModManifest> {
         self.lock().local_manifests.clone()
+    }
+
+    /// Replaced before callbacks each pump. No packets or persistence.
+    pub fn update_peer_poses(&self, poses: impl IntoIterator<Item = PeerPose>) {
+        let mut inner = self.lock();
+        inner.poses.clear();
+        if !inner.connected || inner.local_manifests.is_empty() {
+            return;
+        }
+        for p in poses.into_iter().take(255) {
+            if p.peer_id != inner.local_peer_id
+                && inner.peers.iter().any(|row| row.peer_id == p.peer_id)
+                && p.feet.iter().all(|v| v.is_finite())
+                && p.yaw_rad.is_finite()
+            {
+                inner.poses.push(p);
+            }
+        }
     }
 
     /// Update lobby connectivity, host status, local peer ID, and peer list.
@@ -448,6 +472,7 @@ impl Phase3aBridge {
         inner.connected = connected;
         inner.is_host = is_host;
         inner.local_peer_id = local_peer_id;
+        inner.poses.clear();
         inner.peers = peers;
     }
 
@@ -511,6 +536,7 @@ impl Phase3aBridge {
         let mut inner = self.lock();
         inner.peer_manifests.remove(&peer_id);
         inner.peers.retain(|p| p.peer_id != peer_id);
+        inner.poses.retain(|p| p.peer_id != peer_id);
         inner.inbound_limiter.retain(|(p, _), _| *p != peer_id);
         EventV03::PeerLeft { peer_id }
     }
@@ -524,6 +550,7 @@ impl Phase3aBridge {
         inner.is_host = false;
         inner.local_peer_id = 0;
         inner.peers.clear();
+        inner.poses.clear();
         inner.peer_manifests.clear();
         inner.inbound_limiter.clear();
         inner.outbound.clear();
@@ -1263,6 +1290,10 @@ impl Phase3aHost for Phase3aBridge {
                 },
             }
         }
+    }
+
+    fn peer_poses(&self) -> Vec<PeerPose> {
+        self.lock().poses.clone()
     }
 
     fn lobby_status(&self) -> LobbyStatus {

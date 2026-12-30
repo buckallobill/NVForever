@@ -262,6 +262,7 @@ fn run_p3c_parity(kind: GuestKind) -> Vec<String> {
                         spec.camera_key, spec.width, spec.height, spec.update_hz
                     )
                 }
+                Phase3cCommand::SetOrthographic { lens, .. } => format!("lens:{lens:?}"),
                 Phase3cCommand::UpdateRenderCamera {
                     fov_deg, enabled, ..
                 } => {
@@ -638,6 +639,58 @@ end
             | Phase3cCommand::UpdatePostShaderUniforms { .. }
             | Phase3cCommand::RemovePostShader { .. }, ..
     })));
+}
+
+#[test]
+fn p3c_orthographic_rejects_bad_depth_and_restores_perspective() {
+    let tmp = tempdir().unwrap();
+    let source = r#"
+function on_init()
+    local cam = assert(render_fx.create_render_camera({
+        camera_key = "survey", pos = {x=1,y=2,z=150}, rot = {x=0,y=0,z=0,w=1},
+        fov_deg=60,width=128,height=128,update_hz=10,
+    }))
+    local lens = {width=1500, height=1500, near=50, far=250}
+    assert(render_fx.set_render_camera_orthographic(cam, lens))
+    lens.near = 250
+    assert(not render_fx.set_render_camera_orthographic(cam, lens))
+    lens.near = 0
+    lens.width = -1
+    assert(not render_fx.set_render_camera_orthographic(cam, lens))
+    assert(render_fx.set_render_camera_orthographic(cam, nil))
+    assert(render_fx.destroy_render_camera(cam))
+    assert(not render_fx.set_render_camera_orthographic(cam, nil))
+end
+"#;
+    let pkg = write_p3c_package(
+        tmp.path(),
+        "survey",
+        "0.3",
+        r#""render.rtt""#,
+        GuestKind::Luau,
+        Some(source),
+    );
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let bridge = RecordingPhase3cHost::new();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.set_phase3c_host(bridge.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    let lenses: Vec<_> = bridge
+        .snapshot()
+        .into_iter()
+        .filter_map(|a| match a {
+            Phase3cAction::Command {
+                command: Phase3cCommand::SetOrthographic { lens, .. },
+                ..
+            } => Some(lens),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(lenses.len(), 2);
+    assert_eq!(lenses[0].unwrap().far, 250.0);
+    assert!(lenses[1].is_none());
 }
 
 #[test]
