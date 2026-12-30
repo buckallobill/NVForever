@@ -1,0 +1,14 @@
+[[scenario]]
+name = "creature-pushed-player-spacing"
+source = "#10552: a blow pushed the standing player back, that push was taken for backing away, and the creature chased them to their body: its strikes began at a median 94 units for the deathclaw (npc_combat.rs Push, docs/spec-notes/actors.md §8.13)"
+note = "Searchlight Airport runway, the same cleared setup as creature-lunge-spacing, but the player takes the blows and their pushes (Health 50,000, no god mode); a deathclaw (VCrTier4DeathClawMed) set on them. Each blow's line gives how far off it began: 250 units at the nearest in the first 20 blows of three runs, 73 to 79 before the change (2026-12-29)"
+areas = ["combat", "creatures"]
+paths = ["engine/nvforever/src/npc_combat.rs", "engine/nvf-play/src/combat.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.2:player.RemoveAllItems;1.3:player.setav health 50000;1.4:close", NVF_PLAY_TEST_LOOK = "2:75:0", NVF_PLAY_TEST_SCRIPT = "3:call:player:PlaceAtMe:VCrTier4DeathClawMed:1,3.2:moveto:0xFF000000:player:676:181:0,3.5:combat:0xFF000000:player" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 32
+expect = [
+  { re = 'player: knocked back at', min = 5, label = "its blows push the player" },
+  { re = 'npc combat: \S* ?0xFF000000 swings at the player from (?P<n>\d+)', min = 8, label = "it strikes on" },
+  { re = 'npc combat: \S* ?0xFF000000 swings at the player from (?P<n>\d+)', range = [130, 100000], all = true, label = "and never from inside the player (73 to 79 units at the nearest before the change)" },
+]

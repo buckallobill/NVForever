@@ -723,6 +723,23 @@ impl ValueTrack {
     }
 }
 
+/// Whether the `NiMaterialColorController` at `idx` drives the emissive colour
+/// (`TC_SELF_ILLUM`, 3) and holds it at black all along, by its own keys: it moves nothing on
+/// a material that stores black, as on `offrmlight02b.nif:0` [observed: four keys, all 0,
+/// with no tangents, #3035]. One a sequence drives (flag 0x20, manager controlled) is not.
+pub fn emissive_held_black(dec: &Decoded, idx: i32, interpolator_type: impl Fn(i32) -> Option<String>) -> bool {
+    let Some(c) = dec.get(idx) else { return false };
+    if c.int("target_color") != Some(3) || c.int("flags").unwrap_or(0) & 0x20 != 0 {
+        return false;
+    }
+    let track = c.block_ref("interpolator").and_then(|i| value_track(dec, i, &interpolator_type(i)?));
+    match track {
+        Some(ValueTrack::Point3(Channel::Static(Some(v)))) => v == [0.0; 3],
+        Some(ValueTrack::Point3(Channel::Keys(k))) => k.keys.iter().all(|k| k.value == [0.0; 3] && k.forward == [0.0; 3] && k.backward == [0.0; 3]),
+        _ => false,
+    }
+}
+
 /// The float or point3 interpolator at block `idx`, by its type name.
 pub fn value_track(dec: &Decoded, idx: i32, type_name: &str) -> Option<ValueTrack> {
     let s = dec.get(idx)?;

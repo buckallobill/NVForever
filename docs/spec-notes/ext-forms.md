@@ -101,6 +101,22 @@ hex digits); leading zeros may be dropped. Unlike BuildRef or StringToRef it doe
 resolve unloaded non-persistent references [documented: GetFormFromMod]. Its result for
 a plugin that is not loaded: returns `0`, and `"0x"`-prefixed, 8-digit, zero-padded, and lowercase hex strings all resolve (`"00000F"`, `"0000000F"`, `"0xF"`, `"104c0c"`) [observed: 2026-11-25, `GSDocMitchellHouse` (`0x00103DF9`), Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN NVSE 57.30 (5730), 10 official base masters, read-only `PrintToConsole` probe `w6d11_08_form_resolution_gffm_buildref_sourcemod` (`tools/capture/nvse/catalogs/wave6d11_lists_arrays_strings_aux_math.json`): `gffm(pad=1,d8=1,ox=1,lo=1,dm=1,mid=1,mmod=1)`; no DLL or source consulted].
 
+Two spellings outside the page's (#10441, #7592). An add-on's script gives the ID as a
+bare number and the plugin without its extension, in one call [hypothesis: Corpse Looting
+Restrictions' `CheckContainerOnHover.gek`, reported in #7592 and #7593, not checked: the
+mod's version and how the file was read are not known]. NVForever returned nothing for it, so the function was null and
+SetGameMainLoopCallback refused it at every look at a body.
+
+- An ID typed without its quotes, digits or a `0x` word alone, is that text: `5805` is
+  `"005805"` and `0x5805` is `"0x5805"` [hypothesis: a guess that the add-on's call works
+  in the original; #7593 gives the function's local ID as `005805`]. The compiler decides
+  it, where the text is still known. A number a script works out or keeps in a variable, a
+  fraction and a negative number give 0, as before [design: a wrong form is worse than
+  none].
+- A name that is no loaded plugin and does not end in `.esm` or `.esp` is tried with
+  `.esm`, then `.esp` [hypothesis that the original finds it; the order is design].
+- `StringToRef` keeps the full file name: nothing was seen that leaves it out.
+
 The mod index is the top two hex digits of a loaded form's ID [documented:
 GetFormFromMod, "without the mod index, i.e. the first two numbers"]. NVForever's load
 order already assigns these (fnv-esm); D5 maps these functions onto it.

@@ -177,6 +177,24 @@ the host's detection (docs/design/detection.md §12).
 - Host only: the guard drops a guest's as `HostOnly` and counts it. Sent and taken only
   where both sides selected the lane; a guest of a host without it goes by its own rule.
 
+## The players' cloaks (#10905)
+
+[design] An optional kind-32 lane, feature 10905 revision 1 (`features/player-cloaks.wire`,
+`nvf_coop::cloak`): each player's own Chameleon and Invisibility, which only that player's
+game knows. The host's actors measure a cloaked guest's stand-in as they do the host's own
+cloaked player (`Game::coop_cloaked`), and every game draws the others with it. V.A.T.S.
+and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked enemy
+(`Game::is_cloaked`, #10926); a player who may not be targeted at all stays so.
+
+- Body: the player (u8), a number (u16, wrapping), Chameleon and Invisibility (u8 each, whole
+  points, at most 255).
+- A guest tells the host its own, the host every guest its own and, as it takes one, the other
+  guests' (`Session::send_cloak`). The guard drops a cloak that names another player.
+- Told at once on a change, `COPIES` times, and every second while on. One not told again for
+  3.5 s is over. Nothing is sent while no player is cloaked.
+- Not a bit of the player's state: an older build refuses a whole state with a bit it does not
+  know. Where the lane was not agreed, the player counts as not cloaked, as before.
+
 ## Writes
 
 - Co-op writes through `fnv_install::guard_write` first, in the home (`fnv_install::EngineHome`):

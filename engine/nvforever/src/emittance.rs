@@ -483,8 +483,9 @@ mod tests {
 
     /// A made-up lit window or neon tube: one square whose lit shader has these BSShaderFlags,
     /// over a material with this emissive colour and multiplier, and this glow map (none if
-    /// empty). Synthetic, no game data.
-    fn lit_square(shader_flags: u32, emissive: [f32; 3], mult: f32, glow: &str) -> Vec<u8> {
+    /// empty). With `held`, a controller keys the emissive colour to these greys, a second
+    /// apart. Synthetic, no game data.
+    fn lit_square_held(shader_flags: u32, emissive: [f32; 3], mult: f32, glow: &str, held: &[f32]) -> Vec<u8> {
         use crate::outfits::tests::{av_object, floats, nif, words};
         let mut root = av_object(0);
         words(&mut root, &[1, 1, 0]); // one child, effects
@@ -513,7 +514,7 @@ mod tests {
             data.extend(v.to_le_bytes());
         }
         let mut material = vec![];
-        words(&mut material, &[u32::MAX, 0, u32::MAX]);
+        words(&mut material, &[u32::MAX, 0, if held.is_empty() { u32::MAX } else { 6 }]);
         floats(&mut material, &[0.0, 0.0, 0.0, emissive[0], emissive[1], emissive[2], 10.0, 1.0, mult]);
         let mut shader = vec![];
         words(&mut shader, &[u32::MAX, 0, u32::MAX]);
@@ -530,10 +531,65 @@ mod tests {
             words(&mut textures, &[path.len() as u32]);
             textures.extend(path.as_bytes());
         }
-        nif(
-            &[("NiNode", root), ("NiTriStrips", shape), ("NiTriStripsData", data), ("NiMaterialProperty", material), ("BSShaderPPLightingProperty", shader), ("BSShaderTextureSet", textures)],
-            &["Root", "Pane"],
-        )
+        let mut blocks = vec![("NiNode", root), ("NiTriStrips", shape), ("NiTriStripsData", data), ("NiMaterialProperty", material), ("BSShaderPPLightingProperty", shader), ("BSShaderTextureSet", textures)];
+        if !held.is_empty() {
+            let mut controller = vec![];
+            words(&mut controller, &[u32::MAX]); // no next one
+            controller.extend(76u16.to_le_bytes()); // active, clamped
+            floats(&mut controller, &[1.0, 0.0, 0.0, (held.len() - 1) as f32]); // frequency, phase, start, stop
+            words(&mut controller, &[3, 7]); // the material, the interpolator
+            controller.extend(3u16.to_le_bytes()); // the emissive colour
+            let mut interpolator = vec![];
+            floats(&mut interpolator, &[f32::MIN; 3]);
+            words(&mut interpolator, &[8]);
+            let mut keys = vec![];
+            words(&mut keys, &[held.len() as u32, 1]); // linear
+            for (i, &v) in held.iter().enumerate() {
+                floats(&mut keys, &[i as f32, v, v, v]);
+            }
+            blocks.extend([("NiMaterialColorController", controller), ("NiPoint3Interpolator", interpolator), ("NiPosData", keys)]);
+        }
+        nif(&blocks, &["Root", "Pane"])
+    }
+
+    fn lit_square(shader_flags: u32, emissive: [f32; 3], mult: f32, glow: &str) -> Vec<u8> {
+        lit_square_held(shader_flags, emissive, mult, glow, &[])
+    }
+
+    /// #3035, a lamp whose controller only holds its black emissive colour black: it is the
+    /// shape without the controller, still and lit by its source. One whose keys leave black
+    /// keeps its clip and waits for no source, and so does one that stores a colour the
+    /// controller blackens.
+    #[test]
+    fn a_controller_that_holds_black_leaves_the_shape_to_its_source() {
+        use crate::outfits::tests::asset_fixture_with;
+        use bevy::ecs::system::RunSystemOnce;
+        const FLAG: u32 = 1 << 29;
+        const GLOW: &str = "textures\\lamp_g.dds";
+        let (mut app, _files) = asset_fixture_with(|dir| {
+            std::fs::create_dir_all(dir.join("textures")).unwrap();
+            std::fs::write(dir.join("textures").join("lamp_g.dds"), crate::lodgen::encode_dds_bc1(&[(4, vec![[255; 4]; 16])])).unwrap();
+            for (name, bytes) in [
+                ("held", lit_square_held(FLAG, [0.0; 3], 1.0, GLOW, &[0.0, 0.0, 0.0])),
+                ("flickers", lit_square_held(FLAG, [0.0; 3], 1.0, GLOW, &[0.0, 0.5, 0.0])),
+                ("blackened", lit_square_held(FLAG, [1.0; 3], 1.0, GLOW, &[0.0, 0.0])),
+            ] {
+                std::fs::write(dir.join("meshes").join(format!("{name}.nif")), bytes).unwrap();
+            }
+        });
+        let mut load = |name: &str| {
+            let path = format!("meshes\\{name}.nif");
+            app.world_mut()
+                .run_system_once(move |mut models: nvf_assets::model::ModelCtx| {
+                    let model = models.model(&path).expect("the synthetic model loads");
+                    let shared = model.shapes.first().map(|s| s.material.clone()).or_else(|| model.rig.as_ref().map(|r| r.shapes[0].material.clone())).unwrap();
+                    (model.rig.is_some(), models.materials.get(&shared).unwrap().extension.outside_glow.is_some())
+                })
+                .unwrap()
+        };
+        assert_eq!(load("held"), (false, true), "no clip, and a glow for its source");
+        assert_eq!(load("flickers"), (true, false), "its clip plays");
+        assert_eq!(load("blackened"), (true, false), "its clip plays");
     }
 
     /// A lit shape with External Emittance whose own emissive colour is black takes the

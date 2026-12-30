@@ -62,7 +62,7 @@ fn show_resets(
     }
     let mut redrawn = HashSet::new();
     for id in &back {
-        ragdolls.rest.remove(id);
+        ragdolls.forget(*id);
         if let Some(p) = phys.as_deref_mut() {
             p.world.remove_ragdoll(*id);
         }
