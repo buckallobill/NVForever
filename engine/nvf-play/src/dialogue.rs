@@ -1298,6 +1298,10 @@ pub struct ChoiceButton(pub usize, pub Option<ListId>);
 
 /// Hand the menu what it shows and the selection.
 pub fn draw(script: Option<Res<ScriptState>>, sim: Res<SimState>, screen: Res<DialogueScreen>, mut menu: ResMut<DialogueMenu>) {
+    // The code-mod presenter can claim the native menu again after this pass.
+    if menu.native_in_play {
+        menu.native_in_play = false;
+    }
     let v = script.as_ref().and_then(|s| s.rt.as_ref()).and_then(|rt| view(&rt.game, &sim));
     if menu.view != v {
         menu.view = v;
