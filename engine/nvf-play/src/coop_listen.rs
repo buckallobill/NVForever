@@ -2,8 +2,8 @@
 //! the others' interact prompt on that NPC (or the player) turns to "Listen to
 //! Conversation"; they listen to the conversation and watch from the speaker's perspective,
 //! the zoomed-in camera shot with the blur, see the dialogue options and vote on what to pick
-//! with a Vault Boy head and their name under it, shown to the speaker. The pick is the
-//! speaker's. While someone listens, their skills count as the speaker's. Design note:
+//! with a Vault Boy head and, where it fits, their name in the regular and native touch
+//! menus. The speaker picks. While someone listens, their skills count as the speaker's. Design note:
 //! docs/design/coop-listen-conversation.md.
 //!
 //! - **Who speaks.** A conversation runs in the speaking player's own game (`Game::dialogue`,
@@ -25,9 +25,9 @@
 //!   The HUD and the crosshair are off, the player held still, the mouse and attacks the
 //!   menu's ([`holds_input`]).
 //! - **Votes.** Up/Down (W/S, the wheel, the D-pad) move B's own cursor; Enter, Space, E, a
-//!   click or a number key votes for that choice (again: takes the vote back). A's game
-//!   puts each listener's Vault Boy head, the name under it, beside the choice voted for, on every screen showing the
-//!   list. Only A's own choice is ever made.
+//!   click or a number key votes for that choice (again: takes the vote back). Listeners
+//!   see votes in the regular menu. A touch speaker sees them in Normal and its native
+//!   fallbacks only. Only A's own choice is ever made.
 //! - **Shared skills.** Each listener sends its skills and S.P.E.C.I.A.L. with its
 //!   [`Msg::Join`]; A's game gives `fnv_game::Game::coop_listen_boost` the highest of each
 //!   (`fnv_game::coop_listen::combine`) and builds the offered choices again when it
@@ -355,7 +355,7 @@ pub struct Listen {
     refresh_due: bool,
     /// This player listening in.
     listening: Option<Listening>,
-    /// How many listened (for the exit report).
+    /// How often others began to listen (for the exit report).
     pub listened: u32,
     /// The Lobby row "Listeners' skills count in conversations" is off (the host's rule,
     /// [`SKILLS_ROW`]): only this player's own skills count in its conversations.
@@ -1047,7 +1047,7 @@ fn show(
     let speaker = crate::dialogue::speaker_name(g, &sim, through.unwrap_or(FormId(v.actor)));
     let mut want = match v.line {
         Some((info, response)) => MenuView { speaker, line: response_text(g, info, response), choices: Vec::new(), goodbye: false },
-        None => MenuView { speaker, line: None, choices: v.choices.iter().map(|c| row_of(g, c)).collect(), goodbye: false },
+        None => MenuView { speaker, line: None, choices: v.choices.iter().map(|c| row_of(g, c)).collect(), goodbye: true },
     };
     for (who, at) in &v.votes {
         if let Some(row) = want.choices.get_mut(*at as usize) {
@@ -1225,9 +1225,10 @@ fn listed(g: &fnv_game::Game, choices: &[RemoteChoice]) -> String {
         .join("; ")
 }
 
-fn report(mut exit: MessageReader<AppExit>, st: Res<Listen>) {
-    if exit.read().next().is_some() && st.listened > 0 {
-        info!("co-op listen: {} player(s) listened to this player's conversations", st.listened);
+fn report(mut exit: MessageReader<AppExit>, st: Res<Listen>, mut told: Local<bool>) {
+    // The exit is asked for again on every frame until the program ends.
+    if exit.read().next().is_some() && st.listened > 0 && !std::mem::replace(&mut *told, true) {
+        info!("co-op listen: other players listened to this player's conversations {} time(s)", st.listened);
     }
 }
 
@@ -1524,16 +1525,47 @@ mod tests {
     }
 
     #[test]
-    fn several_voters_stand_side_by_side_from_the_rows_right_end() {
-        // Two short names (the head is wider) and a long one (its name is).
-        let slots = crate::dialogue_menu::vote_slots(900.0, 34.0, &[20.0, 10.0, 60.0]);
-        assert_eq!(slots.len(), 3);
-        let (first, second, third) = (slots[0], slots[1], slots[2]);
-        assert!(first.0 + first.1 <= 900.0, "inside the row");
-        assert!(second.0 + second.1 < first.0, "leftward, apart");
-        assert!(third.0 + third.1 < second.0);
-        assert_eq!(third.1, 60.0, "a long name widens its slot");
-        assert!(first.1 > 20.0, "a short name keeps the head's width");
+    fn voters_stand_beside_the_box_and_only_a_narrow_screen_brings_them_in() {
+        use crate::dialogue_menu::{original_layout, sharp_layout, vote_spots};
+        // A 16:9 screen: the box ends at 1000, the screen at 1300, the row at 970.
+        let one = vote_spots(1000.0, 1300.0, 970.0, &[80.0]);
+        assert!(one.names && one.back.0 == 1000.0 && one.at[0] > 1000.0, "clear of the choice's words: {one:?}");
+        assert!(one.back.0 + one.back.1 <= 1300.0);
+        let two = vote_spots(1000.0, 1300.0, 970.0, &[60.0, 60.0]);
+        assert!(two.names && two.at[1] >= two.at[0] + 60.0, "side by side, apart: {two:?}");
+        // Names that do not fit are left out; the heads stay.
+        let three = vote_spots(1000.0, 1300.0, 970.0, &[150.0, 150.0, 150.0]);
+        assert!(!three.names && three.at.len() == 3 && three.back.0 == 1000.0, "{three:?}");
+        assert!(three.back.0 + three.back.1 <= 1300.0);
+        // 4:3: no room at the side.
+        let narrow = vote_spots(1000.0, 1020.0, 970.0, &[80.0]);
+        assert!(!narrow.names && narrow.back.0 + narrow.back.1 == 970.0, "{narrow:?}");
+
+        // A line that fits without votes, but would end under two heads at 4:3.
+        let font = crate::interface::plain_font(34.0, 17.0);
+        let glyphs = crate::pad::PadGlyphs::default();
+        let row = ChoiceRow { label: "echo ".repeat(11), ..default() };
+        let mut view = MenuView { choices: vec![row; 5], ..default() };
+        for layout in [original_layout, sharp_layout] {
+            view.choices[0].votes.clear();
+            let place = |v: &MenuView, width, selected| layout(v, 0, selected, width, false, &font, &font, &glyphs);
+            let solo = place(&view, 1280.0, 0).list.unwrap();
+            assert_eq!(solo.choices.len(), 5);
+            let wide = place(&view, 1707.0, 0);
+            view.choices[0].votes = vec![Vote::default(); 2];
+            assert_eq!(place(&view, 1707.0, 0), wide);
+            let menu = place(&view, 1280.0, 0);
+            let list = menu.list.unwrap();
+            let row = &list.choices[0];
+            let [x, _, width, height] = row.area;
+            let beside = list.bracket_x + list.bracket_width;
+            let spots = vote_spots(beside - x, menu.edge - x, width, &[80.0, 80.0]);
+            assert_eq!(row.lines.len(), 2);
+            assert!(row.lines.iter().all(|l| l.x + l.line.width < x + spots.back.0));
+            assert!(height > solo.choices[0].area[3]);
+            assert_eq!(list.choices.len(), 3);
+            assert_eq!(place(&view, 1280.0, 4).first, 2);
+        }
     }
 
     #[test]
