@@ -781,6 +781,7 @@ declare ai_patrols: {
 }
 declare ai: typeof(ai_patrols)
 
+-- dialogue.write: say_line and DialogueResponse audio_asset can have a sibling .lip.
 declare dialogue_audio: {
     register_dialogue_root: (target: { actor_ref: FormId? , actor_base: FormId? }, node_id: string, greeting: string, choices: { DialogueChoice }) -> (OwnedHandle?, HostError?),
     open_dialogue: (npc: FormId, node_id: string) -> (boolean?, HostError?),
