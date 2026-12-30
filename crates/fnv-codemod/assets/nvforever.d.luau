@@ -1622,6 +1622,19 @@ export type EventV04Kind =
     | "dialogue-choice" | "dialogue_choice"
     | "dialogue-closed" | "dialogue_closed"
 
+-- API 0.4, permission audio.radio: the game's own stations, played from a mod's source (a car radio).
+declare radio_audio: {
+    stations: (() -> ({ { form: FormId, name: string, receivable: boolean } }?, HostError?)),
+    set_source: ((key: string, spec: { station: FormId, pos: Vec3, range: number, volume: number, listener_inside: boolean?, line: { file: string, flat_file: string, into: number, song: boolean? }? }?) -> (boolean?, HostError?)),
+    source_line: ((key: string) -> ({ file: string, flat_file: string, into: number, song: boolean }?, HostError?)),
+    register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
+    unregister_radio_station: (handle: number) -> (boolean?, HostError?),
+    queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
+    set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
+    update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),
+    clear_music_stems: (handle: number, fade_ms: number?) -> (boolean?, HostError?),
+}
+
 export type PlaceKey = {
     mod_id: string,
     world_key: string,
@@ -1789,14 +1802,7 @@ export type ApparelStats = {
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
-    radio_audio: {
-        register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
-        unregister_radio_station: (handle: number) -> (boolean?, HostError?),
-        queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
-        set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
-        update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),
-        clear_music_stems: (handle: number, fade_ms: number?) -> (boolean?, HostError?),
-    },
+    radio_audio: typeof(radio_audio),
 
     combat_vats: {
         register_vats_part: (target_kind: "actor_ref" | "actor" | "vehicle" | "rig", target_id: number, spec: VatsPartSpec) -> (number?, HostError?),

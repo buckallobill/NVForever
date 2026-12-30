@@ -461,3 +461,50 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+## Play a game station at a position
+
+API 0.4 requires `audio.radio`. Use `radio_audio` or the same table under
+`nvf.radio_audio`. The existing station registration and music calls still work.
+
+```luau
+local stations, err = radio_audio.stations()
+if stations then
+    for _, station in ipairs(stations) do
+        if station.receivable then
+            radio_audio.set_source("speaker", {
+                station = station.form, pos = {x=80, y=40, z=20},
+                volume = 0.6, range = 900,
+            })
+            break
+        end
+    end
+end
+-- In a later callback, read the line before stopping the source.
+local line = radio_audio.source_line("speaker")
+radio_audio.set_source("speaker", nil)
+```
+
+Each list read asks for a fresh snapshot on the next radio update. The first
+list can be empty. Entries contain the station base form, name and reception
+flag, even when the player keeps unavailable stations listed. Use a game
+station from that list. Unknown stations are silent.
+
+Keys are local to the calling instance (1–64 bytes, no control characters).
+Set the same key again to move or retune it. Up to eight sources can play
+across all mods, with up to 32 changes per callback. Volume is 0–1. Gain
+falls linearly to zero at `range` (positive, up to 100000 game units).
+Set `listener_inside = true` for flat playback in place of the local
+Pip-Boy. The player's tuning is preserved. A guest's mod receiver can follow
+a programme shared by the host but cannot ask the host to start one. Mod
+receivers give no sound cover while sneaking.
+
+`source_line` returns the last reported line or nil. Pass it as `line` on
+another source to join at the same offset. It contains `file`, `flat_file`,
+`song` and `into` (seconds, 0–86400). Keep `song` so the listener's music
+settings apply. It defaults to false on input. A line outside these limits
+is not reported. Both files must be game sound paths under
+`sound\` with a WAV, Ogg or MP3 extension. Clear or update a supplied line
+when it ends. Omit it to follow the game programme. Sources are local,
+expire on travel or unload and are never saved. The host returns `nil, err`
+for rejected requests. Malformed Luau arguments can raise a script error.

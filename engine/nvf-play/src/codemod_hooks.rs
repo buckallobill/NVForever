@@ -34,7 +34,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-/// Exact FormID ranges and music stem cap shared between `nvf-play` and `nvf-codemods`.
+/// Exact FormID ranges and resource limits shared between `nvf-play` and `nvf-codemods`.
 /// `nvf-codemods` enforces compile-time equality against `fnv_codemod` via `const` asserts.
 pub mod consts {
     pub const CODEMOD_QUEST_FORM_BASE: u32 = 0xFE7F_0000;
@@ -50,6 +50,8 @@ pub mod consts {
     pub const CODEMOD_SCULPT_COLLIDER_FORM_END: u32 = 0xFE7F_F000;
     pub const INTERIOR_SHELL_COLLIDER_FORM_ID: u32 = 0xFE7F_BFF0;
     pub const MAX_MUSIC_STEMS: usize = 8;
+    pub const MAX_RADIO_SOURCES: usize = 8;
+    pub const MAX_PHASE4B_ASSET_BYTES: usize = 16 * 1024 * 1024;
     pub const MAX_MELEE_STRIKES_WAITING: usize = 16;
 }
 
@@ -538,6 +540,30 @@ pub struct StemDescriptorView {
     pub stems: Vec<(String, String, f32)>,
 }
 
+/// One station response, with its positional and flat files and playback offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadioSourceLineView {
+    pub file: String,
+    pub flat_file: String,
+    pub song: bool,
+    pub into: f32,
+}
+
+/// A validated receiver snapshot. A reused slot gets a new instance on restart.
+#[derive(Clone, Debug)]
+pub struct RadioSourceView {
+    pub owner: OwnerScopeKey,
+    pub key: String,
+    pub slot: usize,
+    pub instance: u64,
+    pub station: u32,
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub volume: f32,
+    pub listener_inside: bool,
+    pub line: Option<RadioSourceLineView>,
+}
+
 pub trait CombatVatsAudioHooks: Send + Sync {
     fn drain_projectile_impacts(&self) -> Vec<CodemodProjectileImpactView>;
     fn drain_melee_retired(&self) -> Vec<OwnerScopeKey>;
@@ -567,6 +593,12 @@ pub trait CombatVatsAudioHooks: Send + Sync {
         raw_damage: f32,
     ) -> Option<(f32, f32, bool)>;
     fn active_stem_descriptors(&self) -> Vec<StemDescriptorView>;
+    /// None means no change. An empty snapshot stops all mod receivers.
+    fn radio_sources(&self) -> Option<Vec<RadioSourceView>>;
+    fn reset_radio_sources(&self);
+    fn wants_stations(&self) -> bool;
+    fn set_game_stations(&self, stations: Vec<(u32, String, bool)>);
+    fn set_radio_report(&self, lines: BTreeMap<(OwnerScopeKey, String), RadioSourceLineView>);
     fn active_radio_stations(&self) -> Vec<(HandleId, String, String, f32)>;
     fn active_radio_playback(&self, token: HandleId) -> Option<(String, String, f32)>;
     fn read_package_asset(&self, owner_mod_id: &str, asset: &str) -> Result<Vec<u8>, String>;

@@ -1181,6 +1181,72 @@ impl Data {
 }
 
 impl radio_audio::Host for Data {
+    fn discard_sources(&mut self) {
+        self.scope.state().discard_sources(&self.scope.owner);
+    }
+
+    fn game_stations(&mut self) -> Result<Vec<radio_audio::GameStation>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        Ok(self
+            .phase4b_host()?
+            .game_stations()
+            .into_iter()
+            .map(|(form, name, receivable)| radio_audio::GameStation {
+                form,
+                name,
+                receivable,
+            })
+            .collect())
+    }
+
+    fn set_source(
+        &mut self,
+        key: String,
+        spec: Option<radio_audio::RadioSource>,
+    ) -> Result<(), types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let spec = spec.map(|s| phase4b::RadioSource {
+            station: s.station,
+            pos: wit_vec3(s.pos),
+            range: s.range,
+            volume: s.volume,
+            listener_inside: s.listener_inside,
+            line: s.line.map(|l| phase4b::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }),
+        });
+        if let Some(spec) = &spec {
+            phase4b::validate_radio_source(&key, spec).map_err(invalid_arg)?;
+        }
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .stage_radio_source(&owner, key, spec)
+            .map_err(failed)
+    }
+
+    fn source_line_now(
+        &mut self,
+        key: String,
+    ) -> Result<Option<radio_audio::SourceLine>, types::Error> {
+        self.v04_claim_stage("radio-audio", "audio.radio")?;
+        phase4b::validate_source_key(&key).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        Ok(self
+            .phase4b_host()?
+            .radio_source_line(&owner, &key)
+            .map(|l| radio_audio::SourceLine {
+                file: l.file,
+                flat_file: l.flat_file,
+                song: l.song,
+                into: l.into,
+            }))
+    }
+
     fn register_radio_station(
         &mut self,
         spec: radio_audio::RadioStationSpec,
