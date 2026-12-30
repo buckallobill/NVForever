@@ -15,6 +15,7 @@ pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const MECHANISMS: u32 = 9023;
 /// Listen to Conversation (#5218). A peer without it is told nothing of it: it is no
 /// listener and nobody listens to it.
 pub(super) const LISTEN: u32 = 5218;
@@ -86,6 +87,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
+        MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
@@ -268,6 +270,27 @@ mod tests {
     }
 
     #[test]
+    fn mechanisms_need_both_peers_at_the_same_revision() {
+        let current = Offer::default();
+        assert!(current.features.iter().any(|f| f.id == MECHANISMS && f.revision == 1 && !f.required));
+        assert!(current.select(&current).unwrap().has(MECHANISMS));
+        for mismatch in [false, true] {
+            let mut other = current.clone();
+            if mismatch {
+                other.bump_revision(MECHANISMS);
+            } else {
+                other.without(MECHANISMS);
+            }
+            for (host, guest) in [(&current, &other), (&other, &current)] {
+                let agreed = host.select(guest).unwrap();
+                assert!(!agreed.has(MECHANISMS));
+                assert!(agreed.has(LISTEN));
+                assert!(agreed.has(PARTY_GUEST_MENU));
+            }
+        }
+    }
+
+    #[test]
     fn codemod_sync_requires_both_peers() {
         let current = Offer::default();
         let mut older = current.clone();
@@ -327,6 +350,7 @@ mod tests {
         for (host, guest) in [(&current, &older), (&older, &current)] {
             let selected = host.select(guest).unwrap();
             assert!(!selected.has(id));
+            assert!(selected.has(MECHANISMS));
             assert!(selected.has(6000));
         }
         // The test builds that had it as a required feature (revisions 1 and 2) are refused:
