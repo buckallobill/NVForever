@@ -354,6 +354,10 @@ impl RenderFxHooks for Phase3cBridge {
 }
 
 impl DialogueHooks for Phase2cBridge {
+    fn takes_dialogue_exit(&self) -> bool {
+        Phase2cBridge::takes_dialogue_exit(self)
+    }
+
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView> {
         let p = Phase2cBridge::activator_prompt(self, world_ref, base_form)?;
         Some(ActivatorPromptView {
@@ -400,6 +404,7 @@ impl DialogueHooks for Phase2cBridge {
             choices: evaluated,
             selected: 0,
             close_after_line: false,
+            goodbye_reply: false,
         }));
         true
     }

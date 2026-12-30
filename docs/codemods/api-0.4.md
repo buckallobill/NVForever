@@ -461,3 +461,19 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+## Goodbye replies
+
+[design] With `dialogue.write`, choosing a `goodbye = true` row calls the owner's
+handler once. Tab or Escape chooses the first such row, or closes immediately
+if none is offered. Return nonempty text and a positive duration for a final
+line. It has no further choices and closes on timeout or another Tab or Escape.
+Without a timed reply the dialogue closes immediately.
+
+```luau
+function on_dialogue_choice(ev)
+    if ev.choice_id == "bye" then
+        return { text = "See you at the ridge.", duration_secs = 1.5 }
+    end
+end
+```

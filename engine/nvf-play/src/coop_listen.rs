@@ -1008,7 +1008,7 @@ fn vote_of(id: u8, mates: &SocialMates, tables: &Tables) -> Vote {
 /// The menu: the listener's (the speaker's screen, its own cursor) or the speaker's own
 /// with its listeners' heads beside their votes.
 #[allow(clippy::too_many_arguments)]
-fn show(
+pub fn show(
     script: Res<ScriptState>,
     sim: Res<SimState>,
     st: Res<Listen>,
