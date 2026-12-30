@@ -25,12 +25,17 @@ struct Motion {
     spine: Vec<u32>,
     lean: f32,
     said_pose: bool,
+    /// The draw clock at the first pose, until a later reading is logged.
+    first_clock: Option<f64>,
+    said_clock: bool,
 }
 
 static MOTION: Mutex<Motion> = Mutex::new(Motion {
     spine: Vec::new(),
     lean: 0.0,
     said_pose: false,
+    first_clock: None,
+    said_clock: false,
 });
 
 fn info(message: &str) {
@@ -148,6 +153,15 @@ impl CodeModV04 for MotionLean {
     fn on_pose_finalize(_dt: f32, posts: Vec<ActorPost>) -> Vec<PoseOut> {
         let mut motion = MOTION.lock().unwrap();
         let mut out = Vec::new();
+        // Logged once, when the clock has gone on by a movement step or more.
+        if !motion.said_clock && !posts.is_empty() {
+            let clock = motion_types::draw_clock();
+            let first = *motion.first_clock.get_or_insert(clock);
+            if clock >= first + 1.0 {
+                motion.said_clock = true;
+                info(&format!("motion-lean: draw clock from {first:.3} to {clock:.3}"));
+            }
+        }
         for post in posts {
             let Some(mut pose) = post.vanilla_pose else {
                 continue;

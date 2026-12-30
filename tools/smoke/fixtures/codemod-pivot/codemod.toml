@@ -1,0 +1,11 @@
+id = "pivot-smoke"
+name = "Pivot smoke test"
+version = "0.1.0"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Turns one named part of a small vehicle to its stop."
+permissions = ["events", "game.read", "vehicles.control"]
+function-prefix = "PivotSmoke_"

@@ -1,0 +1,23 @@
+[[scenario]]
+name = "codemod-pivot"
+source = "[design] docs/codemods/api-0.4.md, Turning a named vehicle part (#10797): vehicles.set_pivot_target"
+note = "The fixture spawns a box with an upright arm 260 units ahead at 5 s and turns the arm at 0.3 rad/s to a target past its 1.2 rad stop, about 4 s. Pose callbacks are for compiled mods only, so draw-clock is checked by codemod-motion-lean"
+areas = ["codemod", "vehicles"]
+paths = [
+  "engine/nvf-codemods/src/codemod_p2d.rs",
+  "engine/nvforever/src/codemod_vehicles.rs",
+  "crates/fnv-codemod/src/phase2d.rs",
+  "crates/fnv-codemod/src/runtime/v04.rs",
+  "crates/fnv-codemod/luau-host/src/lib.rs",
+  "crates/fnv-codemod/assets/luau_host.wasm",
+  "tools/smoke/fixtures/codemod-pivot/**",
+]
+env = { NVF_PLAY_TEST_SHOTS = "5.5:codemod_pivot_start.png,14:codemod_pivot_stop.png", NVF_PLAY_TEST_LOOK = "4:0:-10" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages", "--codemod", "{repo}/tools/smoke/fixtures/codemod-pivot"]
+run_seconds = 16
+order = [[
+  { re = 'codemod\[pivot-smoke\]: arm on the way at 0\.[3-8]\d\d', label = "the arm is between its stops on the way" },
+  { text = "codemod[pivot-smoke]: arm at its stop at 1.200", label = "the arm ends at the stop, not at the target past it" },
+]]
+forbid = [{ re = 'codemod\[pivot-smoke\]: .*?(stopped|init failed)' }, "failed to load glTF"]
+manual = "codemod_pivot_start.png shows the orange arm nearly upright on its grey box, codemod_pivot_stop.png the same arm leaning about 69 degrees."

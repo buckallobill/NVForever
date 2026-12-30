@@ -1,0 +1,36 @@
+[[scenario]]
+name = "codemod-held-fire"
+source = "[design] docs/codemods/api-0.4.md, The local HUD and controls (#10872): input.hold_fire, hud_overlay.hide_crosshair, input.take_light_toggle"
+note = "A 9mm pistol with 50 rounds. The fixture holds gunfire and hides the crosshair until the first press (8 to 9.5 s) is let go; the second press (12 s) fires. It takes the light toggle of the first Tab hold (15 s) and leaves the second (20 s) to the game. Real keys, because the flashlight control aid switches the light without the key's path"
+areas = ["codemod", "combat", "flashlight", "hud"]
+paths = [
+  "engine/nvf-play/src/codemod_hooks/p2b_state.rs",
+  "engine/nvf-play/src/combat.rs",
+  "engine/nvf-play/src/flashlight.rs",
+  "engine/nvf-codemods/src/codemod_p2b.rs",
+  "crates/fnv-codemod/src/runtime/v04.rs",
+  "crates/fnv-codemod/luau-host/src/lib.rs",
+  "crates/fnv-codemod/assets/luau_host.wasm",
+  "tools/smoke/fixtures/codemod-held-fire/**",
+]
+env = { NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_GIVE = "0008ED03:50", NVF_PLAY_TEST_CONTROL = "4:weapon", NVF_PLAY_TEST_KEYS = "8:mouse-left:1.5,12:mouse-left:0.2,15:tab:2,20:tab:2", NVF_PLAY_TEST_SHOTS = "7:codemod_crosshair_hidden.png,11.5:codemod_crosshair_shown.png" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice", "--no-messages", "--codemod", "{repo}/tools/smoke/fixtures/codemod-held-fire"]
+run_seconds = 25
+order = [[
+  { text = "codemod[held-fire-smoke]: trigger down while gunfire is held", label = "the trigger is down during the hold" },
+  { text = "codemod[held-fire-smoke]: no round left while gunfire was held", label = "the held press fires nothing" },
+  { text = "combat: kick: shot", label = "the game fires on the next press" },
+  { text = "codemod[held-fire-smoke]: a round left after gunfire was let go", label = "the mod sees the round gone" },
+  { text = "codemod[held-fire-smoke]: light toggle taken:", label = "the mod takes the first light toggle" },
+  { text = "flashlight: on", label = "the second one reaches the game's light" },
+]]
+expect = [
+  { text = "combat: kick: shot", count = 1, label = "one shot in the whole run" },
+  { text = "flashlight: on", count = 1, label = "one switch in the whole run" },
+]
+forbid = [
+  { re = 'codemod\[held-fire-smoke\]: .*?(stopped|init failed)' },
+  "codemod[held-fire-smoke]: a round left while gunfire was held",
+  "flashlight: off",
+]
+manual = "codemod_crosshair_hidden.png has no crosshair, codemod_crosshair_shown.png has it back."
