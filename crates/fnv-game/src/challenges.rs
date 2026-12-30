@@ -233,8 +233,13 @@ impl Game<'_> {
 
     /// The player knocked `target` down.
     pub(crate) fn challenge_knockdown(&mut self, target: FormId) {
-        let data = self.data;
         let weapon = self.player_weapon_on(target);
+        self.challenge_knockdown_with(target, weapon);
+    }
+
+    /// Use the weapon that caused the fall, even if the guest has switched since.
+    pub(crate) fn challenge_knockdown_with(&mut self, target: FormId, weapon: Option<FormId>) {
+        let data = self.data;
         let base = crate::functions::base_of(self, target);
         for c in self.challenge_list(kind::HIT_ENEMY) {
             let d = &data.challenge_defs[&c];

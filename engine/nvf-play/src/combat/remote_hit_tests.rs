@@ -114,6 +114,23 @@ fn a_hit_with_a_weapon_without_an_object_effect_applies_none() {
 }
 
 #[test]
+fn an_unresolved_guest_weapon_keeps_the_damage_but_loses_the_round() {
+    let mut a = app();
+    let (forms, launcher, _, _, _) = weapon_forms();
+    a.world_mut().resource_mut::<Combat>().forms = forms;
+    a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, String::new());
+    for weapon in [None, Some(FormId(0xb99)), Some(launcher)] {
+        let more = HitMore { ammo: Some(FormId(0x200)), ..Default::default() };
+        let hit = RelayedHit { target: TARGET, weapon, more, ..player_relay(10.0, 0) };
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        let (_, forwarded) = a.world_mut().resource_mut::<CombatStats>().coop_hits.pop().unwrap();
+        assert_eq!(forwarded.dealt, hit.dealt);
+        assert_eq!(forwarded.more.ammo, more.ammo.filter(|_| weapon == Some(launcher)));
+    }
+}
+
+#[test]
 fn a_poison_the_hitter_used_goes_on_a_melee_hit_only() {
     let more = HitMore { poison: Some(POISON), ..HitMore::default() };
     let mut melee = app();
@@ -516,6 +533,184 @@ fn thrown(a: &mut App) -> Option<V3> {
     let game = &mut a.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game;
     game.knockout(TARGET)?;
     game.take_shove(TARGET)
+}
+
+#[test]
+fn only_the_attacking_guests_perk_and_the_accepted_weapon_can_knock_down() {
+    let mut a = app();
+    let mut expected = a.world().resource::<Combat>().rng;
+    {
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_actors.insert(SHOOTER, String::new());
+        g.coop_weapons.insert(SHOOTER, GUN);
+        g.player.perks.insert(KNOCK, 1);
+    }
+    let land = |a: &mut App, weapon, from_guest| {
+        let more = HitMore { hit_dir: Some([1.0, 0.0, 0.0]), hit_pos: Some([0.0, 80.0, 40.0]), ..Default::default() };
+        let hit = RelayedHit { target: TARGET, weapon: Some(weapon), more, ..player_relay(10.0, 0) };
+        a.world_mut().write_message(RemoteHit { from_guest, by: SHOOTER, hit });
+        a.update();
+    };
+    land(&mut a, CLUB, true);
+    assert!(thrown(&mut a).is_none(), "no guest list, even though the host has it");
+    {
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.player.perks.clear();
+        assert_eq!(g.set_coop_perks(SHOOTER, &[GUN.0, KNOCK.0, KNOCK.0]), 1);
+    }
+    land(&mut a, GUN, true);
+    assert!(thrown(&mut a).is_none(), "the weapon fails the perk conditions");
+    send_blast(&mut a, true, Some(CLUB), None);
+    assert!(thrown(&mut a).is_none(), "a refused blast cannot become a direct perk hit");
+    land(&mut a, CLUB, false);
+    assert!(thrown(&mut a).is_none(), "a host hit is never rolled again");
+    assert_eq!(a.world().resource::<Combat>().rng, expected, "no ineligible hit rolled");
+    land(&mut a, CLUB, true);
+    expected.next_f32();
+    assert_eq!(a.world().resource::<Combat>().rng, expected, "exactly one roll");
+    assert_eq!(thrown(&mut a).unwrap()[0], BLAST_KNOCKDOWN_SPEED);
+    let mut script = a.world_mut().resource_mut::<ScriptState>();
+    let g = &mut script.rt.as_mut().unwrap().game;
+    assert_eq!(g.coop_weapons[&SHOOTER], GUN, "the switch was not undone");
+    assert_eq!(g.weapon_equipped(SHOOTER), None, "no weapon left on the stand-in");
+}
+
+#[test]
+fn guest_owner_conditions_use_the_hit_weapon_and_reported_perks() {
+    let mut a = app();
+    a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+        let mut sim = world.resource_mut::<SimState>();
+        with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+            let g = &mut rt.game;
+            g.coop_actors.insert(SHOOTER, String::new());
+            g.coop_weapons.insert(SHOOTER, FLAMER);
+            let chance = |g: &mut fnv_game::Game<'_>, weapon| {
+                g.entry_point_with(SHOOTER, fnv_game::perks::KNOCKDOWN_CHANCE, &[Some(weapon)], 0.0).0
+            };
+            g.extra.entry(SHOOTER).or_default().perks.insert(KNOCK, 1);
+            assert_eq!(g.set_coop_perks(SHOOTER, &[GUN_KNOCK.0]), 1);
+            assert_eq!(chance(g, GUN), 0.0, "the stand-in's own perk cannot satisfy HasPerk");
+            g.extra.entry(SHOOTER).or_default().perks.clear();
+            assert_eq!(g.set_coop_perks(SHOOTER, &[GUN_KNOCK.0, KNOCK.0]), 2);
+            assert_eq!(chance(g, FLAMER), 0.0);
+            assert_eq!(chance(g, GUN), 1.0, "the weapon that hit before the switch");
+            assert_eq!(g.weapon_equipped(SHOOTER), None);
+            assert!(g.held_perks(SHOOTER).is_empty());
+            g.world.add_item(SHOOTER, GUN, 1).unwrap();
+            g.world.equip(SHOOTER, GUN).unwrap();
+            assert_eq!(chance(g, FLAMER), 0.0, "a mixed list cannot see the stand-in's gun");
+            g.world.add_item(SHOOTER, VEST, 1).unwrap();
+            g.world.equip(SHOOTER, VEST).unwrap();
+            assert_eq!(chance(g, FLAMER), 1.0, "the same list can still match worn armour");
+            assert_eq!(g.weapon_equipped(SHOOTER), Some(GUN));
+        });
+    });
+}
+
+fn guest_with_club_perk() -> App {
+    let mut a = app();
+    {
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_actors.insert(SHOOTER, String::new());
+        assert_eq!(g.set_coop_perks(SHOOTER, &[KNOCK.0]), 1);
+    }
+    a
+}
+
+#[test]
+fn a_guest_can_knock_down_an_actor_created_in_the_live_world() {
+    let mut a = guest_with_club_perk();
+    let target = a.world_mut().resource_mut::<SimState>().world.place(ACTOR, Some(CELL), [0.0, 80.0, 0.0], [0.0; 3], 1).unwrap();
+    let hit = RelayedHit { target, weapon: Some(CLUB), ..player_relay(1.0, 0) };
+    let no_knockdowns = 1u16 << (fnv_game::actor_values::acbs::NO_KNOCKDOWNS - 16);
+    for (flags, falls) in [(no_knockdowns, false), (0, true)] {
+        a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.set_actor_base_flags(ACTOR, true, flags);
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        let mut script = a.world_mut().resource_mut::<ScriptState>();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        assert_eq!(g.knockout(target).is_some_and(|k| k.lying()), falls);
+        assert_eq!(g.take_coop_hit_credits().iter().any(|h| h.part == Some(0)), falls);
+    }
+}
+
+#[test]
+fn a_guest_gets_no_perk_roll_when_an_on_hit_handler_kills_the_target() {
+    let mut a = guest_with_club_perk();
+    query(&mut a, "SetEventHandler \"OnHit\" (Begin Function {ref rT, ref rBy}\nrT.KillActor\nEnd)");
+    let before = a.world().resource::<Combat>().rng;
+    let hit = RelayedHit { target: TARGET, weapon: Some(CLUB), ..player_relay(1.0, 0) };
+    a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+    a.update();
+    assert!(a.world().resource::<ScriptState>().rt.as_ref().unwrap().game.is_dead(TARGET));
+    assert_eq!(a.world().resource::<Combat>().rng, before);
+}
+
+#[test]
+fn two_guest_hits_on_one_falling_actor_credit_two_hits_but_only_one_knockdown() {
+    use crate::coop_progress::{add_credit_systems, CoopProgress, Role, Shared};
+    use fnv_game::challenges::{kind, ChallengeDef, HIT_ANY, HIT_KNOCKDOWN};
+    let mut a = guest_with_club_perk();
+    let pos = [0.0, 80.0, 0.0];
+    let target = a.world_mut().resource_mut::<SimState>().world.place(ACTOR, Some(CELL), pos, [0.0; 3], 1).unwrap();
+    let hit = RelayedHit { target, weapon: Some(CLUB), ..player_relay(1.0, 0) };
+    for _ in 0..2 {
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+    }
+    a.update();
+    let host = &a.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+    assert!(host.knockout(target).is_some_and(|k| k.lying()));
+    let mut progress = CoopProgress { role: Role::Host, ..Default::default() };
+    progress.peer_actors.insert(1, SHOOTER);
+    a.insert_resource(progress);
+    add_credit_systems(&mut a);
+    a.update();
+    let credits = std::mem::take(&mut a.world_mut().resource_mut::<CoopProgress>().outbox);
+    assert_eq!(credits.len(), 3);
+    let falls_sent = credits.iter().filter(|c| matches!(c, Shared::HitCredit { part: 0, dealt: 0, critical: false, crippled: false, .. })).count();
+    assert_eq!(falls_sent, 1);
+    let mut receiver = CoopProgress { role: Role::Guest, my_id: Some(1), ..Default::default() };
+    for credit in credits {
+        assert!(matches!(&credit, Shared::HitCredit { to: 1, target: t, weapon, .. } if *t == target.0 && *weapon == CLUB.0));
+        receiver.inbox.push((0, credit));
+    }
+
+    let (hits, falls) = (FormId(0xb80), FormId(0xb81));
+    let script = ScriptState::over_plugins_with(&[plugin()], |data| {
+        for (form, value2) in [(hits, HIT_ANY), (falls, HIT_KNOCKDOWN)] {
+            data.challenge_defs.insert(form, ChallengeDef {
+                form, kind: kind::HIT_ENEMY, threshold: 10, flags: 0, interval: 0, value1: 0, value2,
+                value3: 2, form1: Some(ACTOR), form2: None, name: None, description: None,
+            });
+        }
+    });
+    // As in replication, only the live simulation has a copy under the host's ID.
+    let game = &script.rt.as_ref().unwrap().game;
+    let (forms, refs) = (game.world.forms, game.world.placed);
+    let mut world = World::new(forms, refs, SimConfig::default());
+    world.place_as(target, ACTOR, Some(CELL), pos, [0.0; 3]).unwrap();
+    let mut guest = App::new();
+    guest.insert_resource(script).insert_resource(receiver).insert_resource(SimState { forms, refs, world });
+    add_credit_systems(&mut guest);
+    guest.update();
+    let g = &guest.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+    assert_eq!(g.player.challenges[&hits].progress, 2);
+    assert_eq!(g.player.challenges[&falls].progress, 1);
+}
+
+#[test]
+fn a_guests_kill_and_a_later_hit_on_the_corpse_get_no_perk_roll() {
+    let mut a = guest_with_club_perk();
+    let before = a.world().resource::<Combat>().rng;
+    let hit = RelayedHit { target: TARGET, weapon: Some(CLUB), ..player_relay(5000.0, 0) };
+    for _ in 0..2 {
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: SHOOTER, hit });
+        a.update();
+        assert_eq!(a.world().resource::<Combat>().rng, before);
+    }
 }
 
 #[test]

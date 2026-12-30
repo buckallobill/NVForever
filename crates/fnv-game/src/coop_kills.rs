@@ -67,11 +67,18 @@ pub struct HitCredit {
     pub player: FormId,
     pub target: FormId,
     pub weapon: Option<FormId>,
-    /// The body part hit (`crate::challenges::body_part`).
+    /// The body part hit (`crate::challenges::body_part`), or 0 for a separate knockdown credit.
     pub part: Option<u32>,
     pub dealt: f64,
     pub critical: bool,
     pub crippled: bool,
+}
+
+impl HitCredit {
+    /// A fall alone. Older guests count no damage, hit, critical or cripple for it.
+    pub fn knockdown(player: FormId, target: FormId, weapon: FormId) -> Self {
+        Self { player, target, weapon: Some(weapon), part: Some(0), dealt: 0.0, critical: false, crippled: false }
+    }
 }
 
 /// The players' hits per target and the guests' credits waiting for the engine. Not saved.
@@ -253,7 +260,11 @@ impl Game<'_> {
 
     /// A guest takes its hit on the host for its hit and damage challenges.
     pub fn take_coop_hit_credit(&mut self, h: &HitCredit) {
-        self.challenge_hit(h.target, h.weapon, h.part, h.dealt, h.critical, h.crippled);
+        if h.part == Some(0) && h.dealt == 0.0 && !h.critical && !h.crippled {
+            self.challenge_knockdown_with(h.target, h.weapon);
+        } else {
+            self.challenge_hit(h.target, h.weapon, h.part, h.dealt, h.critical, h.crippled);
+        }
     }
 }
 

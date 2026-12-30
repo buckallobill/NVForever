@@ -108,7 +108,7 @@ pub enum Progress {
     /// infamy by reputation (whole points).
     KillCredit { to: u8, target: u32, target_base: u32, npc: bool, xp: u32, karma: i32, killer: bool, infamy: Vec<(u32, i32)> },
     /// A guest's own hit, for its hit and damage challenges (`weapon` 0 and `part`
-    /// `u32::MAX` for none).
+    /// `u32::MAX` for none). Part 0 with zero damage and no flags credits only a knockdown.
     HitCredit { to: u8, target: u32, weapon: u32, part: u32, dealt: u32, critical: bool, crippled: bool },
     /// `what`, for player `to` alone: the host's catch-up for a player that dropped and
     /// came back, what it would have got had it been there [design]. Never nested.
@@ -825,6 +825,7 @@ mod tests {
             Progress::StageResult { quest: 0x0011_76B8, stage: -1, taken: false },
             Progress::KillCredit { to: 1, target: 0x0010_4C1D, target_base: 0x0010_4C1E, npc: true, xp: 10, karma: -5, killer: true, infamy: vec![(0x0010_4C2A, 30)] },
             Progress::HitCredit { to: 2, target: 0x0010_4C1D, weapon: 0x000E_3778, part: u32::MAX, dealt: 12, critical: true, crippled: false },
+            Progress::HitCredit { to: 2, target: 3, weapon: 4, part: 0, dealt: 0, critical: false, crippled: false },
             Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 0, xp: 300, caps: 50 }) },
             Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 7, xp: 300, caps: 50 }) },
             Progress::For { to: 1, what: Box::new(Progress::Spawn { found: true, interior: true, cell: 0x0010_4C2B, feet: [1.5, -2.0, 300.0], yaw: 1.25 }) },

@@ -39,6 +39,9 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
 pub fn has_perk(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject_or_player();
     let perk = a.form(0)?;
+    if ctx.in_condition && g.coop_perk_hit.is_some_and(|h| h.actor == r) {
+        return yes(g.coop_has_perk(r, perk));
+    }
     if r != FormId::PLAYER_REF {
         return yes(g.held_perks(r).iter().any(|&(p, _)| p == perk));
     }
