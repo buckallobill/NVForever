@@ -49,6 +49,8 @@ fn scenario_relinked(handler: Option<&str>, relink: bool) -> (usize, usize, [f32
     player.grounded = true;
     phys.player = Some(player);
     let mut script = ScriptState::over_no_plugins();
+    // No plugin, so no player record to read a Speed Mult from: the usual 100 of one.
+    crate::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| rt.game.run_source("Player.SetAV SpeedMult 100", Default::default())).unwrap();
     if relink {
         script.rt.as_mut().unwrap().game.jip2.links.insert(FormId(MARKER), FormId(RELINKED));
     }

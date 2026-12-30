@@ -2023,6 +2023,24 @@ fn names_read_from_mods_compiled_bytes_have_their_codes() {
 }
 
 #[test]
+fn a_form_type_is_named_by_its_code_tables_word() {
+    // The names a placed object can have (scripts.md §2.2, "enum, form type"): each one's
+    // code is the one its record type has at run time, so the two tables cannot drift apart.
+    let t = table();
+    let types: [(&str, &[u8; 4]); 17] = [
+        ("Activator", b"ACTI"), ("Terminal", b"TERM"), ("Armor", b"ARMO"), ("Book", b"BOOK"), ("Container", b"CONT"), ("Light", b"LIGH"),
+        ("Static", b"STAT"), ("Tree", b"TREE"), ("Flora", b"FLOR"), ("Furniture", b"FURN"), ("Weapon", b"WEAP"), ("Ammo", b"AMMO"),
+        ("Creature", b"CREA"), ("Key", b"KEYM"), ("Note", b"NOTE"), ("Projectile", b"PROJ"), ("Explosion", b"EXPL"),
+    ];
+    for (name, sig) in types {
+        let c = compile(&format!("ref r\nbegin GameMode\nif r.GetIsObjectType {name}\nendif\nend"), &t, &World, None);
+        assert_eq!(c.errors().count(), 0, "{name}: {:?}", c.diags);
+        let [low, high] = fnv_script::vm::form_type_code(sig).unwrap().to_le_bytes();
+        assert!(c.bytes.windows(8).any(|w| w == [0xB1, 0x11, 0x04, 0x00, 0x01, 0x00, low, high]), "{name}: {:02X?}", c.bytes);
+    }
+}
+
+#[test]
 fn a_mods_variable_may_bear_an_extender_functions_name() {
     // [observed: Project Nevada - Core.esm 2.5, a variable `break` in a stage's result
     // script, shipped with compiled bytes.] The editor's compile refuses the name.

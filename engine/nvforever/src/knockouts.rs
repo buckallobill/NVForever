@@ -367,9 +367,7 @@ fn show_knockouts(
                     commands.entity(e).remove::<Corpse>();
                 }
                 // However it lay: its next fall does not start in this pose.
-                ragdolls.rest.remove(&r.0);
-                ragdolls.falling.remove(&r.0);
-                ragdolls.from_host.remove(&r.0);
+                ragdolls.forget(r.0);
                 let (face, left) = getup_sides(&rt.game, id, ko.face_up, ko.left_up);
                 let clip = lo.and_then(|lo| lo.set.getup.pick(face, left)).cloned();
                 shows.got_up += 1;

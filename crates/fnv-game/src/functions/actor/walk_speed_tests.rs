@@ -21,6 +21,8 @@ const CONTAINER: u32 = 0x840;
 const ACTIVATOR: u32 = 0x841;
 const GMST_MOVE_BASE: u32 = 0x850;
 const HEAVY_ARMOR: u32 = 0x860;
+const PISTOL: u32 = 0x870;
+const RIFLE: u32 = 0x871;
 
 fn placed(sig: &[u8; 4], id: u32, base: u32) -> Vec<u8> {
     record(sig, 0, id, &[sub(b"NAME", base.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])])
@@ -82,6 +84,7 @@ fn build_plugin(base_speed_gmst: Option<f32>) -> Vec<u8> {
         top(b"CONT", &record(b"CONT", 0, CONTAINER, &[])),
         top(b"ACTI", &record(b"ACTI", 0, ACTIVATOR, &[])),
         top(b"ARMO", &heavy_body_armor(HEAVY_ARMOR)),
+        top(b"WEAP", &[record(b"WEAP", 0, PISTOL, &[]), record(b"WEAP", 0, RIFLE, &[])].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ];
     if let Some(speed) = base_speed_gmst {
@@ -196,4 +199,46 @@ fn fmove_base_speed_gmst_override_and_negative_clamp() {
         let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
         assert_walk_speed(&mut g, Some(FormId::PLAYER_REF), expected);
     }
+}
+
+/// A trip is counted at the player's run now, with made-up settings: fast-travel.md §4.
+#[test]
+fn the_travel_speed_is_the_run_as_the_player_is_now() {
+    let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
+    let path = Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/script/functions.json"));
+    let catalogue = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    // The player walks at 50; the other settings are the game's (run 4, holstered 1.1).
+    let bytes = build_plugin(Some(50.0));
+    let plugins = [Plugin::parse(&bytes, "TravelSpeed.esm".into()).unwrap()];
+    let lo = LoadOrder::new(&plugins).unwrap();
+    let forms = FormStore::build(&lo, &schema);
+    let refs = RefTable::build(&lo, &schema);
+    let mut data = GameData::build(&lo, &schema, FunctionTable::load(path).unwrap(), &catalogue, &refs);
+    data.weapon_anim_types.extend([(FormId(PISTOL), 3), (FormId(RIFLE), 5)]);
+    let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), GameConfig { strict: true, ..Default::default() });
+    let player = FormId::PLAYER_REF;
+    let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-3, "{a} is not {b}");
+
+    near(g.travel_speed(player, true), 220.0);
+    // A pistol out: without the holstered share. A rifle out: a tenth less than that.
+    g.world.add_item(player, FormId(PISTOL), 1).unwrap();
+    g.world.equip(player, FormId(PISTOL)).unwrap();
+    near(g.travel_speed(player, true), 220.0);
+    g.set_weapon_out(player, true);
+    near(g.travel_speed(player, true), 200.0);
+    g.world.add_item(player, FormId(RIFLE), 1).unwrap();
+    g.world.equip(player, FormId(RIFLE)).unwrap();
+    near(g.travel_speed(player, true), 180.0);
+    near(g.travel_speed(player, false), 200.0);
+    // Heavy armour as well: the two penalties add up (0.75), they do not multiply (0.765).
+    g.world.add_item(player, FormId(HEAVY_ARMOR), 1).unwrap();
+    g.world.equip(player, FormId(HEAVY_ARMOR)).unwrap();
+    near(g.travel_speed(player, true), 150.0);
+    g.set_weapon_out(player, false);
+    near(g.travel_speed(player, true), 187.0);
+    // Speed Mult and a crippled leg multiply it.
+    g.extra.entry(player).or_default().actor_values.insert(SPEED_MULTIPLIER, 200.0);
+    near(g.travel_speed(player, true), 374.0);
+    g.extra.entry(player).or_default().av_damage.insert(LEFT_MOBILITY, 100.0);
+    near(g.travel_speed(player, true), 374.0 * 0.85);
 }

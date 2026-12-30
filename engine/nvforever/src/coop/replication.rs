@@ -541,6 +541,9 @@ pub(super) struct Repl {
     /// The host's: where its falling NPCs are now, for the guests near them ([`super::lies`]);
     /// each place is told once, the next replaces it.
     npc_lies: Vec<nvf_coop::acts::Act>,
+    /// The host's: guests' drops made here since the last frame, at rest where they fell in
+    /// the guest's game. One on a trap has come onto it (`PhysWorld::will_have_fallen`).
+    fell: Vec<u32>,
     /// A guest's: the host's created references this world held when the stream started
     /// again and the host has not told of since ([`number_reused`]).
     untold: BTreeSet<u32>,
@@ -1440,6 +1443,12 @@ pub(super) fn replicate(
     if let Some(p) = phys.as_deref_mut() {
         for id in freed {
             p.forget_created(id);
+        }
+    }
+    let fell = std::mem::take(&mut coop.repl.fell);
+    if let Some(p) = phys.as_deref_mut() {
+        for id in fell {
+            p.world.will_have_fallen(id);
         }
     }
     let refreshed = std::mem::take(&mut coop.repl.refreshed);
@@ -3327,6 +3336,7 @@ fn host_loose(link: &Link, r: &mut Repl, (host_checks, guest, phys): (&mut check
                     info!("replication: player {} dropped {} x{count}{} at {pos:?} in cell {:#010X}: made here as {made}, every player sees it", id + 1, sim.name(FormId(base)).as_deref().unwrap_or("?"), if data.is_plain() { String::new() } else { format!(" ({data:?})") }, cell_of.map_or(0, |c| c.0));
                     // Its collision and drawing at once, as a drop of this game's own.
                     r.refreshed.push(made.0);
+                    r.fell.push(made.0);
                     send_loose(link, &mut r.loose_out, Some(id), &Loose::Made { local, host: made.0 });
                     // A guest's drops lying here are bounded: its oldest goes.
                     if let Some(old) = host_checks.dropped(id, made.0) {
@@ -4143,9 +4153,9 @@ pub(super) fn corpses_out(mut coop: ResMut<Coop>, ragdolls: Res<crate::ragdoll::
     }
     let r = &mut coop.repl;
     // A stored pose still due to settle is not where the host's body came to rest.
-    r.host_rest.retain(|id, _| ragdolls.rest.contains_key(id) && !ragdolls.falling.contains(id) && !ragdolls.settle_from_stored.contains(id));
+    r.host_rest.retain(|id, _| ragdolls.rest.contains_key(id) && !ragdolls.falling.contains_key(id) && !ragdolls.settle_from_stored.contains(id));
     for (&id, rest) in &ragdolls.rest {
-        if id == FormId::PLAYER_REF.0 || ragdolls.falling.contains(&id) || ragdolls.settle_from_stored.contains(&id) {
+        if id == FormId::PLAYER_REF.0 || ragdolls.falling.contains_key(&id) || ragdolls.settle_from_stored.contains(&id) {
             continue;
         }
         let pose = Value::Pose { bones: rest.iter().map(|b| b.as_ref().map(pose_bone)).collect() };
@@ -4473,7 +4483,7 @@ impl Repl {
     pub fn lay_whole(&mut self, ragdolls: &mut crate::ragdoll::Ragdolls, id: u32, pose: Vec<Option<fnv_collide::Iso>>, awake: bool) {
         lay_down(ragdolls, &mut self.laid_here, id, pose, false);
         if awake {
-            ragdolls.falling.insert(id);
+            ragdolls.falling.insert(id, crate::ragdoll::Falling::On);
         }
     }
 }
@@ -8278,7 +8288,7 @@ mod tests {
         let mut bodies = crate::ragdoll::Ragdolls::default();
         let pose = vec![Some(fnv_collide::Iso::IDENTITY)];
         bodies.rest.insert(BODY, pose.clone());
-        bodies.falling.insert(BODY);
+        bodies.falling.insert(BODY, crate::ragdoll::Falling::On);
         bodies.settle_from_stored.insert(BODY);
         bodies.designed.insert(BODY);
         lay_down(&mut bodies, &mut HashSet::new(), BODY, pose.clone(), true);

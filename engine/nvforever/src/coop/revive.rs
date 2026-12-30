@@ -205,7 +205,7 @@ pub(super) fn bodies(
                 if let Some(ph) = phys.as_deref_mut() {
                     ph.world.remove_ragdoll(v.0);
                 }
-                ragdolls.rest.remove(&v.0);
+                ragdolls.forget(v.0);
                 commands.entity(e).remove::<Corpse>();
                 // Stood where its player is, then laid over the body ([`Rising::Align`]).
                 if let Some(&(_, s)) = p.samples.back() {

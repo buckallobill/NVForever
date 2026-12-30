@@ -1425,6 +1425,15 @@ a five-line exchange at Nellis. 1,065 have Link From blank, so can start one
   (`Game::say_hello_fresh`): a Random pool picks among its other lines, and an actor
   whose plain line, or whose whole pool, was said of late says nothing rather than a
   line stored further down (`crates/fnv-ai/src/social.rs`).
+- **Being restrained does not silence an actor** [observed in the original, 2026-12-30: capture
+  jobs a10724e at 18:00, a10724f and a10724g at 09:00; #10724]: Anders (0x001413C3), tied to
+  the cross at Cottonwood Cove (GetRestrained 1, GetSitting 3), talks on his own when the
+  player walks up to him in his sight, in both hours, at 147 units, the nearest the player
+  came. The one line read off the screen is INFO 0x0017529B, at 18:00. After `SetRestrained 0`, still on
+  the cross, he does the same. So neither the restraint nor the cross is a reason for
+  silence, and NVForever, which looks at neither, matches. In each run of four approaches the
+  first and the third counted, and he talked both times; before the other two the player had
+  ended up about 1,400 units away.
 - **Which lines**: a hello to the player may be a Topic or a Conversation line (the
   Fiends' openers are Conversation lines, owner statement above); a random
   conversation uses Conversation lines only (§5.1). In the engine in Vault 3 (200 s)

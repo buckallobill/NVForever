@@ -95,6 +95,20 @@ impl PhysWorld {
         self.zones.events.arrived.remove(&form_id);
     }
 
+    /// Reference `form_id`, whose bodies are to be added next, fell where it will lie in
+    /// another player's game (co-op, a guest's drop, #10031): in a volume it has come into
+    /// it, so it is not an arrival. It holds for the next adding only, and only until
+    /// [`Self::not_fallen`].
+    pub fn will_have_fallen(&mut self, form_id: u32) {
+        self.fallen.insert(form_id);
+    }
+
+    /// Reference `form_id` was to be added now and may have got no body (its cell is not
+    /// loaded): one it gets later is an arrival as any other's.
+    pub fn not_fallen(&mut self, form_id: u32) {
+        self.fallen.remove(&form_id);
+    }
+
     /// The step just made: which moving bodies came into a volume (module notes).
     pub(crate) fn cross_zones(&mut self) {
         if !self.zones.any() {
@@ -270,6 +284,12 @@ mod tests {
         w.add_ref(&pose(ITEM, [0.0, 0.0, 60.0]), &[object([2.0; 3], Motion::Dynamic)]);
         w.not_arrived(ITEM);
         assert!(w.take_zone_events().arrived.is_empty());
+        // Another player's drop, at rest where it fell: no arrival, that once.
+        w.will_have_fallen(ITEM);
+        for arrived in [false, true] {
+            w.add_ref(&pose(ITEM, [0.0; 3]), &[object([2.0; 3], Motion::Dynamic)]);
+            assert_eq!(w.take_zone_events().arrived.contains(&ITEM), arrived);
+        }
         w.set_zones(Vec::new());
         w.step();
         assert_eq!(w.take_zone_events(), ZoneEvents::default());

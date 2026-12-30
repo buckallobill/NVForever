@@ -644,6 +644,12 @@ impl Game<'_> {
         self.player_sneak_seen().state()
     }
 
+    /// Whether `r` is cloaked: Invisibility or Chameleon at least 1, or another player whose
+    /// own game says so ([`Game::coop_cloaked`]). V.A.T.S. and the crosshair ask it (#10926).
+    pub fn is_cloaked(&mut self, r: FormId) -> bool {
+        self.coop_cloaked.contains(&r) || [INVISIBILITY, CHAMELEON].into_iter().any(|v| crate::functions::actor_value_capped(self, r, v) >= 1.0)
+    }
+
     /// Whether `actor` detects `target`, a player, that is cloaked: its search is then no
     /// `Caution` ([`Game::player_sneak_state`], [`Game::sneak_seen`]).
     pub(crate) fn detects_cloaked(&self, actor: FormId, target: FormId) -> bool {
@@ -738,7 +744,7 @@ impl Game<'_> {
             perception: capped(PERCEPTION, av(self, PERCEPTION)),
             night_eye: av(self, NIGHT_EYE) != 0.0,
             sneak: capped(SNEAK, av(self, SNEAK)),
-            invisible: av(self, INVISIBILITY) >= 1.0 || av(self, CHAMELEON) >= 1.0,
+            invisible: av(self, INVISIBILITY) >= 1.0 || av(self, CHAMELEON) >= 1.0 || self.coop_cloaked.contains(&r),
             armor_weight,
             armor_class,
             level: self.actor_level(r),

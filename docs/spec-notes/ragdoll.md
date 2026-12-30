@@ -524,7 +524,7 @@ no poses, ran every ragdoll again. A creature that settles from its record's pos
 does so once and then keeps the pose it came to rest in. Behind a seamless door drawn ahead
 the ragdoll waits until the player is through. These still move: a body taken away while it
 fell, one a script moves, one struck, blasted or grabbed, and one with nothing within 100
-units under any of its bodies (no terrain, collision or water; asked as it is put back, once
+units under any body of its trunk (no terrain, collision or water; asked as it is put back, once
 the cells within that distance are loaded; not of a pose from the records, which may hang).
 
 **Guard.** A corpse more than 150 units under the terrain is put back 20 above it, at
@@ -540,10 +540,9 @@ the most any one body needs to be 20 over what stands there (`fallen_parts`, `ri
   no lift of it is counted and its time limit runs on: a part that still falls after that is
   left alone, and the limit holds it with the rest. Not while the player holds the corpse.
 - A severed part under the ground of a corpse at rest stays there, also when the corpse is
-  put back at rest where its ground loaded again: lifted, it would start the whole corpse
-  awake. It comes up only when the corpse starts awake for its trunk's sake (lifted, or
-  nothing left under it; a severed part carries nothing). After a load the cuts are not known
-  yet and the corpse is measured as one part (#10272).
+  put back at rest (its ground loaded again, a save loaded): lifted, it would start the whole
+  corpse awake. It comes up only when the corpse starts awake for its trunk's sake (lifted, or
+  nothing left under it; a severed part carries nothing).
 - A corpse at rest is measured once, in the pose it came to rest in or was put back in, when the
   cells all its bodies lie in are loaded; and again when something moves it.
 - What stands on the terrain is the ground for every body, also one over the terrain but
@@ -583,9 +582,8 @@ log]. What changed, from reading the code [hypothesis for the cause of the jumps
 - A falling pose, a lifted one or a death pose with a joint not cut whose two pivots are
   more than 100 units (times its scale) apart is torn: shown dead without its ragdoll as
   a fresh death is (its death pose, or on its back, where its actor stands), never in the
-  torn pose. A pose stored at rest is not checked (cut limbs from before this run may lie
-  apart).
-- For 1 s after it starts again lifted or set down, its bodies move at most 1,200
+  torn pose. A pose stored at rest is not checked.
+- For 1 s after it starts again lifted, set down or, dismembered, moved by a script, its bodies move at most 1,200
   units/s and turn at most 20 rad/s.
 Tests: fnv-phys `a_severed_part_is_told_from_the_trunk`,
 `a_severed_part_is_raised_without_the_corpse`,
@@ -638,8 +636,8 @@ screenshots kept privately]:
   (`MAX_PUSH_SPIN`).
 
 **A body a script moves** (MoveTo, SetPos on a dead actor, #6119) goes to the place given
-in the pose it lies in, its first body over the point and its lowest 20 units above it, and
-falls to rest there. The original does the same after MoveTo: a gecko's and a person's corpse
+in the pose it lies in, its trunk's first body over the point and its lowest 20 units above it,
+and falls to rest there. The original does the same after MoveTo: a gecko's and a person's corpse
 stood at the new place in the first reading, 20 units up, settled within half a second and
 lay still [observed 2026-12-26: `p62a_moveto_corpse_6119`]. After SetPos Z + 200 its GetPos
 read 200 higher at once and stayed so for the 6 s watched, for both [observed: the same], so
@@ -650,10 +648,30 @@ the reference moved: the ragdoll went on lying where the actor had died, and
 `player.GetLineOfSight` looked for the body there [observed: smoke `getlos-dead-body`, runs
 in which the gecko beside it killed the roach before the move].
 
+A dismembered body's severed parts go along [design, #10272; what the original does with them
+is not known]: each keeps its shape, its lowest body 20 units above the point too, as far off
+the trunk as it lay, at most 100 units (`PART_REACH`). Before, the lowest body of all was put
+there, and a part lying far below put the trunk as far up in the air. The ragdoll starts there
+once the place is loaded, also after a save and a load on the way (`Falling::To`, the part
+`corpses`' `to`).
+
+Which joints are cut is taken from the game's record of the limbs gone when a kept pose is built
+again, besides what the physics world remembers (#10272). That forgot them when a corpse was
+moved with its ragdoll out of the world, and does not know them after a load or in a world made
+anew: the ragdoll was built whole, or its pose read as torn apart, and the corpse had none any
+more. Whether the ground is there, and whether anything carries the corpse, is asked of the
+trunk, not of a part cut from it. Tests: fnv-phys
+`a_ragdoll_set_aside_is_built_again_with_its_cuts`; nvforever
+`a_moved_corpses_severed_parts_do_not_decide_its_height`,
+`a_dismembered_corpse_a_script_moves_while_it_is_set_aside_falls_there`,
+`what_the_game_has_severed_is_cut_when_the_physics_does_not_know`,
+`a_corpse_is_in_the_world_where_its_trunk_is_not_its_first_body`,
+`a_severed_head_on_the_ground_does_not_hold_the_corpse_up`,
+`a_save_keeps_where_a_script_moved_a_body`; smoke `severed-corpse-moved-away`.
+
 Ragdoll Templates of worn armour are laid over the skeleton's data when the ragdoll is
 built (§6). Not built: joint motors and `strength`, weapons dropping from dead
-hands, knockdown of living actors (`PushActorAway`, explosions' Knock Down flags),
-dismembered limbs, pushing corpses by walking into them, dragging them (grab).
+hands, pushing corpses by walking into them.
 
 ## 5. `fnvtool collide ragdoll <sources>... --schema <schemas/nif> [--filter text] [--summary]` → `fnv.collide.ragdoll/1`
 

@@ -1,0 +1,11 @@
+[[scenario]]
+name = "jip-form-from-mod-spellings"
+source = "GetFormFromMod with the plugin named without its extension and the ID as a bare number, as a loot menu add-on calls it (docs/spec-notes/ext-forms.md §3, #10441, #7592)"
+areas = ["scripts"]
+paths = ["crates/fnv-script/src/compile/gen/x.rs", "crates/fnv-script/src/vm/jip.rs"]
+env = { NVF_PLAY_TEST_GOTO = "1:-68375:4800:8600", NVF_PLAY_TEST_CONSOLE = "10:set TimeScale to 10 + 20 * ((GetFormFromMod \"FalloutNV\" 14) == PlayerREF);11:GetGlobalValue TimeScale" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice"]
+run_seconds = 14
+expect = [
+  { re = 'console: GetGlobalValue >> 30\.00', label = "the call finds the player's reference" },
+]

@@ -143,6 +143,11 @@ const ARG_OVERRIDE: u8 = 2;
 /// hypothesis].
 const ARG_IN_OVERRIDE: u8 = 13;
 
+/// Parameter `k` of `f` is GetFormFromMod's hex ID text (ext-forms.md §3).
+fn hex_id_param(f: &XFn, k: usize) -> bool {
+    k == 1 && matches!(&f.func, FuncId::Name(n) if ["getformfrommod", "gffm"].iter().any(|g| n.eq_ignore_ascii_case(g)))
+}
+
 fn starts_operand(t: Option<&XTok>) -> bool {
     match t {
         Some(t) => match t.kind {
@@ -836,6 +841,22 @@ impl Gen<'_> {
                         args.push(XExpr::Str { s: t.text.clone() });
                         continue;
                     }
+                }
+            }
+            // GetFormFromMod's ID typed without its quotes (`5805`, `0x5805`) is that text,
+            // which the number it would make no longer tells [hypothesis: ext-forms.md §3,
+            // #7592]. What is worked out (`5800 + 5`, a variable) stays a number, no ID.
+            if hex_id_param(f, args.len()) {
+                let id = p.peek().filter(|t| match t.kind {
+                    XKind::Num => !t.text.contains('.'),
+                    XKind::Word => t.text.get(..2).is_some_and(|x| x.eq_ignore_ascii_case("0x")) && u32::from_str_radix(&t.text[2..], 16).is_ok(),
+                    _ => false,
+                });
+                let ends = |n: &XTok| n.kind != XKind::LBracket && (n.kind != XKind::Op || matches!(n.text.as_str(), "==" | "!=" | "<" | ">" | "<=" | ">=" | "&&" | "||"));
+                if let Some(s) = id.filter(|_| p.peek2().is_none_or(ends)).map(|t| t.text.to_ascii_lowercase()) {
+                    p.next();
+                    args.push(XExpr::Str { s });
+                    continue;
                 }
             }
             // A global's name given alone to a plugin function's form parameter (or one

@@ -2399,6 +2399,9 @@ impl PhysState {
                 }
             }
         }
+        // A guest's drop that got no body here (far from the host) does not set off the
+        // trap it lies on when its cell loads later (`PhysWorld::will_have_fallen`).
+        self.world.not_fallen(id);
     }
 
     /// Created reference `id` is gone and its number may be another's by now (a co-op host

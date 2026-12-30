@@ -2286,7 +2286,8 @@ its blows), `crippled-torso-arms` (the player is held).
   (`attack_anims::clamp_lunge`) and its legs wait for the clip, so a target moving away
   gains `speed away × hit time` on it before the `Hit` key. A creature lunges (on the run
   or within reach) only when that stays within the room between where its lunge ends (the
-  bodies touching, or a long creature's length, `npc_combat::lunge_end`, #10552) and its
+  bodies touching, or a long creature's length, `npc_combat::lunge_end`, #10552; at a
+  standing target a measured creature's usual stop, `npc_combat::lunge_stop`) and its
   strike distance; otherwise it keeps running and strikes with ordinary blows, whose
   clips do not stop its legs. Before, a feral ghoul lunged from 223 units at a player
   running backwards (273 units/s), stopped at the body in the clip's first frames, missed,
@@ -2746,6 +2747,11 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   not fleeing, not on furniture, whose package does not continue during combat: an NPC,
   or a Super Mutant creature (CREA type 4, the creatures whose skeleton has the people's
   weapon stances, `outfits.rs`). Animals, insects, robots and ghouls do not.
+  A companion is an NPC here like any other: the owner's request made no exception. That
+  an actor in the original looks for a better weapon in the middle of a fight is
+  [documented: GECK wiki, SetNoWeaponSearch]; whether its companions do, and whether they
+  take ammunition from bodies (#10132), is not known (observer check
+  10132-companion-weapon-pickup).
 - **The rank of a weapon** for an actor (`Game::weapon_rank`), compared in this order:
   1. its class is the actor's: ranged (Guns, Energy Weapons, Big Guns, Explosives) for an
      NPC whose best ranged skill is at least its best melee skill (Melee Weapons,

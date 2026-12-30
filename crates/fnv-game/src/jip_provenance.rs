@@ -109,6 +109,15 @@ impl Registrar {
             compiled, owner: unit.unit.owner.form(), ctx }
     }
 
+    /// The script this registration stands in, when it is a mod's: its file or its unit's
+    /// key. None for a console or query line, each of which is a request of its own.
+    pub fn mod_script(&self) -> Option<String> {
+        if matches!(self.kind, "console" | "query") {
+            return None;
+        }
+        Some(self.source.as_ref().unwrap_or(&self.unit).single_line())
+    }
+
     /// The registering script as an error's unit names it.
     pub fn label(&self) -> String {
         self.unit.single_line()

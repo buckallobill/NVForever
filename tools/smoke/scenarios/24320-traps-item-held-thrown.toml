@@ -1,0 +1,18 @@
+[[scenario]]
+name = "traps-item-held-thrown"
+source = "#10031: an item carried with the grab key and let go over a pressure plate, and one thrown through a tripwire (docs/spec-notes/traps.md §1.1)"
+note = "TestTraps. The player stands 80 units north of the plate 0x00165267 (pitching machine 0x00165268), holds a battery (0x00033BC6) lying 80 units to the east with Z for 2 s while the view turns 90 degrees right, over the plate, and lets it go. At 20 s it stands 221 units west of the tripwire 0x00165269, which runs north and south (shotgun 0x0016526A), holds a second battery that lies between them, lifts it to the wire and throws it through"
+areas = ["traps", "grab", "physics"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "crates/fnv-phys/src/trap_zones.rs", "crates/fnv-game/src/traps.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_GOTO = "3:2976:7855:8470,20:2760:7579:8470", NVF_PLAY_TEST_LOOK = "4:90:0,22:90:-45,24.4:90:-42,24.6:90:-37,24.8:90:-32,25:90:-27,25.2:90:-23", NVF_PLAY_TEST_CONSOLE = "8:player.placeatme 00033BC6 1;8.2:player.placeatme 00033BC6 1;9:ff000000.moveto 00165267 80 80 6;9.2:ff000001.moveto 00165269 -131 0 -14;9.6:close", NVF_PLAY_TEST_GRAB = "12:z:2:90:at=FF000000,24:z:2:0:throw:at=FF000001" }
+args = ["--cell", "TestTraps", "--pos=2976,7855,8470", "--heading", "90", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 32
+order = [[
+  { re = 'grab: picked up loose object .*FF000000' },
+  { re = 'script: .*FF000000\S* entered trigger .*00165267', label = "let go over the plate, the battery sets it off" },
+  { re = 'script: activate parent 0x00165267 sets off 0x00165268' },
+  { re = 'grab: picked up loose object .*FF000001' },
+  { re = 'script: .*FF000001\S* entered trigger .*00165269', label = "the thrown battery goes through the wire" },
+  { re = 'combat: FireWeapon: 0x0016526A fires ', label = "and the shotgun fires" },
+]]
+forbid = [{ re = 'script: player entered trigger 0x0016526[79]', label = "the player stays clear" }]

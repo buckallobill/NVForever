@@ -1,0 +1,21 @@
+[[scenario]]
+name = "severed-corpse-moved-away"
+source = "[design, #10272] docs/spec-notes/ragdoll.md §4: a dismembered corpse a script moves while the player is away, its ragdoll out of the world, is built again with its cuts and falls to rest at the new place"
+note = "sever-chet's hits take Chet's head; the player leaves for Freeside, SetPos moves the body three times (x, y, z), and the player comes back to it. The physics forgot the cuts at the second move: the ragdoll was built whole and its head cut off again (a second `cut from its ragdoll`), or, with the head far off, its pose read as torn apart and it had no ragdoll any more"
+areas = ["ragdoll", "combat", "physics"]
+paths = ["engine/nvforever/src/ragdoll.rs", "engine/nvforever/src/dismember.rs", "crates/fnv-phys/src/ragdoll.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_HIT = "8:GSChetRef:500:WeapKnife:limb=PerceptionCondition,10:GSChetRef:30:WeapKnife:limb=PerceptionCondition,10.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition,11:GSChetRef:30:WeapKnife:limb=PerceptionCondition,11.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition,12:GSChetRef:30:WeapKnife:limb=PerceptionCondition,12.5:GSChetRef:30:WeapKnife:limb=PerceptionCondition", NVF_PLAY_TEST_GOTO = "5:-583:440:700,9.2:-551:540:700", NVF_PLAY_TEST_LOOK = "5.5:0:-10,9:0:-35", NVF_PLAY_TEST_CONSOLE = "18:player.moveto 00111510;18.3:close;25:00104C79.setpos x -551;25.3:close;26:00104C79.setpos y 540;26.3:close;27:00104C79.setpos z 660;27.3:close;30:player.moveto 00104C79;30.3:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 42
+order = [[
+  { re = 'dismember: .* 0x00104C79: Head severed', label = "a knife severs his head (moved away)" },
+  { re = 'ragdoll: actor 00104C79 set aside: the player left the place it lies in', label = "his ragdoll leaves the world with the player" },
+  { re = 'ragdoll: actor 00104C79: a script moved it: its body goes to \(-551, 540, 660\)', label = "SetPos moves the body while the player is away" },
+  { re = 'ragdoll: actor 00104C79 at rest at \(-5\d\d, [45]\d\d, 5[45]\d\)', label = "it falls to rest there, on the floor at 545, once the player is back" },
+]]
+expect = [
+  { re = 'dismember: 00104C79 part at location 1 cut from its ragdoll', count = 1, label = "his head is cut from the ragdoll once, not again from one built whole" },
+]
+forbid = [
+  { re = 'ragdoll: actor 00104C79: .*(torn apart|not built)', label = "no ragdoll after the move" },
+]

@@ -237,7 +237,7 @@ use fnv_game::awareness::State;
 use fnv_game::combat_style::{melee_attack_chance, melee_block_chance, Opponent};
 use fnv_sim::FormId;
 use nvf_play::blocking::{ActorBlocks, Block};
-use nvf_play::combat::{ActorFire, ActorStrike, BlockedBlow, Combat, CombatStats};
+use nvf_play::combat::{ActorFire, ActorStrike, BlockedBlow, Combat, CombatStats, Knockback};
 use nvf_play::control::PlayerControl;
 use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, EYE_HEIGHT};
@@ -380,14 +380,20 @@ pub const CREATURE_BODY_REACH: f32 = 59.0;
 /// swing start against the standing god-mode player on the airport runway (start ÷
 /// scale − RNAM, the creatures' leveled-list forms as `fnvtool esm decode` reads them)
 /// [observed 2026-11-01, AI observer campaigns o14_reach and o12_reach, #1076;
-/// docs/spec-notes/npc-behaviour-compare.md §3]; any other skeleton gets
+/// docs/spec-notes/npc-behaviour-compare.md §3], the deathclaw, mole rat and giant rat to
+/// three or more 60 s fights each there [observed 2026-12-28, campaign creature_blows,
+/// #10552]; any other skeleton gets
 /// [`CREATURE_BODY_REACH`] [hypothesis: that the reach beyond RNAM belongs to the
 /// skeleton and grows with the creature's scale, as RNAM's does].
 pub fn creature_body_reach(skeleton: Option<&str>) -> f32 {
-    let Some(path) = skeleton else { return CREATURE_BODY_REACH };
+    skeleton.and_then(measured_body_reach).unwrap_or(CREATURE_BODY_REACH)
+}
+
+/// [`creature_body_reach`] of a skeleton with a measured row of its own.
+fn measured_body_reach(path: &str) -> Option<f32> {
     let path = path.to_ascii_lowercase().replace('/', "\\");
     let folder = path.rsplit('\\').nth(1).unwrap_or("");
-    match folder {
+    Some(match folder {
         // Gecko (VCrTier2GeckoMed, RNAM 35 × 0.8): 81.
         "nvgecko" => 66.0,
         // Young cazador (VCrTier3CazadorSmall, 100 × 0.5): 80.
@@ -403,8 +409,14 @@ pub fn creature_body_reach(skeleton: Option<&str>) -> f32 {
         // Coyotes (48 × 1.0) 109 (campaign melee_spacing; o12_reach 84-117) and Violet's
         // dogs (48 × 1.2) 133.
         "dog" => 62.0,
-        _ => CREATURE_BODY_REACH,
-    }
+        // Deathclaw (VCrTier4DeathClawMed): 284, 109 swings.
+        "deathclaw" => 92.0,
+        // Mole rat (VCrTier1MoleRatMed): 111.5, 60 swings.
+        "molerat" => 86.0,
+        // Giant rat (VCrTier1GiantRatMed): 88.5, 62 swings.
+        "nvgiantrat" => 55.0,
+        _ => return None,
+    })
 }
 
 /// A creature's reach with its body in, centre to centre ([`creature_spacing`]): (its
@@ -749,6 +761,10 @@ struct Fighter {
     /// units/s, for how fast it gains on it ([`closing_speed`]).
     target_feet: Option<(FormId, V3)>,
     target_velocity: [f32; 2],
+    /// The same without a blow's push ([`Push`]): how it moves of itself.
+    target_walk: [f32; 2],
+    /// The push its target still takes from a blow.
+    push: Option<Push>,
     /// When (clock) a creature's target last backed away from it ([`chase`]), and its step
     /// back to its usual distance once the target has stopped, until when ([`step_back`]).
     chased: Option<f32>,
@@ -1595,6 +1611,50 @@ pub fn lunge_reaches(retreat: f32, hit: f32, room: f32) -> bool {
     retreat.max(0.0) * hit.max(0.0) <= room.max(0.0)
 }
 
+/// Seconds after a push's end in which what is left of it may still be moved.
+const PUSH_SLACK: f32 = 0.1;
+
+/// A blow's push on a fighter's target (`nvf_play::combat::Knockback`), kept apart from how
+/// the target moves of itself: a player standing still and pushed back by a blow does not
+/// back away (#10552). Taken for backing away, every blow set the creature on a chase
+/// to the player's body ([`chase`]) at its run.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Push {
+    knock: Knockback,
+    /// Seconds of it left; below 0 it is over.
+    left: f32,
+    /// Units it has pushed so far that the target has not been seen to move yet: the
+    /// target's steps come in the physics' time, not the frame's.
+    owed: f32,
+}
+
+impl Push {
+    /// `knock` begins, taking over from `before` and what that still owes along its way.
+    fn begin(knock: Knockback, before: Option<Push>) -> Push {
+        let owed = before.map_or(0.0, |p| p.owed * (p.knock.dir[0] * knock.dir[0] + p.knock.dir[1] * knock.dir[1]).max(0.0));
+        Push { knock, left: knock.secs, owed }
+    }
+
+    /// Of the target's `step` (units, game x, y) in this frame of `dt` seconds, what it
+    /// moved of itself.
+    fn own_step(&mut self, step: [f32; 2], dt: f32) -> [f32; 2] {
+        if self.left > 0.0 {
+            self.owed += self.knock.step(self.left, dt);
+        }
+        self.left -= dt;
+        let dir = self.knock.dir;
+        // (A frame's push ahead too: who moves first, the target or this, may differ.)
+        let most = (self.owed + self.knock.step(self.left, dt)).max(0.0);
+        let pushed = (step[0] * dir[0] + step[1] * dir[1]).clamp(0.0, most);
+        self.owed -= pushed;
+        [step[0] - dir[0] * pushed, step[1] - dir[1] * pushed]
+    }
+
+    fn over(&self) -> bool {
+        self.left < -PUSH_SLACK
+    }
+}
+
 /// How fast a target moves away from its attacker along the line to it (`to`, attacker to
 /// target), units/s; negative when it comes at it ([`closing_speed`]'s target part).
 pub fn target_away(target: [f32; 2], to: [f32; 2]) -> f32 {
@@ -1650,6 +1710,16 @@ pub fn drawn_ahead(skeleton: Option<&str>, scale: f32, target_radius: f32) -> f3
 /// already is not carried ([`Fighters::lunge_room`]).
 pub fn lunge_end(bodies: f32, ahead: f32) -> f32 {
     if ahead <= bodies + MELEE_STOP_GAP { bodies } else { ahead }
+}
+
+/// Where a creature's lunge ends, centre to centre: at `end` ([`lunge_end`]'s), or, for one
+/// whose reach was measured in the original (`measured`), where its walk stops (`stop`,
+/// [`creature_spacing`]'s) at a target that does not back away (`backs`). Such a creature
+/// strikes from there and mostly stands between its blows
+/// (docs/spec-notes/npc-behaviour-compare.md §3); a lunge that took it farther in left it
+/// there, as only a chase is followed by a step back ([`step_back`]) [design, #10552].
+pub fn lunge_stop(stop: f32, end: f32, measured: bool, backs: bool) -> f32 {
+    if measured && !backs { stop.max(end) } else { end }
 }
 
 /// Whether a target moving away at `retreat` units/s ([`target_away`]) backs away from the
@@ -2373,7 +2443,7 @@ pub(crate) fn fight(
     actors: Query<Fought>,
     (held, body, body_melee, body_away): Drawn,
     (muzzles, nodes, staged): (Query<(&Muzzle, &GlobalTransform)>, Query<&GlobalTransform>, crate::world::StagedHold),
-    (mut fire, mut strike, mut anims): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>),
+    (mut fire, mut strike, mut anims, mut knocks): (MessageWriter<ActorFire>, MessageWriter<ActorStrike>, MessageWriter<PlayAttack>, Option<MessageReader<Knockback>>),
     (mut times, shooters, door): (ResMut<AttackTimes>, Option<Res<crate::use_weapon::Shooters>>, Option<Res<nvf_play::seamless::Staged>>),
     (cstats, control, mut grenade_probe): (Option<Res<CombatStats>>, Option<Res<PlayerControl>>, ResMut<nvf_play::combat::held_grenade_probe::Probe>),
 ) {
@@ -2387,6 +2457,8 @@ pub(crate) fn fight(
     }
     // Blows blocked since last frame (docs/design/combat-ai.md §14.3).
     let blocked_blows: Vec<BlockedBlow> = std::mem::take(&mut combat.blocked_blows);
+    // Whom blows pushed back since last frame (`Push`).
+    let knocked: HashMap<u32, Knockback> = knocks.as_mut().map(|r| r.read().map(|k| (k.form_id, *k)).collect()).unwrap_or_default();
     // Who is crouched to fire: their eyes are lower (§14.2).
     let crouched_now: std::collections::HashSet<u32> = rt.game.awareness.crouching.iter().map(|a| a.0).collect();
     let mut guarding: HashMap<FormId, [f32; 2]> = HashMap::new();
@@ -2783,6 +2855,8 @@ pub(crate) fn fight(
                         run_up: RunUp::default(),
                         target_feet: None,
                         target_velocity: [0.0, 0.0],
+                        target_walk: [0.0, 0.0],
+                        push: None,
                         chased: None,
                         step_back: None,
                         anchor,
@@ -2984,7 +3058,7 @@ pub(crate) fn fight(
                     let to = [tfeet[0] - feet[0], tfeet[1] - feet[1]];
                     let chase = chase(stop, bodies, ahead);
                     keep_off = Some(chase.keep_off);
-                    let backs = backs_away(target_away(fighter.target_velocity, to));
+                    let backs = backs_away(target_away(fighter.target_walk, to));
                     // The chase over, it steps back to its usual distance, once.
                     if backs || fleeing || !g.fighter_sees(me, target) {
                         fighter.step_back = None;
@@ -4227,6 +4301,28 @@ pub(crate) fn fight(
                     fighter.walk_feet = Some(feet);
                     // How its target moves: this frame's step evened with the last
                     // (a frame without a physics step reads as standing still).
+                    if let Some(k) = knocked.get(&target.0) {
+                        fighter.push = Some(Push::begin(*k, fighter.push));
+                    }
+                    fighter.target_walk = match fighter.target_feet {
+                        Some((t, l)) if t == target && dt > 0.0 => {
+                            let step = [tfeet[0] - l[0], tfeet[1] - l[1]];
+                            let own = fighter.push.as_mut().map_or(step, |p| p.own_step(step, dt));
+                            if step[0].hypot(step[1]) > TARGET_SPEED_MAX * dt {
+                                [0.0, 0.0]
+                            } else {
+                                [0, 1].map(|i| (own[i] / dt + fighter.target_walk[i]) * 0.5)
+                            }
+                        }
+                        Some((t, _)) if t == target => fighter.target_walk,
+                        _ => {
+                            fighter.push = None;
+                            [0.0, 0.0]
+                        }
+                    };
+                    if fighter.push.is_some_and(|p| p.over()) {
+                        fighter.push = None;
+                    }
                     fighter.target_velocity = match fighter.target_feet {
                         Some((t, l)) if t == target && dt > 0.0 => {
                             let now = [(tfeet[0] - l[0]) / dt, (tfeet[1] - l[1]) / dt];
@@ -4243,15 +4339,21 @@ pub(crate) fn fight(
                         fighter.run_up = RunUp::default();
                     }
                     fighter.target_feet = Some((target, tfeet));
-                    // Where its walk stops short of the target: a lunge carries it no nearer.
+                    // Where its walk stops short of the target, and where a lunge does.
                     let stop = match (&arm, gap) {
                         (Arm::Creature(..), gap) => creature_spacing(gap.map(|gap| away - gap), reach).0,
                         (_, Some(gap)) => melee_spacing(away - gap, radii.unwrap_or(away - gap), reach).0,
                         (_, None) => reach * MELEE_SPACING_SHARE,
                     };
+                    let lunge_to = gap.map(|gap| {
+                        let end = lunge_end(away - gap, ahead);
+                        let to = [tfeet[0] - feet[0], tfeet[1] - feet[1]];
+                        let measured = matches!(arm, Arm::Creature(..)) && rigs.get(&id).is_some_and(|r| measured_body_reach(&r.skeleton).is_some());
+                        lunge_stop(stop, end, measured, backs_away(target_away(fighter.target_walk, to)))
+                    });
                     if let Some(p) = f.poses.get_mut(&id) {
                         p.stop = Some(stop);
-                        p.contact = gap.map(|gap| lunge_end(away - gap, ahead));
+                        p.contact = lunge_to;
                     }
                     f.stats.melee_closest = Some(f.stats.melee_closest.map_or(away, |c| c.min(away)));
                     // The blow's own time: its clip's, which a script may have moved.
@@ -4339,7 +4441,7 @@ pub(crate) fn fight(
                         let (stop_at, strike_at) = creature_spacing(gap.map(|gap| away - gap), reach);
                         let to = [tfeet[0] - feet[0], tfeet[1] - feet[1]];
                         // Where a lunge stops (`Fighters::lunge_room`).
-                        let contact = gap.map_or(stop_at, |gp| lunge_end(away - gp, ahead));
+                        let contact = lunge_to.unwrap_or(stop_at);
                         let retreat = target_away(fighter.target_velocity, to);
                         let run = residents.as_deref().map_or(f32::INFINITY, |r| r.alert_speeds(me).run * g.awareness.pace_of(me));
                         let closing = closing_speed(fighter.velocity, fighter.target_velocity, to, run * 1.1);
@@ -5326,6 +5428,10 @@ mod tests {
             let (stop, strike) = creature_spacing(None, creature_reach(Some(rnam), Some(skel), scale));
             assert!(stop < strike && (strike - original).abs() < 0.05 * original, "{skel} {strike} {original}");
         }
+        // The rows of 2026-12-28, with a made-up Attack Reach and scale.
+        for (folder, body) in [("deathclaw", 92.0), ("molerat", 86.0), ("nvgiantrat", 55.0)] {
+            assert_eq!(creature_reach(Some(80.0), Some(&format!("creatures/{folder}/skeleton.nif")), 1.5), (80.0 + body) * 1.5, "{folder}");
+        }
         assert_eq!(creature_reach(None, Some("creatures/dog/skeleton.nif"), 2.0), CREATURE_REACH * 2.0);
         assert_eq!(creature_body_reach(None), CREATURE_BODY_REACH);
         // Big bodies still keep their gaps.
@@ -5945,6 +6051,54 @@ mod tests {
         assert_eq!(lunge_end(44.0, 0.0), 44.0);
     }
 
+    /// #10552: a player who stands still and is pushed back by a blow does not back
+    /// away, whatever frames the push's steps fall in; one who runs while pushed does.
+    #[test]
+    fn a_pushed_target_does_not_back_away() {
+        let knock = Knockback::of(7, [1.0, 0.0, 0.0], 210.0, 1.0).unwrap();
+        let retreat = |own: f32, every: usize| {
+            let (dt, mut p, mut left, mut debt, mut v, mut most) = (1.0 / 60.0, Push::begin(knock, None), knock.secs, 0.0, own, 0.0f32);
+            for i in 0..90 {
+                debt += knock.step(left.max(0.0), dt) + own * dt;
+                left -= dt;
+                // The target moves only every so many frames, by all of it.
+                let step = if i % every == 0 { std::mem::take(&mut debt) } else { 0.0 };
+                v = (p.own_step([step, 0.0], dt)[0] / dt + v) * 0.5;
+                most = most.max(v);
+            }
+            assert!(p.over());
+            (v, most)
+        };
+        for every in [1, 2, 3] {
+            assert!(!backs_away(retreat(0.0, every).1), "a push alone, every {every}: {:?}", retreat(0.0, every));
+        }
+        assert!(backs_away(retreat(272.8, 1).0));
+        // A wall that stops the push: nothing owed outlasts it.
+        let mut p = Push::begin(knock, None);
+        (0..70).for_each(|_| assert_eq!(p.own_step([0.0, 0.0], 1.0 / 60.0), [0.0, 0.0]));
+        assert!(p.over());
+        // A second push takes over what the first still owes along its own way.
+        let first = Push { owed: 10.0, ..Push::begin(knock, None) };
+        assert_eq!(Push::begin(knock, Some(first)).owed, 10.0);
+        assert_eq!(Push::begin(Knockback { dir: [-1.0, 0.0], ..knock }, Some(first)).owed, 0.0);
+    }
+
+    /// #10552: a lunge at a standing target does not carry a creature nearer than it strikes
+    /// from in the original, where it then stayed.
+    #[test]
+    fn a_measured_creatures_lunge_ends_where_it_strikes_from() {
+        // Made up: a creature that reaches 160 units, blocks 72 apart.
+        let (stop, _) = creature_spacing(Some(72.0), 160.0);
+        assert_eq!(stop, 154.0);
+        assert_eq!(lunge_stop(stop, 82.0, true, false), stop, "it stays where its reach takes it");
+        assert_eq!(lunge_stop(stop, 82.0, true, true), 82.0, "a target backing away is followed");
+        assert_eq!(lunge_stop(stop, 82.0, false, false), 82.0, "a guessed reach does not hold it off");
+        assert_eq!(lunge_stop(70.0, 82.0, true, false), 82.0, "never nearer than its length");
+        for (path, measured) in [("nvgecko", true), ("deathclaw", true), ("nvmantis", false)] {
+            assert_eq!(measured_body_reach(&format!("creatures/{path}/skeleton.nif")).is_some(), measured, "{path}");
+        }
+    }
+
     /// #10552: once the target has stopped, it goes back to its usual distance.
     #[test]
     fn after_a_chase_a_creature_steps_back_to_its_usual_distance() {
@@ -6367,6 +6521,8 @@ mod tests {
             run_up: RunUp::default(),
             target_feet: None,
             target_velocity: [0.0, 0.0],
+            target_walk: [0.0, 0.0],
+            push: None,
             chased: None,
             step_back: None,
             anchor: [100.0, 200.0, 0.0],
