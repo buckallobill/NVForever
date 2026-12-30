@@ -6046,6 +6046,11 @@ fn not_in_hosts_world(drawn: &[(u32, [f32; 3])], heard: &HashSet<u32>, host: [f3
 fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
     let c = g.dialogue.as_ref()?;
     let line = c.line.as_ref()?;
+    // The host already sends the dying speaker's cry in world speech.
+    // Older guests would alternate it with this line every frame (#10854).
+    if g.is_dead(c.actor) && g.speech.iter().any(|s| !s.remote && s.speaker == c.actor) {
+        return None;
+    }
     g.data.infos.get(&line.info)?;
     // The later responses and the pauses between them (#9017).
     let after = g.seconds_after_response(c.actor, line.info, line.response);
@@ -9086,6 +9091,38 @@ mod tests {
     fn an_older_hosts_player_is_not_taken_for_this_one() {
         let hit = hit_view(&RelayedHit { target: FormId(0xFF00_0000), dealt: 12.0, weapon: None, location: -1, critical: false, power: false, limb: None, more: HitMore::default() });
         assert_eq!(hit_on_me(FormId::PLAYER_REF.0, &hit, Some(1)).by, FormId(PUPPET_REF));
+    }
+
+    #[test]
+    fn the_host_sends_only_the_cry_while_its_speaker_dies() {
+        use fnv_game::data::InfoDef;
+        use fnv_game::dialogue::{Conversation, Line};
+
+        let (actor, greeting) = (FormId(0x201), FormId(0x401));
+        let mut state = nvf_play::script::ScriptState::over_plugins_with(&[], |data| {
+            data.infos.insert(greeting, InfoDef { responses: vec![Default::default()], response_chars: vec![1], ..Default::default() });
+        });
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = Some(Conversation {
+            actor, through: None, choices: vec![], topic_list: false, lines: 1, then: None, ending: false,
+            line: Some(Line { topic: FormId(0x301), info: greeting, response: 0, remaining: 4.0 }),
+        });
+        let killer = FormId(0xFF00_0812);
+        let cry = speech(actor.0, Some(killer.0), 1.0);
+        let death = cry.info;
+        g.speech.push(cry);
+        assert_eq!(conversation_line(g).unwrap().info, greeting);
+        g.extra.entry(actor).or_default().dead = true;
+        let said: Vec<_> = g.speech.iter().cloned().chain(conversation_line(g)).collect();
+        let out = lines_out(&said, |r| (r == killer).then_some(1));
+        let heard = lines_in(&out, 0.0, Some(1));
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].info, heard[0].target), (death, Some(FormId::PLAYER_REF)));
+
+        g.speech[0].remote = true;
+        assert_eq!(conversation_line(g).unwrap().info, greeting, "remote speech is not forwarded");
+        g.speech.clear();
+        assert_eq!(conversation_line(g).unwrap().info, greeting);
     }
 
     /// The host's lines reach a guest as the host says them: its player is the host's
