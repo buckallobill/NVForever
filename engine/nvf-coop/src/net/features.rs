@@ -62,6 +62,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         5213 => Some("Casino Tables"),
         5574 => Some("Destruction Stages"),
         6009 => Some("Shared Scene Skip"),
+        6105 => Some("Story Item Pickups"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
         ACTS => Some("Attack and Reload Animations"),
@@ -297,6 +298,19 @@ mod tests {
         older.features.retain(|f| f.id != 7447);
         assert_eq!(current.select(&older), Err(Mismatch::Required(7447)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(7447)));
+    }
+
+    #[test]
+    fn story_pickups_require_agreement_in_both_directions() {
+        let current = Offer::default();
+        let id = 6105;
+        assert_eq!(feature_name(id), Some("Story Item Pickups"));
+        assert!(current.features.contains(&Feature { id, revision: 1, required: true }));
+        let mut older = current.clone();
+        older.without(id);
+        assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+        assert!(current.select(&current).unwrap().has(id));
     }
 
     #[test]
