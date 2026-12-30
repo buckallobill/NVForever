@@ -512,6 +512,13 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
 }
 
 impl ActorParts {
+    /// Supply an authored clip to downstream tests without reading a KF file.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_clip(&mut self, path: &str, clip: Clip) {
+        self.clips.insert(fnv_vfs::normalize(path), Some(Arc::new(clip)));
+    }
+
     /// Take in what worker threads finished: parts prepared (their assets into `models`'
     /// stores, the part into the cache) and skeletons read; drop skeletons nobody took in
     /// time. The number taken in.

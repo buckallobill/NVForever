@@ -55,7 +55,20 @@ or off is followed while the game runs.
   the inviter, naming a drinker; a rate for every kind; and, with the Extra co-op games off, none
   at all.
 
-## Where it is [design]
+## The sip (#5997)
 
-A contest's body animations (the drink itself) wait for a consume animation this tree does not
-have; the message that asks for it is sent and nothing reads it yet.
+- [documented] [Idles §§10, 11.4 and 17](idles.md) describe the ANIO link to an IDLE and
+  the standing drink clip shared by `BeerDrinkingStanding` and `SodaDrinkingStanding`.
+  [hypothesis] The objects named in #5997, `aoDrinkingStandingA` and
+  `aoDrinkingStandingB`, supply the hand prop. Check the links and grip in the win run.
+- [design] With Extra co-op games on, each participating screen uses its own shrink events
+  from the shared seed and roster. While loading or outside the bottle's bar interior,
+  stop existing sips and discard shrinks. Back at the bar, wait for a fresh shrink.
+  For an eligible drinker, play one pass of the standing drink on the local
+  third-person body, the NPC reference or the other player's puppet. Use the
+  puppet's exact root even if a second body shares its reference. Discard the
+  drink if that root is still unknown. Keep the IDLE number
+  so the usual animated object follows the hand. No inventory use, effect or extra packet.
+- [design] A fall or result takes precedence even on the drink tick. Getting up, a hit,
+  leaving, losing the screen or switching the games off cuts the sip and its prop. A new
+  idle, including the winner's dance, keeps its own place.
