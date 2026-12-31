@@ -17,14 +17,15 @@
 use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
 use crate::phase4a::{
-    ActorFrameIn, ActorPost, Phase4aAction, Phase4aHost, RigBalance, RigBodyState, RigInfo,
+    ActorFrameIn, ActorPost, Phase4aAction, Phase4aHost, RigBalance, RigBodyState, RigCommand,
+    RigInfo, RigRefusal,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, PoisonError};
 
 /// Format version of a capture file.
-pub const CAPTURE_VERSION: u32 = 1;
+pub const CAPTURE_VERSION: u32 = 2;
 
 /// Calls kept in one capture at most (about a minute of two stages at 60
 /// frames a second for a few mods); later calls are not kept.
@@ -38,6 +39,7 @@ pub enum Answer {
     RigBalance(Option<RigBalance>),
     MotionLoad(Option<f32>),
     DebugShown(Option<bool>),
+    RigCommand(Result<(), RigRefusal>),
 }
 
 /// What a captured call sent.
@@ -81,8 +83,8 @@ impl Capture {
     pub fn from_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
         let c: Capture = postcard::from_bytes(bytes)?;
         anyhow::ensure!(
-            c.version == CAPTURE_VERSION,
-            "capture format {} (this build reads {CAPTURE_VERSION})",
+            (1..=CAPTURE_VERSION).contains(&c.version),
+            "capture format {} (this build reads 1 through {CAPTURE_VERSION})",
             c.version
         );
         Ok(c)
@@ -102,7 +104,7 @@ pub fn digest(value: &impl std::fmt::Debug) -> u64 {
 struct Tape {
     recording: bool,
     recorded: Vec<Answer>,
-    replaying: bool,
+    replay_version: Option<u32>,
     queued: VecDeque<Answer>,
     /// Host calls in a replay that found no matching answer.
     missed: usize,
@@ -145,15 +147,23 @@ impl TapeHost {
 
     /// Answer the next call's host calls from `answers`.
     pub fn begin_replay(&self, answers: Vec<Answer>) {
+        self.begin_versioned_replay(CAPTURE_VERSION, answers);
+    }
+
+    pub(crate) fn begin_versioned_replay(&self, version: u32, answers: Vec<Answer>) {
         let mut t = self.tape();
-        t.replaying = true;
+        t.replay_version = Some(version);
         t.queued = answers.into();
+    }
+
+    pub(crate) fn replaying(&self) -> bool {
+        self.tape().replay_version.is_some()
     }
 
     /// Stop replaying; host calls that found no answer, and answers left over.
     pub fn end_replay(&self) -> (usize, usize) {
         let mut t = self.tape();
-        t.replaying = false;
+        t.replay_version = None;
         let left = t.queued.len();
         t.queued.clear();
         (std::mem::take(&mut t.missed), left)
@@ -171,7 +181,7 @@ impl TapeHost {
     {
         {
             let mut t = self.tape();
-            if t.replaying {
+            if t.replay_version.is_some() {
                 return match t.queued.pop_front().and_then(unwrap) {
                     Some(v) => v,
                     None => {
@@ -213,6 +223,23 @@ impl Phase4aHost for TapeHost {
 
     fn read_game_clip(&self, path: &str) -> Result<crate::phase4a::GameClip, String> {
         self.inner.read_game_clip(path)
+    }
+
+    fn check_rig_command(&self, owner: &OwnerScope, command: &RigCommand) -> Result<(), RigRefusal> {
+        // Version 1 queued every locally valid command. Do not consume the
+        // next read's answer or consult the replay machine's world.
+        if self.tape().replay_version == Some(1) {
+            return Ok(());
+        }
+        self.answer(
+            || self.inner.check_rig_command(owner, command),
+            Answer::RigCommand,
+            |a| match a {
+                Answer::RigCommand(v) => Some(v),
+                _ => None,
+            },
+            || Err(RigRefusal::MissingRig),
+        )
     }
 
     fn rig_info(&self, actor: u32) -> Option<RigInfo> {
@@ -333,7 +360,11 @@ pub struct ReplayReport {
 
 impl ReplayReport {
     pub fn reproduced(&self) -> bool {
-        self.calls > 0 && self.matched == self.calls - self.skipped && self.skipped == 0
+        self.calls > 0
+            && self.skipped == 0
+            && self.matched == self.calls
+            && self.missed_answers == 0
+            && self.unused_answers == 0
     }
 }
 
@@ -366,6 +397,24 @@ mod tests {
         // Asked in another order than taped: no answer, counted.
         assert_eq!(tape.rig_info(7), None);
         assert_eq!(tape.end_replay(), (1, 0));
+    }
+
+    #[test]
+    fn rig_decisions_keep_the_following_read_in_step_on_both_tape_versions() {
+        use crate::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        let owner = OwnerScope::new(SessionEpoch::FIRST, "m", InstanceGeneration(1), TierKind::Motion);
+        let cmd = RigCommand::HitReactions { actor: 7, engine: false };
+        let tape = TapeHost::new(Arc::new(Live));
+        let refused = Err(RigRefusal::MissingBody(3));
+        tape.begin_replay(vec![Answer::RigCommand(refused), Answer::DebugShown(Some(false))]);
+        assert_eq!(tape.check_rig_command(&owner, &cmd), refused);
+        assert_eq!(tape.debug_shown(), Some(false));
+        assert_eq!(tape.end_replay(), (0, 0));
+        tape.begin_versioned_replay(1, vec![Answer::DebugShown(Some(false))]);
+        assert_eq!(tape.check_rig_command(&owner, &cmd), Ok(()));
+        assert_eq!(tape.debug_shown(), Some(false));
+        assert_eq!(tape.end_replay(), (0, 0));
+        assert_eq!(tape.check_rig_command(&owner, &cmd), Err(RigRefusal::MissingRig));
     }
 
     #[test]

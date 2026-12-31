@@ -435,6 +435,10 @@ pub struct IdleHolds {
     /// somewhere else since its last update. A package's end idle is not played out there
     /// (`end_idles.rs`).
     pub moved: HashSet<u32>,
+    /// Written by `residents.rs`: the NPCs a code mod's rig has off their feet
+    /// (`codemod_rig.rs`). What they play stops and nothing starts, but for an idle a
+    /// script asked for ([`stops_when_fallen`]) [design, #10995].
+    pub limp: HashSet<u32>,
 }
 
 /// How far (units, across the ground) an idle's `Bip01 NonAccum` must take the body from
@@ -1521,7 +1525,7 @@ pub fn drive(
         // Shown dead, or knocked out until it has got up: what it was playing stops, but
         // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
         // with its marker's or package's idle (#7043).
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| (fallen.contains(e) || holds.limp.contains(&v.0)) && stops_when_fallen(c.source)) {
             c.play.stop();
         }
         // Out cold (set unconscious too): its fidget stops ([`stops_when_out_cold`]).
@@ -1687,6 +1691,8 @@ pub fn drive(
     for (r, _) in &st.waiting {
         busy.insert(r.actor.0, true);
     }
+    // Nor does one limp in a code mod's rig choose any.
+    busy.extend(holds.limp.iter().map(|&a| (a, true)));
 
     // Collections: the standing residents', the seated ones of Find and Use Item At packages
     // (`seated_idlers`), and the player's under a script package.
@@ -2090,6 +2096,7 @@ pub fn drive(
     let fresh = std::mem::take(&mut game.idle_requests);
     let mut requests: Vec<(IdleRequest, Option<std::time::Instant>)> = std::mem::take(&mut st.waiting).into_iter().map(|(r, t)| (r, Some(t))).collect();
     requests.extend(fresh.into_iter().map(|r| (r, None)));
+    requests.retain(|(r, _)| !holds.limp.contains(&r.actor.0) || !stops_when_fallen(r.source));
     if !requests.is_empty() {
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let drawn: HashMap<u32, Entity> = actors.iter().map(|(e, v, ..)| (v.0, e)).collect();

@@ -1,5 +1,52 @@
 # Code mod gameplay interfaces
 
+## Physical rig commands (API 0.4, #10632)
+
+[documented] The five motion writes in `schemas/codemod/wit-v04/world.wit`
+already return a result. The gameplay instance owns the handle. A death hold
+leaves a dead actor under mod control until handoff. See
+`docs/design/code-mods-0.4-animation.md` §§5.3, 16–17. Sections 20 and 26
+cover a separate co-op design. This change sends no rig data to peers.
+
+[design] After checking arguments, call membership and limits, consult the
+engine before queueing a write. A guest cannot drive a shared NPC. Require
+the calling generation's gameplay handle. Suspension takes precedence over
+missing physics so a corpse handoff still reports why control was lost.
+Check every requested index against built bodies, including holes. Success
+means queued, with no guarantee that a motor can turn a joint next step.
+Recheck authority before finalize, including current idles and furniture
+use. Keep earlier refusals for the frame. A new suspension suppresses fresh
+and held poses and animation keys. Both suspension and a switch to guest
+control can invalidate rig writes queued earlier in the frame. The original driver
+handle must still be live for a distant pose to be used.
+Count refused queries against the 256-command limit to bound capture size.
+Version 2 tapes include each engine decision in order. Version 1 had no
+decision queries and replays with its original queue semantics.
+Replay requires matching outputs with no missing or unused answers.
+
+[design] A loaded NPC whose root is powered or limp uses the last physics
+root for distance. Beyond ordinary motion range keep up to four distant
+roots per mod at the existing slowest cadence, nearest first, breaking ties
+by actor ID. Four is a provisional budget for a small group. Only the
+current root driver's live rig and pose claim qualify for extra updates.
+Losing the pose claim alone leaves distance measured at the physics root.
+If another handle keeps the rig alive after the driver leaves, return the
+root to animation and stand the actor up unless a new root command succeeds
+in the same step. If its last rig handle goes, stand a living actor up
+there too, and keep the rig until its bones have eased back into the pose.
+While its root is off animation an NPC's walk waits: it neither moves nor
+goes through doors, and it plays no idle but one a script asks for. It goes on from where it stood up, and takes up its
+package afresh if that is on another level, as after a knockout.
+Do not stand up the dead, the unconscious, an actor out of the world or a
+guest's copy of an NPC. If a travel or a script puts a limp actor elsewhere,
+drop the rig without moving the actor; build it again there if a mod still
+holds it. A suspended distant root does not spend a slot. A death
+hold still qualifies.
+Keep the walking transform for movement and displacement calculations.
+This state is transient and never enters saves.
+
+## Gameplay events
+
 [design] The host delivers each gameplay event to subscribers in mod load order,
 once per mod even if several filters match. Each mod can register up to 256
 distinct filters by event kind, optional subject reference and optional form.

@@ -761,7 +761,8 @@ bodies' poses. [design]
   attack (`npc_combat.rs`). Powering only an arm leaves the actor on its feet. Setting
   the root body kinematic again moves the character under the pelvis (the ground below
   it, checked as `npc_spot` checks a spot; for the player `place_player`); the get-up
-  clip is the mod's to play.
+  clip is the mod's to play. So does letting go of the last rig handle on a living
+  actor; the rig then stays for the 0.2 s its bones ease back.
 - Death and knock-outs: an actor that gets a corpse leaves its rig to the engine's
   ragdoll, built again from the bones' pose then (the bodies' velocity is not carried
   over). After a knock-out the rig is built again while the mod holds it. Nothing of a
@@ -783,7 +784,10 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
   batches, rig layout and body states) and a digest of its checked result (keys and rig
   commands included). Skeletons are sent again when it starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
-  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 1).
+  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard). Version 2 also
+  records acceptance or refusal of each locally valid physical rig command. Replay
+  still reads version 1, which queued all such commands without asking the engine.
+  See [physical rig commands](../spec-notes/code-mod-gameplay.md).
   [design]
 - **Replay.** `fnvtool codemod motion-replay <mod folder> <capture> [--budget-ms N]` loads
   the mod without a game (its settings from the engine home's `codemods.ini`; package
