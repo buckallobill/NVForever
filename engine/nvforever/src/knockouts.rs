@@ -268,7 +268,7 @@ fn show_knockouts(
                 // Pushed again while it lies: shove the body.
                 if let Some(dv) = rt.game.take_shove(id) {
                     if let Some((pelvis, _)) = pelvis_head(rig, &globals) {
-                        pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point: nvf_play::space::to_game(pelvis), dv });
+                        pushes.write(nvf_play::combat::ActorPush { form_id: r.0, point: nvf_play::space::to_game(pelvis), dv, blast: None });
                     }
                 }
                 // A script moved it: it gets up there.

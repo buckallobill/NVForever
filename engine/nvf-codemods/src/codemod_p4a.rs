@@ -2269,6 +2269,7 @@ mod tests {
             form_id: 7,
             point: [1.0, 2.0, 3.0],
             dv: [0.0, 30.0, 40.0],
+            blast: None,
         }];
         let out = hit_events(
             &[

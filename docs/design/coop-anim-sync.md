@@ -94,6 +94,7 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 | Tag | Act | What it says |
 |---|---|---|
 | 6 | dies | A blow killed it: its hit location, and the shove its body took (point and change of velocity, whole game units) |
+| 9 | dies with a blast shove | The same fields as tag 6 when the shove includes a guest's blast |
 
 - That it is dead goes on the reliable stream as before. This says of what: the copy's death is
   given the blow's hit location, and its body the shove once it falls as a ragdoll, waiting up
@@ -103,6 +104,11 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The two games' ragdolls still fall by their own physics from slightly different poses, so
   the body lands about the same way and not in the same spot; where it comes to rest is told
   as before (`corpses_out`).
+- A guest's blast can push a dying NPC on the host. Its death report uses tag 9
+  so older guests skip a shove their own blast may already have applied. Both
+  tags use the same death count. If several pushes combine in that frame,
+  the whole report uses tag 9. The reliable death and resting pose still reach
+  older guests. A death with neither a shove nor a hit location needs no act.
 - A guest moves a body that died in sight to the host's place only while nobody there sees it
   (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
   for half a second, and the body not being looted. One the guest carried stays where it was
@@ -113,10 +119,6 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - [design] The host's rest already includes the fall and its blow. The guest puts it back
   asleep without lifting or dropping it to fit local ground. A later hit, grab or scripted
   move can move it again. A new destination starts its own half second out of view.
-- A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
-  of. A blast strikes no one part of the body, and this engine does not throw somebody the
-  blast itself kills, on the host either, so the body drops where it stood in both games. An
-  NPC that a blast knocks down and does not kill is #9904.
 
 ## Knockdowns that throw
 
@@ -141,8 +143,7 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   there was a throw to tell. Lost, or told by nobody (a host without
   the tag), the copy falls where it stands and gets up at the host's place, as before. Where it
   comes to rest is always the host's; the two falls may differ a little.
-- This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
-  is none to tell.
+- A guest's lethal blast uses the death report above. Tag 7 is for knockdowns.
 
 ## Not covered
 
