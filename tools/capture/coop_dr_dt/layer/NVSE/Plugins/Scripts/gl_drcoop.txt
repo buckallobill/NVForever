@@ -1,0 +1,6 @@
+CallAfterSeconds 1 (CompileScript "drcoop_start.gek")
+CallAfterSeconds 90 (CompileScript "drcoop_dr30.gek")
+CallAfterSeconds 135 (CompileScript "drcoop_dr30.gek")
+CallAfterSeconds 3 (CompileScript "drcoop_say.gek")
+CallAfterSeconds 92 (CompileScript "drcoop_say.gek")
+CallAfterSeconds 137 (CompileScript "drcoop_say.gek")

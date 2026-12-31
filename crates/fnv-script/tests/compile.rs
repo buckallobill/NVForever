@@ -273,6 +273,21 @@ fn extender_precedence_follows_the_operator_table() {
     assert_eq!(l[4], "(v1 Set= (Neg (Not v2)))");
 }
 
+/// A plain `if`, `elseif` or `set` that calls an extender function is still the original's
+/// line: `||` binds tighter than `&&`, as in one without. `if eval` and `let` are not.
+#[test]
+fn a_plain_line_calling_an_extender_function_groups_or_first() {
+    let l = lets("int a\nint b\nbegin GameMode\nif a && 1 || IsKeyPressed 14\nelseif IsKeyPressed 14 && a == 0 && b == 2 || b == 6\nendif\nif eval IsKeyPressed 14 && 1 || 2\nendif\nset a to IsKeyPressed 14 && 1 || 2\nlet a := IsKeyPressed 14 && 1 || 2\nif (a && 1) || IsKeyPressed 14\nendif\nend");
+    let ops = |s: &str| s.replace("IsKeyPressed(14)", "K");
+    let l: Vec<String> = l.iter().map(|s| ops(s)).collect();
+    assert_eq!(l[0], "if (v1 And (1 Or K))");
+    assert_eq!(l[1], "if ((K And (v1 Eq 0)) And ((v2 Eq 2) Or (v2 Eq 6)))");
+    assert_eq!(l[2], "if ((K And 1) Or 2)", "if eval keeps the extender's order");
+    assert_eq!(l[3], "(v1 Set= (K And (1 Or 2)))");
+    assert_eq!(l[4], "(v1 Set= ((K And 1) Or 2))", "let keeps the extender's order");
+    assert_eq!(l[5], "if ((v1 And 1) Or K)", "parentheses decide");
+}
+
 #[test]
 fn a_functions_argument_is_an_operand() {
     // [documented: Inline Expression] `Player.GetActorValue Health + 50` is

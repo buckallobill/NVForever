@@ -267,6 +267,50 @@ decided this frame (a pose's inputs, say), as bytes the mod encodes itself.
 - `init` runs on both instances: call gameplay APIs there only when they succeed
   (the visual instance's calls return `wrong-stage`).
 
+## Equipping a spawned actor
+
+[design] With `content.define` and `game.write`, you can dress an actor in the
+callback that spawns it. A host transaction rollback discards the queued requests.
+The Luau host logs errors in `on_event` and `on_event_v02` and returns normally,
+so earlier requests can still commit. To cancel the spawn if an equipment call
+raises an error, release its handle before propagating the error. Here `npcBase`
+carries both items.
+
+```luau
+local actor = assert(content.spawn_world_ref({
+    base = npcBase, position = { x = 0, y = 0, z = 0 },
+    rotation = { x = 0, y = 0, z = 0 }, scale = 1,
+}))
+local ok, reason = pcall(function()
+    actors.unequip(actor.ref_id, oldHat, true)
+    actors.equip(actor.ref_id, newHat, true)
+end)
+if not ok then
+    assert(mod_scope.release_handle(actor.handle))
+    error(tostring(reason))
+end
+```
+
+[design] You can queue up to 64 changes per pending spawn. The next call
+raises a Luau error, as does a call when the callback's 4,096-action queue
+is full. Releasing the spawn before placement drops its queue. If placement
+fails, the engine discards the queue silently. After placement it runs the
+equipment commands in order and warns only on errors they return. For example,
+trying to equip an item the actor lacks can do nothing without a warning.
+
+[design] Before placement, `actors.equipped` returns an empty list. In API 0.3.1
+and later, `actors.get_equipped_weapon` reports `NotFound`. With `game.read`, you
+can check both in the same callback as the example above.
+
+```luau
+local worn = actors.equipped(actor.ref_id) -- empty list
+local weapon, err = actors.get_equipped_weapon(actor.ref_id) -- nil, err.code == "not-found"
+```
+
+[design] After placement the same ID addresses the live actor, as it does for
+`refs.position` and `inventory.count`. Only the spawning mod can use its alias
+for equipment. Ordinary actor IDs still take effect immediately.
+
 ## Dialogue actions and exits
 
 > **Warning [design]:** In `dialogue-audio`, `choice.goodbye = true` closes

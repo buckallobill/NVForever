@@ -1848,6 +1848,13 @@ pub struct PlayerState {
     /// What this character was paid of its hosts' awards (`crate::coop_rewards::CoopAwards`).
     #[serde(skip_serializing_if = "crate::coop_rewards::CoopAwards::is_empty", default)]
     pub coop_awards: crate::coop_rewards::CoopAwards,
+    /// What co-op quests lent this character (`crate::coop_loans`).
+    #[serde(skip_serializing_if = "crate::coop_loans::CoopLoans::is_empty", default)]
+    pub coop_loans: crate::coop_loans::CoopLoans,
+    /// What the quests of this world lent the other players while it was a co-op host's
+    /// (`crate::coop_loans`): the world's, not the character's.
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub coop_lent: Vec<crate::coop_loans::Loan>,
     /// SetPCCanUsePowerArmor.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
     pub power_armor: bool,
@@ -3119,6 +3126,10 @@ pub struct Game<'a> {
     /// VATS mode's state and the marked shot leaving now, as the engine says
     /// (`crate::vats`). Not part of the saved state: the mode is never saved.
     pub vats: crate::vats::VatsState,
+    /// Real-time V.A.T.S. was just opened. It marks no targets, so [`Game::side_menu`] stays
+    /// clear; the `Begin MenuMode 1056` blocks run once for it in the next [`Game::tick`],
+    /// as scripts note there that V.A.T.S. has been used [design].
+    pub vats_opened: bool,
     /// The weather scripts forced or set, and the one the engine shows
     /// (`crate::weather`). Not part of the saved state yet.
     pub weather: crate::weather::WeatherState,
@@ -3272,6 +3283,15 @@ pub struct Game<'a> {
     /// in it yet. A speaker's own next line (`Game::continue_own_line`) acts only then;
     /// single player behaves as before it [design: co-op only].
     pub coop_game: bool,
+    /// What the script that killed the player owned before it did, for the co-op revive or
+    /// respawn to give back (`crate::resurrect`, "A script's own death"). Not saved.
+    pub scripted_death: Option<crate::resurrect::ScriptedDeath>,
+    /// Script runs going on, one inside the other (`Game::script_run_begins`).
+    pub(crate) script_runs: u32,
+    /// Script and deadline for each instance held after a co-op revive or respawn. Not saved.
+    pub scripted_holds: BTreeMap<InstKey, (Option<FormId>, f64)>,
+    /// Repeatable stage entries have a result unit but no persistent instance.
+    pub(crate) scripted_stage_holds: BTreeMap<UnitId, f64>,
     /// A co-op game in which another player is still in play: a menu or conversation of this
     /// player does not stop game time or the GameMode blocks (`Game::time_held`). Set by the
     /// co-op layer each frame; single player never sets it.
@@ -5378,6 +5398,7 @@ impl<'a> Game<'a> {
             locks: Default::default(),
             senses: Default::default(),
             vats: Default::default(),
+            vats_opened: false,
             weather: crate::weather::WeatherState::cold_start(data),
             ui: Default::default(),
             console_requests: Vec::new(),
@@ -5424,6 +5445,10 @@ impl<'a> Game<'a> {
             coop_cells: BTreeSet::new(),
             own_cells: BTreeSet::new(),
             coop_game: false,
+            scripted_death: None,
+            script_runs: 0,
+            scripted_holds: BTreeMap::new(),
+            scripted_stage_holds: BTreeMap::new(),
             world_runs_in_menu: false,
             shot_for_player: None,
             coop_effects: None,
@@ -5677,7 +5702,7 @@ impl<'a> Game<'a> {
             EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. } => self.coop_rewards.took_from_player(),
             EventKind::StageSet { quest, stage, .. } => self.coop_rewards.quest_moved(quest, Some(stage)),
             // A co-op host's failed quest, for its guests.
-            EventKind::QuestFailed { quest, .. } if self.coop_rewards.on => self.coop_rewards.ended.push((quest, true)),
+            EventKind::QuestFailed { quest, .. } if self.coop_rewards.on && !self.scripted_teardown(quest) => self.coop_rewards.ended.push((quest, true)),
             _ => {}
         }
         // Caps for the player: part of a completed quest's reward for co-op guests.
@@ -5687,6 +5712,12 @@ impl<'a> Game<'a> {
             // quest items included (`crate::coop_rewards`) [design].
             Some((item, count)) if self.coop_rewards.on => self.coop_rewards.hand_out(item, count),
             _ => {}
+        }
+        // What a guest's talk gives is lent to that guest (`crate::coop_loans`).
+        if let (Some(guest), true, EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, .. }) = (self.party.acting, self.coop_rewards.on, &kind) {
+            if *item != crate::coop_rewards::CAPS {
+                self.coop_rewards.hand_out_to(*item, *count, Some(guest));
+            }
         }
         // JohnnyGuitar's failed-quest and reputation handlers (`crate::nvse_jg8`).
         let jg8 = self.jg8_from_event(&kind);
@@ -5804,6 +5835,9 @@ impl<'a> Game<'a> {
     /// "New Game" menu starts is a separate input, scripts.md §8]; the placed actors that
     /// start as corpses are dead ([`Game::lay_out_corpses`]).
     pub fn new_game(&mut self) {
+        self.scripted_death = None;
+        self.scripted_holds.clear();
+        self.scripted_stage_holds.clear();
         self.clear_console_locals();
         // IsNewGame (`crate::nvse_unlisted2`): until a save is loaded.
         self.other.unlisted2.new_game = true;
@@ -5926,6 +5960,10 @@ impl<'a> Game<'a> {
     ///   finished House quests at VMQHouse's 200; docs/spec-notes/scripts.md §5,
     ///   observer check 8576-fail-stage-after-complete].
     pub fn set_stage(&mut self, q: FormId, stage: i32) -> bool {
+        self.script_run_begins(|g| g.set_stage_in_scope(q, stage))
+    }
+
+    fn set_stage_in_scope(&mut self, q: FormId, stage: i32) -> bool {
         let data = self.data;
         let Some(def) = data.quests.get(&q) else { return false };
         let Some(entries) = def.stages.get(&stage) else {
@@ -5938,7 +5976,7 @@ impl<'a> Game<'a> {
         }
         // Completed before this call, and not by a fail: a Fail Quest flag of this stage
         // leaves it so (above, #8576).
-        let was_completed = self.quests.get(&q).is_some_and(|s| s.completed && !s.failed);
+        let was_completed = self.completed_before_stage(q);
         if !self.quest(q).completed {
             self.start_quest(q);
         }
@@ -5966,6 +6004,10 @@ impl<'a> Game<'a> {
         let label = format!("QUST {q} stage {stage}");
         let mut ran = Vec::new();
         for (i, e) in entries.iter().enumerate() {
+            // Keep the result and its flags together. Other entries can still run.
+            if repeated && e.unit.is_some_and(|u| self.scripted_stage_holds.get(&u).is_some_and(|until| self.time < *until)) {
+                continue;
+            }
             // Stage conditions run on the player [hypothesis].
             if self.conditions_pass(&e.conditions, player, player, &label) {
                 ran.push(i);
@@ -5984,11 +6026,12 @@ impl<'a> Game<'a> {
                 // (`crate::coop_rewards::Gift`).
                 let outer = self.coop_rewards.stage.replace((q, stage));
                 let from = self.coop_source.replace(source);
-                self.run_result(u, RunCtx { quest: Some(q), ..Default::default() });
+                self.run_result_in_scope(u, RunCtx { quest: Some(q), ..Default::default() });
                 self.coop_source = from;
                 self.coop_rewards.stage = outer;
             }
             if e.flags & STAGE_COMPLETE != 0 {
+                self.scripted_quest_outcome(q, false);
                 let s = self.quest(q);
                 if !s.completed {
                     s.completed = true;
@@ -6005,6 +6048,7 @@ impl<'a> Game<'a> {
             if e.flags & STAGE_FAIL != 0 && was_completed {
                 tracing::info!("quest: {q} stage {stage} has the Fail Quest flag, but the quest was already completed: it stays completed");
             } else if e.flags & STAGE_FAIL != 0 {
+                self.scripted_quest_outcome(q, true);
                 // A Fail Quest stage also reads as completed (GetQuestCompleted 1)
                 // [observed: VMS16's fail stage 110, `L5.quest.stage_order`].
                 let s = self.quest(q);
@@ -6109,8 +6153,12 @@ impl<'a> Game<'a> {
         let (d1, c1) = (o.displayed, o.completed);
         let added = named && !state.journal_added && (d1 || c1);
         state.journal_added |= added;
+        if named && ((d1 && !d0) || (c1 && !c0)) {
+            self.scripted_journal_added(q);
+        }
         if first_touch {
             // the objective first touched most recently [hypothesis: #9930]
+            self.scripted_objective_touched(q);
             self.other.last_current_objective = index;
         }
         if displayed.is_some() && d0 != d1 {
@@ -6197,6 +6245,19 @@ impl<'a> Game<'a> {
     /// Store into a variable as given, whatever its declared type (xNVSE's SetVariable).
     pub fn store_raw(&mut self, key: InstKey, script: Option<FormId>, index: u16, v: Value) {
         self.instance(key, script).vars.insert(index, v);
+        if self.scripted_death.is_some() {
+            self.scripted_death_wrote(key, index, v);
+        }
+    }
+
+    /// Added variables keep the value as given. Only an undeclared slot falls back
+    /// to the letter in the instruction.
+    pub(crate) fn integer_slot(&self, script: Option<FormId>, index: u16) -> Option<bool> {
+        let s = script?;
+        match self.data.script(s).and_then(|c| c.var_type(index)) {
+            Some(ty) => Some(matches!(ty, VarType::Int)),
+            None => self.added_var_name(s, index).map(|_| false),
+        }
     }
 
     /// Store into a variable by its declared type: integer variables truncate (see
@@ -6206,19 +6267,12 @@ impl<'a> Game<'a> {
     /// `array_var` type is a `String`); this runs for every `Set` into an instance's
     /// variable [observed: 2026-12-12, the script profiler, 244-plugin load order].
     pub fn store(&mut self, key: InstKey, script: Option<FormId>, index: u16, v: Value, unit: &str, letter_int: bool) {
-        let data = self.data;
-        let decl = script.and_then(|s| data.script(s)).and_then(|c| c.var_type(index));
-        let is_added = script.is_some_and(|s| self.added_var_name(s, index).is_some());
-        if script.is_some() && decl.is_none() && !is_added {
+        let int = self.integer_slot(script, index);
+        if script.is_some() && int.is_none() {
             self.emit(EventKind::UndeclaredVariable { owner: key.label(), index, unit: unit.to_string() });
         }
-        let int = match decl {
-            Some(VarType::Int) => true,
-            Some(_) => false,
-            None => !is_added && letter_int,
-        };
-        let v = if int { Value::Num(to_int_storage(v.num()) as f64) } else { v };
-        self.instance(key, script).vars.insert(index, v);
+        let v = if int.unwrap_or(letter_int) { Value::Num(to_int_storage(v.num()) as f64) } else { v };
+        self.store_raw(key, script, index, v);
     }
 
     pub fn var_name(&self, script: Option<FormId>, index: u16) -> Option<String> {
@@ -6381,7 +6435,7 @@ impl<'a> Game<'a> {
     /// Run statements; returns whether the run ended with `Return` (or a function that
     /// acts as one).
     fn exec(&mut self, unit: &'a Compiled, stmts: &'a [Stmt], locals: Locals, ctx: RunCtx) -> bool {
-        self.exec_at(unit, stmts, locals, ctx, None).0
+        self.script_run_begins(|g| g.exec_at(unit, stmts, locals, ctx, None).0)
     }
 
     /// [`Game::exec`], from the start or (`resume`) after the place a ScriptWait left;
@@ -6430,16 +6484,22 @@ impl<'a> Game<'a> {
     /// Run a result script (quest stage, dialogue, package, terminal): the top-level
     /// statements, with temporary locals.
     pub fn run_result(&mut self, unit: UnitId, ctx: RunCtx) {
+        self.script_run_begins(|g| g.run_result_in_scope(unit, ctx));
+    }
+
+    /// A stage owns all its entries and flags through the end of SetStage.
+    fn run_result_in_scope(&mut self, unit: UnitId, ctx: RunCtx) {
         let c = self.data.unit(unit);
         self.cover_result(|| c.key());
         // What it gives the player is its quest's co-op reward (`crate::coop_rewards`).
         let before = self.coop_rewards.paying(ctx.quest);
         let caps = |g: &Self| g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map_or(0, |i| i.count(crate::coop_rewards::CAPS));
         let caps_before = if self.coop_rewards.on { caps(self) } else { 0 };
-        self.exec(c, &c.program.top, Locals::Temp(BTreeMap::new()), ctx);
+        self.exec_at(c, &c.program.top, Locals::Temp(BTreeMap::new()), ctx, None);
         if self.coop_rewards.on && before.is_none() {
             let bought = caps(self) < caps_before;
             self.coop_rewards.handed_out(bought);
+            self.coop_settle_run();
         }
         self.coop_rewards.paying(before);
     }
@@ -8385,6 +8445,7 @@ impl<'a> Game<'a> {
                 _ => {}
             }
             self.coop_rewards.close_script();
+            self.coop_settle_run();
         }
         self.other.jip14.item_running = before;
         ran
@@ -8412,11 +8473,22 @@ impl<'a> Game<'a> {
     /// [`Game::run_event`]; with `coded_only`, only the blocks with a parameter run (the
     /// side menus' `Begin MenuMode 1007` and `1056`, [`Game::side_menu`]).
     fn run_blocks(&mut self, key: InstKey, script: FormId, event: u16, subject: Option<Value>, ctx: RunCtx, coded_only: bool) -> bool {
+        self.script_run_begins(|g| g.run_blocks_in_scope(key, script, event, subject, ctx, coded_only))
+    }
+
+    fn run_blocks_in_scope(&mut self, key: InstKey, script: FormId, event: u16, subject: Option<Value>, ctx: RunCtx, coded_only: bool) -> bool {
         let data = self.data;
         let Some(unit) = data.enabled_script(script) else { return false };
         // SetScriptDisabled and SetScriptEventDisabled (`crate::nvse_jip10`).
         if self.script_blocked(key, script, event) {
             return false;
+        }
+        // The script that killed the player, just after the player came back (`crate::resurrect`).
+        if self.scripted_death_holds(key, script, event) {
+            return false;
+        }
+        if self.scripted_death.is_some() {
+            self.scripted_death_dispatch(key, script, event);
         }
         let outer_quest_pass = self.guest_quest_pass;
         let quest = matches!(key, InstKey::Quest { .. });
@@ -8443,6 +8515,7 @@ impl<'a> Game<'a> {
                     continue;
                 }
                 resume = self.jip.waits.remove(&key).map(|w| w.at);
+                self.scripted_death_resumes(key);
             }
             self.instance(key, Some(script));
             self.cover_block(|| unit.key(), i);
@@ -8461,6 +8534,7 @@ impl<'a> Game<'a> {
             // One waiting block per script: a new wait ends the old one [documented].
             if let Some((n, at)) = wait {
                 self.jip.waits.insert(key, crate::jip_events::Waiting { script, block: i, left: n.max(1), at });
+                self.scripted_death_waits(key);
             }
             // Return ends the script for this run, not just its block: a later block
             // of the same event does not run [documented: GECK wiki Adding an Options
@@ -8931,10 +9005,13 @@ impl<'a> Game<'a> {
             self.run_frame_blocks(true, dt, world_logic, false);
         }
         // NVForever's VATS is no menu: its `Begin MenuMode 1056` blocks run beside
-        // GameMode while it marks (`menus::VATS`).
+        // GameMode while it marks, or once when Real Time opens (`menus::VATS`).
         let held = |g: &Game| !in_menu && g.time_held();
-        if !in_menu && !held(self) && self.side_menu() == Some(menus::VATS) {
-            self.side_blocks(menus::VATS);
+        if !in_menu && !held(self) {
+            let opened = std::mem::take(&mut self.vats_opened);
+            if opened || self.side_menu() == Some(menus::VATS) {
+                self.side_blocks(menus::VATS);
+            }
         }
         // Abilities and worn enchantments follow the loaded actors and what they wear,
         // menus included (an item equipped in the Pip-Boy).
@@ -13317,6 +13394,7 @@ impl<'a> Game<'a> {
             corpses_laid_out: self.corpses_laid_out.clone(),
             actor_picks,
         };
+        self.save_scripted_progress(&mut snap);
         snap.mark_extender_saved();
         snap
     }
@@ -14248,6 +14326,26 @@ impl Host for Exec<'_, '_> {
         }
     }
 
+    fn step_var(&mut self, var: &VarRef, value: Value, step: f64) -> Result<(), String> {
+        let VarSlot::Local { index, letter } = var.var else { return self.set_var(var, value) };
+        if self.game.scripted_death.is_none() {
+            return self.set_var(var, value);
+        }
+        let key = match var.on {
+            Some(r) => Some(self.remote(r)?.0),
+            None => self.inst_key(),
+        };
+        let saved = key.and_then(|k| {
+            let short = matches!(letter, fnv_script::ir::VarLetter::Short);
+            self.game.scripted_death_step(k, index, step, short).map(|v| (k, v))
+        });
+        self.set_var(var, value)?;
+        if let Some((k, v)) = saved {
+            self.game.scripted_death_wrote(k, index, v);
+        }
+        Ok(())
+    }
+
     fn set_var(&mut self, var: &VarRef, value: Value) -> Result<(), String> {
         let short = |l| matches!(l, fnv_script::ir::VarLetter::Short);
         match (var.on, var.var) {
@@ -15170,6 +15268,7 @@ mod menu_budget_guard_tests {
 
     fn assert_clean_exec_state(g: &Game<'_>, context: &str) {
         assert_eq!(g.runs_open, 0, "{context}: runs_open leaked");
+        assert_eq!(g.script_runs, 0, "{context}: scripted death owner depth leaked");
         assert_eq!(g.depth, 0, "{context}: depth leaked");
         assert!(g.udf.is_empty(), "{context}: udf stack leaked: len={}", g.udf.len());
         assert_eq!(g.menu_budget_depth, 0, "{context}: menu_budget_depth leaked");

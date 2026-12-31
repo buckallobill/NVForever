@@ -421,6 +421,19 @@ impl Inventory {
         out
     }
 
+    /// Reserve exactly the displayed group, including its owner, magazine and
+    /// equipped state. A stale selection leaves the inventory untouched.
+    pub fn take_exact(&mut self, item: FormId, n: i32, extra: Extra) -> bool {
+        if n <= 0 || extra.live { return false; }
+        let Some(s) = self.items.get_mut(&item) else { return false };
+        let Some(g) = s.groups.iter_mut().find(|g| g.0 == extra && g.1 >= n) else { return false };
+        g.1 -= n;
+        s.groups.retain(|g| g.1 > 0);
+        if s.groups.is_empty() { self.items.remove(&item); }
+        if extra.equipped { self.sync_equipped(item); }
+        true
+    }
+
     /// Remove up to `n` of `item`, the units most like `like` first; returns the groups
     /// removed. First those that are `like` itself (worn or not, whatever rounds a stowed
     /// weapon holds), then those with its mods and owner (its condition changed in use),
@@ -481,6 +494,10 @@ impl Inventory {
         if let Some(stack) = self.items.get_mut(&item).filter(|s| s.total() == 1 && number.is_finite()) {
             stack.token = Some((number, form));
         }
+    }
+
+    pub(crate) fn group_count(&self, item: FormId) -> usize {
+        self.items.get(&item).map_or(0, |stack| stack.groups.len())
     }
 
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.
@@ -836,6 +853,21 @@ pub fn unequipped(groups: Vec<(Extra, i32)>) -> Vec<(Extra, i32)> {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn take_exact_never_substitutes_a_similar_unit() {
+        let gun = FormId(17);
+        let worn = Extra { magazine: Some(4), equipped: true, ..Default::default() };
+        let mut inv = Inventory::new();
+        inv.add(gun, 1);
+        inv.add_extra(gun, 1, worn);
+        assert!(!inv.take_exact(gun, 2, worn));
+        assert!(!inv.take_exact(gun, 1, Extra { magazine: None, ..worn }));
+        assert!(inv.is_equipped(gun));
+        assert!(inv.take_exact(gun, 1, worn));
+        assert!(!inv.is_equipped(gun));
+        assert_eq!(inv.groups().collect::<Vec<_>>(), [(gun, Extra::default(), 1)]);
+    }
 
     /// #9521: the units like the one named go first, then those with its mods, worn last
     /// among equals.

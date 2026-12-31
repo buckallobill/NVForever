@@ -5,6 +5,7 @@ use super::{
     types::{self, ErrorCode},
     Data, Game,
 };
+use crate::phase2c::{EquipmentChange, Phase2cCommand, SpawnTarget, MAX_NPC_ITEMS};
 use fnv_game::{
     functions::{
         self,
@@ -494,13 +495,75 @@ impl super::v031::actor_query::Host for Data {
     }
 
     async fn get_equipped_weapon(&mut self, r: u32) -> HostResult<GuestResult<Option<u32>>> {
-        let r = self.live_ref(r);
+        let target = self.scope.state().spawn_target(&self.scope.owner, r);
         Ok(self.inspect(move |g| {
+            let SpawnTarget::Live(r) = target else {
+                return Err(error(ErrorCode::NotFound, "unknown spawn"));
+            };
             let id = actor(g, r)?;
             Ok(g.world.inspect_inventory(id).ok().and_then(|inv| {
                 inv.equipped_iter().find(|&w| g.data.sig(w).as_ref() == Some(b"WEAP")).map(|w| w.0)
             }))
         }).await)
+    }
+}
+
+impl EquipmentChange {
+    fn execute(self, game: &mut Game<'_>, target: u32) -> GuestResult<()> {
+        actor(game, target)?;
+        let name = if self.equip {
+            "EquipItem"
+        } else {
+            "UnequipItem"
+        };
+        verb(
+            game,
+            name,
+            Some(target),
+            &[form(self.item), number(0), number(u8::from(self.silent))],
+        )
+        .map(|_| ())
+    }
+
+    pub fn apply_to_spawn(self, game: &mut Game<'_>, target: u32) -> Result<(), String> {
+        self.execute(game, target).map_err(|e| e.message)
+    }
+}
+
+impl Data {
+    async fn change_equipment(&mut self, ref_id: u32, change: EquipmentChange) -> GuestResult<()> {
+        self.permit("game.write")?;
+        let target = {
+            let mut state = self.scope.state();
+            let owner = &self.scope.owner;
+            // Keep the original alias until ownership, release and pending work are known.
+            match state.spawn_target(owner, ref_id) {
+                SpawnTarget::Live(id) => id,
+                SpawnTarget::Invalid => return Err(error(ErrorCode::NotFound, "unknown spawn")),
+                SpawnTarget::Pending(count) => {
+                    if change.item == 0 || count >= MAX_NPC_ITEMS {
+                        return Err(error(
+                            ErrorCode::InvalidArg,
+                            "invalid item or full spawn queue",
+                        ));
+                    }
+                    let queued = state.record_phase2c_command(
+                        owner,
+                        Phase2cCommand::ChangeSpawnEquipment {
+                            owner: owner.clone(),
+                            ref_id,
+                            change,
+                        },
+                    );
+                    if !queued {
+                        return Err(fail("command queue full"));
+                    }
+                    return Ok(());
+                }
+            }
+        };
+        self.game("game.write", move |game| change.execute(game, target))
+            .await
     }
 }
 
@@ -565,8 +628,11 @@ impl actors::Host for Data {
         .map_err(trap)
     }
     async fn equipped(&mut self, a: u32) -> HostResult<Vec<u32>> {
-        let a = self.live_ref(a);
+        let target = self.scope.state().spawn_target(&self.scope.owner, a);
         self.inspect(move |g| {
+            let SpawnTarget::Live(a) = target else {
+                return Ok(Vec::new());
+            };
             Ok(g.world
                 .inspect_inventory(FormId(a))
                 .ok()
@@ -641,34 +707,20 @@ impl actors::Host for Data {
             .await)
     }
     async fn equip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        let a = self.live_ref(a);
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "EquipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        let change = EquipmentChange {
+            item,
+            equip: true,
+            silent,
+        };
+        Ok(self.change_equipment(a, change).await)
     }
     async fn unequip(&mut self, a: u32, item: u32, silent: bool) -> HostResult<GuestResult<()>> {
-        let a = self.live_ref(a);
-        Ok(self
-            .game("game.write", move |g| {
-                actor(g, a)?;
-                verb(
-                    g,
-                    "UnequipItem",
-                    Some(a),
-                    &[form(item), number(0), number(u8::from(silent))],
-                )
-                .map(|_| ())
-            })
-            .await)
+        let change = EquipmentChange {
+            item,
+            equip: false,
+            silent,
+        };
+        Ok(self.change_equipment(a, change).await)
     }
     async fn kill(&mut self, a: u32, killer: Option<u32>) -> HostResult<GuestResult<()>> {
         let a = self.live_ref(a);
@@ -951,7 +1003,7 @@ impl script::Host for Data {
             }
         }
         let instance = self.instance_id;
-        let on = on.map(|r| self.live_ref(r));
+        let owner = self.scope.owner.clone();
         let args: Vec<types::Value> = args
             .into_iter()
             .map(|v| match v {
@@ -959,12 +1011,34 @@ impl script::Host for Data {
                 v => v,
             })
             .collect();
-        let ctx = context(format!("codemod[{}]", self.id), on);
+        let mut ctx = context(format!("codemod[{}]", self.id), on);
         Ok(self
             .bridge
             .request(move |host, game| {
                 let game = game
                     .ok_or_else(|| error(ErrorCode::NotLoaded, "no game attached to this call"))?;
+                if let Some(raw) = on {
+                    // Resolve catalogue aliases (e.g. EquipObject) before choosing the
+                    // subject lookup. Form arguments keep the usual live mapping.
+                    let table = &game.data.table;
+                    let canonical = table
+                        .by_name(&name)
+                        .and_then(|op| table.get(op))
+                        .map_or(name.as_str(), |f| f.name.as_str());
+                    let state = super::ownership::lock(&host.scope);
+                    let id = if ["EquipItem", "UnequipItem", "GetEquipped"]
+                        .iter()
+                        .any(|verb| canonical.eq_ignore_ascii_case(verb))
+                    {
+                        let SpawnTarget::Live(id) = state.spawn_target(&owner, raw) else {
+                            return Err(error(ErrorCode::NotFound, "unknown spawn"));
+                        };
+                        id
+                    } else {
+                        state.phase2c().map_or(raw, |h| h.resolve_world_ref(raw))
+                    };
+                    ctx.on = Some(FormId(id));
+                }
                 let args = args.into_iter().map(bridge::from_wit).collect();
                 let kind = match host.registry.by_name(&game.data.table, &name) {
                     Some(Kind::CodeMod { sig, .. }) => host

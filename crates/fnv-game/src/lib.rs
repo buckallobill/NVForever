@@ -96,6 +96,7 @@ pub mod coop_party;
 pub mod coop_party_menu;
 pub mod coop_quest_tools;
 pub mod coop_story;
+pub mod coop_loans;
 pub mod coop_rewards;
 pub mod coop_kills;
 pub mod coop_listen;

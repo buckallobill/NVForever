@@ -406,7 +406,8 @@ one of each [observed]:
 - A weapon whose OnFire block starts a quest: that quest and the objects its scripts place run in the
   game of the player who fired, reading the other story quests as the host has them. The explosion
   goes off in the host's world (`Blast`, `T_BLAST = 10`: only one such a weapon makes, near the guest,
-  at most one every 2 s), so it hits the host's world's actors. With the host's player in another
+  at most one per guest every 2 real seconds), so it hits the host's world's actors. A guest
+  leaving or starting over takes its queued strikes and cooldown with it. With the host's player in another
   space the host sends it back and the guest sees it alone: it hurts nobody.
 - A quest whose GameMode gives the player an item once the player has none: each guest asks that of
   its own items and the host's quest variables, and the host's supply is no longer handed out to

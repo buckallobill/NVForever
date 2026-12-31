@@ -353,6 +353,41 @@ fn a_hit_on_this_player_wears_the_armour_it_wears_here() {
     });
 }
 
+/// The Health this player loses to `hit` with DR 30 and the vest's DT 5.
+fn lost_through_dr_and_dt(hit: RelayedHit) -> f64 {
+    let mut a = app();
+    query(&mut a, "ref r\nlet r := StringToRef \"00000014\"\nr.SetAV Health 1000\nr.SetAV DamageResist 30");
+    equip_armor(&mut a, VEST);
+    let health = |a: &mut App| {
+        let XVal::Num(v) = query(a, "ref r\nlet r := StringToRef \"00000014\"\nSetFunctionValue (r.GetAV Health)") else { panic!("a number") };
+        v
+    };
+    let before = health(&mut a);
+    land_player_relay(&mut a, hit);
+    before - health(&mut a)
+}
+
+/// A shot another game decided on this player meets its armour as one of this game's own
+/// (`damage::hit`): DR first, then DT, and DR does not cut the floor (#10893).
+#[test]
+fn a_relayed_shot_takes_dr_off_before_dt() {
+    let near = |lost: f64, v: f64| assert!((lost - v).abs() < 1e-3, "{lost} of {v}");
+    // 20 x 0.7 - 5; DT first would be 10.5.
+    near(lost_through_dr_and_dt(player_relay(20.0, 0)), 9.0);
+    // 5 x 0.7 - 5 is under the floor's fifth of 5, which DR leaves whole.
+    near(lost_through_dr_and_dt(player_relay(5.0, 0)), 1.0);
+}
+
+/// A relayed blast keeps a blast's own order (`damage::blast_hit`): DT, then DR.
+#[test]
+fn a_relayed_blast_takes_dt_off_before_dr() {
+    let mut hit = player_relay(20.0, 0);
+    hit.more.blast = Some(FormId(0xb62));
+    let lost = lost_through_dr_and_dt(hit);
+    let r = damage::blast_hit(&Rules::defaults(), &CombatTuning::default(), 20.0, 5.0, 30.0, &damage::NoPerks, &damage::NoPerks);
+    assert!((lost - 10.5).abs() < 1e-3 && (lost - f64::from(r.dealt)).abs() < 1e-3, "{lost} of {}", r.dealt);
+}
+
 /// With localized DT and DR the head has the helmet's (0) and not the vest's (5): all 7
 /// goes through, as for a shot of this game's own, and wears by the total DT of 5.
 #[test]

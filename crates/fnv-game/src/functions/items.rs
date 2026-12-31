@@ -216,10 +216,19 @@ fn remove_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return none();
     }
     let silent = hide_flag(a, 2);
+    let player = from == FormId::PLAYER_REF;
     for item in items(g, a.form(0)?) {
+        // Given back already as a co-op guest, when a claimed stage replays (`crate::coop_loans`).
+        let count = if player && g.coop_replaying && count > 0 { count - g.coop_given_back_live(item, count, ctx.quest) } else { count };
+        if count == 0 {
+            continue;
+        }
         let n = g.world.remove_item(from, item, count).map_err(|e| e.to_string())?;
         if n > 0 {
             g.emit(EventKind::ItemRemoved { from, item, count: n, silent });
+        }
+        if player {
+            g.coop_item_taken(item, count, n);
         }
     }
     mark_item_menu_refresh(g);
@@ -417,6 +426,17 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     {
         return none();
     }
+    take_off(g, actor, item)?;
+    if hide_flag(a, 1) {
+        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
+    }
+    g.sync_actor_effects(actor);
+    none()
+}
+
+/// `actor` takes `item` off, locked on or not, with its events (UnequipItem; a co-op loan
+/// taken back, `crate::coop_loans`). The caller syncs the actor's effects.
+pub(crate) fn take_off(g: &mut Game, actor: FormId, item: FormId) -> Result<(), String> {
     if g.world.equip_lock(actor, item) == Some(EquipLock::NoUnequip) {
         g.world.lock_equip(actor, item, None).map_err(|e| e.to_string())?;
     }
@@ -434,11 +454,7 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if actor == FormId::PLAYER_REF {
         g.script_worn.remove(&item);
     }
-    if hide_flag(a, 1) {
-        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
-    }
-    g.sync_actor_effects(actor);
-    none()
+    Ok(())
 }
 
 /// `actor.GetEquipped item`: 1 when the actor has the item equipped; for a form list,
@@ -510,7 +526,7 @@ pub fn remove_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
-        g.instances.remove(&key);
+        g.scripted_item_removed(key);
     }
     mark_item_menu_refresh(g);
     g.request_return();

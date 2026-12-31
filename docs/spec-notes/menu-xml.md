@@ -171,6 +171,20 @@ codes [documented: GetActiveMenuMode]. Other numbers stay as before [hypothesis]
 - `&xbox;` `&console;` `&xenon;` 0, the PC build;
 - `&hudmain;` 1, `&hudalt;` 2 [observed: private job hud_jip file_0032;
   hud_hardcore2 hc2-hc5; hud.md §14.8];
+- `&left;` 1, `&center;` 2, `&right;` 4, only where a file uses the constant as the number
+  it stands for: the end of a trait name (§4.4), and `eq` or `neq` against a plain number
+  other than 0 [hypothesis: Vanilla UI Plus (New Vegas) 9.48, Nexus Mods 66347, gives each
+  limb bar of STATS > Status one of the three (`menus/prefabs/VUI+/paperdoll.xml`), copies
+  it before a trait whose name ends in `_` and tests it with `eq 1`
+  (`menus/main/stats_menu.xml`); the tile it reads has those names ending in 1, 2 and 4
+  and no other, the 1 with the left picture and the 4 with the right one; #10005. No DLL
+  or source consulted; not checked in the original: §8.1 asks for `&center;` and
+  `&right;` as a `justify`, not for `&left;` nor for these two uses]. Against 0 the three
+  compare as every other constant without a number, equal: a trait a tile lacks reads 0,
+  and the same mod's `menus/message_menu.xml` places its title and text by `eq &left;`
+  and `eq &center;` on a `justify` its file does not set [design: kept as it was; what
+  the original answers there is not known]. In sums, as a condition and as a `justify`
+  the three are as every other constant;
 - every other constant reads 0 as a number [hypothesis].
 
 Scripts writing entity-shaped strings via `SetUIString` (e.g. `"&false"`, `"&true"`,
@@ -1155,7 +1169,8 @@ reads the constant's number (§2.3; `&false;` 0, `&true;` 1) [hypothesis, T15a: 
 prefab copies `_SolidMeter` and `vertical_fade_line.xml` copies `_bottom_to_top`, both
 `&false;` or `&true;`, before the copy, and their `_filename_0`/`_Filename_1` are the two
 pictures; until T15a the name was read without a number, and the message box's corner
-lines and the prompt's meter had no picture].
+lines and the prompt's meter had no picture]. After `&left;`, `&center;` or `&right;` it
+reads 1, 2 or 4 [hypothesis: §2.3]; after any other constant the name as written.
 
 ## 5. Paths
 

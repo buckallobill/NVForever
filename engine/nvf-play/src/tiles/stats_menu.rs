@@ -1117,14 +1117,21 @@ fn write_tabs(ui: &mut Ui, p: &Paths, marked: &mut bool) {
 
 /// The marks of [`write_tabs`] on buttons and their inner rects. The status page's six are the
 /// same prefab [documented: the file's tree]: unmarked they stand twice as far down, over each other.
+/// A tile that has its mark is not written again, so a pass over marked tiles changes nothing
+/// [design: the status page's are gone over again when the tree's shape changes].
 fn mark_inner_rects(ui: &mut Ui, buttons: impl IntoIterator<Item = (TileId, Option<TileId>)>) {
+    let marked = |ui: &Ui, t: TileId, mark: &str| ui.tile(t).get(mark).is_some_and(Value::truthy);
     for (tab, inner) in buttons {
         let Some(inner) = inner else { continue };
-        ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        if !marked(ui, tab, fnv_ui::input::NO_ORIGIN) {
+            ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        }
         let mut stack = ui.tile(inner).children.clone();
         while let Some(t) = stack.pop() {
             stack.extend(ui.tile(t).children.iter().copied());
-            ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            if !marked(ui, t, layout::OWN_ALPHA) {
+                ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            }
         }
     }
 }
@@ -1485,8 +1492,9 @@ pub(crate) struct Written {
     file_sizes: HashMap<TileId, (String, f64)>,
     /// Each file's own size in texels, zoom left out, as found ([`write_file_sizes`]).
     file_texels: HashMap<String, Option<(f64, f64)>>,
-    /// What is under the status page's buttons' inner rects is marked ([`write_tabs`]).
-    subs_marked: bool,
+    /// The tree's shape when what is under the status page's buttons' inner rects was last
+    /// marked ([`mark_inner_rects`]); none before the first time.
+    subs_marked: Option<u64>,
     /// Each list code has counted for its scroll bar, and the `_scroll_delta` the file gave it.
     counted: Vec<(TileId, f64)>,
     shown: Option<Shown>,
@@ -1897,9 +1905,13 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
         write_tabs(ui, &p, &mut w.tabs_marked);
         if let TabPaths::Status(st) = &p.tab {
-            if !std::mem::replace(&mut w.subs_marked, true) {
+            // Again whenever the tree's shape changed: a mod's script adds words under an inner
+            // rect after the first pass, and unmarked they take the rect's `alpha`, 0 (#10004).
+            // While the shape stands this is one comparison; a walk writes only the new tiles.
+            if w.subs_marked != Some(ui.shape()) {
                 let subs: Vec<(TileId, Option<TileId>)> = st.subs.iter().map(|&b| (b, find_named(ui, b, TAB_INNER))).collect();
                 mark_inner_rects(ui, subs);
+                w.subs_marked = Some(ui.shape());
             }
         }
         write_frame(ui, &p, device, &mut w.flat);
@@ -3821,6 +3833,47 @@ mod tests {
         let tile_at = |x: f64, y: f64| fnv_ui::input::hit(&ui, &[menu], (x, y), &no_measure).and_then(|h| stats_tile(&ui, &p, &[], h.tile));
         assert_eq!(tile_at(725.0, 185.0), Some(StatsTile::Sub(1)));
         assert_eq!(tile_at(745.0, 145.0), None, "not where the two places added would be");
+    }
+
+    /// [design] Words a mod's script puts under a sub-page button's inner rect after the page was
+    /// first written (#10004), in names and numbers of this test's own: they keep their own alpha
+    /// as the file's words do, a pass with nothing new changes neither the shape nor a value, and
+    /// going over marked tiles writes no trait.
+    #[test]
+    fn words_added_later_under_a_sub_buttons_inner_rect_keep_their_own_alpha() {
+        let plain = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height></hotrect>"#;
+        let nested = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height>
+          <rect name="stb_text_box"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height><alpha>0</alpha><text name="InnerWords"><alpha>200</alpha><string>S</string></text></rect></hotrect>"#;
+        let (mut ui, mut v, mut t) = (tree_changed(|x| x.replace(plain, nested)), view(), status_tiles());
+        let menu = run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        let alpha_of = |ui: &Ui, name: &str| layout::layout(ui, menu, &|_, _, _| (0.0, 0.0), true).iter().find(|i| ui.tile(i.tile).name == name).map(|i| i.alpha);
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        let inner = find_named(&ui, status_paths(&ui).subs[1], TAB_INNER).unwrap();
+        let inner_path = ui.path_of(inner);
+        // After the first pass, as the script does: a text, and a rect holding another.
+        let added = r#"<text name="LateWords"><alpha>180</alpha><string>T</string></text>
+          <rect name="LateBox"><image name="LatePicture"><alpha>90</alpha><width>4</width><height>4</height></image></rect>"#;
+        assert!(ui.inject_text(&MemSource::default(), &inner_path, added));
+        ui.update();
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!((alpha_of(&ui, "LateWords"), alpha_of(&ui, "LatePicture")), (Some(180.0), Some(90.0)), "their own, not the rect's 0");
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        // Nothing new: the pass leaves the tree's shape and its values as they are.
+        let stands = |ui: &Ui| (ui.shape(), ui.value_gen());
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // A change of shape elsewhere goes over the buttons again, and that changes nothing.
+        ui.set_trait(menu, "_elsewhere", Value::Num(1.0));
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // Going over marked tiles writes no trait at all, not even the same value again.
+        let subs: Vec<(TileId, Option<TileId>)> = status_paths(&ui).subs.iter().map(|&b| (b, find_named(&ui, b, TAB_INNER))).collect();
+        assert!(subs.iter().any(|(_, inner)| inner.is_some_and(|i| !ui.tile(i).children.is_empty())), "there are tiles to go over");
+        let before = (stands(&ui), ui.trait_write_counts());
+        mark_inner_rects(&mut ui, subs);
+        assert_eq!((stands(&ui), ui.trait_write_counts()), before);
     }
 
     /// The file works from a picture's size: written for the file it shows, its zoom in, again

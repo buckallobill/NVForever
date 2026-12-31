@@ -194,7 +194,7 @@ impl Plugin for VatsHighlightPlugin {
         bevy::asset::embedded_asset!(app, "vats_mask.wesl");
         app.add_plugins(bevy::ui_render::UiMaterialPlugin::<PartMaskMaterial>::default())
             .init_resource::<Glow>()
-            .add_systems(Update, (glow, view).chain().after(nvf_play::vats_mode::VatsUpdate))
+            .add_systems(Update, (glow, view).chain().after(nvf_play::PlaySet::Activation))
             .add_systems(Last, report);
     }
 }

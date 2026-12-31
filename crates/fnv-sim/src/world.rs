@@ -22,6 +22,22 @@ use crate::inventory::{unequipped, Extra, Inventory, Pick};
 use crate::leveled::{self, LeveledError};
 use crate::refs::{EnableParent, PlacedHot, PlacedRef, RefTable};
 
+/// [design] Code mod spawn aliases, immediately followed by 4,096 path sounds
+/// (fnv-extender's PATH_SOUND_BASE and MAX_PATH_SOUNDS).
+pub const WORLD_REF_ALIASES: std::ops::Range<u32> = 0xFFE0_0000..0xFFF0_0000;
+
+const AFTER_PATH_SOUNDS: u32 = WORLD_REF_ALIASES.end + 4096;
+
+fn next_world_ref(next: &mut u32) -> Result<FormId, SimError> {
+    let reserved = WORLD_REF_ALIASES.start..AFTER_PATH_SOUNDS;
+    if reserved.contains(next) {
+        *next = reserved.end;
+    }
+    let id = FormId(*next);
+    *next = next.checked_add(1).ok_or(SimError::Taken(id))?;
+    Ok(id)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct SimConfig {
     pub seed: u64,
@@ -2141,10 +2157,12 @@ impl<'a> World<'a> {
         if count <= 0 {
             return Err(SimError::BadCount(count));
         }
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, Pick::ANY));
-        self.prune_equip_locks(from);
-        let groups = groups.into_iter().map(|(e, n)| (Extra { owner: e.owner, ..Extra::default() }, n)).collect();
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| {
+            inv.take_at(item, count, Pick::ANY)
+                .into_iter()
+                .map(|(e, n)| (Extra { owner: e.owner, ..Extra::default() }, n))
+                .collect()
+        })
     }
 
     /// As [`World::drop_item`], dropping only the units `at` names.
@@ -2152,18 +2170,14 @@ impl<'a> World<'a> {
         if count <= 0 {
             return Err(SimError::BadCount(count));
         }
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, at));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| inv.take_at(item, count, at))
     }
 
     /// Drop the equipped unit of `item` (a weapon that broke in an actor's hand), as
     /// [`World::drop_item`]: the new reference keeps its condition. Nothing is dropped
     /// when none is equipped.
     pub fn drop_equipped(&mut self, from: FormId, item: FormId) -> Result<Vec<FormId>, SimError> {
-        let groups = unequipped(self.inventory(from)?.take_equipped(item));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ahead)
+        self.drop_groups(from, item, Placing::Ahead, |inv| inv.take_equipped(item))
     }
 
     /// The weapon an actor drops as it dies: its equipped unit as [`World::drop_equipped`],
@@ -2174,10 +2188,10 @@ impl<'a> World<'a> {
     /// any player takes it for all [design: the host makes the drop, the guests' games
     /// make none].
     pub fn drop_death_weapon(&mut self, actor: FormId, item: FormId, shared: bool) -> Result<Vec<FormId>, SimError> {
-        let refs = match self.drop_equipped(actor, item) {
-            Ok(refs) if !refs.is_empty() => refs,
-            _ => self.drop_item(actor, item, 1)?,
-        };
+        let mut refs = self.drop_equipped(actor, item)?;
+        if refs.is_empty() {
+            refs = self.drop_item(actor, item, 1)?;
+        }
         for r in &refs {
             if let Ok(s) = self.get(*r) {
                 s.dropped_by = Some(actor);
@@ -2199,10 +2213,37 @@ impl<'a> World<'a> {
         Ok(taken > 0)
     }
 
-    fn drop_groups(&mut self, from: FormId, item: FormId, groups: Vec<(Extra, i32)>, placing: Placing) -> Result<Vec<FormId>, SimError> {
-        if self.guest_scene_bases.contains(&item) {
+    fn drop_groups(
+        &mut self,
+        from: FormId,
+        item: FormId,
+        placing: Placing,
+        take: impl FnOnce(&mut Inventory) -> Vec<(Extra, i32)>,
+    ) -> Result<Vec<FormId>, SimError> {
+        let temporary = self.guest_scene_bases.contains(&item);
+        let mut next = self.next_dynamic;
+        let inv = self.inventory(from)?;
+        if temporary {
             return Err(SimError::UnsupportedTemporaryBase(item));
         }
+        // Each source group produces at most one reference. Even if we skip
+        // the entire reserved range, the tail below u32::MAX is available.
+        let guaranteed = u32::MAX - next.max(AFTER_PATH_SOUNDS);
+        let groups = if inv.group_count(item) > guaranteed as usize {
+            // A filter or a small count can still fit. Check the actual groups
+            // before committing any removal, including tokens and worn flags.
+            let mut staged = inv.clone();
+            let groups = take(&mut staged);
+            for _ in &groups {
+                next_world_ref(&mut next)?;
+            }
+            *inv = staged;
+            groups
+        } else {
+            take(inv)
+        };
+        self.prune_equip_locks(from);
+        let groups = unequipped(groups);
         let holder = self.get(from)?.clone();
         // A z rotation turns clockwise seen from above and 0 faces +Y (world.md §4), so
         // the heading's direction is (sin z, cos z).
@@ -2214,8 +2255,7 @@ impl<'a> World<'a> {
                 Placing::Ahead => ahead,
                 Placing::Ring => self.player_drop_place(&holder),
             };
-            let id = FormId(self.next_dynamic);
-            self.next_dynamic += 1;
+            let id = next_world_ref(&mut self.next_dynamic)?;
             self.note_presence(Some(id));
             self.touch(id);
             self.touched_refs.insert(id);
@@ -2275,9 +2315,7 @@ impl<'a> World<'a> {
             return Err(SimError::BadCount(count));
         }
         let from = FormId::PLAYER_REF;
-        let groups = unequipped(self.inventory(from)?.take_at(item, count, at));
-        self.prune_equip_locks(from);
-        self.drop_groups(from, item, groups, Placing::Ring)
+        self.drop_groups(from, item, Placing::Ring, |inv| inv.take_at(item, count, at))
     }
 
     /// Where the player's next hand-dropped item goes: the first place in the rings around
@@ -3260,8 +3298,7 @@ impl<'a> World<'a> {
         if self.forms.sig(base).is_none() {
             return Err(SimError::UnknownForm(base));
         }
-        let id = FormId(self.next_dynamic);
-        self.next_dynamic += 1;
+        let id = next_world_ref(&mut self.next_dynamic)?;
         self.put_new(id, base, cell, pos, rot, count)
     }
 
@@ -3287,7 +3324,11 @@ impl<'a> World<'a> {
         if self.forms.sig(base).is_none() {
             return Err(SimError::UnknownForm(base));
         }
-        if !id.is_dynamic() || self.refs.contains_key(&id) || self.placed.get(id).is_some() {
+        if !id.is_dynamic()
+            || WORLD_REF_ALIASES.contains(&id.0)
+            || self.refs.contains_key(&id)
+            || self.placed.get(id).is_some()
+        {
             return Err(SimError::Taken(id));
         }
         let made = self.put_new(id, base, cell, pos, rot, 1)?;
@@ -3418,8 +3459,7 @@ impl<'a> World<'a> {
         self.validate_scene_alias(alias, &descriptor)?;
         let mut next = self.next_dynamic.max(floor);
         let id = loop {
-            let id = FormId(next);
-            next = next.checked_add(1).ok_or(SimError::Taken(id))?;
+            let id = next_world_ref(&mut next)?;
             if !self.refs.contains_key(&id) && !self.deleted_created.contains_key(&id) && self.placed.get(id).is_none() {
                 break id;
             }
@@ -3609,6 +3649,13 @@ impl<'a> World<'a> {
         let s = self.get(id)?;
         s.inventory = with_live(s.inventory.as_ref(), None);
         Ok(())
+    }
+
+    /// Real references (including tombstones) from saves predating the spawn alias range.
+    pub fn legacy_spawn_ids(&self) -> impl Iterator<Item = u32> + '_ {
+        let range = FormId(WORLD_REF_ALIASES.start)..FormId(WORLD_REF_ALIASES.end);
+        self.sorted_refs.range(range.clone()).map(|id| id.0)
+            .chain(self.deleted_created.range(range).map(|(id, _)| id.0))
     }
 
     /// References created at run time (drops), in FormID order, taken ones included

@@ -85,6 +85,8 @@ pub enum CombatRequest {
     /// `turn`: the angles of the reference it was placed at, which its model takes; `None`
     /// where there are none to take (no such reference, or one that is not turned).
     Explode { explosion: FormId, at: [f32; 3], source: Option<FormId>, placed: FormId, turn: Option<[f32; 3]> },
+    /// A guest shows and hears a returned quest strike without setting off a live explosion.
+    ShowBlast { explosion: FormId, at: [f32; 3] },
     /// A creature with a destruction stage (a turret) was killed by a hit (`by` its
     /// killer): its stage goes off (docs/spec-notes/turret-death.md, `crate::turret_death`).
     /// The engine calls [`Game::blow_up`], sets off the explosions and throws the debris.
@@ -660,16 +662,23 @@ impl Game<'_> {
     /// The actor dies, of no hit: dead flag, killer, GetDeadCount, OnDeath (KillActor's
     /// effect). False when it was already dead.
     pub fn kill(&mut self, r: FormId, killer: Option<FormId>) -> bool {
-        self.die(r, killer, None, None)
+        self.die(r, killer, None, None, None)
     }
 
     /// A scripted kill with a limb argument still delivers pre-death observers.
-    pub(crate) fn kill_scripted(&mut self, r: FormId, killer: Option<FormId>, limb: Option<i32>, cause: Option<i32>) -> bool {
+    pub(crate) fn kill_scripted(
+        &mut self,
+        r: FormId,
+        killer: Option<FormId>,
+        limb: Option<i32>,
+        cause: Option<i32>,
+        death: Option<crate::resurrect::ScriptedDeath>,
+    ) -> bool {
         if self.pending_scripted_kills.iter().any(|kill| kill.actor == r) {
             return false;
         }
         let request = limb.map(|location| PendingScriptedKill { actor: r, location, by: killer, cause });
-        self.die(r, killer, None, request)
+        self.die(r, killer, None, request, death)
     }
 
     /// [`Game::kill`], with the hit that killed if one did (`RefExtra::killing_hit`, set
@@ -681,6 +690,7 @@ impl Game<'_> {
         killer: Option<FormId>,
         fatal: Option<crate::game::LastHit>,
         scripted: Option<PendingScriptedKill>,
+        player_script: Option<crate::resurrect::ScriptedDeath>,
     ) -> bool {
         if self.is_dead(r) || self.itr_death_callbacks.contains(&r) {
             return false;
@@ -704,6 +714,9 @@ impl Game<'_> {
                 }
                 return false;
             }
+        }
+        if r == FormId::PLAYER_REF {
+            self.scripted_death = player_script;
         }
         self.record_death(r, killer, fatal);
         true
@@ -1351,7 +1364,7 @@ impl Game<'_> {
             } else {
                 // Also when an OnHit script or the hit's Script effect took the last of the
                 // Health ([`Game::health_lowered`]): this hit decides, so it is the killing one.
-                out.died = self.die(target, info.attacker, Some(this_hit), None);
+                out.died = self.die(target, info.attacker, Some(this_hit), None, None);
                 if !out.died && self.knockout(target).is_some_and(|down| down.cause == crate::unconscious::Cause::Essential) {
                     out.knocked_out = true;
                     out.health = actor::actor_value(self, target, HEALTH).unwrap_or(health);

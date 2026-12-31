@@ -114,13 +114,14 @@ For one projectile (or one swing) that hits [documented unless marked]:
      defender's DT perk hooks. A weapon with "Ignores Normal Weapon Resistance" skips
      DT and DR [design: the page says the flag did not work in the original].
    - DR (after ammo DR Mod effects, capped at `fMaxArmorRating`) takes its percentage
-     of what DT leaves, for every damage type; a weapon's own resistance (§ the damage
-     type, weapon-data-fields.md §3) cuts it as well.
+     first and DT comes off what it leaves, for every damage type; a weapon's own
+     resistance (§ the damage type, weapon-data-fields.md §3) cuts it as well.
    - The hit never deals less than `dt_floor` of its damage and critical bonus before
      the ammunition's Damage Mod, whatever DT and DR took.
    - The body part's multiplier comes last, on what armour let through.
-   - These four in this order are the original's [observed 2026-11-21:
-     damage-armour.md §1, §2 and §4].
+   - DR, DT, the floor and the part in this order are the original's without JIP LN's
+     patches [observed 2026-12-29: damage-armour.md §2, the player with DR 20 to 70 as the target;
+     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DT first [design].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
      perks [hypothesis: as step 3; that it raises both, and the order] (`Target::nerve`). Its energy and fire resistances are not changed.
 8. **Child flag.** A target whose race has the Child flag takes nothing.
@@ -2453,13 +2454,19 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   - **Armour with DR** (the rule was found later: §10.2, 2026-12-29) [observed: batch o44, 2026-12-13, #7739, observer check
     6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
     (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
-    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body
+    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6, so DT before DR:
+    damage-armour.md §2, JIP LN's patches not stated) and **1.50** body
     condition in 29 of 29 plain hits; head hits took 13.27 Health and 1.50 off the
     helmet; a larger hit (19.84 Health) took 2.116. So DR lowers the wear, and with DR
-    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The rule is not
-    found. Ruled out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
+    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The run
+    did not give the rule; one was measured on 2026-12-29, for the plain game and for JIP
+    LN's defaults, whose figures these are (#6157, comment of that day; not built). Ruled
+    out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
     0.35 × min(D before DR, DT) (1.75), 0.35 × min(D, DT) × (1 − DR) (1.05); and any
-    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours takes 1.75.
+    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours took 1.75, and since #10893
+    takes 1.62 (0.35 × (16.06 × 0.6 − 5)), as DR now comes off first. The same hit wore 1.50
+    again with JIP LN's defaults, and 2.75 with its patches off [observed 2026-12-29,
+    damage-armour.md's second capture].
   - **Open: blasts** [observed: batch o44, same run; `player.PlaceAtMe` of an explosion
     on the player, Health raised by 3000 and healed between]. Body condition lost; the
     helmet lost nothing in any blast (ours shares a blast's wear between head and body,
@@ -2640,8 +2647,7 @@ npc-behaviour-compare.md §9.
 - **The rule is the player's rule, §2.**
   - Weapon damage × `fDamageWeaponMult` × the condition multiplier × the skill bonus.
   - Plus the weapon's Crit Damage on a critical, before armour.
-  - Then the target's DT. At least 20 % of the hit is left after DT.
-  - Then its DR.
+  - Then the target's DR, then its DT. At least 20 % of the hit is left after both.
   - [documented: Weapon Damage Formula; observed: Cook-Cook's hits were exactly 0.2 ×
     10.9375, a critical added the full Crit Damage, npc-behaviour-compare.md §9.]
 - **The attacker's values** are its own, read when it attacks:

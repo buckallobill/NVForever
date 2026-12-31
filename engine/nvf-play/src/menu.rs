@@ -563,7 +563,19 @@ pub fn open_menus(
             // container is authored empty (#9608).
             let factions = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| rt.game.allow_sell_factions(merchant)).unwrap_or_default();
             let also_from = model::owned_stock(&sim.world, merchant, stock, &factions);
-            MenuModel::open_barter(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+            let guest = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.coop_guest);
+            MenuModel::barter_screen(&mut sim.world, merchant, stock, model::CAPS, skill, b.discount).and_then(|mut m| {
+                if guest {
+                    m.wait_for_vendor();
+                    if let Some(t) = &mut m.trade {
+                        t.hidden = barter_hidden;
+                        t.value_vectors = value_vectors;
+                        t.sells = sells;
+                    }
+                    m.refresh(&mut sim.world)?;
+                    return Ok(m);
+                }
+                m.refresh(&mut sim.world)?;
                 if !barter_hidden.is_empty() {
                     m.set_barter_hidden(&mut sim.world, barter_hidden)?;
                 }
@@ -837,10 +849,11 @@ pub(crate) fn close_menu(
         Some(crate::pause::OverMenu::BackToTalk) => return,
         _ => {}
     }
-    if let Some(m) = active.0.take() {
+    if let Some(mut m) = active.0.take() {
         let mut script = script.map(|s| s.into_inner());
         let mut sim = sim.map(|s| s.into_inner());
         if let Some(sim) = sim.as_deref_mut() {
+            m.cancel_vendor(&mut sim.world);
             review_companion(&m, script.as_deref_mut(), sim);
         }
         crate::script::engine_menu_closed_in_world(script, sim, m.mode);
@@ -1563,6 +1576,10 @@ fn publish_menu_picks(
 /// and what Accept settles all carry the same quote. `Game::barter_quote` reads the game's
 /// world, so the played world is swapped in for the hook's call; with no code-mod host
 /// the quote is the value it was given.
+///
+/// Pricing lists the rows again, without their ySI icons and order, so these are put back
+/// after it: every row of the trade showed the mod's question mark, its icon for an item
+/// it does not know.
 fn price_barter_with_hook(m: &mut MenuModel, rt: &mut crate::script::Runtime, sim: &mut SimState) {
     let mut quote = |world: &mut fnv_sim::World<'static>, vendor: FormId, item: FormId, buying: bool, caps: f32| {
         std::mem::swap(&mut rt.game.world, world);
@@ -1572,6 +1589,8 @@ fn price_barter_with_hook(m: &mut MenuModel, rt: &mut crate::script::Runtime, si
     };
     if let Err(e) = m.refresh_with_quote(&mut sim.world, &mut quote) {
         warn!("barter: the trade cannot be listed again: {e}");
+    } else {
+        sync_ysi_model(m, &mut rt.game);
     }
 }
 
@@ -1582,8 +1601,10 @@ fn apply_jip_barter_overrides(
     rt: &mut crate::script::Runtime,
     sim: &mut SimState,
 ) {
-    let Some(t) = active.0.as_ref().and_then(|m| m.trade.as_ref()) else { return };
-    let set = rt.game.barter_price_mults();
+    let Some(m) = active.0.as_ref() else { return };
+    let Some(t) = m.trade.as_ref() else { return };
+    // A co-op guest trades at the host's (#6396).
+    let set = m.vendor_terms().map_or_else(|| rt.game.barter_price_mults(), |v| v.script_mults);
     let hidden = rt.game.barter_hidden_for(t.merchant);
     let mult_changed = t.mult_set != set;
     let hidden_changed = t.hidden != hidden;

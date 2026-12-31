@@ -1,0 +1,8 @@
+Begin Function { }
+  Player.RemoveItem ArmorLeather 1 1
+  Player.AddItem ArmorLeather 1 1
+  Player.EquipItem ArmorLeather 0 1
+  Player.SetAV DamageResist 30
+  float dr = Player.GetAV DamageResist
+  PrintToConsole "DRCOOP DR %.0f" dr
+End

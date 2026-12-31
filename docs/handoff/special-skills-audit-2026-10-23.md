@@ -103,7 +103,10 @@ Base values for a new character with every attribute at 5, from `fnvtool actor v
 
 ## 5. Disagreements to capture
 
-1. **DR before DT.** The checklist has damage resistance applied before damage threshold.
+1. **DR before DT.** Settled 2026-12-29 for the player as the target (#10893,
+   damage-armour.md §2): the game without JIP LN's patches takes DR first, as the checklist
+   has it, and NVForever follows. As written on 2026-10-23: the checklist has damage
+   resistance applied before damage threshold.
    NVForever takes DT off first and DR from the rest (combat-rules.md §2 step 7,
    [design]). The GECK wiki's Weapon Damage Formula does not give the order. A capture
    that settles it: a hit of known damage on an actor with both DT and DR (an NPC in

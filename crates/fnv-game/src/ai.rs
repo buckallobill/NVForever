@@ -452,6 +452,10 @@ impl<'a> Game<'a> {
                 }
                 tracing::info!("use weapon: {} {actor} takes up {} again, its volleys spent", self.data.name(actor), self.data.name(p));
                 self.restart_package_or_hold(actor, p);
+            } else if let Some(p) = package.filter(|&p| self.use_weapon_kill_unfinished(actor, p)) {
+                // A scripted kill whose volleys left its target alive (#10965).
+                tracing::info!("use weapon: {} {actor} fires on in {}: its volleys are spent and its target lives", self.data.name(actor), self.data.name(p));
+                self.fire_on(actor, p);
             }
             return;
         }

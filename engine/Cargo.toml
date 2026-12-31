@@ -93,6 +93,90 @@ incremental = true
 [profile.release-quick.package."*"]
 opt-level = 3
 
+# For CI test jobs: release semantics (debug-assertions = false, third-party and vendored
+# dependencies at opt-level = 3) with fast non-incremental workspace codegen (opt-level = 1,
+# debug = 0), keeping shipping release binaries and AppImages on `--release`.
+# Cross-workspace path crates in `../crates/*` are also set to opt-level = 1 so `package."*"`
+# does not force full LLVM opt-level = 3 codegen on `fnv-game` / `fnv-codemod` / etc.
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 3
+
+[profile.ci-test.package.fnv-actor]
+opt-level = 1
+[profile.ci-test.package.fnv-ai]
+opt-level = 1
+[profile.ci-test.package.fnv-bsa]
+opt-level = 1
+[profile.ci-test.package.fnv-codemod]
+opt-level = 1
+[profile.ci-test.package.fnv-codemod-wit]
+opt-level = 1
+[profile.ci-test.package.fnv-collide]
+opt-level = 1
+[profile.ci-test.package.fnv-combat]
+opt-level = 1
+[profile.ci-test.package.fnv-dds]
+opt-level = 1
+[profile.ci-test.package.fnv-esm]
+opt-level = 1
+[profile.ci-test.package.fnv-extender]
+opt-level = 1
+[profile.ci-test.package.fnv-font]
+opt-level = 1
+[profile.ci-test.package.fnv-game]
+opt-level = 1
+[profile.ci-test.package.fnv-inflate]
+opt-level = 1
+[profile.ci-test.package.fnv-install]
+opt-level = 1
+[profile.ci-test.package.fnv-nav]
+opt-level = 1
+[profile.ci-test.package.fnv-nif]
+opt-level = 1
+[profile.ci-test.package.fnv-pbr]
+opt-level = 1
+[profile.ci-test.package.fnv-phys]
+opt-level = 1
+[profile.ci-test.package.fnv-save]
+opt-level = 1
+[profile.ci-test.package.fnv-save-convert]
+opt-level = 1
+[profile.ci-test.package.fnv-script]
+opt-level = 1
+[profile.ci-test.package.fnv-sim]
+opt-level = 1
+[profile.ci-test.package.fnv-spt]
+opt-level = 1
+[profile.ci-test.package.fnv-ui]
+opt-level = 1
+[profile.ci-test.package.fnv-util]
+opt-level = 1
+[profile.ci-test.package.fnv-vfs]
+opt-level = 1
+[profile.ci-test.package.fnv-voice]
+opt-level = 1
+[profile.ci-test.package.fnv-world]
+opt-level = 1
+[profile.ci-test.package.nvf-build]
+opt-level = 1
+[profile.ci-test.package.nvf-dlss-files]
+opt-level = 1
+[profile.ci-test.package.nvf-launcher]
+opt-level = 1
+[profile.ci-test.package.nvf-nat]
+opt-level = 1
+[profile.ci-test.package.nvf-settings-layout]
+opt-level = 1
+[profile.ci-test.package.nvf-signal]
+opt-level = 1
+[profile.ci-test.package.nvf-signal-server]
+opt-level = 1
+
 [profile.dev]
 opt-level = 1
 

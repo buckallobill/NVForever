@@ -751,6 +751,48 @@ fn a_key_item_is_taken_from_the_guest_that_holds_it_and_the_host_keeps_its_own()
     assert!(host.events.iter().any(|e| matches!(e.kind, EventKind::StageSet { stage: 10, .. })), "the stage is told as any stage is");
 }
 
+/// A guest gives a lent item back in its talk: the host's copy goes too, with the ordinary
+/// line, and the other guests are asked for theirs. What the talk gives for it is lent to
+/// that guest alone.
+#[test]
+fn a_lent_item_a_guest_gives_back_goes_from_the_host_too() {
+    use fnv_game::coop_loans::{Loan, LoanNote};
+    use fnv_game::coop_rewards::Outgoing;
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_rewards.on = true;
+    let key = Loan { item: FormId(KEY), count: 1, quest: Some(FormId(QC)) };
+    // The host's own key beside the lent one.
+    host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 2).unwrap();
+    host.player.coop_loans.lent = vec![key];
+    host.player.coop_lent = vec![key];
+    let r = open(&mut host, guest, &[(KEY, 1)]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_DELIVER)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[(KEY, 1)]), at, FormId(I_DELIVER));
+    let mut change = r.items.clone();
+    change.sort();
+    assert_eq!(change, vec![(FormId(KEY), -1), (FormId(CASH), 50)], "the guest's own change comes with its answer");
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, KEY), 1, "the lent key goes, the host's own stays");
+    assert!(host.events.iter().any(|e| matches!(e.kind, EventKind::ItemRemoved { from: FormId::PLAYER_REF, item: FormId(KEY), count: 1, silent: false })));
+    assert!(host.player.coop_loans.lent.is_empty());
+    let cash = Loan { item: FormId(CASH), count: 50, quest: Some(FormId(QC)) };
+    assert_eq!(host.player.coop_lent, vec![cash]);
+    let told: Vec<LoanNote> = host.coop_rewards.outgoing().into_iter().map(|o| if let Outgoing::Loan(l) = o { l } else { panic!("no hand-out: {o:?}") }).collect();
+    assert_eq!(told.iter().map(|l| (l.loan, l.lent, l.who)).collect::<Vec<_>>(), vec![(key, false, 1), (cash, true, 1)]);
+    assert!(told[0].id != 0 && told[0].id != told[1].id);
+
+    // The guest: its change settles its own loan, and the note is taken once.
+    let mut mine = game(&f, true);
+    mine.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    mine.player.coop_loans.lent = vec![key];
+    mine.party_reply_late(&r);
+    assert!(mine.player.coop_loans.lent.is_empty());
+    assert_eq!(mine.player.coop_loans.back, vec![key], "its own world's replay leaves that one out");
+    assert!(mine.coop_note_loan(told[1].id, cash) && !mine.coop_note_loan(told[1].id, cash));
+    assert_eq!(mine.player.coop_loans.lent, vec![cash]);
+    assert_eq!(mine.coop_take_back(900, Loan { count: 60, ..cash }), Ok(50));
+}
+
 #[test]
 fn a_guest_without_the_key_is_not_offered_the_line_though_the_host_holds_one() {
     let f = fixture();

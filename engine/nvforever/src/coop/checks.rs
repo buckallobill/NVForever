@@ -482,6 +482,14 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32, shared_loot: bool) -> 
     Ok(())
 }
 
+/// A vendor must be in talking range. Its service and stock are checked by the menu.
+pub fn vendor(w: &SimWorld<'_>, g: &Guest, reference: u32) -> bool {
+    let Some(t) = w.thing(reference) else { return false };
+    let talker = t.kind == ThingKind::Actor || (t.kind == ThingKind::Activator
+        && w.sim.refs.get(fnv_sim::FormId(reference)).and_then(|p| w.sim.forms.sig(p.base)) == Some(*b"TACT"));
+    talker && reference != fnv_sim::FormId::PLAYER_REF.0 && near(g, &t, ACTIVATE_REACH)
+}
+
 /// A guest's open of a container or a dead body, and each request on it (shared loot,
 /// `nvf_coop::loot`): a loaded container that is not locked, or an actor that is dead
 /// (`dead`, the host's script world's word), in the guest's space within [`LOOT_REACH`].

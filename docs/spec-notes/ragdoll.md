@@ -269,6 +269,35 @@ the ragdoll body nearest the hit point gets an impulse there along the shot (140
 per second for a shot, 220 for a blow, × 1.6 for a power attack). The killing hit's shove
 is the ragdoll's first.
 
+**Steering** [design] (`crates/fnv-phys/src/ragdoll/steer.rs`; a co-op guest's knocked-down
+NPCs, [coop-anim-sync](../design/coop-anim-sync.md) "Where it lies"). Two games of one co-op session each run the ragdoll of an actor knocked down in
+both, and the same throw gives similar falls, not the same one. A falling ragdoll can be
+steered to where the other game's was at the same moment (`PhysWorld::steer_ragdoll`).
+Before each physics step every body gets the same level change of velocity, from the gap of
+the first body (the pelvis). The chest and pelvis turn towards their targets, chest first.
+Speed, force, spin and torque are capped (`SteerParams`). The bodies stay dynamic, so walls
+stop them. Gravity sets the height of the mass centre.
+
+[design] When both chest and pelvis start more than `lying_turn` (0.6 rad) off, help the
+limbs follow the chest in free flight. For a change of spin Δω give every body that same
+change and add Δω × (body centre − mass centre) to its velocity. This adds no net linear
+momentum and gives both sides of each joint the same velocity change at their shared pivot.
+The farthest centre limits tangential acceleration to the force cap divided by total mass,
+and the largest principal moment limits angular acceleration to the torque cap divided by
+that moment. At acceleration limit α, aim for at most √(2α × remaining angle) rad/s so
+there is room to brake. The first external contact anywhere ends this help. A cut or
+incomplete ragdoll, a small starting turn or a skeleton without a chest uses the usual
+trunk steering throughout. No pose is assigned by steering.
+
+[design] Once the pelvis or the chest touches something only
+small corrections are made, one lying on the wrong side is left so, and after half a second
+of lying the steering ends, since setting a velocity keeps a body awake. Taking hold of a
+ragdoll ends its steering too, so releasing it cannot restore an old target [design].
+
+[design] A living NPC's cached pose belongs to one knockout, even if its visual or the ground
+unloads. Discard it and its falling flag when the NPC rises. If it dies while down, keep the
+pose as a corpse's.
+
 **Bones.** Every frame the bodies' poses are written to their bones: while the ragdoll
 moves, each body drawn between its poses before and after the last physics step, by the
 share of a step the clock has gone since (physics.md §5.2; the pose before the step is

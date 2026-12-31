@@ -47,8 +47,7 @@ on:
   pull_request:
     # The default three, and the moment a draft is marked ready (#9641, header).
     types: [opened, synchronize, reopened, ready_for_review]
-  # A merge queue's run, on the batch it is about to merge (#9647): nothing sends this
-  # event until the repository has a queue, which needs an organisation as its owner.
+  # The merge queue's run, on the batch it is about to merge (#9647, AGENTS.md "Merging").
   # Such a run builds everything, `windows-play-tests` included.
   merge_group:
   workflow_dispatch:
@@ -63,9 +62,12 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # No debug info in CI's release builds: the tests run the same optimised code (debug
-  # info does not change codegen) and nothing in CI reads it; it only costs compile, link
-  # and cache time (#1956). Local builds keep the profiles' settings (crash reports).
+  # No debug info in CI's release builds (e.g. the Wasm SDK guest build): nothing in CI
+  # reads it and it only costs compile, link and cache time (#1956). Ordinary CI test and
+  # clippy jobs use `[profile.ci-test]` (workspace crates at opt-level = 1, debug = 0;
+  # third-party and vendored dependencies at opt-level = 3), while daily
+  # `.github/workflows/release-tests.yml` runs the full test suite with `--release` and
+  # shipping builds in `build.yml` keep `--release` with default linkers and symbols.
   CARGO_PROFILE_RELEASE_DEBUG: "0"
 
 jobs:
@@ -165,7 +167,7 @@ jobs:
         with:
           vendor-roots: vendor
       - name: Core tests
-        run: cargo test --workspace --release --locked --timings
+        run: cargo test --workspace --profile ci-test --locked --timings
       - name: Build timings
         if: always()
         uses: actions/upload-artifact@v7
@@ -207,7 +209,7 @@ jobs:
           component="$sdk_dir/target/wasm32-wasip2/release/my_codemod.wasm"
           test -f "$component"
           sdk_test=runtime::script_host_tests::compiled_rust_sdk_template_handles_game_events_and_vm_calls
-          NVF_RUST_SDK_COMPONENT="$component" cargo test --workspace --tests --release --locked -- "$sdk_test" --exact --ignored 2>&1 | tee "$sdk_dir/test.log"
+          NVF_RUST_SDK_COMPONENT="$component" cargo test --workspace --tests --profile ci-test --locked -- "$sdk_test" --exact --ignored 2>&1 | tee "$sdk_dir/test.log"
           # Each harness prints its own summary, including those that ran zero tests.
           awk -v expected="test $sdk_test ... ok" '
             $0 == expected { matches++ }
@@ -220,7 +222,7 @@ jobs:
             }
           ' "$sdk_dir/test.log"
       - name: Core clippy
-        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings
       - uses: ./.github/actions/rust-dep-cache-save
         with:
           vendor-roots: vendor
@@ -239,7 +241,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
-      # The engine's release target dir is large (it filled the disk with the root's
+      # The engine's test target dir is large (it filled the disk with the root's
       # beside it, #1477). Drop preinstalled SDKs we never use, in the background: the
       # deletion took 202 s in the foreground (#1956), and the build only needs the room
       # minutes later. The process keeps running after this step; the runner ends it with
@@ -289,14 +291,14 @@ jobs:
       # does not count that wait. No re-run commit after 2026-12-08 (the split of #6725)
       # names a lost runner.
       - name: Engine tests
-        run: cargo test --release --locked --timings
+        run: cargo test --profile ci-test --locked --timings
         working-directory: engine
         shell: nice -n 10 bash -e {0}
         timeout-minutes: 55
       # The vendored gilrs crate's unit tests (#8773): a patched dependency, not a workspace
       # member, so the step above leaves it out. It reuses that build; seconds.
       - name: Vendored gilrs tests
-        run: cargo test --release --locked -p gilrs --lib
+        run: cargo test --profile ci-test --locked -p gilrs --lib
         working-directory: engine
       # Cargo's timing report (which unit compiled when, on how many cores): the build is
       # most of this step, so a slow run can be traced to the crate that grew (#6725).
@@ -346,7 +348,7 @@ jobs:
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Game library tests
-        run: cargo test --release --locked -p nvforever --lib --timings
+        run: cargo test --profile ci-test --locked -p nvforever --lib --timings
         working-directory: engine
         shell: nice -n 10 bash -e {0}
         timeout-minutes: 55
@@ -397,7 +399,7 @@ jobs:
         run: bash .github/scripts/linux-libs.sh
       # At the engine job's priority and limit, for the same reasons (its comments above).
       - name: Play library tests
-        run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings
+        run: cargo test --profile ci-test --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings
         working-directory: engine
         shell: nice -n 10 bash -e {0}
         timeout-minutes: 55
@@ -443,7 +445,7 @@ jobs:
       - name: Linux system libraries for Bevy
         run: bash .github/scripts/linux-libs.sh
       - name: Engine clippy
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --profile ci-test --locked --all-targets -- -D warnings
         working-directory: engine
       - uses: ./.github/actions/rust-dep-cache-save
         with:
@@ -461,6 +463,11 @@ jobs:
     needs: changes
     if: needs.changes.outputs.build == 'true'
     runs-on: windows-latest
+    env:
+      # Use the toolchain's bundled rust-lld.exe for faster Windows CI linking without
+      # changing shipping `--release` builds in build.yml (job-level so rust_dep_cache.py
+      # includes it in the cache environment hash).
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@v7
         with:
@@ -476,9 +483,9 @@ jobs:
             . -> target
             engine -> target
       - name: Core clippy (Windows)
-        run: cargo clippy --workspace --all-targets --release --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings
       - name: Engine clippy (Windows)
-        run: cargo clippy --release --locked --all-targets -- -D warnings
+        run: cargo clippy --profile ci-test --locked --all-targets -- -D warnings
         working-directory: engine
       - uses: ./.github/actions/rust-dep-cache-save
         with:
@@ -495,18 +502,25 @@ jobs:
   # page tests), the console's key layout, memory figures, the clipboard, the system
   # font lookup, the FOS import's folder picker, the full-screen key, the codemod UI
   # loader's junctions, and the Stewie profile controls (each run in a fresh process,
-  # so the path handling is checked on Windows too). Filter each library separately.
+  # so the path handling is checked on Windows too). Both `-p nvf-play` and `-p nvf-codemods`
+  # run in one unified `cargo test` command with shared `--features` so Cargo resolves a
+  # single feature graph instead of recompiling 16 crates twice; `test_check_lists.py` pins
+  # the exact ordered filter list. Links with `rust-lld.exe` via job-level
+  # `CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER` so shipping `--release` builds keep MSVC `link.exe`.
   # The Linux workspace suite already includes nvf-codemods, while engine-play-tests
   # runs the nvf-play library tests.
-  # Not on pull requests (#9646): the build is 38 of the job's 39 minutes, a quarter of a
-  # run's job-minutes and its critical path, for about a dozen test groups. It runs on a
-  # push to main, on a run by hand and on a merge queue's run (`merge_group`), so a
-  # failure turns main's `ci` red and main-red.yml names the merges; `windows-clippy`
-  # still compiles every Windows item on every pull request.
+  # Not on pull requests (#9646): even cached, Windows builds remain the slowest main job
+  # for a dozen Windows-only test groups. It runs on a push to main, on a run by hand and
+  # on a merge queue's run (`merge_group`), so a failure turns main's `ci` red and
+  # main-red.yml names the merges; `windows-clippy` still compiles every Windows item on
+  # every pull request.
   windows-play-tests:
     needs: changes
     if: needs.changes.outputs.build == 'true' && github.event_name != 'pull_request'
     runs-on: windows-latest
+    env:
+      # Job-level so rust_dep_cache.py hashes the linker into the Windows cache compat prefix.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER: rust-lld.exe
     steps:
       - uses: actions/checkout@v7
         with:
@@ -518,12 +532,8 @@ jobs:
         uses: ./.github/actions/rust-dep-cache-restore
         with:
           workspaces: engine -> target
-      - name: Play library tests (Windows-only paths)
-        run: cargo test --release --locked -p nvf-play --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import stewie_profile_controls
-        working-directory: engine
-        timeout-minutes: 75
-      - name: Code Mods XML tests (Windows-only paths)
-        run: cargo test --release --locked -p nvf-codemods --lib -- codemods::m3b_tests::codemod_ui_xml
+      - name: Play and Code Mods library tests (Windows-only paths)
+        run: cargo test --profile ci-test --locked -p nvf-play -p nvf-codemods --lib --features nvf-play/test-support,nvf-play/report-test-support,nvf-play/test-fixtures,nvf-play/dev-aids,nvf-assets/test-support --timings -- script_cursor script_input::mcm_page_tests script_switches os_key_layout mem_status clipboard cjk_font full_screen_key pause::fos_import stewie_profile_controls codemods::m3b_tests::codemod_ui_xml
         working-directory: engine
         timeout-minutes: 75
       - name: Build timings

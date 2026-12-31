@@ -85,6 +85,7 @@ fn shared_of(what: Progress) -> Option<Out> {
         Progress::HitCredit { to, target, weapon, part, dealt, critical, crippled } => Out::HitCredit { to, target, weapon, part, dealt, critical, crippled },
         Progress::For { to, what } => Out::For { to, what: Box::new(shared_of(*what)?) },
         Progress::Spawn { .. } => return None,
+        Progress::Loan { id, item, count, quest, who, lent } => Out::Loan { id, item, count, quest, who, lent },
     })
 }
 
@@ -110,6 +111,7 @@ fn net_of(what: Out) -> Progress {
         },
         Out::Reload { stamp } => Progress::Reload { stamp },
         Out::For { to, what } => Progress::For { to, what: Box::new(net_of(*what)) },
+        Out::Loan { id, item, count, quest, who, lent } => Progress::Loan { id, item, count, quest, who, lent },
     }
 }
 
@@ -382,6 +384,7 @@ mod tests {
             Progress::KillCredit { to: 1, target: 2, target_base: 3, npc: true, xp: 4, karma: -5, killer: false, infamy: vec![(6, 7)] },
             Progress::HitCredit { to: 2, target: 3, weapon: 0, part: u32::MAX, dealt: 4, critical: false, crippled: true },
             Progress::For { to: 1, what: Box::new(Progress::Reward { quest: 1, award: 4, xp: 2, caps: 3 }) },
+            Progress::Loan { id: 1, item: 2, count: 3, quest: 4, who: 5, lent: true },
         ];
         for p in all {
             assert_eq!(net_of(shared_of(p.clone()).unwrap()), p);

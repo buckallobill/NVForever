@@ -372,6 +372,43 @@ fn acts_reach_only_the_guests_that_agreed_to_the_lane() {
     assert!(swung.is_some() && swung < counted, "{swung:?} {counted:?}");
 }
 
+/// Where the host's knocked-down NPCs lie goes to the guest that agreed to the lane, one copy
+/// while they fall, however many there are; one that did not is sent nothing. A guest's own
+/// word on it goes nowhere.
+#[test]
+fn lying_bodies_reach_only_the_guests_that_agreed_to_the_lane() {
+    use crate::acts::{Lie, What};
+    use crate::repl::PoseBone;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::ACTS);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let ids = [&new, &old].map(|g| g.id().unwrap());
+    let heard = |s: &mut Session| s.take_events().into_iter().filter_map(|e| if let Event::Acts { acts, .. } = e { Some(acts) } else { None }).flatten().collect::<Vec<_>>();
+    let lie = Lie { pelvis: PoseBone::new([10.0, 20.0, 30.0], [0.0, 0.0, 0.0, 1.0]), chest: None, at_rest: false, face_up: None, left_up: None };
+    let down: Vec<Act> = (0..40).map(|n| Act { who: Who::Npc(n), count: 1, what: What::Lies(lie) }).collect();
+    let before = host.sent.borrow().clone();
+    for id in ids {
+        host.send_npc_acts_once(id, &down);
+    }
+    assert_eq!(host.sent.borrow().get(&addr(3)), before.get(&addr(3)), "nothing it did not agree to");
+    // Count bytes before the receiver can hide extra copies.
+    let once: u64 = crate::acts::packets(&down).map(|p| encode(&Msg::Acts(p.to_vec())).len() as u64 + UDP_OVERHEAD).sum();
+    assert_eq!(host.sent.borrow()[&addr(2)] - before.get(&addr(2)).copied().unwrap_or_default(), once);
+    for g in [&mut new, &mut old] {
+        g.tick(clock);
+    }
+    assert_eq!((heard(&mut new), heard(&mut old)), (down.clone(), vec![]));
+    // A guest cannot place the host's bodies.
+    new.send_npc_acts_once(0, &down);
+    new.send_own_act(1, What::Lies(lie));
+    host.tick(clock);
+    assert_eq!(heard(&mut host), vec![]);
+}
+
 #[test]
 fn lock_ownership_is_negotiated_separately_with_each_guest() {
     for host_has in [true, false] {
@@ -1607,6 +1644,41 @@ fn a_reward_names_its_award_only_to_a_guest_that_agreed() {
         assert_eq!(g.id(), Some(to));
         let got: Vec<_> = g.take_events().into_iter().filter_map(|e| if let Event::Reliable { item, .. } = e { Some(item) } else { None }).collect();
         assert_eq!(got, vec![reward(award).encode(), caught_up(to, award).encode()], "guest {to}");
+    }
+}
+
+/// A quest's loans go only to the guests that agreed to them, live and in a catch-up; one
+/// that comes on a link that did not is dropped, and what follows is not.
+#[test]
+fn quest_loans_go_only_to_a_guest_that_agreed() {
+    use crate::progress::Progress;
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut guests = [guest(&hub, 2), guest(&hub, 3), guest(&hub, 4)];
+    guests[1].offer.without_feature(features::QUEST_LOANS);
+    guests[2].offer.bump_revision(features::QUEST_LOANS);
+    let mut now = Instant::now();
+    guests.iter_mut().for_each(|g| g.tick(now));
+    host.tick(now);
+    guests.iter_mut().for_each(|g| g.tick(now));
+    let loan = Progress::Loan { id: 9, item: 0x0012_0001, count: 1, quest: 0x0010_4C1D, who: 0, lent: false };
+    let after = Progress::Reload { stamp: 1 }.encode();
+    assert!(host.send_reliable(None, loan.encode()));
+    for to in 1..=3 {
+        assert!(host.send_reliable(Some(to), Progress::For { to, what: Box::new(loan.clone()) }.encode()));
+    }
+    // Past the host's own check.
+    assert!(host.peers[1].rel.push(loan.encode()));
+    assert!(host.send_reliable(None, after.clone()));
+    assert!(!guests[0].send_reliable(None, loan.encode()), "a guest sends none");
+    now += Duration::from_millis(10);
+    host.tick(now);
+    for g in &mut guests {
+        g.tick(now);
+        let to = g.id().unwrap();
+        let got: Vec<_> = g.take_events().into_iter().filter_map(|e| if let Event::Reliable { item, .. } = e { Some(item) } else { None }).collect();
+        let all = vec![loan.encode(), Progress::For { to, what: Box::new(loan.clone()) }.encode(), after.clone()];
+        assert_eq!(got, if to == 1 { all } else { vec![after.clone()] }, "guest {to}");
     }
 }
 

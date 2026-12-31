@@ -1389,6 +1389,120 @@ fn a_trait_name_ending_in_an_underscore_after_a_constant_reads_its_number() {
 }
 
 #[test]
+fn a_trait_name_ending_in_an_underscore_after_a_direction_reads_its_number() {
+    // [design] Made-up names in the shape a mod's bars have (menu-xml.md §4.4): a side
+    // copied from a direction constant picks a place and a picture among the parent's
+    // `_side_x_<n>` and `_side_pic_<n>`, and `eq 1` knows the left one (a failed `onlyif`
+    // leaves 0 for the `add`).
+    let bar = |name: &str, side: &str| {
+        format!(
+            r#"<image name="{name}"> <_side> {side} </_side>
+    <x> <copy src="me()" trait="_side"/> <copy src="parent()" trait="_side_x_"/> </x>
+    <filename> <copy src="me()" trait="_side"/> <copy src="parent()" trait="_side_pic_"/> </filename>
+    <_inset> <copy> 3 </copy> <onlyif> <copy src="me()" trait="_side"/> <eq> 1 </eq> </onlyif> <add> 10 </add> </_inset> </image>"#
+        )
+    };
+    let xml = format!(
+        r#"<menu name="Bars"> <_side_x_1> -10 </_side_x_1> <_side_x_2> -20 </_side_x_2> <_side_x_4> -40 </_side_x_4>
+  <_side_pic_1> west.dds </_side_pic_1> <_side_pic_2> mid.dds </_side_pic_2> <_side_pic_4> east.dds </_side_pic_4>
+  {} {} {} {} </menu>"#,
+        bar("West", "&left;"),
+        bar("Mid", "&center;"),
+        bar("East", "&right;"),
+        bar("Other", "&scale;")
+    );
+    let src = MemSource::default().with("menus/bars.xml", &xml);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "menus/bars.xml").unwrap();
+    ui.update();
+    let read = |ui: &Ui, name: &str| (ui.get_float(&format!("Bars/{name}/x")), ui.get_string(&format!("Bars/{name}/filename")), ui.get_float(&format!("Bars/{name}/_inset")));
+    assert_eq!(read(&ui, "West"), (Some(-10.0), Some("west.dds".into()), Some(13.0)));
+    assert_eq!(read(&ui, "Mid"), (Some(-20.0), Some("mid.dds".into()), Some(10.0)));
+    assert_eq!(read(&ui, "East"), (Some(-40.0), Some("east.dds".into()), Some(10.0)));
+    // Another constant names no ending, as before: the plain name is read, and it is absent.
+    assert_eq!(read(&ui, "Other"), (Some(0.0), Some("0".into()), Some(10.0)));
+    // A direction a script writes as text is the same constant [design: `Value::sym_name`].
+    let west = ui.find_tile("Bars/West").unwrap();
+    ui.set_trait(west, "_side", Value::Str("&right".into()));
+    ui.update();
+    assert_eq!((ui.get_float("Bars/West/x"), ui.get_string("Bars/West/filename")), (Some(-40.0), Some("east.dds".into())));
+    // Against a number that text is 0, as before: `&left` a script writes does not meet `eq 1`.
+    ui.set_trait(west, "_side", Value::Str("&left".into()));
+    ui.update();
+    assert_eq!(read(&ui, "West"), (Some(-10.0), Some("west.dds".into()), Some(10.0)));
+}
+
+#[test]
+fn a_direction_against_zero_or_a_trait_the_tile_lacks_compares_as_before() {
+    // `eq` and `neq` between a direction and 0, a trait the tile lacks (it reads 0) or an
+    // absent `justify`, in names of this test's own: equal, as before the directions named
+    // a number. Only a number other than 0 meets the direction's own.
+    let ask = |name: &str, read: &str, op: &str, with: &str| format!(r#"<{name}> <copy src="me()" trait="{read}"/> <{op}> {with} </{op}> </{name}>"#);
+    let asked = [
+        ("_eq0", "_side", "eq", "0", 1.0),
+        ("_neq0", "_side", "neq", "0", 0.0),
+        ("_eq1", "_side", "eq", "1", 1.0),
+        ("_neq1", "_side", "neq", "1", 0.0),
+        ("_eq2", "_side", "eq", "2", 0.0),
+        ("_neq2", "_side", "neq", "2", 1.0),
+        ("_none_eq", "_none", "eq", "&left;", 1.0),
+        ("_none_neq", "_none", "neq", "&left;", 0.0),
+        ("_none_eq_right", "_none", "eq", "&right;", 1.0),
+        ("_justify_eq_left", "justify", "eq", "&left;", 1.0),
+        ("_justify_eq_center", "justify", "eq", "&center;", 1.0),
+        ("_justify_neq_center", "justify", "neq", "&center;", 0.0),
+    ];
+    // A text with no `justify` placed by it, in the shape a mod's message box has: both
+    // `onlyif` hold, so both parts are added.
+    let xml = format!(
+        r#"<menu name="Z"> <text name="T"> <_side> &left; </_side> {}
+    <_side_eq_none> <copy src="me()" trait="_side"/> <eq src="me()" trait="_none"/> </_side_eq_none>
+    <x> <copy> 40 </copy> <onlyif> <copy src="me()" trait="justify"/> <eq> &left; </eq> </onlyif>
+        <add> <copy> 300 </copy> <onlyif> <copy src="me()" trait="justify"/> <eq> &center; </eq> </onlyif> </add> </x> </text> </menu>"#,
+        asked.iter().map(|(name, read, op, with, _)| ask(name, read, op, with)).collect::<String>()
+    );
+    let src = MemSource::default().with("menus/z.xml", &xml);
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "menus/z.xml").unwrap();
+    ui.update();
+    for (name, _, _, _, want) in asked {
+        assert_eq!(ui.get_float(&format!("Z/T/{name}")), Some(want), "{name}");
+    }
+    assert_eq!(ui.get("Z/T/justify"), None);
+    assert_eq!((ui.get_float("Z/T/_side_eq_none"), ui.get_float("Z/T/x")), (Some(1.0), Some(340.0)));
+}
+
+#[test]
+fn justify_reads_the_directions_as_before_they_named_a_number() {
+    // The three as `justify` and where a file reads a `justify` back: the constant itself,
+    // 0 as a number and in a sum, not true, equal by name; the box anchored by the name.
+    let text = |name: &str, side: &str| {
+        format!(
+            r#"<text name="{name}"> <target> 1 </target> <x> 100 </x> <justify> {side} </justify> <string> abc </string>
+    <_same> <copy src="me()" trait="justify"/> <eq> {side} </eq> </_same>
+    <_centred> <copy src="me()" trait="justify"/> <eq> &center; </eq> </_centred>
+    <_sum> <copy src="me()" trait="justify"/> <add> 5 </add> </_sum>
+    <_on> <copy> 7 </copy> <onlyif src="me()" trait="justify"/> </_on> </text>"#
+        )
+    };
+    let xml = format!(r#"<menu name="J"> {} {} {} </menu>"#, text("L", "&left;"), text("C", "&center;"), text("R", "&right;"));
+    let src = MemSource::default().with("menus/j.xml", &xml);
+    let mut ui = Ui::new();
+    let menu = ui.load_menu(&src, "menus/j.xml").unwrap();
+    ui.update();
+    let measure = |_: f64, s: &str, _: Option<f64>| (10.0 * s.len() as f64, 20.0);
+    // 30 wide at x 100: the box's left edge, by the name.
+    for (name, side, left, centred) in [("L", "left", 100.0, 0.0), ("C", "center", 85.0, 1.0), ("R", "right", 70.0, 0.0)] {
+        let get = |t: &str| ui.get_float(&format!("J/{name}/{t}"));
+        assert_eq!(ui.get(&format!("J/{name}/justify")), Some(&Value::Sym(side.into())));
+        assert_eq!((get("justify"), get("_same"), get("_centred"), get("_sum"), get("_on")), (Some(0.0), Some(1.0), Some(centred), Some(5.0), Some(0.0)), "{name}");
+        let tile = ui.find_tile(&format!("J/{name}")).unwrap();
+        let area = crate::input::hit_candidates(&ui, menu, &measure).into_iter().find(|c| c.under == tile).unwrap().area;
+        assert_eq!((area.left, area.width), (left, 30.0), "{name}");
+    }
+}
+
+#[test]
 fn a_trait_taken_off_a_tile_reads_as_never_set() {
     let src = MemSource::default().with("m.xml", r#"<menu name="M"><rect name="R"><_read><copy>5</copy><add src="screen()" trait="cropy"/></_read></rect></menu>"#);
     let mut ui = Ui::new();

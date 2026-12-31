@@ -3,10 +3,9 @@
     python tools/release/main_red.py status [--repo OWNER/NVForever]
     python tools/release/main_red.py alarm   --repo OWNER/NVForever
 
-Main has no merge queue ([documented: GitHub Docs, "Managing a merge queue"] a queue needs
-a repository owned by an organization) and cannot require branches to be up to date (about
-114 merges a day against a 40-minute check), so two pull requests that each passed can
-break main together. This is what stands in for the queue:
+Main has a merge queue since 2026-12-31 (#9647), which tests pull requests together before
+they land. A merge around the queue, or a check that passes only sometimes, can still turn
+main red. This is what finds that:
 
 - `status`, before merging anything: prints `main: green`, `main: red` or `main: unknown`
   with the run judged, and when red the last green commit and main's first-parent commits

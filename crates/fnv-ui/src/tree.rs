@@ -3505,10 +3505,11 @@ impl Ui {
                     // menu-xml.md §2.3; an unknown constant names no suffix) [hypothesis:
                     // the meter prefab's `_SolidMeter` and vertical_fade_line.xml's
                     // `_bottom_to_top` are `&false;`/`&true;` before the copy, and their
-                    // `_filename_0`/`_Filename_1` are the two pictures; T15a].
+                    // `_filename_0`/`_Filename_1` are the two pictures; T15a]. The three
+                    // directions by theirs (`value::named_number`).
                     let name: std::borrow::Cow<'_, str> = match (&acc, name.ends_with('_')) {
                         (Value::Num(n), true) if op.kind == OpKind::Copy => std::borrow::Cow::Owned(format!("{name}{}", *n as i64)),
-                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::sym_number) {
+                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::named_number) {
                             Some(n) => std::borrow::Cow::Owned(format!("{name}{}", n as i64)),
                             None => std::borrow::Cow::Borrowed(name.as_str()),
                         },

@@ -1247,6 +1247,11 @@ none [design].
 
 **The six buttons** are the tabs' prefab, so they get `write_tabs`' marks (`mark_inner_rects`): unmarked each
 inner rect stands twice as far down, its words hidden and over the next button.
+Theirs are written again whenever the tree changes shape, for the tiles that have none yet [design]: a
+mod's script may add words under a button's inner rect after the page was first written, and unmarked they
+took the rect's `alpha`, 0, and were not drawn [documented: Pip-Boy UI Tweaks 5.2.2, Nexus Mods 85343,
+`NVSE/plugins/Scripts/ln_PipBoyUITweaks.txt`, an `InjectUIXML` into each of the four Hardcore buttons'
+`stb_text_box`; #10004. No DLL consulted; not checked in the original].
 Input: `StatsTile::Sub`, `Hint`, `SwitchLimbs`, `Limb`, and hover gives `StatsView::hover` for `aimed()`
 (an unmoved pointer on a limb does not reclaim a limb chosen by keyboard/controller, matching the hand-built
 page's `keep_limb`).

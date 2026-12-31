@@ -21,6 +21,7 @@ NVForever's own design: the original has one player [design]. Companion to
    unchanged: any claimed stage of its quest (`Game::coop_unique_allowed`); only what is kept in
    the own save is decided by the stage, because the offers and the hand-outs may reach a guest
    in either order.
+   What the quest took back in the session (`crate::coop_loans`) is off the record already.
 5. **Not claimed means taken back, even if used.** What the guest used up in the session
    (rounds fired) is not given back; of the rest, up to the handed count is taken [design].
    Which units: those most like the handed ones first, so the guest's own modded or worn copy
