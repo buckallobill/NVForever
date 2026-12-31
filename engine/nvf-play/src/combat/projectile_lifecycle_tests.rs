@@ -386,6 +386,44 @@ fn explosions_placed_every_frame_go_with_their_blasts() {
     assert_eq!(created(&a) - start, FRAMES, "one reference for each blast, not two");
 }
 
+#[test]
+fn placed_blast_reports_the_caller_only_in_the_authoritative_world() {
+    use crate::codemod_hooks::{Phase2bEvent, Phase2bEventQueue, Phase2bHook};
+
+    let mut a = lifecycle_app(0, 1, 5000.0);
+    let mut queue = Phase2bEventQueue::default();
+    queue.subscribe("listener", Phase2bHook::Explosion);
+    a.insert_resource(queue);
+    // Ordinary placement, the no-caller fallback, then a joining and a relaying guest.
+    for (caller, joining, relaying, expected) in [
+        (true, false, false, Some(FormId::PLAYER_REF.0)),
+        (false, false, false, Some(0)),
+        (false, true, false, None),
+        (false, false, true, None),
+    ] {
+        a.world_mut().resource_mut::<CombatStats>().relay = relaying.then(Vec::new);
+        query(&mut a, "Player.PlaceAtMe OwnedExplosion 1");
+        let rt = a.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap();
+        rt.game.coop_guest = joining;
+        if !caller {
+            let Some(CombatRequest::Explode { source, placed, .. }) = rt.game.combat_requests.last_mut() else {
+                panic!("expected a placed explosion");
+            };
+            *source = Some(*placed);
+        }
+        let before = a.world().resource::<CombatStats>().explosions;
+        step(&mut a, 1.0 / 60.0);
+        assert_eq!(a.world().resource::<CombatStats>().explosions, before + 1);
+        a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = false;
+        let events = a.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+        if let Some(shooter) = expected {
+            assert!(matches!(events.as_slice(), [Phase2bEvent::Explosion(b)] if b.explosion == BLAST.0 && b.shooter == shooter));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
 /// #10059: what is drawn of a placed explosion has the angles of the reference it was placed
 /// at; one placed at a reference that is not turned has none and follows the ground.
 #[test]

@@ -587,7 +587,7 @@ fn a_blasts_hit_goes_to_the_other_game_with_its_centre_and_push() {
     let mut sim = a.world_mut().resource_mut::<SimState>();
     let blast = HitInfo { attacker: Some(FormId::PLAYER_REF), weapon: Some(GRENADE), location: -1, explosion: true, blast: Some(BLAST), ..HitInfo::default() };
     for info in [blast, HitInfo { explosion: false, blast: None, ..blast }] {
-        assert!(hit_actor_inner(None, &mut sim, TARGET, 10.0, info, &mut stats, &mut feedback, None, &[], false, None, &[], false, true, None).is_none(), "the host's to apply");
+        assert!(hit_actor_inner(None, &mut sim, TARGET, 10.0, info, &mut stats, &mut feedback, None, &[], false, None, &[], (None, None), false, true, None).is_none(), "the host's to apply");
     }
     let sent: Vec<_> = stats.relay.unwrap().iter().map(|h| (h.more.blast, h.more.hit_pos, h.more.hit_dir)).collect();
     assert_eq!(sent, [(Some(BLAST), Some(at), Some(dir)), (None, None, None)], "only a blast's hit takes it");

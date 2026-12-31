@@ -10,7 +10,7 @@
 //!   running in [`PlaySet::Sync`] after `aim_zoom` and `dialogue_zoom` with an empty-layer
 //!   fast path and pre-frame base restoration so vanilla camera/aim/FOV never drift.
 //! - **Expanded gameplay hook capture queue** ([`Phase2bEventQueue`]) gated by a zero-overhead
-//!   subscription bitmask across all 11 audited commit boundaries.
+//!   subscription bitmask across the audited commit boundaries.
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
@@ -694,7 +694,7 @@ pub use nvf_play::codemod_hooks::p2b_state::{
     actors_in_radius, apply_camera_cosmetics, clear_consumed_controls,
     collect_loaded_candidates, collect_spatial_candidates, drain_reload_hooks,
     filter_and_sort_spatial, get_biome, observe_weapon_fire, parse_control_name, refs_in_radius,
-    restore_camera_cosmetics, sample_terrain_height, set_ragdoll, BodyVisibility,
+    restore_camera_cosmetics, sample_terrain_height, set_ragdoll, BlastContact, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
     TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
@@ -871,6 +871,7 @@ fn to_blend_op(mode: BlendMode) -> BlendOp {
 fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::Explosion => Phase2bHook::Explosion,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -911,6 +912,15 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::Explosion(blast) => EventV02::Explosion {
+            point: blast.point,
+            radius: blast.radius,
+            damage: blast.damage,
+            force: blast.force,
+            weapon: blast.weapon,
+            explosion: blast.explosion,
+            shooter: blast.shooter,
         },
         Phase2bEvent::ProjectileHit {
             shooter,
@@ -3744,5 +3754,34 @@ mod tests {
         assert!(lazy.actors_in_radius([0.0; 3], 200.0, 10).is_empty());
         assert!(lazy.refs_in_radius([0.0; 3], 200.0, &[], 10).is_empty());
         assert_eq!(lazy.estimate_radial_count([0.0; 3], 200.0, true), 0);
+    }
+
+    #[test]
+    fn an_explosion_is_queued_only_for_a_listener() {
+        let blast = BlastContact {
+            point: [1.0, 2.0, 3.0],
+            radius: 900.0,
+            damage: 125.0,
+            force: 40.0,
+            weapon: 10,
+            explosion: 20,
+            shooter: 30,
+        };
+        let mut queue = Phase2bEventQueue::default();
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty(), "nobody listens");
+        let hook = to_p2b_hook(EventKindV02::Explosion).unwrap();
+        assert_eq!(hook, Phase2bHook::Explosion);
+        queue.subscribe("listener", hook);
+        queue.push(Phase2bEvent::Explosion(blast));
+        let events = queue.drain();
+        assert_eq!(events, vec![Phase2bEvent::Explosion(blast)]);
+        assert!(matches!(
+            to_event_v02(events[0].clone()),
+            EventV02::Explosion { radius, shooter: 30, explosion: 20, .. } if radius == 900.0
+        ));
+        queue.unsubscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty());
     }
 }
