@@ -485,3 +485,9 @@ unloaded or fails, and no save has it. Without it nothing changes. [design]
 
 `SetCompassActors(word)` with `"usual"`, `"with-detection"` (people and creatures are on
 the compass only with a perk that improves detection, at the usual range) or `"never"`.
+
+### 21. The items of a kind (`script.call`, `game.write`)
+`GetItemsOfKind(kind, page?)` lists the load order's items by what their records
+say, any plugin's: form ids in decimal with spaces between, 200 a page from page 0, empty past the
+last. `"chem"`: equip type Chems or Stimpak, neither food nor poison. `"magazine"`: under the equip
+type Food without being food, with effects that only raise skills or the critical chance for a time.
