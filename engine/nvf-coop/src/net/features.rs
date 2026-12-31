@@ -331,6 +331,18 @@ mod tests {
     }
 
     #[test]
+    fn guest_quest_tools_refuses_revision_one() {
+        let current = Offer::default();
+        let id = 10012;
+        assert!(current.features.contains(&Feature { id, revision: 2, required: true }));
+        // Revision 1 places a live explosion when the host returns a strike.
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == id).unwrap().revision = 1;
+        assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+    }
+
+    #[test]
     fn codemod_sync_requires_both_peers() {
         let current = Offer::default();
         let mut older = current.clone();
