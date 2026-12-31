@@ -16,10 +16,16 @@ pub fn reward_xp(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     if crate::revision::keeps(ctx, FormId::PLAYER_REF, || format!("the experience ({n} XP not given again)")) {
         return none();
     }
+    let challenge = matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. }));
+    // [design] The host shares positive gains from scripts the item sets off.
+    // The item's own XP, challenge rewards and losses still belong to this player.
+    if n > 0.0 && !challenge && g.coop_rewards.choice.unit.as_ref().is_some_and(|item| *item != ctx.unit) {
+        return none();
+    }
     crate::experience::award(g, crate::experience::Source::Script, n);
     // For co-op guests: part of a completed quest's reward, or script XP of its own
     // (`crate::coop_rewards`). A challenge's reward is the host's own.
-    if !matches!(ctx.inst, Some(crate::game::InstKey::Challenge { .. })) {
+    if !challenge {
         g.coop_rewards.gain(g.frame, n, 0);
     }
     none()

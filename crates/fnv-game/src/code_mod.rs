@@ -378,6 +378,27 @@ mod tests {
     use fnv_esm::{LoadOrder, Plugin, Schema};
     use fnv_sim::{FormStore, RefTable, World};
     #[test]
+    fn terminal_inventory_substitutions_are_not_host_item_events() {
+        use crate::trace::EventKind;
+        let fixture = fixture();
+        let mut g = game(&fixture);
+        g.code_mod_events = Some(State::default());
+        let player = FormId::PLAYER_REF;
+        let item = FormId(0x901);
+        g.party.terminal_unit = Some("item".into());
+        g.emit(EventKind::ItemRemoved { from: player, item, count: 1, silent: false });
+        g.emit(EventKind::ItemAdded { to: FormId(0x902), item, count: 3, silent: false });
+        assert!(matches!(g.next_code_mod_event(), Some(Event::Item { holder: FormId(0x902), count: 3, .. })));
+        g.party.terminal_unit = None;
+        g.party.terminal_staging = true;
+        g.emit(EventKind::ItemAdded { to: player, item, count: 2, silent: false });
+        g.party.terminal_staging = false;
+        assert!(g.next_code_mod_event().is_none());
+        g.emit(EventKind::ItemRemoved { from: player, item, count: 1, silent: false });
+        assert!(matches!(g.next_code_mod_event(), Some(Event::Item { holder, count: -1, .. }) if holder == player));
+    }
+
+    #[test]
     fn message_box_save_restore_keeps_the_pipboy_and_any_vanilla_box() {
         let fixture = fixture();
         for vanilla_box in [None, Some(FormId(0x820))] {
