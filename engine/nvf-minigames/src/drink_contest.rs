@@ -239,8 +239,9 @@ pub fn board_after(won: bool) -> f32 {
 /// [observed: in game, a companion creature drank]: no creature (its base, through its
 /// template, is a CREA record [documented: the Tes4Mod NPC_/CREA record pages]: dogs,
 /// robots, eyebots), no child (its race's Child flag, RACE DATA [documented: catalogue
-/// summary of IsChild]), and nobody dead, out cold (knocked out or set unconscious) or in
-/// a combat state (Alert, Combat or Lost [documented: GECK wiki Category:Detection]).
+/// summary of IsChild]), nobody dead, out cold (knocked out or set unconscious) or in
+/// a combat state (Alert, Combat or Lost [documented: GECK wiki Category:Detection]), and
+/// nobody who is not there (disabled, by itself or its enable parent, or deleted; #11020).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Fit {
     pub creature: bool,
@@ -248,15 +249,17 @@ pub struct Fit {
     pub dead: bool,
     pub out_cold: bool,
     pub fighting: bool,
+    pub absent: bool,
 }
 
 impl Fit {
     pub fn may_drink(self) -> bool {
-        !(self.creature || self.child || self.dead || self.out_cold || self.fighting)
+        !(self.creature || self.child || self.dead || self.out_cold || self.fighting || self.absent)
     }
 }
 
-/// `r`'s [`Fit`] from the game: an actor with no actor record counts as no person.
+/// `r`'s [`Fit`] from the game: an actor with no actor record counts as no person. Call
+/// with the played world swapped in (`with_world`): who is there is the world's to say.
 pub fn fit_of(g: &fnv_game::Game, r: FormId) -> Fit {
     Fit {
         creature: fnv_extender::nvse_nx::is_creature(g, r) != Some(false),
@@ -264,6 +267,7 @@ pub fn fit_of(g: &fnv_game::Game, r: FormId) -> Fit {
         dead: g.is_dead(r),
         out_cold: g.is_out_cold(r),
         fighting: g.awareness.state(r).in_combat(),
+        absent: !g.present(r),
     }
 }
 
@@ -293,7 +297,8 @@ pub fn keep_people(drinkers: Vec<Drinker>, fit: impl Fn(u32) -> Fit) -> Vec<Drin
         .collect()
 }
 
-/// The actors near the player in the loaded cells, each with its [`Fit`].
+/// The actors near the player in the loaded cells, each with its [`Fit`]. Call with the
+/// played world swapped in, as [`fit_of`].
 pub fn near_with_fit(g: &fnv_game::Game) -> Vec<(FormId, [f32; 3], Fit)> {
     nvf_play::compass::actors_near(g, &Default::default()).into_iter().map(|(r, p)| (r, p, fit_of(g, r))).collect()
 }
@@ -330,7 +335,7 @@ impl Plugin for DrinkContestPlugin {
     }
 }
 
-fn open(mut starts: MessageReader<DrinkStart>, mut screen: ResMut<DrinkScreen>, time: AidTime, link: Res<DrinkLink>, mut script: Option<ResMut<ScriptState>>, extra: Option<Res<ExtraGames>>) {
+fn open(mut starts: MessageReader<DrinkStart>, mut screen: ResMut<DrinkScreen>, time: AidTime, link: Res<DrinkLink>, mut script: Option<ResMut<ScriptState>>, mut sim: ResMut<SimState>, extra: Option<Res<ExtraGames>>) {
     for s in starts.read() {
         // A game NVForever adds: nothing starts it with the Extra co-op games off [design].
         if !extra_games::enabled(extra.as_deref()) {
@@ -347,8 +352,8 @@ fn open(mut starts: MessageReader<DrinkStart>, mut screen: ResMut<DrinkScreen>, 
         let mut s = s.clone();
         if !link.on {
             if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
-                let g = &rt.game;
-                s.drinkers = keep_people(std::mem::take(&mut s.drinkers), |r| fit_of(g, FormId(r)));
+                let asked = std::mem::take(&mut s.drinkers);
+                s.drinkers = with_world(rt, &mut sim, |rt| keep_people(asked, |r| fit_of(&rt.game, FormId(r))));
             }
         }
         let s = &s;
@@ -805,7 +810,7 @@ mod tests {
     }
 
     /// A dog, a robot and a child stand nearest the table; only the people drink, and
-    /// never the dead, the out cold or the fighting.
+    /// never the dead, the out cold, the fighting or those who are not there.
     #[test]
     fn only_people_are_picked_to_drink() {
         let at = |x: f32| [x, 0.0, 0.0];
@@ -817,6 +822,7 @@ mod tests {
             (FormId(0x13), at(40.0), Fit { out_cold: true, ..person }),
             (FormId(0x14), at(50.0), Fit { fighting: true, ..person }),
             (FormId(0x15), at(15.0), Fit { creature: true, fighting: true, ..person }),
+            (FormId(0x16), at(5.0), Fit { absent: true, ..person }),
             (FormId(0x20), at(90.0), person),
             (FormId::PLAYER_REF, at(0.0), person),
             (FormId(0x21), at(60.0), person),
@@ -837,6 +843,84 @@ mod tests {
         assert!(!names.contains(&"Dog") && !names.contains(&"Wanda"), "{names:?}");
         assert!(names.contains(&"Settler"), "{names:?}");
         assert_eq!(kept.len(), drinkers().len() - 1);
+    }
+
+    const CELL: u32 = 0x900;
+    const BASE: u32 = 0x901;
+    /// Placed enabled, and so in the played world.
+    const HERE: u32 = 0x910;
+    /// Placed disabled.
+    const NOT_YET: u32 = 0x911;
+    /// Placed disabled, enabled in the played world.
+    const CAME: u32 = 0x912;
+    /// Placed enabled, disabled in the played world.
+    const LEFT: u32 = 0x913;
+
+    /// A made-up room with four people of one base, nearest the player first: [`NOT_YET`],
+    /// [`LEFT`], [`HERE`], [`CAME`]. The runtime's own world stays as placed; the played
+    /// one has the changes.
+    fn room() -> (ScriptState, SimState) {
+        let sub = |sig: &[u8; 4], data: &[u8]| [&sig[..], &(data.len() as u16).to_le_bytes(), data].concat();
+        let rec = |sig: &[u8; 4], flags: u32, id: u32, subs: &[Vec<u8>]| {
+            let body = subs.concat();
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 8], &body].concat()
+        };
+        let group = |label: [u8; 4], kind: i32, body: &[u8]| [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &label, &kind.to_le_bytes(), &[0; 8], body].concat();
+        let actor = |id: u32, edid: &[u8]| rec(b"NPC_", 0, id, &[sub(b"EDID", edid), sub(b"ACBS", &[0; 24]), sub(b"DATA", &[&100i32.to_le_bytes()[..], &[5; 7]].concat())]);
+        let place = |id: u32, flags: u32, base: u32, x: f32| rec(b"ACHR", flags, id, &[sub(b"NAME", &base.to_le_bytes()), sub(b"DATA", &[&x.to_le_bytes()[..], &[0; 20]].concat())]);
+        const DISABLED: u32 = 0x800;
+        let placed = [place(FormId::PLAYER_REF.0, 0, 0x7, 0.0), place(NOT_YET, DISABLED, BASE, 10.0), place(LEFT, 0, BASE, 20.0), place(HERE, 0, BASE, 30.0), place(CAME, DISABLED, BASE, 40.0)].concat();
+        let cell = [rec(b"CELL", 0, CELL, &[sub(b"EDID", b"TestRoom\0")]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &placed))].concat();
+        let bytes = [
+            rec(b"TES4", 0, 0, &[sub(b"HEDR", &[0; 12])]),
+            group(*b"NPC_", 0, &[actor(0x7, b"Player\0"), actor(BASE, b"TestDrinker\0")].concat()),
+            group(*b"CELL", 0, &group([0; 4], 2, &group([0; 4], 3, &cell))),
+        ]
+        .concat();
+        let mut script = ScriptState::over_plugins(&[fnv_esm::Plugin::parse(&bytes, "Drinkers.esm".into()).unwrap()]);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.loaded_cells.insert(FormId(CELL));
+        let (forms, refs) = (g.world.forms, g.world.placed);
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        sim.world.set_enabled(FormId(CAME), true).unwrap();
+        sim.world.set_enabled(FormId(LEFT), false).unwrap();
+        (script, sim)
+    }
+
+    /// #11020: a disabled person nearest the bar was picked, drank and took a place on the
+    /// board though nobody saw them.
+    #[test]
+    fn a_disabled_person_is_not_picked() {
+        let (mut script, mut sim) = room();
+        let near = with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| near_with_fit(&rt.game));
+        assert!(near.iter().any(|(r, _, f)| *r == FormId(NOT_YET) && f.absent), "the disabled are listed too: {near:?}");
+        assert_eq!(nearest_drinkers(near, [0.0; 3], 9), [FormId(HERE), FormId(CAME)]);
+    }
+
+    /// The last gate asks the played world who is there, not the runtime's own: someone
+    /// enabled since the start drinks, someone disabled since does not.
+    #[test]
+    fn a_start_keeps_only_those_who_are_there() {
+        let (script, sim) = room();
+        let mut extra = ExtraGames::default();
+        extra.set_own(true);
+        let npc = |r: u32| Drinker { who: Who::Npc(r), name: format!("{r:X}"), endurance: 5 };
+        let me = Drinker { who: Who::Player(0), name: "You".into(), endurance: 5 };
+        let mut app = App::new();
+        app.insert_resource(script)
+            .insert_resource(sim)
+            .insert_resource(extra)
+            .init_resource::<Time>()
+            .init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<DrinkLink>()
+            .init_resource::<DrinkScreen>()
+            .add_message::<DrinkStart>()
+            .add_systems(Update, open);
+        app.world_mut().write_message(DrinkStart { bottle: 1, drinkers: vec![me, npc(NOT_YET), npc(LEFT), npc(HERE), npc(CAME)], seed: 5, stake: 0 });
+        app.update();
+        let screen = app.world().resource::<DrinkScreen>();
+        let who: Vec<Who> = screen.0.as_ref().unwrap().contest.drinkers.iter().map(|d| d.who).collect();
+        assert_eq!(who, [Who::Player(0), Who::Npc(HERE), Who::Npc(CAME)]);
     }
 
     /// The drink a drinker passes out on is not counted; one who leaves or slips outside
