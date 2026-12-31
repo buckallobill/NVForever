@@ -94,6 +94,7 @@ use std::sync::{
 };
 
 mod death_recovery;
+pub mod exit_save;
 mod null_floats;
 
 pub const BODY_FORMAT: &str = "nvf.save.body/1";
@@ -516,6 +517,7 @@ impl Plugin for SavePlugin {
             .init_resource::<CoopEngineState>()
             .init_resource::<FastTravelLanding>()
             .init_resource::<death_recovery::RecoveryPolicy>()
+            .init_resource::<exit_save::ExitSaves>()
             .init_resource::<death_recovery::DeathRecovery>()
             .add_message::<crate::wait::RestEnded>()
             .add_message::<crate::seamless::PlaceSwap>()
@@ -523,10 +525,13 @@ impl Plugin for SavePlugin {
             .add_message::<SaveDone>()
             .add_message::<LoadRequest>()
             .add_message::<LoadRefused>()
+            .add_message::<crate::pause::MainMenuRequest>()
             .insert_resource(story_back::Carried::from_env())
             .add_systems(Update, (requests, autosaves, story_back::tell_carried).in_set(PlaySet::Ui))
-            .add_systems(Update, (death_recovery::update, write_saves.in_set(SaveSnapshotSystems), take_shot, finish_writes, apply_engine, keep_solo).chain().after(PlaySet::Sync))
-            .add_systems(Last, flush_on_exit);
+            .add_systems(Update, (death_recovery::update, write_saves.in_set(SaveSnapshotSystems), take_shot, finish_writes, apply_engine, keep_solo, exit_save::watch, exit_save::before_leaving.in_set(SaveSnapshotSystems)).chain().after(PlaySet::Sync))
+            // After Bevy's window-closed exit, written in Last too (#2203).
+            .add_systems(Last, (exit_save::before_quitting, flush_on_exit).chain().after(bevy::window::ExitSystems));
+        exit_save::restore(app.world().get_resource::<SaveConfig>());
         if let Some(render_app) = app.get_sub_app_mut(RenderApp) {
             render_app
                 .insert_resource(bridge)
@@ -737,6 +742,11 @@ fn refusal(f: Facts, leaving: bool) -> Option<String> {
 
 /// Why saving is not allowed now, if it is not.
 pub fn not_now(world: &World) -> Option<String> {
+    not_now_as(world, world.contains_resource::<LeaveSave>())
+}
+
+/// [`not_now`], for a game that is being left (`leaving`: [`refusal`]) or not.
+fn not_now_as(world: &World, leaving: bool) -> Option<String> {
     let st = world.get_resource::<ScriptState>()?;
     let Some(rt) = st.rt.as_ref() else { return Some("the scripts are not running yet".into()) };
     // The play state, the pause and the open menu are read only where they are there: a
@@ -767,7 +777,7 @@ pub fn not_now(world: &World) -> Option<String> {
         console: world.get_resource::<crate::console::Console>().is_some_and(|c| c.open),
         menu: over == crate::pause::OverMenu::No && world.get_resource::<crate::menu::ActiveMenu>().is_some_and(|m| m.0.is_some()),
     };
-    refusal(facts, world.contains_resource::<LeaveSave>())
+    refusal(facts, leaving)
 }
 
 /// The menu waiting under the open pause menu (`crate::pause::OverMenu`), `No` when the
@@ -786,7 +796,22 @@ pub(crate) fn leave_out_menu_under_pause(game: &mut fnv_game::game::GameSnapshot
     }
 }
 
+/// A save asked for by hand is not made: say why in the corner, the log and the pause menu.
+fn refuse_asked(world: &mut World, r: &SaveRequest, why: &str) {
+    let line = format!("Cannot save {:?} now: {why}", r.name);
+    info!("save: not now: {why}");
+    world.resource_mut::<SaveLog>().0.push(line);
+    // At once, ahead of the messages waiting: it answers the player's own key (#5771).
+    if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
+        c.show_now(format!("{REFUSED}: {why}").into());
+    }
+    // The pause menu's status line says it too, instead of "Saving..." for good.
+    let path = world.resource::<SaveConfig>().path_of(&r.name).unwrap_or_default();
+    world.write_message(SaveDone { path, result: Err(format!("not now: {why}")) });
+}
+
 fn write_saves(world: &mut World) {
+    exit_save::apply_rules(world);
     if world.resource::<SaveQueue>().0.is_empty() || world.contains_resource::<PendingEngine>() {
         return;
     }
@@ -805,16 +830,7 @@ fn write_saves(world: &mut World) {
             }
         }
         for r in asked {
-            let line = format!("Cannot save {:?} now: {why}", r.name);
-            info!("save: not now: {why}");
-            world.resource_mut::<SaveLog>().0.push(line);
-            // At once, ahead of the messages waiting: it answers the player's own key (#5771).
-            if let Some(mut c) = world.get_resource_mut::<crate::corner_messages::CornerMessages>() {
-                c.show_now(format!("{REFUSED}: {why}").into());
-            }
-            // The pause menu's status line says it too, instead of "Saving..." for good.
-            let path = world.resource::<SaveConfig>().path_of(&r.name).unwrap_or_default();
-            world.write_message(SaveDone { path, result: Err(format!("not now: {why}")) });
+            refuse_asked(world, &r, &why);
         }
         return;
     }
@@ -1735,6 +1751,7 @@ fn apply_engine(world: &mut World) {
         c.clear_line();
     }
     replay_claims(world);
+    exit_save::loaded(world, &path);
     // The player's tweak: a load turns god mode off [design: docs/design/tweaks.md].
     if world.get_resource::<crate::tweaks::TweakSettings>().is_some_and(|t| t.game.god_mode_off_on_load) && crate::combat::god_mode() {
         crate::combat::set_god_mode(false);

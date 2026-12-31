@@ -465,6 +465,11 @@ impl SharedSaves {
         self.following.push(path);
     }
 
+    /// Whether the save at `path` was asked for because another player saved.
+    pub fn follows(&self, path: &Path) -> bool {
+        self.following.iter().any(|p| p == path)
+    }
+
     /// This game wrote the save at `path` (`auto`: an autosave or system save) at `now`.
     pub fn saved(&mut self, path: &Path, auto: bool, now: f64) -> Announce {
         let what = if let Some(i) = self.following.iter().position(|p| p == path) {

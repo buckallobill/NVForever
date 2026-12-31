@@ -2822,7 +2822,7 @@ impl Plugin for ScriptPlugin {
                     // After Bevy's window-closed exit (`ExitSystems` writes AppExit in Last):
                     // closing the window runs `gx_` exit scripts and writes the final summary,
                     // as Quit, `qqq`, and timed exits do (#2203).
-                    (run_exit_scripts, write_final).chain().after(bevy::window::ExitSystems),
+                    (run_exit_scripts, write_final).chain().after(bevy::window::ExitSystems).after(crate::save::exit_save::before_quitting),
                 ),
             );
     }

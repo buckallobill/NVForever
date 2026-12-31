@@ -20,6 +20,7 @@
 //! The body is JSON for now (inspectable, what the snapshots' tests already use); the
 //! container version is bumped if it changes encoding.
 
+pub mod exit_save;
 pub mod fos;
 pub mod nvse;
 
@@ -153,6 +154,19 @@ pub struct SaveHeader {
     /// Players 2–4 of a co-op save; empty (and not written) for one player.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub coop: Vec<CoopEntry>,
+    /// The code mod whose exit save this is ([`exit_save`]); none, and not written, for every
+    /// other save.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_save: Option<String>,
+    /// An exit save: the file name of the last other save of the same game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_after: Option<String>,
+}
+
+/// An I/O error with the file it is about.
+pub(crate) fn io_at(path: &Path) -> impl FnOnce(std::io::Error) -> SaveError {
+    let path = path.to_path_buf();
+    move |e| SaveError::Io(path, e)
 }
 
 impl SaveHeader {
@@ -177,6 +191,8 @@ impl SaveHeader {
             plugins: Vec::new(),
             codemods: Vec::new(),
             coop: Vec::new(),
+            exit_save: None,
+            exit_after: None,
         }
     }
 

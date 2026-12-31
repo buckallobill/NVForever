@@ -36,6 +36,8 @@ pub struct GapsState {
     pub need_effects_off: std::collections::BTreeSet<u16>,
     /// SetCompassActors, by the mod's instance.
     pub compass_rules: crate::compass_rules::CompassRules,
+    /// SetSaveRules, by the mod's instance.
+    pub save_rules: crate::save_rules::SaveRulesState,
     /// SetNthEffectBase's bases: (item, effect index).
     pub effect_bases: HashMap<(FormId, usize), FormId>,
     /// Actors whose special idle scripts stopped (StopIdle, ForceStopIdle), for the

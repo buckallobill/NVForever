@@ -9599,6 +9599,7 @@ impl<'a> Game<'a> {
         self.gaps.travel_rules.release(instance_id);
         self.gaps.need_rules.release(instance_id);
         self.gaps.compass_rules.release(instance_id);
+        self.gaps.save_rules.release(instance_id);
         if self.traits.falloff_owner == Some(instance_id) {
             self.traits.falloff_owner = None;
             self.traits.falloffs.clear();

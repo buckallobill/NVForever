@@ -571,6 +571,21 @@ it (temporary folders), nvf-play's `the_load_page_renames_a_save_and_refuses_a_n
 A rename fires the extender's rename events (#9155; ext-events.md §2.2).
 Not seen in a game run yet: the prompt as drawn.
 
+### 6.1.3 Exit saves (2026-12-30) [design]
+
+A code mod can block ordinary saves and ask for an exit save (`SetSaveRules`,
+[api-0.4.md](../codemods/api-0.4.md)). `engine/nvf-play/src/save/exit_save.rs` decides when,
+`crates/fnv-save/src/exit_save.rs` handles the files. An exit save is an ordinary save whose header
+names the mod (`exit_save`; not written in any other save). The order on disk keeps one good copy at
+every step: the new save is written and read back before the game leaves; the copy in
+`used-exit-saves/` is flushed and compared before the save is removed; a marker file, locked by
+the running game, names that copy until the game is saved again. A start that finds a marker
+nobody holds puts the save back.
+
+When the player loads another save the marker names that save too, and only the game it comes back in
+removes the marker. A death ends the watch as well, unless the game has no other save (`exit_after`
+names the last one): then the exit save is back on the list at once.
+
 ### 6.2 Import original game saves
 
 [design, #4974] Load Game is available from the main and pause menus, including an empty

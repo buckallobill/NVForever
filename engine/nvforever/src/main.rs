@@ -2273,7 +2273,8 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     app.add_systems(Last, (platform_bridge::note_place, crash::test_device_lost, events_log::note_context, stray_commands::report, stall_watch::frame))
     // After Bevy's window-closed exit, which writes AppExit in Last too: before it, closing
     // the window left no clean-exit line and the run was reported as a native crash (#2203).
-    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems));
+    // And after a quit an exit save holds back (`nvf_play::save::exit_save`).
+    .add_systems(Last, crash::report_exit.after(bevy::window::ExitSystems).after(nvf_play::save::exit_save::before_quitting));
     if let Some(probe) = actor_feet::from_env() {
         app.insert_resource(probe).add_systems(Last, actor_feet::probe);
     }
@@ -2872,7 +2873,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             pipelines: |w| w.get_resource::<pipeline_gate::PipelineGate>().map_or((0, 0, 0), |p| (p.asked(), p.frames(), p.busy())),
         });
         if !reuse_pilot {
-            app.init_resource::<handoff::Handoff>().add_systems(Update, (handoff::leave::<crate::coop::HoldLeave>, handoff::reveal::<crate::world::Streamer>.after(world::loading_gate), handoff::hold_restore.after(handoff::reveal::<crate::world::Streamer>)));
+            app.init_resource::<handoff::Handoff>().add_systems(Update, (handoff::leave::<crate::coop::HoldLeave>.after(nvf_play::save::exit_save::before_leaving), handoff::reveal::<crate::world::Streamer>.after(world::loading_gate), handoff::hold_restore.after(handoff::reveal::<crate::world::Streamer>)));
             handoff::add_end_now(&mut app);
             // A load's new run lowers the old window's cover (handoff/cover.rs).
             app.add_systems(Last, handoff::lower_cover);

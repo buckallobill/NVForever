@@ -308,6 +308,19 @@ fn take(world: &mut World, choice: Choice) {
             world.write_message(MainMenuRequest);
             close(&mut world.resource_mut::<Prompt>());
         }
+        // A code mod has the game leave with an exit save (SetSaveRules): that one, made and
+        // loaded.
+        Ok(Outcome::SaveThenLoad { .. }) if crate::save::exit_save::wanted(world).is_some() => {
+            let by = crate::save::exit_save::wanted(world).unwrap_or_default();
+            match crate::save::exit_save::make(world, &by) {
+                Ok(path) => {
+                    info!("restart prompt: exit save {}; loading it in a new run", path.display());
+                    world.write_message(crate::save::LoadRequest { path });
+                    close(&mut world.resource_mut::<Prompt>());
+                }
+                Err(why) => failed(&mut world.resource_mut::<Prompt>(), why),
+            }
+        }
         Ok(Outcome::SaveThenLoad { name, path }) => {
             info!("restart prompt: saving as {name:?} before the restart");
             world.write_message(crate::save::SaveRequest { name, kind: fnv_save::SaveKind::Manual });

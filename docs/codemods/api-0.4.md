@@ -491,3 +491,27 @@ the compass only with a perk that improves detection, at the usual range) or `"n
 say, any plugin's: form ids in decimal with spaces between, 200 a page from page 0, empty past the
 last. `"chem"`: equip type Chems or Stimpak, neither food nor poison. `"magazine"`: under the equip
 type Food without being food, with effects that only raise skills or the critical chance for a time.
+
+### 21. Saving: a block, a save of the mod's, exit saves (`script.call`, `game.write`)
+Each running mod holds its own word on its own machine; it ends when the mod is disabled,
+unloaded or fails, and no save has it. Without it nothing changes. [design]
+
+```luau
+script.call("SetSaveRules", nil, { 1, 1, "Sleep in a bed to save" }) -- block, exit save, text
+script.call("SaveGameNow")
+local state = script.call("GetExitSaveState") -- "none" | "loaded" | "used" | "kept"
+```
+
+- **Block** (0 or 1): the saves the player asks for are refused with the text (up to 160
+  characters), and the game's autosaves are not made. A co-op player's save that follows
+  another's, a guest's save as it leaves and a bug report's save are made as ever.
+- **`SaveGameNow`** makes a new numbered save as soon as saving is possible, blocked or not.
+- **Exit save** (0 or 1): going to the main menu or quitting first makes a save named
+  `Exit save <n>`, and reads it back. If that fails the game stays and says why; leaving again
+  within 20 seconds goes without. Loaded again while the same mod still asks for exit saves, the
+  file is used up after 3 seconds of play: copied to `used-exit-saves` in the saves folder,
+  where no list shows it, compared, and only then removed. The five newest copies are kept.
+  Should that game end with no newer save, by a crash for instance, the next start puts the exit
+  save back; a death does so at once where the game has no other save. No other save is ever
+  removed. A co-op guest has no exit saves: leaving keeps
+  its own game already.

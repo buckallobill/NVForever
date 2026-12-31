@@ -136,6 +136,7 @@ pub mod travel_rules;
 pub mod need_rules;
 pub mod compass_rules;
 pub mod item_kinds;
+pub mod save_rules;
 pub mod itr_contacts;
 pub mod followers;
 pub mod dialogue;

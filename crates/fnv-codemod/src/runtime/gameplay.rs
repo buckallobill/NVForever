@@ -960,6 +960,7 @@ impl script::Host for Data {
             })
             .collect();
         let ctx = context(format!("codemod[{}]", self.id), on);
+        let mod_id = self.id.to_string();
         Ok(self
             .bridge
             .request(move |host, game| {
@@ -979,6 +980,11 @@ impl script::Host for Data {
                     return bridge::to_wit(value, ParamKind::Any).map_err(Into::into);
                 }
                 if let Some(answer) = game.item_kind_call(&name, &args) {
+                    let value = answer.map_err(|message| error(ErrorCode::InvalidArg, message))?;
+                    return bridge::to_wit(value, ParamKind::Any).map_err(Into::into);
+                }
+                let args: Vec<_> = args.into_iter().map(bridge::from_wit).collect();
+                if let Some(answer) = game.gaps.save_rules.call(instance, &mod_id, &name, &args) {
                     let value = answer.map_err(|message| error(ErrorCode::InvalidArg, message))?;
                     return bridge::to_wit(value, ParamKind::Any).map_err(Into::into);
                 }
