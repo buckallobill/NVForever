@@ -171,6 +171,11 @@ pub(super) struct Gen<'a> {
     call_line: bool,
     /// Compiling a vanilla `set` line read with the extender's grammar.
     set_line: bool,
+    /// Compiling a vanilla `if`, `elseif` or `set` line with the extender's parser only
+    /// because it calls an extender function: `||` still binds tighter than `&&` there, as
+    /// the original's compiler groups it (scripts.md §3.3). Off inside a function's
+    /// arguments, which are the extender's own inline expressions.
+    or_first: bool,
     /// A variable declared with another type than its seeded slot's takes the declared
     /// one, at the same index: for a unit written in NVSEScript, whose variable list the
     /// extender's second compiler writes with its own iterators and renamed locals
@@ -259,6 +264,7 @@ impl<'a> Gen<'a> {
             xnest: 0,
             call_line: false,
             set_line: false,
+            or_first: false,
             declared_types_win: false,
             lambdas: Vec::new(),
             lambda_seq: 0,
@@ -1166,7 +1172,10 @@ impl<'a> Gen<'a> {
             };
             if let Some(m) = mapped {
                 self.set_line = matches!(kw, Kw::Set { .. });
+                let vanilla = !self.co && !self.has_inline_decl();
+                let or_first = std::mem::replace(&mut self.or_first, vanilla);
                 self.statement_inner(&m);
+                self.or_first = or_first;
                 self.set_line = false;
                 return;
             }

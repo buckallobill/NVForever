@@ -580,8 +580,17 @@ The engine (`engine/nvforever/src/dismember.rs`) [design]:
   apart from it, skinned to the thigh alone (owner's playtests of 2026-11-15 and -16)].
   An exploded part is not cut: its ragdoll bodies stay jointed and undrawn (§6), and the stump
   and torso cap follow them together.
+  An actor first met without the part (a loaded game, a cell come back) lies in its resting pose
+  already, the piece wherever it fell or was carried. Until #10964 its cut counted as made that
+  moment, so the anchors took the place where the piece lay, and the collar was drawn out into a
+  spike to it [observed: NVForever, Vulpes beheaded, his body carried 1,130 units off, saved and
+  loaded, 2026-12-31: a strip of cloth from the neck towards the head; the player report's own
+  outfit was not tried]. It takes the bind pose
+  as the rule above says. A vertex with no weight on its side and no bone named to carry it goes
+  to the shape's first bone of that side, so no triangle is ever held by both.
   Log: `dismember: <ref> cut apart for severed [<locations>]: <n> shapes, <m> triangles leave
-  with the pieces`.
+  with the pieces; the stump reaches <u> units past the cut` (<u>: the farthest an anchor lies from
+  the bone holding it; about the length of the neck for a head).
 - **Severing.** The ragdoll joints between the part's bones and the rest are cut. The limb
   falls away with its own skin. The cut survives the ragdoll's rest and rouse rebuilds.
 - **Severed with no ragdoll (#10048).** A corpse whose ragdoll was given up (it fell through

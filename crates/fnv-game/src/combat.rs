@@ -85,6 +85,8 @@ pub enum CombatRequest {
     /// `turn`: the angles of the reference it was placed at, which its model takes; `None`
     /// where there are none to take (no such reference, or one that is not turned).
     Explode { explosion: FormId, at: [f32; 3], source: Option<FormId>, placed: FormId, turn: Option<[f32; 3]> },
+    /// A guest shows and hears a returned quest strike without setting off a live explosion.
+    ShowBlast { explosion: FormId, at: [f32; 3] },
     /// A creature with a destruction stage (a turret) was killed by a hit (`by` its
     /// killer): its stage goes off (docs/spec-notes/turret-death.md, `crate::turret_death`).
     /// The engine calls [`Game::blow_up`], sets off the explosions and throws the debris.
