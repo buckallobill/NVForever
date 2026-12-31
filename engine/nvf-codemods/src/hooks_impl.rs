@@ -33,7 +33,8 @@ use nvf_play::codemod_hooks::{
     DialogueHooks, EffectCategoryView, FoldedDamageOutput, HandleId, InteriorCellView,
     LaunchHooks, MeleeStrikeSpecView, ObjectiveStateView, ObjectiveTargetView, OwnerScopeKey, PreDamageInput,
     PreparedShellCollisionView, RenderFxHooks, SavedCodemods, SeatRoleView, SeatSnapshotView,
-    StemDescriptorView, VatsTargetView, VehicleHooks, VehicleSeatSnapshotView,
+    RadioSourceLineView, RadioSourceView, StemDescriptorView, VatsTargetView, VehicleHooks,
+    VehicleSeatSnapshotView,
     WorldHooks,
 };
 use nvf_play::phys::PhysState;
@@ -59,6 +60,7 @@ const _: () = {
     assert!(consts::CODEMOD_SCULPT_COLLIDER_FORM_END == fnv_codemod::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_END);
     assert!(consts::INTERIOR_SHELL_COLLIDER_FORM_ID == INTERIOR_SHELL_COLLIDER_FORM_ID);
     assert!(consts::MAX_MUSIC_STEMS == fnv_codemod::phase4b::MAX_MUSIC_STEMS);
+    assert!(consts::MAX_RADIO_SOURCES == fnv_codemod::phase4b::MAX_RADIO_SOURCES);
     assert!(consts::MAX_MELEE_STRIKES_WAITING == fnv_codemod::phase2b1::MAX_MELEE_STRIKES_WAITING);
 };
 
@@ -107,6 +109,24 @@ fn to_handle_id(tok: HandleToken) -> HandleId {
 
 fn from_handle_id(id: HandleId) -> HandleToken {
     HandleToken::new(id.get()).expect("HandleId is non-zero")
+}
+
+pub(crate) fn to_radio_line_view(line: fnv_codemod::phase4b::SourceLine) -> RadioSourceLineView {
+    RadioSourceLineView {
+        file: line.file,
+        flat_file: line.flat_file,
+        song: line.song,
+        into: line.into,
+    }
+}
+
+pub(crate) fn from_radio_line_view(line: RadioSourceLineView) -> fnv_codemod::phase4b::SourceLine {
+    fnv_codemod::phase4b::SourceLine {
+        file: line.file,
+        flat_file: line.flat_file,
+        song: line.song,
+        into: line.into,
+    }
 }
 
 fn to_vats_target(t: VatsTargetView) -> VatsTarget {
@@ -823,6 +843,41 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn radio_sources(&self) -> Option<Vec<RadioSourceView>> {
+        self.p4b.as_ref()?.radio_sources()
+    }
+
+    fn reset_radio_sources(&self) {
+        if let Some(bridge) = &self.p4b {
+            bridge.reset_radio_sources();
+        }
+    }
+
+    fn wants_stations(&self) -> bool {
+        self.p4b.as_ref().is_some_and(Phase4bBridge::wants_stations)
+    }
+
+    fn set_game_stations(&self, stations: Vec<(u32, String, bool)>) {
+        if let Some(bridge) = &self.p4b {
+            bridge.set_game_stations(stations);
+        }
+    }
+
+    fn set_radio_report(&self, lines: BTreeMap<(OwnerScopeKey, String), RadioSourceLineView>) {
+        if let Some(bridge) = &self.p4b {
+            // Only valid game sound paths and offsets may reach a guest.
+            let lines = lines
+                .into_iter()
+                .filter_map(|((owner, key), line)| {
+                    let line = from_radio_line_view(line);
+                    fnv_codemod::phase4b::validate_source_line(&line).ok()?;
+                    Some(((owner_key_to_scope(&owner), key), line))
+                })
+                .collect();
+            bridge.set_radio_report(lines);
+        }
     }
 
     fn active_radio_stations(&self) -> Vec<(HandleId, String, String, f32)> {

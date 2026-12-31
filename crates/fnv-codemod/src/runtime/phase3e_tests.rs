@@ -197,6 +197,70 @@ fn run_pkg(
 }
 
 #[test]
+fn spatial_radio_audio_callbacks_share_capacity_but_not_quota_or_discard() {
+    use crate::phase4b::{Phase4bCommand, RecordingPhase4bHost};
+
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(
+        tmp.path(),
+        "radio-batch",
+        "0.4",
+        r#""audio.control", "audio.radio", "anim.rig""#,
+        GuestKind::Luau,
+        Some(r#"
+local s = {station=1, pos={x=1, y=2, z=3}, range=90, volume=0.5}
+local first = true
+function on_sounds_stop()
+    for i = 1,8 do assert(radio_audio.set_source("slot"..i, s)) end
+    for i = 1,22 do assert(radio_audio.set_source("slot2", s)) end
+    assert(radio_audio.set_source("slot1", nil))
+    assert(radio_audio.set_source("replacement", s))
+end
+function on_audio_tick()
+    assert(radio_audio.set_source("extra", s) == nil)
+    for i = 1,32 do assert(radio_audio.set_source("slot2", nil)) end
+    assert(radio_audio.set_source("overflow", nil) == nil)
+    if first then
+        assert(anim_ik.clear_all_ik_targets())
+        -- Also exercise the pending sample when built with #10856.
+        if anim_ik.actor_bone then
+            local _, err = anim_ik.actor_bone(123, "Probe")
+            assert(err == nil)
+        end
+        first = false
+        error("discard tick only")
+    end
+end
+"#),
+    );
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    host.lift_audio_time_limit();
+    let radio = Arc::new(RecordingPhase4bHost::default());
+    let anim = RecordingPhase3eHost::new();
+    host.set_phase4b_host(radio.clone()).unwrap();
+    host.set_phase3e_host(anim.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+
+    for expected in [32, 64] {
+        host.run_audio_decide(0.016, vec![], vec![1]);
+        let commands = radio.take_commands();
+        assert_eq!(commands.len(), expected);
+        assert!(matches!(
+            &commands[30],
+            Phase4bCommand::SetRadioSource { key, spec: None, .. } if key == "slot1"
+        ));
+        assert!(commands[32..].iter().all(|cmd| matches!(
+            cmd, Phase4bCommand::SetRadioSource { key, spec: None, .. } if key == "slot2"
+        )));
+    }
+    // Preserve unrelated actions in the failed callback, but no pending bone sample.
+    assert_eq!(anim.commands(), [Phase3eCommand::ClearAllIkTargets]);
+}
+
+#[test]
 fn wit_v03_mirror_is_byte_identical() {
     let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
     let schema = std::fs::read(manifest_dir.join("../../schemas/codemod/wit-v03/world.wit"))

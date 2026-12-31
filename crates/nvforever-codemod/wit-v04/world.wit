@@ -447,6 +447,23 @@ interface radio-audio {
         volume: f32,
     }
 
+    record game-station { form: u32, name: string, receivable: bool }
+    record source-line { file: string, flat-file: string, into: f32, song: bool }
+    record radio-source {
+        station: u32,
+        pos: vec3,
+        range: f32,
+        volume: f32,
+        listener-inside: bool,
+        line: option<source-line>,
+    }
+    game-stations: func() -> result<list<game-station>, error>;
+    set-source: func(key: string, spec: option<radio-source>) -> result<_, error>;
+    source-line-now: func(key: string) -> result<option<source-line>, error>;
+
+    /// Drop only this caller’s pending radio source writes in the current callback.
+    discard-sources: func();
+
     register-radio-station: func(spec: radio-station-spec) -> result<u64, error>;
     unregister-radio-station: func(handle: u64) -> result<bool, error>;
     queue-radio-dj-line: func(

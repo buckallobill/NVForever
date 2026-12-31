@@ -127,7 +127,8 @@ pub use procedural_gfx::{
     TextureBindTarget, Vec2,
 };
 pub use radio_audio::{
-    MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+    GameStation, MusicStem, MusicStemsSpec, RadioSource, RadioStationSpec, RadioTrack,
+    RadioTransmitter, SourceLine,
 };
 pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
 pub use world_builder_v04::{
