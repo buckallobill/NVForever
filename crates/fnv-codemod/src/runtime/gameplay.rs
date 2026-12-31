@@ -974,6 +974,10 @@ impl script::Host for Data {
                     let value = answer.map_err(|message| error(ErrorCode::InvalidArg, message))?;
                     return bridge::to_wit(value, ParamKind::Any).map_err(Into::into);
                 }
+                if let Some(answer) = game.gaps.compass_rules.call(instance, &name, &args) {
+                    let value = answer.map_err(|message| error(ErrorCode::InvalidArg, message))?;
+                    return bridge::to_wit(value, ParamKind::Any).map_err(Into::into);
+                }
                 let kind = match host.registry.by_name(&game.data.table, &name) {
                     Some(Kind::CodeMod { sig, .. }) => host
                         .registry

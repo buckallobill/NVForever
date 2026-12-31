@@ -134,6 +134,7 @@ pub mod drivables_encounters;
 pub mod fast_travel;
 pub mod travel_rules;
 pub mod need_rules;
+pub mod compass_rules;
 pub mod itr_contacts;
 pub mod followers;
 pub mod dialogue;

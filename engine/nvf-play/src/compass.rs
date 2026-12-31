@@ -529,7 +529,16 @@ fn gather(
         let found = with_world(rt, &mut sim, |rt| {
             let g = &mut rt.game;
             perception = fnv_game::functions::actor_value_capped(g, FormId::PLAYER_REF, fnv_game::actor_values::PERCEPTION) as f32;
-            let range = actor_range(g);
+            // SetCompassActors: a code mod has actors on it only with improved detection, or never.
+            use fnv_game::compass_rules::CompassActors;
+            let range = match g.gaps.compass_rules.actors() {
+                None => actor_range(g),
+                Some(CompassActors::WithDetection) if g.player_has_entry(fnv_game::perks::HAS_IMPROVED_DETECTION) => perception.max(1.0) * ACTOR_RANGE_PER_PERCEPTION,
+                Some(_) => {
+                    g.other.jg9.compass_hostile = [None; 2];
+                    return Vec::new();
+                }
+            };
             let mut out = Vec::new();
             // The nearest hostile mark's distance and offset, of all and of those not
             // invisible (Invisibility or Chameleon).

@@ -9598,6 +9598,7 @@ impl<'a> Game<'a> {
     pub fn code_mod_purge_boxes(&mut self, instance_id: u64) {
         self.gaps.travel_rules.release(instance_id);
         self.gaps.need_rules.release(instance_id);
+        self.gaps.compass_rules.release(instance_id);
         if self.traits.falloff_owner == Some(instance_id) {
             self.traits.falloff_owner = None;
             self.traits.falloffs.clear();

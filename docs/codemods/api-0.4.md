@@ -478,3 +478,10 @@ unloaded or fails, and no save has it. Without it nothing changes. [design]
 `SetNeedRules(thirst, hunger, sleep, no_effects)` sets the seconds of play per
 point, `0` for the game's own, and with `no_effects` 1 keeps the effects of the need stages off
 (radiation's stay). A save made meanwhile gives the effects back in a game without the mod.
+
+### 21. Who is on the compass (`script.call`, `game.write`)
+Each running mod holds its own word on its own machine; it ends when the mod is disabled,
+unloaded or fails, and no save has it. Without it nothing changes. [design]
+
+`SetCompassActors(word)` with `"usual"`, `"with-detection"` (people and creatures are on
+the compass only with a perk that improves detection, at the usual range) or `"never"`.
