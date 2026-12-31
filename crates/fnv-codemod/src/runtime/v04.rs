@@ -25,9 +25,9 @@ use fnv_sim::{forms::ItemKind, FormId};
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
-    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
-    world_destruct,
+    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels,
+    motion_types, movement_control, physical_rig, pose_control, procedural_gfx, radio_audio,
+    vehicle_pivots, vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
@@ -207,6 +207,68 @@ impl motion_types::Host for Data {
             .and_then(|host| host.motion_load(&self.id))
             .filter(|load| load.is_finite())
             .map_or(0.0, |load| load.max(0.0))
+    }
+
+    fn draw_clock(&mut self) -> f64 {
+        if !self.motion {
+            return 0.0;
+        }
+        self.phase4a_host()
+            .ok()
+            .and_then(|host| host.draw_clock())
+            .filter(|clock| clock.is_finite())
+            .map_or(0.0, |clock| clock.max(0.0))
+    }
+}
+
+impl vehicle_pivots::Host for Data {
+    fn set_pivot_target(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        node: String,
+        spec: vehicle_pivots::PivotTarget,
+    ) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-pivots", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let vehicle_pivots::PivotTarget {
+            pitch,
+            lower,
+            upper,
+            rate,
+            target,
+        } = spec;
+        if ![lower, upper, rate, target].into_iter().all(f32::is_finite)
+            || lower > upper
+            || lower < -1000.0
+            || upper > 1000.0
+            || rate <= 0.0
+            || rate > 500.0
+            || node.len() > 44
+            || node.contains(char::is_control)
+            || (upper - lower > std::f32::consts::TAU && !crate::phase2d::full_turn(lower, upper))
+        {
+            return Err(invalid_arg("invalid pivot limits, node or rate"));
+        }
+        crate::phase2d::validate_part_transform(&node, [0.0; 3], [0., 0., 0., 1.], [1.; 3])
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let angle = state
+            .reserve_pivot(&owner, token, &node, (lower, upper))
+            .map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetPivot {
+                token,
+                node,
+                pitch,
+                lower,
+                upper,
+                rate,
+                target: target.clamp(lower, upper),
+            },
+        );
+        Ok(angle)
     }
 }
 

@@ -4,7 +4,21 @@
 // byte-identical to schemas/codemod/wit, wit-v02 and wit-v03.
 package nvforever:api@0.4.0;
 
-// Types shared by the motion tier. Ungated: it holds types and one query.
+interface vehicle-pivots {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    record pivot-target {
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    }
+    /// Spans within 0.00001 radians of one turn take the shortest route.
+    set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
+}
+
+// Types shared by the motion tier. Ungated: it holds types and motion queries.
 // Positions are game units with Z up; rotations are unit quaternions in the
 // game's axes. Bone poses are local to the bone's parent.
 interface motion-types {
@@ -180,6 +194,17 @@ interface motion-types {
     // tier, a mod sheds work as it nears 1: past the budget a call is
     // interrupted and the instance stopped.
     motion-load: func() -> f32;
+
+    // The time this frame is drawn at, on the movement steps' clock: the
+    // steps taken, less one, plus the share of the next step the frame has
+    // gone into (the same time the engine draws stepped things at). What a mod
+    // wrote in two steps that follow each other can be sampled between them
+    // with it, instead of estimating that share from frame times. In
+    // on-pose-finalize it is this frame's; in on-motion-prepare, which runs
+    // before the steps, the last measurement. Playing frames with a pose or
+    // movement claim are measured even without a loaded skeleton. 0 outside
+    // the motion tier and before a frame is measured.
+    draw-clock: func() -> f64;
 }
 
 // Gated by `anim.pose` (api = "0.4"). Gameplay tier.
@@ -1276,6 +1301,7 @@ interface screen-v04 {
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
+    import vehicle-pivots;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -1308,6 +1334,7 @@ world code-mod-host-v04 {
 
 world code-mod-v04 {
     include nvforever:api/code-mod-v031@0.3.1;
+    import vehicle-pivots;
     import motion-types;
     import pose-control;
     import movement-control;

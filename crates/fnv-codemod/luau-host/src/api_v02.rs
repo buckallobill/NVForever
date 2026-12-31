@@ -3255,6 +3255,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::vehicle_pivots;
+        lib.set(
+            "set_pivot_target",
+            lua.create_function(|lua, (v, name, t): (Value, LuaString, Table)| {
+                let spec = vehicle_pivots::PivotTarget {
+                    pitch: t.get("pitch")?,
+                    lower: t.get("lower")?,
+                    upper: t.get("upper")?,
+                    rate: t.get("rate")?,
+                    target: t.get("target")?,
+                };
+                match vehicle_pivots::set_pivot_target(handle(&v)?, &text(&name)?, spec) {
+                    Ok(a) => {
+                        crate::CALLBACK_PIVOTS.set(crate::CALLBACK_PIVOTS.get() + 1);
+                        Ok(MultiValue::from_iter([Value::Number(a as f64)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     lib.set(
         "set_part_transform",
         lua.create_function(

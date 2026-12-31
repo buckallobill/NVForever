@@ -507,7 +507,7 @@ impl Data {
         ))
     }
 
-    fn check_handle(
+    pub(super) fn check_handle(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,

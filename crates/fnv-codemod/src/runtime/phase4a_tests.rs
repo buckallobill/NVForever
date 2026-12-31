@@ -18,6 +18,7 @@ use tempfile::tempdir;
 struct RecordingPhase4aHost {
     rig_refusal: Mutex<Option<crate::phase4a::RigRefusal>>,
     actions: Mutex<Vec<Phase4aAction>>,
+    clock: Mutex<Option<f64>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
 }
 
@@ -55,6 +56,10 @@ impl Phase4aHost for RecordingPhase4aHost {
 
     fn apply_actions(&self, actions: &[Phase4aAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
+    }
+
+    fn draw_clock(&self) -> Option<f64> {
+        *self.clock.lock().unwrap()
     }
 
     fn read_cache_file(&self, mod_id: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -214,6 +219,12 @@ fn claims_reach_the_bridge_and_both_stages_round_trip() {
         }
     ));
     assert_eq!(host.motion_mods(), ["m1-main"]);
+    let data = host.mods[0].motion.as_mut().unwrap().store.data_mut();
+    assert_eq!(v04::motion_types::Host::draw_clock(data), 0.0);
+    *rec.clock.lock().unwrap() = Some(12.25);
+    assert_eq!(v04::motion_types::Host::draw_clock(data), 12.25);
+    let gameplay = host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert_eq!(v04::motion_types::Host::draw_clock(gameplay), 0.0);
 
     let mut first = frame(0x14, [100.0, 0.0, -4.0]);
     first.events = vec![AnimEvent::Jump, AnimEvent::Land(300.0)];

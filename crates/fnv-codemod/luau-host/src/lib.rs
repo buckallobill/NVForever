@@ -26,6 +26,7 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import discard-callback-pivots: func(count: u32);
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -99,6 +100,7 @@ mod bindings {
             "nvforever:api/actor-query@0.3.1": nvforever_codemod::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
+            "nvforever:api/vehicle-pivots@0.4.0": nvforever_codemod::v04::vehicle_pivots,
             "nvforever:api/motion-types@0.4.0": nvforever_codemod::v04::motion_types,
             "nvforever:api/pose-control@0.4.0": nvforever_codemod::v04::pose_control,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
@@ -155,6 +157,9 @@ impl Drop for ScriptHost {
 
 thread_local! {
     static HOST: RefCell<Option<ScriptHost>> = const { RefCell::new(None) };
+    // Only successful set-pivot-target calls queue commands. Several audio callbacks
+    // can share one transaction, so report only the failed callback's count.
+    static CALLBACK_PIVOTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
@@ -253,7 +258,13 @@ impl ScriptHost {
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
-    HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?))
+    CALLBACK_PIVOTS.set(0);
+    let result = HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?));
+    let count = CALLBACK_PIVOTS.replace(0);
+    if result.is_err() && count != 0 {
+        bindings::discard_callback_pivots(count);
+    }
+    result
 }
 
 fn log_error(result: Result<(), String>) {
