@@ -148,6 +148,9 @@ pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// Temporary scene placements with guest-local base identities.
 pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
+/// Negotiated optional repeat of a guest's drop numbers after a stream restart
+/// (`engine/nvf-coop/features/drop-repeats.wire`, #10368).
+pub const DROP_REPEATS_FEATURE: u32 = features::DROP_REPEATS;
 
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
@@ -1298,6 +1301,8 @@ pub struct Session {
     host_epoch: Option<u16>,
     /// The host's number for the stream before a Welcome, until the new stream is heard.
     host_epoch_before: Option<u16>,
+    /// Keep old object numbers off the new stream until the game sees RelReset.
+    world_reset_pending: bool,
     /// Bytes sent to and heard from each address (the perf lines), at most
     /// [`TRAFFIC_ADDRS`] addresses.
     sent: RefCell<HashMap<SocketAddr, u64>>,
@@ -1391,6 +1396,7 @@ impl Session {
             rel: Reliable::new(),
             host_epoch: None,
             host_epoch_before: None,
+            world_reset_pending: false,
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
             guard: Guard::default(),
@@ -1608,9 +1614,9 @@ impl Session {
     }
 
     /// Queue `item` on the reliable stream: a host's to guest `to` (None: every guest), a
-    /// guest's to the host (`to` is ignored). False when a stream refused it, full
-    /// ([`crate::rel::MAX_UNACKED`]): the other side is not acknowledging, and the layer
-    /// above sends its whole state again when the stream starts again
+    /// guest's to the host (`to` is ignored). False on a full stream
+    /// ([`crate::rel::MAX_UNACKED`]) or for guest pickups and carries while
+    /// the host is gone or the game has yet to see a stream restart
     /// ([`Event::RelReset`]).
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
@@ -1639,6 +1645,11 @@ impl Session {
             all
         } else if radio && !self.radio_sync() {
             true
+        } else if (self.world_reset_pending || matches!(self.role, Role::Guest { gone: true, .. } | Role::Guest { restarting: true, .. }))
+            && (matches!(crate::repl::unpack_loose(&item), Some(crate::repl::Loose::Took { .. })) || crate::repl::unpack_carry(&item).is_some())
+        {
+            // The stream can change between draining events and sending.
+            false
         } else {
             !spawn && self.rel.push(item)
         }
@@ -2148,6 +2159,9 @@ impl Session {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
+        if self.host_epoch.is_some() {
+            self.world_reset_pending = false;
+        }
         std::mem::take(&mut self.events)
     }
 
@@ -2985,6 +2999,7 @@ impl Session {
         if let Some(e) = self.host_epoch.take() {
             self.host_epoch_before = Some(e);
             self.rel = Reliable::new();
+            self.world_reset_pending = true;
         }
         // A host started again numbers its rounds from 1; its hits from a new random
         // start, so the newest hits heard are kept (a late copy is not taken twice) [design].
@@ -3288,10 +3303,12 @@ impl Session {
                         let before = was.or(self.host_epoch_before);
                         self.host_epoch_before = None;
                         self.host_epoch = Some(epoch);
+                        self.world_reset_pending = true;
                         if before.is_some_and(|b| new_host_run(b, epoch)) {
                             self.push_event(Event::HostNewRun);
                         }
-                        self.push_event(Event::RelReset { id: 0 });
+                        // Keep the reset with the accepted frame even if HostNewRun filled the queue.
+                        self.events.push(Event::RelReset { id: 0 });
                     }
                 }
                 for item in self.rel.receive_at(frame, now) {
@@ -5241,6 +5258,32 @@ mod tests {
         a.set_state(state(1.0));
         run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && seen[0].iter().any(|e| matches!(e, Event::State { id: 1, .. })));
         (hub, host, a, clock)
+    }
+
+    #[test]
+    fn a_guest_cannot_send_an_old_pickup_between_a_stream_change_and_its_reset_event() {
+        let (_hub, _host, mut guest, now) = host_with_raw_guest();
+        let take = || crate::repl::pack_loose(&crate::repl::Loose::Took { reference: 7 });
+        let frame = || Frame { ack: 0, first: 0, items: Vec::new() };
+        let epoch = guest.host_epoch.unwrap_or(0).wrapping_add(1);
+        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now);
+        assert!(!guest.send_reliable(None, take()));
+        let carry = crate::repl::Carry { reference: 7, pos: [0.0; 3], rot: [0.0; 3], done: true };
+        assert!(!guest.send_reliable(None, crate::repl::pack_carry(&carry)));
+        assert!(guest.take_events().contains(&Event::RelReset { id: 0 }));
+        assert!(guest.send_reliable(None, take()));
+
+        guest.hear_anew();
+        let _ = guest.take_events();
+        assert!(!guest.send_reliable(None, take()), "waiting for the first new epoch");
+        guest.events.resize(EVENTS_MAX - 1, Event::Lost(2));
+        let epoch = epoch.wrapping_add(20_000);
+        guest.guest_handle(Msg::Rel { epoch, frame: frame() }, addr(1), now);
+        assert!(!guest.send_reliable(None, take()));
+        assert!(guest.take_events().ends_with(&[Event::HostNewRun, Event::RelReset { id: 0 }]));
+        assert!(guest.send_reliable(None, take()));
+        guest.guest_handle(Msg::Bye { id: 0 }, addr(1), now);
+        assert!(!guest.send_reliable(None, take()));
     }
 
     /// The world's messages only the host sends are dropped from a guest, and counted

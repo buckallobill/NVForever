@@ -649,6 +649,8 @@ pub enum Loose {
     /// has come to rest there. The host makes it in its world.
     Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// Host to the dropping guest: its `local` reference is `host` in the host's world.
+    /// Sent again after a stream restart only to a guest with the optional feature 10368:
+    /// an older one answers a second one with [`Loose::Took`].
     Made { local: u32, host: u32 },
     /// Guest to host: the guest took the host's `reference`.
     Took { reference: u32 },

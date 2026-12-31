@@ -254,6 +254,15 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
   the host's world stays out cold on the guest. The guest takes off only flags it put on; a
   snapshot cannot tell an awake actor from one out of the area or past the nearest 64.
 
+## Optional repeat of drop numbers (`#10368` optional feature `10368`) [design]
+
+- `engine/nvf-coop/features/drop-repeats.wire` (`10368 1 optional`): no message of its own.
+  A guest that agreed gets the host's `Loose::Made` for each of its drops again when its
+  reliable stream starts again, since the first one may have gone with the old stream. It
+  ignores one it has already had (docs/design/coop-social.md).
+- A guest without it reads a second `Made` as "picked up before the host made it" and asks
+  for the item, which can then be lost for everyone. The host repeats none to it.
+
 ## Optional angles of a placed blast (`#10059` optional feature `10059`) [design]
 
 - `engine/nvf-coop/features/blast-turn.wire` (`10059 1 optional`): the reliable blast item

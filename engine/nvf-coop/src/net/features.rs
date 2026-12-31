@@ -53,6 +53,10 @@ pub(super) const LINE_SOURCES: u32 = 10723;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
+/// The host's drop assignments again after a stream restart (#10368): the plain
+/// [`crate::repl::Loose::Made`], sent again only to a guest that has this. One without it
+/// reads the repeat as its own pickup and can lose the item, so it is told nothing, as before.
+pub(super) const DROP_REPEATS: u32 = 10368;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -107,6 +111,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         KEY_UNLOCK => Some("Key Unlocks"),
         LINE_SOURCES => Some("Spatial Subtitles"),
         CLOAK => Some("Player Cloaks"),
+        DROP_REPEATS => Some("Repeated Drop Numbers"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
     }
