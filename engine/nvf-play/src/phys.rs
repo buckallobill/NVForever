@@ -189,6 +189,9 @@ pub struct PhysState {
     /// References given collision so far (each add, and each build again): a reader that
     /// must act on rebuilt collision (nvforever `wrecks.rs`) looks again only when it grew.
     pub refs_built: u64,
+    /// The loaded cells changed: placed references that lie in one of them, but came from
+    /// elsewhere, are looked for ([`PhysState::admit_moved`], #10949).
+    moved_in_due: bool,
     /// The drawn floors of the references in the world whose collision stays where it
     /// was placed, with their pose ([`PhysState::drawn_ground`]).
     drawn: HashMap<u32, (Arc<DrawnFloors>, RefPose)>,
@@ -329,6 +332,7 @@ impl PhysState {
             static_piles: HashSet::new(),
             pile_grounds: Vec::new(),
             ref_cell_or_created_rev: 0,
+            moved_in_due: false,
             placed_dynamic: BTreeMap::new(),
             moved_now: Vec::new(),
             follow_only: BTreeSet::new(),
@@ -1922,6 +1926,10 @@ impl PhysState {
             if *holders > 1 {
                 continue;
             }
+            // A script moved it to another place: it has no collision here (#10949).
+            if self.moved_away(ctx, e.form_id) {
+                continue;
+            }
             self.ref_cell.insert(e.form_id, cell);
             self.bump_ref_cell_or_created();
             let shapes = e.shapes;
@@ -1945,6 +1953,7 @@ impl PhysState {
         }
         let n = ids.len();
         self.cells.insert(cell, LoadedCell { refs: ids, surface });
+        self.moved_in_due = true;
         let insert_ms = ms_since(t0);
         self.stats.times.add(&times);
         self.stats.times.insert += insert_ms;
@@ -2079,6 +2088,7 @@ impl PhysState {
             debug!("physics cell {cell:?} no longer wanted before it was ready");
         }
         let Some(c) = self.cells.remove(&cell) else { return };
+        self.moved_in_due = true;
         self.forget_standing_near(cell);
         self.world.set_water(water_area(cell), None);
         if let PhysCell::Exterior(x, y) = cell {
@@ -2178,6 +2188,9 @@ impl PhysState {
             // taken away: asleep they hung there and held up the tribal who drops in].
             let woken = self.world.wake_ref(form_id);
             debug!("collision of {form_id:08X} restored{}", if woken > 0 { format!(": {woken} dynamic bodies awake") } else { String::new() });
+        } else if !self.ref_cell.contains_key(&form_id) {
+            // Moved into a loaded cell while it was disabled, and enabled only now (#10949).
+            self.moved_across(ctx, form_id);
         }
     }
 
@@ -2215,7 +2228,15 @@ impl PhysState {
     ///
     /// A created reference whose collision is not one dynamic body is left where it was
     /// [engineering choice: not met yet].
+    ///
+    /// A placed reference moved in from a cell that is not loaded gets its collision here,
+    /// one moved to another place loses it ([`Self::moved_across`], #10949).
     pub fn repose_ref(&mut self, ctx: &LoadCtx, id: u32, now: f64) {
+        // Asked first, of a followed body too: the host of a co-op game moves its items to
+        // another place as well.
+        if self.moved_across(ctx, id) {
+            return;
+        }
         let Some(s) = ctx.sim.world.peek(FormId(id)) else { return };
         // A made item moved from one cell to another (#10902): out of the loaded cells its
         // collision goes, and in from a cell that is not loaded it gets one, which there was
@@ -2276,6 +2297,107 @@ impl PhysState {
             return;
         }
         self.rebuild_moved(ctx, id, dist);
+    }
+
+    /// The CELL record of `cell` in the world played.
+    fn cell_form(&self, ctx: &LoadCtx, cell: PhysCell) -> Option<u32> {
+        match cell {
+            PhysCell::Interior(id) => Some(id),
+            PhysCell::Exterior(x, y) => ctx.d.index.worldspaces.get(&self.worldspace).and_then(|w| w.grid.get(&(x, y))).copied(),
+        }
+    }
+
+    /// Whether the simulation holds placed reference `id` in a cell of another place than
+    /// the one played (another interior, another worldspace). One whose cell is unknown is
+    /// taken to be here.
+    fn moved_away(&self, ctx: &LoadCtx, id: u32) -> bool {
+        let Some(s) = ctx.sim.world.peek(FormId(id)).filter(|_| !FormId(id).is_dynamic()) else { return false };
+        let home = ctx.sim.refs.get(FormId(id)).and_then(|p| p.cell);
+        // One a script brought here is away again once it is back home, too.
+        let here_as_its_own = self.ref_cell.get(&id).is_none_or(|&c| self.cell_form(ctx, c) == home.map(|h| h.0));
+        (s.cell != home || !here_as_its_own) && dropped::render_cell(ctx.d.index, s).is_some() && dropped::phys_cell(ctx.d.index, self.worldspace, self.space, s).is_none()
+    }
+
+    /// The loaded cell that placed reference `id` lies in, when a script brought it there
+    /// from a cell that is not loaded (#10949): it is in the world, no actor, and none of the
+    /// loaded cells' own references. In the exterior its square is the one it stands in.
+    fn moved_in(&self, ctx: &LoadCtx, id: u32) -> Option<PhysCell> {
+        if FormId(id).is_dynamic() || self.ref_cell.contains_key(&id) || !ctx.sim.present(id) {
+            return None;
+        }
+        ctx.sim.refs.get(FormId(id)).filter(|p| &p.sig == b"REFR")?;
+        let s = ctx.sim.world.peek(FormId(id))?;
+        dropped::phys_cell(ctx.d.index, self.worldspace, self.space, s).filter(|c| self.cells.contains_key(c))
+    }
+
+    /// A script moved placed reference `id` from one place to another: into a loaded cell
+    /// from one that is not, it is tracked in that cell as the cell's own are and gets its
+    /// collision, awake, so that it falls from where it was put; to another place, its
+    /// collision goes. Whether it was one of these.
+    fn moved_across(&mut self, ctx: &LoadCtx, id: u32) -> bool {
+        if self.ref_cell.contains_key(&id) {
+            if !self.moved_away(ctx, id) {
+                return false;
+            }
+            self.placed_dynamic.remove(&id);
+            self.doors.remove(&id);
+            self.animated.remove(&id);
+            self.drawn.remove(&id);
+            self.built_at.remove(&id);
+            self.repose_pending.remove(&id);
+            self.ref_cell.remove(&id);
+            self.ref_gravity_layers.remove(&id);
+            self.bump_ref_cell_or_created();
+            if self.world.remove_ref(id) {
+                info!("collision of 0x{id:08X} removed: a script moved it to another place");
+            }
+            return true;
+        }
+        let Some(cell) = self.moved_in(ctx, id) else { return false };
+        if self.admit(ctx, id, cell) {
+            self.world.wake_ref(id);
+        }
+        self.world.not_arrived(id);
+        true
+    }
+
+    /// Track placed reference `id` in loaded cell `cell`, whose own it is not, and give it
+    /// its collision. It holds the cell as one whose bounds reach over two squares does
+    /// (`held`), so the square it was placed in may load and unload beside this one.
+    /// Whether it has any.
+    fn admit(&mut self, ctx: &LoadCtx, id: u32, cell: PhysCell) -> bool {
+        if let Some(c) = self.cells.get_mut(&cell).filter(|c| !c.refs.contains(&id)) {
+            c.refs.push(id);
+            *self.held.entry(id).or_default() += 1;
+        }
+        self.ref_cell.insert(id, cell);
+        self.bump_ref_cell_or_created();
+        let added = self.add_ref(ctx, id);
+        if added {
+            info!("collision of 0x{id:08X} added in {cell:?}, where a script moved it from another cell");
+        }
+        added
+    }
+
+    /// After a cell came or went: the placed references lying in the loaded cells that came
+    /// from cells which are not loaded ([`Self::moved_in`]) get their collision, asleep where
+    /// they lay, as the cells' own do.
+    pub fn admit_moved(&mut self, ctx: &LoadCtx) {
+        if !std::mem::take(&mut self.moved_in_due) {
+            return;
+        }
+        let mut ids = Vec::new();
+        for &cell in self.cells.keys() {
+            if let Some(form) = self.cell_form(ctx, cell) {
+                ctx.sim.world.changed_in_cell(FormId(form), &mut ids);
+            }
+        }
+        ids.sort_unstable();
+        for id in ids {
+            if let Some(cell) = self.moved_in(ctx, id.0) {
+                self.admit(ctx, id.0, cell);
+            }
+        }
     }
 
     /// The pose reference `id`'s collision stands at: its one dynamic body's (placed or
@@ -3969,7 +4091,8 @@ fn ref_changed(
     }
     let moved: BTreeSet<u32> = repose.read().map(|m| m.form_id).collect();
     let staged = staged.0.as_deref_mut();
-    if ids.is_empty() && moved.is_empty() && phys.repose_pending.is_empty() && staged.as_ref().is_none_or(|s| s.repose_pending.is_empty()) {
+    let due = |p: &PhysState| p.moved_in_due || !p.repose_pending.is_empty();
+    if ids.is_empty() && moved.is_empty() && !due(&phys) && !staged.as_ref().is_some_and(|s| due(s)) {
         return;
     }
     let now = time.elapsed_secs_f64();
@@ -3983,6 +4106,7 @@ fn ref_changed(
         phys.repose_ref(&ctx, id, now);
     }
     phys.flush_reposes(&ctx, now);
+    phys.admit_moved(&ctx);
     // The staged place's too (seamless doors, #5771): the references its cells hold.
     if let Some(s) = staged {
         for id in ids {
@@ -3991,11 +4115,10 @@ fn ref_changed(
             }
         }
         for id in moved {
-            if s.holds(id) {
-                s.repose_ref(&ctx, id, now);
-            }
+            s.repose_ref(&ctx, id, now);
         }
         s.flush_reposes(&ctx, now);
+        s.admit_moved(&ctx);
     }
 }
 

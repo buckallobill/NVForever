@@ -46,6 +46,7 @@ pub mod sockets;
 pub mod stack;
 pub mod stealth;
 pub mod story;
+pub mod vendor;
 pub mod voice;
 pub mod world;
 

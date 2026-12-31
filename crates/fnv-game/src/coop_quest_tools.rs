@@ -341,13 +341,14 @@ impl Game<'_> {
     }
 
     /// A guest's: the host's world could not set off its quest weapon's `explosion`: it is seen
-    /// and heard in this game alone, and hurts nobody of the host's world [design].
+    /// and heard in this game alone, without damage [design].
     pub fn explode_alone(&mut self, explosion: FormId, at: [f32; 3]) {
         if !self.coop_guest || !self.data.quest_tools().blasts.contains(&explosion) {
             return;
         }
-        let Some(cell) = self.world.peek(FormId::PLAYER_REF).map(|s| s.cell) else { return };
-        let _ = crate::functions::objects::place_blast(self, explosion, cell, at, None);
+        if self.world.peek(FormId::PLAYER_REF).is_some() && at.iter().all(|v| v.is_finite()) {
+            self.combat_requests.push(crate::combat::CombatRequest::ShowBlast { explosion, at });
+        }
     }
 
     /// Guest `guest`'s quest weapon sets off `explosion` at `at`: it goes off in this, the

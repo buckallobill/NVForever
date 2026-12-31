@@ -180,6 +180,7 @@ mod edition;
 mod error_dialog;
 mod games;
 mod loot;
+mod vendors;
 pub(crate) mod net_settings;
 mod test_service;
 mod areas;
@@ -984,6 +985,7 @@ impl Plugin for CoopPlugin {
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            .add_systems(Update, vendors::tick.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
@@ -1457,6 +1459,8 @@ impl Coop {
     /// Discard the old run's positions and action counts. Retire its body too so a
     /// clip already playing cannot continue while we wait for the first new state.
     fn restart_peer(&mut self, id: u8, fighters: &mut Fighters, now: f32) {
+        // A new process reuses order numbers. Only a stream reset can retry an old order.
+        self.repl.vendors.left(id);
         if id == 0 {
             // A crash can change the host epoch without a Restarting message.
             self.host = None;
@@ -1939,6 +1943,10 @@ impl FormCheck for HostForms {
     }
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
+    }
+    fn vendor_item(&self, form: u32) -> bool {
+        self.item(form) || self.caravan_card(form)
+            || (self.sig(form) == Some(*b"LIGH") && self.forms.item(FormId(form)).is_some())
     }
     fn item_data(&self, form: u32, data: &nvf_coop::repl::ItemData) -> bool {
         // A mod only in a slot the weapon has (WMI1 to WMI3, bits 1, 2, 4); an owner the
@@ -3381,6 +3389,16 @@ fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAu
     inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
 }
 
+/// The host can see the same slot reused before the party system runs again.
+fn forget_quest_blast(id: u8, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_party::is_blast, coop_tables::game};
+    let blast = |kind, blob: &[u8]| kind == game::PARTY && is_blast(blob);
+    tables.quest_blasts.remove(&id);
+    tables.actions_in.retain(|a| a.0 != id || !blast(a.2, &a.3));
+    tables.actions_out.retain(|a| a.0 != u32::from(id) || !blast(a.1, &a.2));
+    inbox.retain(|(from, item)| *from != id || !nvf_coop::action::Action::decode(item).is_some_and(|a| blast(a.game, &a.blob)));
+}
+
 fn forget_throw(id: u8, host: bool, social: &mut nvf_play::coop_social::Social, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_play::{coop_social::wire::Msg, coop_tables::game};
     let old = |from, kind, blob: &[u8]| from == id && kind == game::SOCIAL && matches!(Msg::decode(blob), Some(Msg::Thrown { .. }));
@@ -3478,6 +3496,9 @@ fn take_events(
                 *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
             });
             coop.started_over.push(id);
+            if let Some(t) = tables.as_deref_mut() {
+                forget_quest_blast(id, t, &mut coop.actions_in);
+            }
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3655,6 +3676,7 @@ fn take_events(
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
                 coop.repl.loot.stream_restarted(id);
+                coop.repl.vendors.left(id);
                 coop.progress.checks.left(id);
                 if id == 0 {
                     coop.host = None;
@@ -7033,6 +7055,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reused_slot_keeps_neither_a_quest_blast_nor_its_cooldown() {
+        use nvf_coop::action::Action;
+        use nvf_play::{coop_party::Msg, coop_tables::game};
+        let mut tables = nvf_play::coop_tables::Tables::default();
+        let mut inbox = Vec::new();
+        let blast = Msg::Blast { explosion: 7, at: [0.0; 3] }.encode();
+        let leave = Msg::Leave { seq: 5 }.encode();
+        for id in [1, 2] {
+            tables.quest_blasts.insert(id, 3.0);
+            tables.actions_out.push((u32::from(id), game::PARTY, blast.clone()));
+            for blob in [blast.clone(), leave.clone()] {
+                tables.actions_in.push((id, 0, game::PARTY, blob.clone()));
+                let a = Action { game: game::PARTY, from: 255, table: 0, blob };
+                inbox.push((id, a.encode().unwrap()));
+            }
+        }
+        forget_quest_blast(1, &mut tables, &mut inbox);
+        assert_eq!(tables.quest_blasts, std::collections::HashMap::from([(2, 3.0)]));
+        assert_eq!(tables.actions_out, vec![(2, game::PARTY, blast.clone())]);
+        assert_eq!(tables.actions_in, vec![(1, 0, game::PARTY, leave.clone()), (2, 0, game::PARTY, blast), (2, 0, game::PARTY, leave.clone())]);
+        assert_eq!(inbox.len(), 3);
+        assert_eq!(Action::decode(&inbox[0].1).unwrap().blob, leave);
+    }
+
+    #[test]
     fn the_first_guest_in_a_new_lobby_replaces_nobody() {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
@@ -7077,6 +7124,21 @@ mod tests {
             assert_eq!(inbox.len(), 1);
             assert!(audio.set_pipboy(1, Some(43)));
         }
+    }
+
+    #[test]
+    fn vendor_answers_survive_stream_resets_but_not_a_new_guest_run() {
+        use nvf_coop::vendor::{Body, Vendor};
+        let mut coop = Coop::new("Host".into());
+        let answer = Vendor { merchant: 42, id: 2, body: Body::Granted(Vec::new()) };
+        for id in [1, 2] {
+            coop.repl.vendors.answered.insert(id, answer.clone());
+        }
+        coop.repl.vendors.restart(1);
+        assert_eq!(coop.repl.vendors.answered.get(&1), Some(&answer));
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
+        assert!(!coop.repl.vendors.answered.contains_key(&1));
+        assert_eq!(coop.repl.vendors.answered.get(&2), Some(&answer));
     }
 
     #[test]

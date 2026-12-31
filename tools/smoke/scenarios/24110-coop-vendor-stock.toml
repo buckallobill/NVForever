@@ -1,0 +1,14 @@
+[[scenario]]
+name = "coop-vendor-stock"
+source = "[design, #6396] A guest opens a host merchant with Shared Loot at its default setting and receives a complete nonempty stock list."
+note = "Move the host beside Cliff in the gift shop. The test guest follows the host and asks for stock on the reliable stream."
+areas = ["menus"]
+paths = ["engine/nvforever/src/coop/vendors.rs", "engine/nvforever/src/coop/test_service.rs", "engine/nvf-coop/src/vendor.rs", "engine/nvf-play/src/menu/model/vendor.rs", "crates/fnv-game/src/coop.rs", "engine/nvforever/src/coop/checks.rs", "engine/nvforever/src/coop/replication.rs", "engine/nvf-coop/src/world.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27997", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "ShopGuest", NVF_COOP_TEST_GUEST_VENDOR = "0008CD28", NVF_COOP_PUBLIC = "1", NVF_COOP_TITLE = "Shop lobby", NVF_COOP_PASSWORD = "smoke", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit,22:admit", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "6:moveto:player:CliffBriscoeREF:0:70:0,13:moveto:player:CliffBriscoeREF:0:70:0" }
+args = ["--cell", "NovacGiftShop", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 45
+expect = [
+  { text = "co-op test guest: ShopGuest welcomed as player 2", label = "the guest joins" },
+  { re = 'co-op test guest: ShopGuest received [1-9][0-9]* vendor rows', label = "the host sends the shop inventory" },
+]
+forbid = [{ text = "panicked", label = "no panic" }]

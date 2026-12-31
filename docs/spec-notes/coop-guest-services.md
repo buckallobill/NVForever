@@ -158,17 +158,93 @@ store is among them: its greeting (INFO 0x01011DB1) offers the question of INFO 
 0x01011D9C, whose lines open the barter menu [observed: `fnvtool dialogue lines`]. The light switches have
 nothing of §2, so without Party mode their talk opens nothing. Data test: `coop_sink_data.rs`.
 
-## 4. Not covered here
+## 4. One vendor for the lobby (#6396)
+
+[observed] In the source before this change, `MenuModel::accept` in
+`engine/nvf-play/src/menu/model.rs` transferred items and caps in the current
+simulation. In `engine/nvf-play/src/repair.rs`, `repair_one` credited the vendor in
+that same simulation. The two games could sell the same last unit.
+
+[design] The guest still runs the dialogue and owns its character. The host owns
+the shop, even when Shared Loot is off. It sends the sale rows and combined purse
+on open and when they change. It checks the guest's position, the live merchant,
+the stock sources, the exact units and the payment before committing a basket.
+The guest supplies its Barter skill (0–100), dialogue discount (−100 to 100) and
+offered gear. The host recalculates the price. A smaller payout needs a new
+acceptance. A repair uses the host's repair skill, price and payment destination.
+On opening repair services, the guest waits for the host's terms before
+offering a price. A refused repair asks for fresh terms under a new open
+number. The menu shows the new quote and requires fresh confirmation.
+It never retries a repair at a different price on its own.
+
+[design] Optional feature 10692 sends the host's barter settings with the stock:
+Barter Prices by Kind, Price for Worthless Things, a script's buying and selling
+multipliers (SetBarterPriceMult), Merchants Keep to Their Lists and No Selling.
+The host checks an order with these same settings. While the host's stock is on
+screen they replace the guest's own, on or off, so the guest sees the price the
+host will settle and can put up only what the host lets it sell. A change of the
+host's settings sends the stock again and clears the guest's basket. With an
+older host the guest's own settings price the rows. An older guest gets the
+stock without them. In both cases different settings still end in a refusal.
+Not sent: the load order's barter and condition settings, One111's value vectors,
+HideItemBarterEx's hidden items and the Code Mods `barter-price` hook. Each game
+reads its own.
+
+[design] Before sending an order the guest sets aside the exact offered groups,
+payment and repair units, out of reach of scripts. Each Repair All batch
+reserves its own units and payment before it goes out. A failed reservation
+changes nothing. A refusal or cancellation returns the held groups once.
+A matching grant consumes the payment and sales and returns any repaired
+units with their new condition. A retry uses the same reservation.
+The guest checks the delivered rows and quantities against the request.
+A split sale still fires OnSell once per menu row, before purchases.
+
+[design] Required feature 6396 revision 2 uses reliable kind 0x19
+(`engine/nvf-coop/src/vendor.rs`). After the kind come the merchant reference and
+request number (little-endian u32) and a tag. Guests open (1), close (2), trade
+(4) or request repairs (5). The host sends stock (3), grants (6) or refuses (7).
+Open and stock each start their payload with a service byte (0 barter,
+1 repair, and for stock 2, barter with the host's settings). Repair stock carries the host's Repair skill, cost multiplier
+and Barter discount percentage (little-endian finite f32, skill and discount
+0–100, multiplier nonnegative), then a byte for allowing any armour (0 or 1).
+The usual stock fields follow with zero caps, final chunk and no rows.
+This one reply needs no continuing watch. The guest applies its own Barter
+skill to the host's discount. The host checks the price and target again
+on receipt of the order.
+Stock with the settings (2) is the last part of a list only. After the service
+byte come a flags byte and the price of a worthless thing. Bit 0 says the
+multipliers by kind follow, bit 1 Purified Water Unscaled (only with bit 0), bit 2
+Merchants Keep to Their Lists, bit 3 No Selling, bits 4 and 5 a script's buying
+and selling multiplier. Any other bit is refused. The multipliers by kind are
+six for selling, then six for buying (armor, weapon, aid, ammo, misc, weapon
+mod), and the script's follow. Every number is a little-endian finite f32. The
+usual stock fields come next. `Session::send_reliable` turns this item into
+the plain one (0) for a guest without feature 10692.
+Positive trade counts buy, negative counts sell. Stock can span messages. A
+basket or repair order fits one message, up to 48 lines of at most 20 bytes each.
+Orders use shared loot's per-line count bound and total put bound for sales.
+The guard uses the shared-loot rate on a separate bucket. The host checks open
+shops every quarter second and after requests. A guest waiting two seconds
+repeats the same number. The host keeps the last answer per connected guest
+across a stream reset. A full disconnect ends that protection.
+On a detected host restart the guest releases the old reservation and
+reopens the shop or asks for fresh repair terms. An unanswered open is retried
+after two seconds. The host finishes a partially queued stock list before
+sending an update. The display limit
+is 8,192 rows. Larger shops get a refusal. Inventory Caravan cards and
+carryable lights are valid barter items.
+
+[design] Shared Loot revision 3 appends a positive little-endian i32 count
+to `Loose::Granted` (kind 0x12, tag 4). A placed stack can still show its
+original count after a partial sale. A guest receiving the grant gets at
+most the remaining host count and at most what it held.
+
+## 5. Not covered here
 
 - Services that change the player's face or name (barber, plastic surgeon, name menu)
   [hypothesis: they act on the guest's own character the same way, but the new
   appearance is not yet shared with the other players, so they stay the host's].
 - Quest dialogue with service NPCs (a doctor's own story lines): Party mode.
-- **The vendor's stock and caps are not host-authoritative** [design: known gap, inherited
-  from the barter this note builds on]. Barter and repair run on the guest's own copy of
-  the vendor, so the host and a guest who buy the same unique item at the same moment
-  both get it, and the vendor's caps differ between the games. Tracked in
-  https://github.com/LootJunkieAzza/NVForever/issues/6396 (#6396).
 - **Party mode** (#5994) lifts the quest restriction; it must not take a service away. Once
   both are merged its `party_host_only` set (which hides the services that would run on the
   host's screen) has to leave out every line of `Game::guest_lines`, which a guest runs on
