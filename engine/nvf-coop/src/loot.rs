@@ -448,6 +448,10 @@ struct Seen {
     /// What this guest asked for that the host has not answered, by item (the container's
     /// side: a take is negative).
     pending: BTreeMap<u32, i32>,
+    /// Opposite moves can net to zero before either answer arrives.
+    outstanding: usize,
+    /// Refused takes already put back while the put awaits its answer.
+    short: BTreeMap<u32, i32>,
     /// What this guest's copy held as of the last frame this side read or wrote it.
     copy: BTreeMap<u32, i32>,
     /// The menu is closed: kept until every ask is answered.
@@ -500,6 +504,11 @@ impl Guest {
         self.seen.contains_key(&reference)
     }
 
+    /// Whether the host refused to share `reference`, open here.
+    pub fn refused(&self, reference: u32) -> bool {
+        self.seen.get(&reference).is_some_and(|s| !s.closed && s.refused)
+    }
+
     /// The containers whose menu is open here.
     pub fn open_ones(&self) -> impl Iterator<Item = u32> + '_ {
         self.seen.iter().filter(|(_, s)| !s.closed).map(|(&r, _)| r)
@@ -507,7 +516,13 @@ impl Guest {
 
     /// The menu of `reference` opened here, its copy holding `copy`: the message to send.
     pub fn open(&mut self, reference: u32, copy: BTreeMap<u32, i32>) -> Loot {
-        self.seen.insert(reference, Seen { copy, ..Seen::default() });
+        // A previous visit can still have unanswered moves.
+        let s = self.seen.entry(reference).or_default();
+        s.copy = copy;
+        s.host = None;
+        s.building.clear();
+        s.closed = false;
+        s.refused = false;
         Loot::Open { reference }
     }
 
@@ -517,10 +532,40 @@ impl Guest {
         let s = self.seen.get_mut(&reference).filter(|s| !s.closed)?;
         s.closed = true;
         let refused = s.refused;
-        if s.pending.is_empty() {
+        if s.outstanding == 0 {
             self.seen.remove(&reference);
         }
         (!refused).then_some(Loot::Close { reference })
+    }
+
+    /// Deduct only what pockets could not cover from a pending put's refund.
+    pub fn missing_take(&mut self, reference: u32, base: u32, missing: i32) {
+        let Some(s) = self.seen.get_mut(&reference) else { return };
+        let puts = s.pending.get(&base).copied().unwrap_or(0);
+        if missing > 0 && puts > 0 {
+            let n = s.short.entry(base).or_default();
+            *n = n.saturating_add(missing).min(puts);
+        }
+    }
+
+    /// The pocket adjustment for a cancelled, unsent edit.
+    pub fn pocket_undo(&self, reference: u32, base: u32, delta: i32) -> i32 {
+        let short = self.seen.get(&reference).and_then(|s| s.short.get(&base)).copied().unwrap_or(0);
+        delta - short.min(delta.max(0))
+    }
+
+    /// [design] At the end of a visit only edits still outside Reliable
+    /// can be cancelled. Another guest's delta may already have emptied
+    /// the stack, so prefer confirmed stock over reversing the visible edit.
+    pub fn without_unsent(&self, reference: u32, base: u32, delta: i32, local: i32) -> i32 {
+        if let Some(s) = self.seen.get(&reference) {
+            if let Some(host) = &s.host {
+                let pending = s.pending.get(&base).copied().unwrap_or(0);
+                let held = host.get(&base).copied().unwrap_or(0);
+                return held.saturating_add(pending.saturating_sub(delta)).max(0);
+            }
+        }
+        local.saturating_sub(delta).max(0)
     }
 
     /// Everything forgotten (the session ended, or the host's stream started again).
@@ -534,16 +579,45 @@ impl Guest {
     /// steps so large stacks are never dropped silently.
     pub fn frame(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) -> Vec<Loot> {
         let Some(s) = self.seen.get_mut(&reference).filter(|s| !s.closed && !s.refused) else { return Vec::new() };
-        let moves = steps(changes(&s.copy, copy));
-        s.copy = copy.clone();
-        for &(base, d) in &moves {
-            let p = s.pending.entry(base).or_insert(0);
-            *p += d;
-            if *p == 0 {
-                s.pending.remove(&base);
+        let mut out = Vec::new();
+        let mut moves = Vec::new();
+        for (base, mut d) in changes(&s.copy, copy) {
+            // Keep a take together. A split first step in a full request
+            // tells the host that the stack continues in the next request.
+            let n = d.unsigned_abs().div_ceil(COUNT_MAX as u32) as usize;
+            if d < 0 && !moves.is_empty() && moves.len() + n > MOVES_MAX {
+                out.push(Loot::Request { reference, moves: std::mem::take(&mut moves) });
+            }
+            while d < -(MOVES_MAX as i32 * COUNT_MAX) {
+                let mut part = vec![(base, -COUNT_MAX); MOVES_MAX];
+                part[0].1 = -1;
+                part[1].1 = 1 - COUNT_MAX;
+                out.push(Loot::Request { reference, moves: part });
+                d += (MOVES_MAX as i32 - 1) * COUNT_MAX;
+            }
+            for step in steps([(base, d)]) {
+                moves.push(step);
+                if moves.len() == MOVES_MAX {
+                    out.push(Loot::Request { reference, moves: std::mem::take(&mut moves) });
+                }
             }
         }
-        moves.chunks(MOVES_MAX).map(|c| Loot::Request { reference, moves: c.to_vec() }).collect()
+        if !moves.is_empty() {
+            out.push(Loot::Request { reference, moves });
+        }
+        s.copy = copy.clone();
+        for word in &out {
+            let Loot::Request { moves, .. } = word else { continue };
+            s.outstanding += moves.len();
+            for &(base, d) in moves {
+                let p = s.pending.entry(base).or_default();
+                *p += d;
+                if *p == 0 {
+                    s.pending.remove(&base);
+                }
+            }
+        }
+        out
     }
 
     /// If `reference` is open in refused (read-only) mode and the local copy changed since
@@ -568,7 +642,7 @@ impl Guest {
     pub fn wrote(&mut self, reference: u32, copy: &BTreeMap<u32, i32>) {
         if let Some(s) = self.seen.get_mut(&reference) {
             s.copy = copy.clone();
-            if s.refused && s.pending.is_empty() {
+            if s.refused && s.outstanding == 0 {
                 s.host = Some(copy.clone());
             }
         }
@@ -622,14 +696,13 @@ impl Guest {
             Loot::Result { reference, moves } => {
                 let Some(s) = self.seen.get_mut(reference) else { return Vec::new() };
                 let mut fixes = Vec::new();
+                s.outstanding = s.outstanding.saturating_sub(moves.len());
                 for &(base, asked, applied) in moves {
-                    // The guest's pending ask is answered: what the host did is the host's
-                    // word now; what it did not is given back from the guest's pockets.
-                    if let Some(p) = s.pending.get_mut(&base) {
-                        *p -= asked;
-                        if *p == 0 {
-                            s.pending.remove(&base);
-                        }
+                    // A later inverse move may have cancelled this entry.
+                    let p = s.pending.entry(base).or_default();
+                    *p -= asked;
+                    if *p == 0 {
+                        s.pending.remove(&base);
                     }
                     if let Some(h) = s.host.as_mut() {
                         let n = h.entry(base).or_insert(0);
@@ -638,12 +711,20 @@ impl Guest {
                             h.remove(&base);
                         }
                     }
-                    if asked != applied {
-                        fixes.push(Fix::Player { base, delta: asked - applied });
+                    let mut delta = asked - applied;
+                    if let Some(short) = s.short.get_mut(&base).filter(|_| asked > 0) {
+                        delta -= (*short).min(delta);
+                        *short -= asked;
+                        if *short <= 0 {
+                            s.short.remove(&base);
+                        }
+                    }
+                    if delta != 0 {
+                        fixes.push(Fix::Player { base, delta });
                     }
                 }
                 if s.closed {
-                    if s.pending.is_empty() {
+                    if s.outstanding == 0 {
                         self.seen.remove(reference);
                     }
                 } else {
@@ -773,6 +854,21 @@ mod tests {
         for (asked, applied) in [(-2, -3), (-2, 1), (2, -1), (2, 3), (0, 0)] {
             assert_eq!(unpack_loot(&pack_loot(&Loot::Result { reference: SAFE, moves: vec![(CAPS, asked, applied)] })), None, "{asked} {applied}");
         }
+    }
+
+    #[test]
+    fn large_stock_and_sweep_survive_the_wire() {
+        let n = COUNT_MAX + 1;
+        let mut w = World::with(SAFE, &[(CAPS, n)]);
+        let mut s = Shared::default();
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::new());
+        let mut hear = |words: Vec<Out>| words.into_iter().flat_map(|(_, l)| {
+            g.hear(&unpack_loot(&pack_loot(&l)).expect("wire-valid count"))
+        }).collect::<Vec<_>>();
+        assert_eq!(hear(s.open(&mut w, 1, SAFE)), [Fix::Container { reference: SAFE, base: CAPS, to: n }]);
+        assert_eq!(w.take(SAFE, CAPS, n), n);
+        assert_eq!(hear(s.sweep(&mut w)), [Fix::Container { reference: SAFE, base: CAPS, to: 0 }]);
     }
 
     #[test]
@@ -1145,6 +1241,33 @@ mod tests {
         assert!(g.hear(&Loot::Stock { reference: 0x5, last: true, items: vec![(CAPS, 9)] }).is_empty());
         assert!(g.hear(&Loot::Result { reference: 0x5, moves: vec![(CAPS, -1, 0)] }).is_empty());
         assert!(g.hear(&Loot::Refused { reference: 0x5 }).is_empty());
+    }
+
+    #[test]
+    fn a_second_close_before_the_first_result_still_returns_a_refused_take() {
+        let mut g = Guest::default();
+        g.open(SAFE, BTreeMap::from([(CAPS, 1)]));
+        assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+        assert!(g.close(SAFE).is_some());
+        g.open(SAFE, BTreeMap::new());
+        assert!(g.close(SAFE).is_some());
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, 0)] }),
+            vec![Fix::Player { base: CAPS, delta: -1 }]);
+        assert!(!g.knows(SAFE));
+    }
+
+    #[test]
+    fn opposite_moves_still_need_both_results_after_close() {
+        let mut g = Guest::default();
+        let stock = BTreeMap::from([(CAPS, 1)]);
+        g.open(SAFE, stock.clone());
+        assert_eq!(g.frame(SAFE, &BTreeMap::new()).len(), 1);
+        assert_eq!(g.frame(SAFE, &stock).len(), 1);
+        assert!(g.close(SAFE).is_some());
+        assert!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, -1, -1)] }).is_empty());
+        assert_eq!(g.hear(&Loot::Result { reference: SAFE, moves: vec![(CAPS, 1, 0)] }),
+            vec![Fix::Player { base: CAPS, delta: 1 }]);
+        assert!(!g.knows(SAFE));
     }
 
     #[test]

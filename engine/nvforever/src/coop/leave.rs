@@ -198,6 +198,7 @@ pub(super) fn guest_exit_hold(
 pub(super) fn guest_leaves(
     mut commands: Commands,
     real: Res<Time<Real>>,
+    sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut coop: ResMut<Coop>,
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
@@ -260,6 +261,11 @@ pub(super) fn guest_leaves(
         // The save's own wait starts now.
         *since = now;
         *asked = true;
+        // [design] The save precedes disconnect. Do not carry a local
+        // transfer that never entered the host's stream into the save.
+        if let Some(mut sim) = sim {
+            loot::before_leave_save(&mut coop.repl, &mut sim);
+        }
         // The save is not held up by a menu, a conversation or a script (module notes).
         commands.insert_resource(nvf_play::save::LeaveSave);
         saves.write(nvf_play::save::SaveRequest { name: String::new(), kind: fnv_save::SaveKind::Auto });

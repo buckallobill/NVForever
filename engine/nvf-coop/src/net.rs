@@ -2582,10 +2582,18 @@ impl Session {
                 return;
             }
         }
-        // A reliable item is never dropped: frames are not taken while the events are full.
+        // [design] Never lose a change of stream or occupant behind a full
+        // inbox. While full, frames stop and repeated boundaries for a slot
+        // need only one marker of each kind after the last reliable item.
         if self.events.len() >= EVENTS_MAX && !matches!(e, Event::Reliable { .. }) {
-            self.events_dropped += 1;
-            return;
+            if matches!(e, Event::RelReset { .. } | Event::Restarted { .. } | Event::Left(_)) {
+                if self.events.iter().rev().take_while(|old| !matches!(old, Event::Reliable { .. })).any(|old| *old == e) {
+                    return;
+                }
+            } else {
+                self.events_dropped += 1;
+                return;
+            }
         }
         self.events.push(e);
     }
@@ -2846,6 +2854,15 @@ impl Session {
                 }
                 p.last_heard = now;
                 let id = p.id;
+                // [design] A full return stream must not turn more loot asks into
+                // an ever growing queue of answers. Accept even a piggybacked ack,
+                // leaving the items for reliable retransmission when there is room.
+                if p.rel.pending() == crate::rel::MAX_UNACKED
+                    && frame.items.iter().any(|i| i.first() == Some(&crate::repl::kind::LOOT))
+                {
+                    p.rel.acked(frame.ack);
+                    return;
+                }
                 for item in p.rel.receive_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
                         continue;
@@ -3846,6 +3863,23 @@ impl Link {
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&self, to: Option<u8>, item: Vec<u8>) -> bool {
         self.with(|s| s.send_reliable(to, item))
+    }
+
+    /// [design] The game retries a refused loot item on this stream only.
+    /// Check and enqueue under one lock. A reset can arrive after events().
+    #[must_use]
+    pub fn try_send_loot(&self, to: Option<u8>, item: Vec<u8>) -> bool {
+        self.with(|s| {
+            let id = to.unwrap_or(0);
+            if s.events.iter().any(|e| matches!(e, Event::RelReset { id: peer } | Event::Restarted { id: peer } | Event::Left(peer) if *peer == id)) {
+                return false;
+            }
+            match to {
+                Some(id) if s.is_host() => s.peers.iter_mut().find(|p| p.id == id).is_some_and(|p| p.rel.push(item)),
+                None if s.host_epoch.is_some() && matches!(s.role, Role::Guest { host_lost: false, gone: false, .. }) => s.rel.push(item),
+                _ => false,
+            }
+        })
     }
 
     /// [`Session::send_codemod_unreliable`].
@@ -5299,6 +5333,70 @@ mod tests {
         a.set_state(state(1.0));
         run(&mut [&mut host, &mut a], &mut clock, Duration::from_millis(10), |seen| welcomed(&seen[1]) && seen[0].iter().any(|e| matches!(e, Event::State { id: 1, .. })));
         (hub, host, a, clock)
+    }
+
+    #[test]
+    fn a_full_inbox_keeps_the_change_of_private_copy_after_the_last_move() {
+        let (h, _) = pair(addr(1), addr(2));
+        let mut host = Session::host_on(Box::new(h), Box::new(secret()));
+        host.push_event(Event::RelReset { id: 1 });
+        for _ in 1..EVENTS_MAX {
+            host.push_event(Event::Reliable { id: 1, item: vec![6] });
+        }
+        for _ in 0..8 {
+            host.push_event(Event::RelReset { id: 1 });
+            host.push_event(Event::Restarted { id: 1 });
+            host.push_event(Event::Left(2));
+        }
+        assert_eq!(&host.events[EVENTS_MAX..], &[
+            Event::RelReset { id: 1 }, Event::Restarted { id: 1 }, Event::Left(2),
+        ]);
+    }
+
+    #[test]
+    fn a_full_reply_stream_takes_the_ack_and_leaves_the_loot_for_retransmission() {
+        let (_, mut host, mut guest, now) = host_with_raw_guest();
+        host.take_events();
+        let peer = &mut host.peers[0];
+        for _ in 0..crate::rel::MAX_UNACKED {
+            assert!(peer.rel.push(vec![6]));
+        }
+        let epoch = peer.epoch;
+        let frame = peer.rel.frames(now, 1).pop().unwrap();
+        guest.guest_handle(Msg::Rel { epoch, frame }, addr(1), now);
+        let open = crate::loot::pack_loot(&crate::loot::Loot::Open { reference: 42 });
+        assert!(guest.send_reliable(None, open.clone()));
+        let frame = guest.rel.frames(now, 1).pop().unwrap();
+        host.host_handle(Msg::Rel { epoch, frame }, addr(2), now);
+        assert!(host.peers[0].rel.pending() < crate::rel::MAX_UNACKED);
+        assert!(host.take_events().is_empty());
+        let later = now + Duration::from_secs(1);
+        let frame = guest.rel.frames(later, 1).pop().unwrap();
+        host.host_handle(Msg::Rel { epoch, frame: frame.clone() }, addr(2), later);
+        host.host_handle(Msg::Rel { epoch, frame }, addr(2), later);
+        assert_eq!(host.take_events(), [Event::Reliable { id: 1, item: open }]);
+    }
+
+    #[test]
+    fn a_reset_between_poll_and_loot_enqueue_blocks_the_old_answer() {
+        let (hub, mut host, _guest, now) = host_with_raw_guest();
+        host.take_events();
+        let hello = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: String::new(), offer: Default::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        host.tick(now + Duration::from_millis(10));
+        let link = Link { session: Arc::new(Mutex::new(host)), stop: Arc::new(AtomicBool::new(false)), thread: None, quiet: true };
+        let old = crate::loot::pack_loot(&crate::loot::Loot::Refused { reference: 42 });
+        assert!(!link.try_send_loot(Some(1), old));
+        assert!(link.events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(link.traffic()[0].pending, 0);
+        // The first state after a reset can reveal a new run.
+        link.with(|s| s.push_event(Event::Restarted { id: 1 }));
+        let stale = crate::repl::pack_loose(&crate::repl::Loose::Granted { reference: 42 });
+        assert!(!link.try_send_loot(Some(1), stale));
+        assert!(link.events().contains(&Event::Restarted { id: 1 }));
+        let fresh = crate::loot::pack_loot(&crate::loot::Loot::Refused { reference: 43 });
+        assert!(link.try_send_loot(Some(1), fresh));
+        assert_eq!(link.traffic()[0].pending, 1);
     }
 
     /// The world's messages only the host sends are dropped from a guest, and counted

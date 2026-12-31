@@ -1685,12 +1685,24 @@ pub(crate) fn apply_in_play(
     let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return model.apply(&mut sim.world, cmd) };
     // The model owns the live world during the command. Give it to the script
     // runtime for the callback, then continue with any changes the handler made.
-    model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
+    let applied = model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
         std::mem::swap(&mut rt.game.world, world);
         let allowed = rt.game.pre_pickup(FormId::PLAYER_REF, item, reference);
         std::mem::swap(&mut rt.game.world, world);
         allowed
-    })
+    });
+    if let (Mode::Container(source), None, false) = (model.mode, &model.steal, rt.game.coop_story_counted.is_empty()) {
+        for &(item, _) in &applied.taken {
+            rt.pickup_sources.entry(item).or_default().push(source);
+        }
+        // A loose weapon listed on a body has its own mark.
+        for &reference in &applied.picked {
+            if let Some(s) = sim.world.peek(reference) {
+                rt.pickup_sources.entry(s.base).or_default().push(reference);
+            }
+        }
+    }
+    applied
 }
 
 /// Whether this command drops items and the loaded rounds of the weapon in hand go with it:
