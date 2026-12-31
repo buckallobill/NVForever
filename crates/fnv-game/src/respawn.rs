@@ -117,7 +117,7 @@ impl Game<'_> {
         let since = self.world.detached_since(cell);
         let now = self.world.calendar().ok().map(|c| c.days_passed);
         let never_resets = self.cell_never_resets(cell);
-        let containers = self.world.attach_cell_with_never_resets(cell, never_resets).unwrap_or_default();
+        let containers = self.world.attach_cell_for_entry(cell, never_resets, expired || full).unwrap_or_default();
         let away = now.zip(since).map(|(n, s)| (n as f64 - s as f64) * 24.0);
         // The same slack as `World::attach_cell` (GameDaysPassed is an f32). An encounter
         // zone with "Never Resets" is never reset (docs/spec-notes/encounter-zones.md §4).

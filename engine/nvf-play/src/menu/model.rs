@@ -2937,6 +2937,13 @@ impl MenuModel {
         let sel = self.selected_row(self.focus).cloned();
         let name = |r: &Row| r.name.clone();
         match (self.mode, cmd) {
+            // Both Quick Loot and the full menu come through here, including
+            // a confirmed quantity. Wait before running any pickup callback.
+            (Mode::Container(c), Command::TakeAll | Command::One | Command::OneSingle | Command::Stack)
+                if (cmd == Command::TakeAll || self.focus == Side::Container) && world.guest_loot_pending(c) =>
+            {
+                Ok("Waiting for the host's loot setting".into())
+            }
             (Mode::Container(_), Command::TakeAll) if self.steal.is_some() => Ok("Take items one at a time to steal them".into()),
             (Mode::Container(c), Command::TakeAll) => {
                 // The listed stacks only: non-playable and nameless items stay hidden in the container.
@@ -2956,6 +2963,7 @@ impl MenuModel {
                         None => world.transfer_at(c, PLAYER, r.item, r.count, r.pick())?,
                     };
                     if n > 0 {
+                        world.guest_menu_take(c, r.item, n);
                         moved.push((r.item, n));
                     }
                 }
@@ -3054,6 +3062,7 @@ impl MenuModel {
                 };
                 out.changed = n > 0;
                 if self.focus == Side::Container && n > 0 {
+                    world.guest_menu_take(c, r.item, n);
                     out.taken.push((r.item, n));
                 }
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {

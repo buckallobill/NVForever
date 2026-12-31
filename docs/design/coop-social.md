@@ -344,8 +344,9 @@ The host's **Shared loot** row on the Lobby menu's Gameplay tab (`shared-loot`, 
 (`Effect::Lobby`), so a guest sees it greyed ("Set by the host.") and follows it until the session
 ends. Issue #7762 (superseding #6567).
 
-- **Off** (the default): each player loots their own copy of the world, as before. Nothing below
-  runs, and the host ignores a guest's shared-loot messages.
+- **Off** (the default) gives each player their own copy. The host ignores shared
+  opens and refuses outstanding container moves with the existing `Loot::Result`.
+  The guest closes shared views and applies late answers only to the player's inventory.
 - **On**: loot is no longer per player, for three kinds of thing, and what one player takes is gone
   for everyone while what one player puts in is there for everyone:
   1. **Items lying in the world** (placed items, a player's drops as before): a guest's pickup is
