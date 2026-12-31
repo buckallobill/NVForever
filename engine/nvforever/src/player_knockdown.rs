@@ -420,7 +420,7 @@ fn watch(
         Phase::Lying if k.lying() => {
             if let Some(dv) = rt.game.take_shove(me) {
                 if let Some((pelvis, _)) = d.body.as_ref().and_then(|(_, rig)| pelvis_head(rig, &globals)) {
-                    pushes.write(nvf_play::combat::ActorPush { form_id: me.0, point: pelvis, dv });
+                    pushes.write(nvf_play::combat::ActorPush { form_id: me.0, point: pelvis, dv, blast: None });
                 }
             }
             if let Some(up) = d.body.as_ref().and_then(|(_, rig)| face_up(rig, &globals)) {

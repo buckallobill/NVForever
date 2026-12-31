@@ -3909,7 +3909,7 @@ fn take_events(
                             coop.npc_moves.entry(r).or_default().told(now, swimming, in_air);
                         }
                         (who, nvf_coop::acts::What::Reacts { location }) => coop.reactions.push((who, location, now)),
-                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Dies { location, point, dv }) => {
+                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Dies { location, point, dv, .. }) => {
                             let location = location.map_or(-1, i32::from);
                             info!("co-op: the host's {r:08X} died of a blow (location {location}, shoved by {dv:?})");
                             coop.killed.insert(r, acts::Killed { at: now, location, point: point.map(|v| v as f32), dv: dv.map(f32::from) });
@@ -5168,6 +5168,7 @@ fn follow_npcs(
         if let Some(was) = coop.ai_was_off.take() {
             coop.parting = false;
             stats.relay = None;
+            stats.local_blast_shoves.clear();
             if let Some(r) = residents.as_deref_mut() {
                 r.remote = None;
             }

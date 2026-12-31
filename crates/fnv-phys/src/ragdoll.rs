@@ -903,9 +903,12 @@ impl PhysWorld {
     }
 
     /// The ragdolls held at rest that have a body within `radius` of `center` (game units).
-    pub(crate) fn ragdolls_at_rest_near(&self, center: [f32; 3], radius: f32) -> Vec<u32> {
-        let (c, r2) = (vec3(center) * self.k, (radius * self.k).powi(2));
-        let near = |r: &RagdollBodies| r.bodies.iter().flatten().filter_map(|&b| self.w.bodies.get(b)).any(|b| (b.position().translation - c).length_squared() <= r2);
+    pub(crate) fn ragdolls_at_rest_near(&self, center: [f32; 3], radius: f32, strict: bool) -> Vec<u32> {
+        let (c, reach) = (vec3(center) * self.k, radius * self.k);
+        let near = |r: &RagdollBodies| r.bodies.iter().flatten().filter_map(|&b| self.w.bodies.get(b)).any(|b| {
+            let d = b.position().translation - c;
+            if strict { d.length() < reach } else { d.length_squared() <= reach.powi(2) }
+        });
         self.ragdolls.iter().filter(|(_, r)| r.at_rest && near(r)).map(|(&id, _)| id).collect()
     }
 

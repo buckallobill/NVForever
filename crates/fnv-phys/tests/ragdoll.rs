@@ -661,6 +661,86 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+#[test]
+fn ordinary_blasts_wake_and_interrupt_settling_even_at_zero_impulse() {
+    let rag = Arc::new(Ragdoll { bodies: vec![body("test", Shape::Sphere { radius: 5.0 }, 1.0, [0.0; 3])], joints: vec![], problems: vec![] });
+    let poses = [at([70.0, 0.0, 0.0])];
+    for (radius, speed) in [(140.0, 0.0), (70.0, 100.0)] {
+        let mut w = ground();
+        w.add_ragdoll(&RagdollStart { asleep: true, ..start(7, &rag, &poses) });
+        assert_eq!(w.push_dynamic_but([0.0; 3], radius, speed, &|_| false), 1);
+        assert!(!w.is_ragdoll_at_rest(7));
+        assert!(w.settle_ragdoll(7, 0.5));
+        assert_eq!(w.push_dynamic([0.0; 3], radius, speed), 1);
+        assert!(!w.ragdoll_settling(7));
+        assert_eq!(w.ragdoll_speed(7).unwrap().0, 0.0);
+    }
+}
+
+#[test]
+fn a_blast_without_an_impulse_neither_wakes_nor_reports_a_body() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll { bodies: vec![body("test", Shape::Sphere { radius: 5.0 }, 1.0, [0.0; 3])], joints: vec![], problems: vec![] });
+    let poses = [at([70.0, 0.0, 0.0])];
+    w.add_ragdoll(&RagdollStart { asleep: true, ..start(7, &rag, &poses) });
+    let mut moved = Vec::new();
+    for (radius, speed) in [(140.0, f32::NAN), (f32::INFINITY, 100.0), (140.0, 0.0), (0.0, 100.0), (-140.0, 100.0), (70.0, 100.0)] {
+        assert_eq!(w.push_dynamic_reporting([0.0; 3], radius, speed, &|_| false, &mut |id| moved.push(id)), 0);
+        assert!(w.is_ragdoll_at_rest(7));
+        assert!(moved.is_empty());
+    }
+    assert_eq!(w.push_dynamic_reporting([0.0; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 1);
+    assert_eq!(moved, [7]);
+    let speed = w.ragdoll_speed(7).unwrap().0;
+    assert!(speed.is_finite() && speed > 0.0);
+    assert_eq!(w.push_dynamic_reporting([f32::NAN; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 0);
+    assert_eq!(moved, [7]);
+    assert_eq!(w.ragdoll_speed(7).unwrap().0, speed);
+    // A mod can use a negative force to pull an object back.
+    assert_eq!(w.push_dynamic([0.0; 3], 140.0, -100.0), 1);
+    assert!(w.ragdoll_speed(7).unwrap().0 < 0.01);
+}
+
+/// A blast on one named corpse (a co-op guest's, on the host) throws it exactly as an
+/// ordinary blast there does, and leaves the corpse beside it alone. Pushing its nearest
+/// part alone gave the body a small share of that.
+#[test]
+fn a_blast_on_one_corpse_throws_it_as_an_ordinary_blast_does() {
+    let resting = || {
+        let mut w = ground();
+        for (id, x) in [(0x10, 100.0), (0x11, 300.0)] {
+            drop_figure(&mut w, id, [x, 100.0, 6.0], 20.0);
+            assert!(w.set_ragdoll_at_rest(id));
+        }
+        w
+    };
+    let (mut own, mut named, mut one_part) = (resting(), resting(), resting());
+    let lay = own.ragdoll_center(0x10).unwrap();
+    let (centre, radius, force) = ([lay[0] - 60.0, lay[1], lay[2] - 10.0], 700.0, 250.0);
+    assert!(own.push_dynamic(centre, radius, force) >= 14);
+    let debris = named.spawn_debris_box([lay[0] - 80.0, lay[1], 200.0], [3.0; 3], [0.0; 3]).unwrap();
+    assert!(named.blast_ragdoll(0x10, centre, radius, force));
+    assert!(!named.blast_ragdoll(0x12, centre, radius, force), "no such corpse");
+    assert!(named.is_ragdoll_at_rest(0x11), "the other one is left");
+    assert!(one_part.push_ragdoll(0x10, lay, [force * (1.0 - 60.0 / radius), 0.0, 0.0]));
+    // The speed at the trunk, 60 to 70 units from the centre.
+    let expected = force * (1.0 - 65.0 / radius);
+    let got = named.ragdoll_center_speed(0x10).unwrap();
+    assert!((got - expected).abs() < 0.06 * expected, "{got}, not {expected}");
+    // Every part gets it, not the trunk alone.
+    let mean = |w: &PhysWorld, before: &[Iso]| nodes(w, 0x10).iter().zip(before).map(|(a, b)| a.translation[0] - b.translation[0]).sum::<f32>() / before.len() as f32;
+    let before = nodes(&named, 0x10);
+    for w in [&mut own, &mut named, &mut one_part] {
+        for _ in 0..90 {
+            w.step();
+        }
+    }
+    assert!((named.debris_pose(debris).unwrap().0[0] - (lay[0] - 80.0)).abs() < 1.0, "a loose piece beside it is left");
+    let (own, named, one_part) = (mean(&own, &before), mean(&named, &before), mean(&one_part, &before));
+    assert!(own > 30.0 && (own - named).abs() < 0.1 * own, "an ordinary blast {own}, this one {named}");
+    assert!(one_part < 0.6 * named, "one part pushed: {one_part}, all of them: {named}");
+}
+
 /// Which bodies still belong to the trunk (part 0) after dismemberment, and which lie apart:
 /// an uncut ragdoll is one part, and so is a body its stored joints never held (#9270).
 #[test]

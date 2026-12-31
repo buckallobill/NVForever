@@ -1188,15 +1188,44 @@ impl PhysWorld {
     /// nothing: every distance to it is no number, so it read as inside the radius and every
     /// loose body of the area took an impulse that was none either (#10431).
     pub fn push_dynamic_but(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool) -> usize {
+        self.push_dynamic_inner(center, radius, speed, spared, None, None)
+    }
+
+    /// A firing guest skips zero force and the radius boundary, and reports
+    /// each ragdoll part given a nonzero impulse.
+    pub fn push_dynamic_reporting(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool, moved: &mut dyn FnMut(u32)) -> usize {
+        self.push_dynamic_inner(center, radius, speed, spared, None, Some(moved))
+    }
+
+    /// Push actor `form_id`'s ragdoll alone as [`PhysWorld::push_dynamic`] does: every part
+    /// within `radius` by its own distance, not only the nearest as
+    /// [`PhysWorld::push_ragdoll`]. Returns whether a part got an impulse.
+    pub fn blast_ragdoll(&mut self, form_id: u32, center: [f32; 3], radius: f32, speed: f32) -> bool {
+        let mut hit = false;
+        self.push_dynamic_inner(center, radius, speed, &|id| id != form_id, Some(form_id), Some(&mut |_| hit = true));
+        hit
+    }
+
+    /// With `only`, no body but that actor's ragdoll's (a loose piece may have no owner to spare).
+    fn push_dynamic_inner(&mut self, center: [f32; 3], radius: f32, speed: f32, spared: &dyn Fn(u32) -> bool, only: Option<u32>, mut moved: Option<&mut dyn FnMut(u32)>) -> usize {
         if !center.iter().chain([&radius, &speed]).all(|v| v.is_finite()) {
             return 0;
         }
         let k = self.k;
         let c = vec3(center) * k;
-        let r = (radius * k).max(1e-4);
-        // Corpses lying at rest in the blast are thrown too.
-        for id in self.ragdolls_at_rest_near(center, radius) {
-            self.rouse_ragdoll(id);
+        let r = radius * k;
+        let speed = speed * k;
+        // Ordinary blasts wake and interrupt settling even at zero force or
+        // exactly at the edge. Only the guest's reporting pass excludes those.
+        let reporting = moved.is_some();
+        if reporting && (r <= 0.0 || speed == 0.0 || !r.is_finite() || !speed.is_finite() || !c.is_finite()) {
+            return 0;
+        }
+        let r = if reporting { r } else { r.max(1e-4) };
+        for id in self.ragdolls_at_rest_near(center, radius, reporting) {
+            if !spared(id) {
+                self.rouse_ragdoll(id);
+            }
         }
         let mut n = 0;
         let mut struck_ragdolls = Vec::new();
@@ -1204,21 +1233,31 @@ impl PhysWorld {
             if !b.is_dynamic() {
                 continue;
             }
-            if matches!(Owner::decode(b.user_data), Some(Owner::Ref { form_id, .. }) if spared(form_id)) {
+            if matches!(Owner::decode(b.user_data), Some(Owner::Ref { form_id, .. } | Owner::Actor { form_id, .. }) if spared(form_id)) {
+                continue;
+            }
+            if only.is_some_and(|id| self.ragdoll_of.get(&h).is_none_or(|o| o.0 != id)) {
                 continue;
             }
             let d = b.position().translation - c;
             let dist = d.length();
-            if dist > r {
+            if !dist.is_finite() || dist > r {
                 continue;
             }
             let dir = if dist > 1e-4 { d / dist } else { Vector::Z };
-            let dv = speed * k * (1.0 - dist / r);
-            let m = b.mass();
-            b.apply_impulse(dir * (dv * m), true);
+            let impulse = dir * (speed * (1.0 - dist / r) * b.mass());
+            if reporting && (impulse == Vector::ZERO || !impulse.is_finite()) {
+                continue;
+            }
+            b.apply_impulse(impulse, true);
             // A query before the next step must not lose the wake-up (`update_queries`).
             self.struck.push(h);
-            struck_ragdolls.extend(self.ragdoll_of.get(&h).map(|o| o.0));
+            if let Some(&(id, _)) = self.ragdoll_of.get(&h) {
+                struck_ragdolls.push(id);
+                if let Some(report) = moved.as_deref_mut() {
+                    report(id);
+                }
+            }
             n += 1;
         }
         for id in struck_ragdolls {

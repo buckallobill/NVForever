@@ -682,10 +682,15 @@ fn armour_lines(script: Option<&mut ScriptState>, attacker: Option<FormId>, targ
 /// units [design].
 const BLOW_PROBE: f32 = 24.0;
 
-fn blast_hit_info(cause: Option<Cause>, explosion_ref: Option<FormId>, base_damage: f64) -> HitInfo {
+fn blast_hit_info(blast: &QueuedBlast, explosion_ref: Option<FormId>, base_damage: f64) -> HitInfo {
+    let cause = blast.cause;
     HitInfo {
         attacker: cause.map(|c| c.actor),
         weapon: cause.map(|c| c.weapon),
+        ammo: match blast.source {
+            Some(BlastSource::Round(ammo)) => Some(ammo),
+            _ => None,
+        },
         projectile: explosion_ref,
         location: -1,
         critical: false,
@@ -968,6 +973,17 @@ pub struct ActorPush {
     pub form_id: u32,
     pub point: [f32; 3],
     pub dv: [f32; 3],
+    /// A blast's: every part of the ragdoll is pushed by it, as an ordinary blast pushes
+    /// one. `point` and `dv` are then its push on the nearest part.
+    pub blast: Option<BlastPush>,
+}
+
+/// The explosion of an [`ActorPush`]: its centre (game space) and its EXPL radius and force.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BlastPush {
+    pub center: [f32; 3],
+    pub radius: f32,
+    pub force: f32,
 }
 
 /// A melee blow's knockback on the living actor it struck (docs/spec-notes/
@@ -1408,7 +1424,7 @@ pub struct RelayedHit {
 /// ([`remote_hit_items`]).
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HitMore {
-    /// The ammunition of the shot (None: a blow, a blast, or not known).
+    /// The ammunition of the shot or its blast (None for a blow or when unknown).
     pub ammo: Option<FormId>,
     /// The explosion whose blast the hit is (None: not a blast's).
     pub blast: Option<FormId>,
@@ -1419,7 +1435,7 @@ pub struct HitMore {
     pub sneak_attack: bool,
     /// Where it struck and the way it was travelling there (game space, a unit vector). A
     /// blast's: its centre and the way it pushes this target ([`CombatStats::relay_push`]),
-    /// for its knockdown only; the scripts' hit blocks read no place for one.
+    /// for knockdown and corpse physics only. Scripts read no place for one.
     pub hit_pos: Option<V3>,
     pub hit_dir: Option<V3>,
     /// The target is a gas cloud reached by a shot or a blast (`crate::gas_traps`), and
@@ -1511,6 +1527,17 @@ pub struct SharedImpact {
 }
 
 impl CombatStats {
+    /// A blast pushes ragdolls directly, without an ActorPush. A firing guest remembers
+    /// those bodies so the host's word of a kill does not shove them again.
+    pub fn push_blast(&mut self, phys: &mut PhysState, at: V3, x: &ExplosionStats, own: bool, spared: &dyn Fn(u32) -> bool) -> usize {
+        if !own || self.relay.is_none() {
+            return phys.world.push_dynamic_but(at, x.radius, x.force, spared);
+        }
+        phys.world.push_dynamic_reporting(at, x.radius, x.force, spared, &mut |id| {
+            self.local_blast_shoves.insert(id);
+        })
+    }
+
     /// The impacts this game showed since the last take, for the other players' games.
     pub fn take_shared_impacts(&mut self) -> Vec<SharedImpact> {
         self.shared_impacts.as_mut().map(std::mem::take).unwrap_or_default()
@@ -1536,6 +1563,9 @@ pub struct CombatStats {
     /// looked (`crate::hud_target`: the enemy health bar counts the player's own hits, which
     /// are not applied here, so no [`ActorHit`] says so). Capped.
     pub relayed_on: Vec<FormId>,
+    /// Bodies pushed by a guest's blast since co-op last looked. The firing
+    /// guest suppresses a repeat and the host marks the death report.
+    pub local_blast_shoves: std::collections::BTreeSet<u32>,
     /// A co-op guest's: the melee blow about to be relayed is a power attack, which the host
     /// takes with it (set at the blow, taken by the relay).
     pub relay_power: bool,
@@ -2480,6 +2510,14 @@ impl Combat {
     }
 }
 
+/// Only the projectile's own explosion carries its round. A stage it sets
+/// off inherits the credit (Cause), but has its own source.
+#[derive(Clone, Copy, Debug)]
+enum BlastSource {
+    Actor(FormId),
+    Round(FormId),
+}
+
 /// A quest strike returned to a guest has no live reference. It shares the normal
 /// presentation and frame budget, but never reaches the simulation.
 #[derive(Clone, Copy, Debug)]
@@ -2504,7 +2542,7 @@ struct QueuedBlast {
     at: V3,
     cause: Option<Cause>,
     normal: Option<V3>,
-    source: Option<FormId>,
+    source: Option<BlastSource>,
     /// The destructible reference whose stage change emitted this explosion, excluded
     /// from its own blast damage [hypothesis, #4798].
     emitter: Option<FormId>,
@@ -2512,6 +2550,12 @@ struct QueuedBlast {
     placed: Option<ScriptBlast>,
     /// The angles of the reference a script placed it at ([`ExplosionFx::turn`]).
     turn: Option<V3>,
+}
+
+impl QueuedBlast {
+    fn projectile(id: FormId, at: V3, normal: Option<V3>, by: &By) -> Self {
+        Self { id, at, cause: Some(Cause::of(by)), normal, source: by.ammo.map(BlastSource::Round), emitter: None, placed: None, turn: None }
+    }
 }
 
 /// A thrown weapon whose projectile ended (`crate::thrown`): the weapon it was, its PROJ,
@@ -6781,24 +6825,35 @@ fn remote_hits(
             (Some(c), Some(w), Some(a)) if more.blast.is_none() => ammo_fatigue(&c.forms, w, a),
             _ => 0.0,
         };
+        let blast = combat.as_deref().and_then(|c| remote_blast(&c.forms, &hit, from_guest));
+        let guest_blast = from_guest && more.blast.is_some();
+        let refused = guest_blast && blast.is_none();
+        // A stand-in forwards a refused blast as ordinary damage. Naming the weapon
+        // would make the recipient apply its direct hit effect.
+        let refused_relay = refused && script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.is_coop_actor(hit.target));
+        // A guest blast carries no direct strike, even if the host refuses
+        // the explosion and passes only damage on to another player.
         let mut info = HitInfo {
             // 0: nobody dealt it (the host's word for a trap's hit or an unowned blast).
             attacker: Some(by).filter(|b| b.0 != 0),
-            weapon: hit.weapon,
-            location: hit.location,
-            critical: hit.critical,
-            sneak_attack: more.sneak_attack,
-            explosion: more.blast.is_some(),
+            weapon: hit.weapon.filter(|_| !refused_relay),
+            location: if guest_blast { -1 } else { hit.location },
+            critical: !guest_blast && hit.critical,
+            sneak_attack: !guest_blast && more.sneak_attack,
+            explosion: more.blast.is_some() && !refused,
             fatigue_damage: f64::from(fatigue),
             // A blast has no place on the body (`GetHit3DData` reports zeros for one).
             hit_pos: more.hit_pos.filter(|_| more.blast.is_none()),
             hit_dir: more.hit_dir.filter(|_| more.blast.is_none()).and_then(fnv_game::combat::unit_hit_dir),
-            limb: hit.limb,
-            ammo: more.ammo,
-            blast: more.blast,
+            limb: hit.limb.filter(|_| !guest_blast),
+            // A blast's round is evidence for the host only. Even a refused
+            // blast must never become a direct ammunition hit on another guest.
+            ammo: more.ammo.filter(|_| more.blast.is_none()),
+            blast: more.blast.filter(|_| !refused),
             ..HitInfo::default()
         };
         let (items, crit) = match combat.as_deref() {
+            _ if refused => (Vec::new(), None),
             Some(c) => (remote_hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, by, &hit), crit_effect(c, hit.weapon).filter(|_| more.blast.is_none())),
             None => (Vec::new(), None),
         };
@@ -6817,7 +6872,7 @@ fn remote_hits(
             // The shove on the body part struck, as a shot's or a blow's of this game's own:
             // a dead actor's ragdoll falls the way the hit went.
             let swung = combat.as_deref().is_some_and(|c| is_blow(&c.forms, hit.weapon));
-            pushes.write(ActorPush { form_id: hit.target.0, point, dv: vec::scale(dir, if swung { MELEE_PUSH } else { SHOT_PUSH }) });
+            pushes.write(ActorPush { form_id: hit.target.0, point, dv: vec::scale(dir, if swung { MELEE_PUSH } else { SHOT_PUSH }), blast: None });
             note_hit_point(script.as_deref_mut(), hit.target, point);
         }
         let mut dealt = hit.dealt;
@@ -6834,7 +6889,7 @@ fn remote_hits(
             dealt = mitigate(hit.dealt);
             through = mitigate(hit.dealt / relayed_part_multiplier(c, parts.as_deref(), &hit));
         }
-        if from_guest {
+        if from_guest && more.blast.is_none() {
             if let Some(c) = combat.as_deref_mut() {
                 if let Some((left, broken)) = remote_blow_blocked(c, &sim, by, RelayedHit { dealt, ..hit }, &guard) {
                     // The totals are the host player's own guard's; the log has every guest's
@@ -6858,18 +6913,10 @@ fn remote_hits(
         }
         // A blast's limb damage and knockdown are this game's to decide, by its own records
         // and on this target as it is here, as for a blast of its own (`fly`).
-        let blast = combat.as_deref().and_then(|c| remote_blast(&c.forms, &hit, from_guest));
         let limbs = match (combat.as_deref(), &blast) {
             (Some(c), Some(_)) => blast_limb_hits(c, parts.as_deref().unwrap_or(&ActorParts::default()), hit.target, dealt, hit.weapon.and_then(|w| c.forms.weapons.get(&w))),
             _ => Vec::new(),
         };
-        // A guest's blast refused above is not named to the game it goes on to, which would
-        // take it as this host's word, nor is it a blast to this game's scripts
-        // (`HitInfo::explosion`): only its damage and its weapon go.
-        if from_guest && blast.is_none() {
-            info.blast = None;
-            info.explosion = false;
-        }
         let push = remote_blast_push(&sim, by, &hit);
         // On another player's actor it goes on to that player's game, with its push.
         stats.relay_push = blast.as_ref().map(|_| (more.hit_pos.or_else(|| sim.world.peek(hit.target).map(|s| s.pos)).unwrap_or_default(), push));
@@ -6878,6 +6925,12 @@ fn remote_hits(
         stats.relay_push = None;
         let mut landed = landed.flatten();
         if let (Some(c), Some(x), Some(r)) = (combat.as_deref_mut(), &blast, &r) {
+            if from_guest && hit.target != FormId::PLAYER_REF && (r.died || r.corpse) {
+                if let Some(shove) = blast_body_push(phys.as_deref(), &sim, hit.target, more.hit_pos, x) {
+                    stats.local_blast_shoves.insert(shove.form_id);
+                    pushes.write(shove);
+                }
+            }
             let fell = blast_knockdown(c, script.as_deref_mut(), &mut sim, x, hit.target, info.attacker, r, push, &mut stats, &mut feedback, landed.as_mut());
             info!("combat: blast {} (another game's) on {}: {:.1} health damage, health {:.0}/{:.0}{}", x.edid.as_deref().unwrap_or("?"), hit.target, r.dealt, r.health, r.max_health, fell.told());
         }
@@ -6988,7 +7041,18 @@ fn sets_off(forms: &CombatForms, weapon: Option<FormId>, blast: FormId) -> bool 
 /// word is taken for its own (a trap's or a script's blast has no weapon) [design].
 fn remote_blast(forms: &CombatForms, hit: &RelayedHit, from_guest: bool) -> Option<ExplosionStats> {
     let blast = hit.more.blast?;
-    forms.explosions.get(&blast).filter(|_| !from_guest || sets_off(forms, hit.weapon, blast)).cloned()
+    if from_guest {
+        if let Some(ammo) = hit.more.ammo {
+            let chain = forms.chain(hit.weapon?, Some(ammo))?;
+            // An unknown round falls back to the first load. Require the named one.
+            if chain.ammo != Some(ammo) || chain.explosion != Some(blast) {
+                return None;
+            }
+        } else if !sets_off(forms, hit.weapon, blast) {
+            return None;
+        }
+    }
+    forms.explosions.get(&blast).cloned()
 }
 
 /// The way a blast from another game pushes its target here: as the hit says, else (a game
@@ -7000,6 +7064,26 @@ fn remote_blast_push(sim: &SimState, by: FormId, hit: &RelayedHit) -> V3 {
         fnv_game::combat::unit_hit_dir([to[0] - from[0], to[1] - from[1], 0.0])
     };
     hit.more.hit_dir.and_then(fnv_game::combat::unit_hit_dir).or_else(away).unwrap_or([0.0, 0.0, 1.0])
+}
+
+/// One hit per victim, so never push the whole scene here. Whether it reaches
+/// is measured to the nearest ragdoll part, or the actor's centre until the
+/// ragdoll exists. The ragdoll itself takes the blast on every part
+/// (PhysWorld::blast_ragdoll), falling to zero at the EXPL radius.
+fn blast_body_push(phys: Option<&PhysState>, sim: &SimState, target: FormId, center: Option<V3>, x: &ExplosionStats) -> Option<ActorPush> {
+    let at = center?;
+    let point = phys.and_then(|p| {
+        let distance = |point: &V3| vec::len(vec::sub(*point, at));
+        p.world.ragdoll_body_centers(target.0).into_iter().min_by(|a, b| distance(a).total_cmp(&distance(b)))
+            .or_else(|| p.world.actor_volume(target.0).map(|v| v.center()))
+    }).or_else(|| ref_pos(sim, target))?;
+    let delta = vec::sub(point, at);
+    let distance = vec::len(delta);
+    if x.radius <= distance || x.force <= 0.0 || !x.radius.is_finite() || !x.force.is_finite() || !distance.is_finite() {
+        return None;
+    }
+    let dir = fnv_game::combat::unit_hit_dir(delta).unwrap_or([0.0, 0.0, 1.0]);
+    Some(ActorPush { form_id: target.0, point, dv: vec::scale(dir, x.force * (1.0 - distance / x.radius)), blast: Some(BlastPush { center: at, radius: x.radius, force: x.force }) })
 }
 
 /// What an explosion's knockdown came to ([`blast_knockdown`]).
@@ -8233,7 +8317,7 @@ fn melee(
                 limb,
                 ..HitInfo::default()
             };
-            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()) });
+            pushes.write(ActorPush { form_id: target.0, point: hit.point, dv: melee_push(player.look_dir(), power.is_some()), blast: None });
             let mut items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, FormId::PLAYER_REF, Some(id), None);
             // A special move's effect goes on with the blow (Ranger Takedown's knockdown
             // spell, Khan Trick's head crippling: the DOBJ's).
@@ -8867,7 +8951,7 @@ fn actor_attacks(
             ..HitInfo::default()
         };
         if b.target != FormId::PLAYER_REF {
-            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: melee_push(b.dir, false) });
+            pushes.write(ActorPush { form_id: b.target.0, point: b.point, dv: melee_push(b.dir, false), blast: None });
         }
         if let Some(sound) = sfx.as_deref().and_then(|x| b.weapon.and_then(|w| x.forms.weapons.get(&w))).and_then(|f| f.shoot_3d.or(f.shoot_2d)) {
             sounds.write(PlaySound { sound, at: Some(b.point) });
@@ -9204,7 +9288,7 @@ fn fly(
                     continue;
                 }
                 CombatRequest::Explode { explosion, at, source, placed, turn } => {
-                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source, emitter: None, placed: Some(ScriptBlast::Placed(placed)), turn });
+                    c.boom.push(QueuedBlast { id: explosion, at, cause: None, normal: None, source: source.map(BlastSource::Actor), emitter: None, placed: Some(ScriptBlast::Placed(placed)), turn });
                     continue;
                 }
                 CombatRequest::ShowBlast { explosion, at } => {
@@ -9238,7 +9322,7 @@ fn fly(
                             continue;
                         }
                     }
-                    c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None, turn: None });
+                    c.boom.push(QueuedBlast::projectile(explosion, point, normal, &f.by));
                     n += 1;
                 }
             }
@@ -9556,7 +9640,7 @@ fn fly(
                         if let Some(r) = shot_ref {
                             pre_explode.push((c.boom.len(), r, f.by.actor));
                         }
-                        c.boom.push(QueuedBlast { id: explosion, at: point, cause: Some(Cause::of(&f.by)), normal, source: None, emitter: None, placed: None, turn: None });
+                        c.boom.push(QueuedBlast::projectile(explosion, point, normal, &f.by));
                     }
                     ProjEvent::Explode { .. } => {}
                     ProjEvent::Settled { point, .. } => c.settled.push(SettledMine { proj: f.proj, point, dir: f.dir, actor: f.by.actor }),
@@ -9842,7 +9926,10 @@ fn fly(
         // The blast's live reference for the scripts (ShowOff's GetExplosionRefRadius and
         // GetExplosionRefSource, and JIP's GetHitProjectile), gone after the frame
         // (`fnv_extender::nvse_showoff5`). A placed explosion's is the one PlaceAtMe made.
-        let source_actor = cause.map(|c| c.actor).or(source);
+        let source_actor = cause.map(|c| c.actor).or(match source {
+            Some(BlastSource::Actor(actor)) => Some(actor),
+            _ => None,
+        });
         let expl_ref = script
             .as_deref_mut()
             .and_then(|s| s.rt.as_mut())
@@ -9903,7 +9990,7 @@ fn fly(
             let (dealt, armour_wear) = events.dealt(script.as_deref_mut(), &mut sim, d.dealt, || condition::armor_wear(&c.rules, d.dealt, dt_v));
             // Wave 4D w4d_13_explosion_falloff_outdoor [observed]: GetHitBaseWeaponDamage
             // includes explosion distance falloff (before difficulty scaling).
-            let info = HitInfo { blast: Some(id), ..blast_hit_info(cause, expl_ref, f64::from(raw)) };
+            let info = HitInfo { blast: Some(id), ..blast_hit_info(&blast_req, expl_ref, f64::from(raw)) };
             // The blast's object effect on those it catches (hit-effects.md §1).
             let items: Vec<FormId> = x.enchantment.into_iter().collect();
             // Its limb damage, on the torso and legs (crippled-limbs.md §5): from the damage
@@ -10024,12 +10111,11 @@ fn fly(
         }
         // The player's tweak: things that can be taken stay where they lie [design: docs/design/tweaks.md].
         let keep_items = script.as_ref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.tweaks.blasts_spare_items);
-        let pushed = if keep_items {
-            let takeable = |form: u32| sim.base_of(form).is_some_and(|b| sim.forms.item(b).is_some());
-            phys.world.push_dynamic_but(at, x.radius, x.force, &takeable)
-        } else {
-            phys.world.push_dynamic(at, x.radius, x.force)
+        let spared = |form: u32| {
+            coop_blocks_hit(script.as_deref(), source_actor, FormId(form))
+                || (keep_items && sim.base_of(form).is_some_and(|b| sim.forms.item(b).is_some()))
         };
+        let pushed = stats.push_blast(&mut phys, at, &x, own, &spared);
         c.marks.push(Mark::at(at, 0.6, MarkKind::Impact));
         info!(
             "combat: explosion {} at ({:.0}, {:.0}, {:.0}), {pushed} loose object(s) pushed{}",
@@ -10341,7 +10427,7 @@ fn fly(
         };
         if target != FormId::PLAYER_REF {
             if let Some(dv) = projectile_push(&sim.world, p.dir) {
-                pushes.write(ActorPush { form_id: target.0, point: p.point, dv });
+                pushes.write(ActorPush { form_id: target.0, point: p.point, dv, blast: None });
             }
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, shooter, Some(id), None);
@@ -11384,14 +11470,16 @@ mod tests {
 
     #[test]
     fn a_blast_hit_is_its_causes_not_the_players() {
-        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: None, harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound: None };
+        let by = By { actor: FormId(0x000F5704), weapon: FormId(0x000906DA), ammo: Some(FormId(0x200)), harmless: false, sure: None, vats: false, sneaking: false, vats_crit_roll: None, vats_dismember_roll: None, vats_weakpoint: None, sound: None };
         let expl = FormId(0xFF00_0042);
-        let info = blast_hit_info(Some(Cause::of(&by)), Some(expl), 125.0);
+        let blast = QueuedBlast::projectile(FormId(0x400), [0.0; 3], None, &by);
+        let info = blast_hit_info(&blast, Some(expl), 125.0);
+        assert_eq!(info.ammo, by.ammo);
         assert_eq!(
             (info.attacker, info.weapon, info.projectile, info.location, info.critical, info.explosion, info.base_weapon_damage),
             (Some(FormId(0x000F5704)), Some(FormId(0x000906DA)), Some(expl), -1, false, true, 125.0)
         );
-        let none = blast_hit_info(None, None, 100.0);
+        let none = blast_hit_info(&QueuedBlast { cause: None, source: None, ..blast }, None, 100.0);
         assert_eq!(
             (none.attacker, none.weapon, none.projectile, none.explosion, none.base_weapon_damage),
             (None, None, None, true, 100.0)
@@ -11664,7 +11752,7 @@ mod tests {
     /// A corpse lying along x at rest (its ragdoll held, so no ground is needed): a trunk,
     /// body part 0, centred at (100, 0, 10), and a head, part 1, at (140, 0, 10); with
     /// `stale`, the hit volume its ragdoll has not yet taken over from this frame.
-    fn corpse_world(id: u32, stale: bool) -> PhysState {
+    pub(super) fn corpse_world(id: u32, stale: bool) -> PhysState {
         bodies_world(id, stale, false)
     }
 
@@ -13402,6 +13490,13 @@ mod tests {
             blow(&mut app, false, false, 75.0);
             blow(&mut app, true, false, -75.0);
             assert_eq!(app.world().resource::<Combat>().coop_guards.player_hits, 0);
+            // Even a refused blast cannot break the guard as a power blow.
+            app.world_mut().resource_mut::<SimState>().world.get(TARGET_REF).unwrap().pos = [0.0, 75.0, 0.0];
+            let more = HitMore { blast: Some(FormId(0xbaa)), ..Default::default() };
+            let hit = RelayedHit { target: FormId::PLAYER_REF, dealt: 1.0, weapon: Some(FISTS), location: -1, critical: false, power: true, limb: None, more };
+            app.world_mut().write_message(RemoteHit { by: TARGET_REF, hit, from_guest: true });
+            step(&mut app, 0.05);
+            assert_eq!(app.world().resource::<CombatStats>().blocks_broken, 0);
             blow(&mut app, true, false, 75.0);
             let c = app.world().resource::<Combat>();
             assert_eq!(c.coop_guards.player_hits, 1);

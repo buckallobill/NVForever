@@ -994,7 +994,14 @@ fn start(
             continue;
         }
         let at_rest = phys.world.ragdoll_asleep(p.form_id);
-        if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
+        // A blast throws every part and has a blast's time to come to rest, as one of this
+        // game's own does, not a hit's (`MAX_AWAKE_SHOVED`).
+        if let Some(b) = p.blast {
+            if phys.world.blast_ragdoll(p.form_id, b.center, b.radius, b.force) {
+                ragdolls.pushes += 1;
+                ragdolls.shoved_at_rest.remove(&p.form_id);
+            }
+        } else if phys.world.push_ragdoll(p.form_id, p.point, p.dv) {
             ragdolls.pushes += 1;
             ragdolls.shoved.insert(p.form_id);
             if at_rest {
@@ -2855,9 +2862,13 @@ pub(crate) mod tests {
         }
         assert!(world.get::<Corpse>(e).unwrap().live && height(&world) < lay().translation[2] - 1.0, "it was falling: it falls on");
         type Strike = fn(&mut World);
-        let strikes: [(&str, Strike); 3] = [
+        let strikes: [(&str, Strike); 4] = [
             ("a hit", |w| {
-                w.write_message(ActorPush { form_id: KILLED, point: lay().translation, dv: [0.0, 0.0, 200.0] });
+                w.write_message(ActorPush { form_id: KILLED, point: lay().translation, dv: [0.0, 0.0, 200.0], blast: None });
+            }),
+            ("a guest's blast", |w| {
+                let blast = nvf_play::combat::BlastPush { center: [40.0, 10.0, 0.0], radius: 100.0, force: 300.0 };
+                w.write_message(ActorPush { form_id: KILLED, point: lay().translation, dv: [0.0; 3], blast: Some(blast) });
             }),
             ("a blast", |w| {
                 w.resource_mut::<PhysState>().world.push_dynamic([40.0, 10.0, 0.0], 100.0, 300.0);
@@ -2869,7 +2880,7 @@ pub(crate) mod tests {
             }),
         ];
         for (what, strike) in strikes {
-            let (mut world, _, pelvis) = drawn_again(true);
+            let (mut world, e, pelvis) = drawn_again(true);
             for _ in 0..3 {
                 frame(&mut world);
             }
@@ -2882,6 +2893,8 @@ pub(crate) mod tests {
             let gone = (0..3).map(|k| (at[k] - lay().translation[k]).powi(2)).sum::<f32>().sqrt();
             assert!(gone > 5.0, "{what}: at {at:?}");
             assert!(!world.resource::<PhysState>().world.is_ragdoll_at_rest(KILLED), "{what}");
+            let woken = &world.get::<Corpse>(e).unwrap().woken;
+            assert_eq!(*woken == Woken::Shoved, what == "a hit", "{what}: only a hit's shove has the short time limit");
         }
     }
 
@@ -2969,7 +2982,7 @@ pub(crate) mod tests {
         all_around(&mut world);
         world.resource_mut::<Ragdolls>().from_host.insert(KILLED, true);
         world.get_mut::<Corpse>(e).unwrap().velocity = [100.0; 3];
-        let hit = || ActorPush { form_id: KILLED, point: lay().translation, dv: [0.0, 0.0, 200.0] };
+        let hit = || ActorPush { form_id: KILLED, point: lay().translation, dv: [0.0, 0.0, 200.0], blast: None };
         world.write_message(hit());
         frame(&mut world);
         lies(&world, pelvis, "the host already saw the hit");
