@@ -6609,6 +6609,11 @@ pub(crate) mod tests {
         residents
     }
 
+    /// The share of its speed `actor`'s walker moves at.
+    pub(crate) fn pace(residents: &super::Residents, actor: FormId) -> f32 {
+        residents.core.ai.agents[&actor].walker.pace
+    }
+
     pub(crate) fn with_undrawn_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: FormId) -> super::Residents {
         let mut residents = with_test_walker(world, game, actor);
         let p = game.world.placed.get(actor).unwrap();
