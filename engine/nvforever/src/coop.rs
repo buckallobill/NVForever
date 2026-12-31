@@ -4848,7 +4848,10 @@ fn follow_looks(
                 None => {
                     let made = nvf_play::script::with_world(rt, sim, |rt| rt.game.create_as(r, FormId(s.base), cell, s.feet, [0.0, 0.0, s.heading], None));
                     match made {
-                        Ok(_) => info!("co-op: {name} {r} made here as the host's game made it"),
+                        Ok(_) => {
+                            info!("co-op: {name} {r} made here as the host's game made it");
+                            coop.repl.dress_made(&mut sim.world, r);
+                        }
                         Err(e) => warn!("co-op: the host's {name} {r} cannot be made here: {e}"),
                     }
                 }
