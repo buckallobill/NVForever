@@ -10,7 +10,7 @@ use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2c::{
     ActivatorTarget, AiOrderSpec, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
-    EncounterSpawnerSpec, FormLayerPatch, Phase2cAction, Phase2cCommand, Phase2cHost,
+    EncounterSpawnerSpec, FormLayerPatch, NpcDef, Phase2cAction, Phase2cCommand, Phase2cHost,
     RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, CODEMOD_RUNTIME_FORM_BASE,
     CODEMOD_RUNTIME_FORM_END,
 };
@@ -1787,7 +1787,10 @@ pub(crate) fn sync_phase2c_world(
         let fid = FormId(id);
         // Build or clone BaseForm for `FormStore`.
         let mut base = if let Some(ref spec) = spec_opt {
-            build_base_form(sim.forms, fid, spec)
+            let from_template = spec.clone_from().zip(script.rt.as_ref()).is_some_and(|(src, rt)| {
+                rt.game.data.actors.get(&FormId(src)).is_some_and(|d| d.template_inventory && d.template.is_some())
+            });
+            build_base_form(sim.forms, fid, spec, from_template)
         } else if let Some(existing) = sim.forms.bases.get(&fid) {
             existing.clone()
         } else {
@@ -2281,13 +2284,19 @@ fn runtime_perk_def(
     def
 }
 
-fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpec) -> BaseForm {
+/// The `BaseForm` of runtime form `id`. `items_from_template`: the actor it is cloned from
+/// takes its carried items from a template, so its own list is not what it carries, and the
+/// clone's holds the mod's items alone (`fnv_sim::World` adds them to the template's).
+fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpec, items_from_template: bool) -> BaseForm {
     if let Some(clone_from) = spec.clone_from() {
         if let Some(src) = forms.bases.get(&FormId(clone_from)) {
             let mut b = src.clone();
             b.id = id;
             b.edid = Some(spec.key().to_string());
             b.name = Some(spec.name().to_string());
+            if let (true, BaseData::Actor(actor)) = (items_from_template, &mut b.data) {
+                actor.entries.clear();
+            }
             apply_spec_to_base_form(&mut b, spec);
             return b;
         }
@@ -2309,11 +2318,7 @@ fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpe
             BaseData::Item(Item::minimal(ItemKind::Misc, m.value.map(|v| v as i32), Some(m.weight.unwrap_or(1.0))))
         }
         RuntimeFormSpec::Npc(n) => BaseData::Actor(fnv_sim::forms::ActorBase {
-            entries: n
-                .inventory
-                .iter()
-                .map(|i| Entry::new(FormId(i.item), i.count as i32))
-                .collect(),
+            entries: npc_entries(n).collect(),
             attributes: None,
         }),
         RuntimeFormSpec::WorldObject(wo) => match wo.kind {
@@ -2339,6 +2344,11 @@ fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpe
         voice_filter: false,
         data,
     }
+}
+
+/// The items a mod's NPC definition names, as carried-item entries.
+fn npc_entries(npc: &NpcDef) -> impl Iterator<Item = Entry> + '_ {
+    npc.inventory.iter().map(|i| Entry::new(FormId(i.item), i.count as i32))
 }
 
 fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
@@ -2391,6 +2401,13 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
                 if let Some(wt) = m.weight {
                     item.weight = Some(wt);
                 }
+            }
+        }
+        // Beside what the cloned actor carries, so one that names only a weapon keeps its
+        // clothes (#11013).
+        RuntimeFormSpec::Npc(n) => {
+            if let BaseData::Actor(ref mut actor) = base.data {
+                actor.entries.extend(npc_entries(n));
             }
         }
         _ => {}
@@ -3042,6 +3059,14 @@ mod tests {
 
     const SYNC_NPC_BASE: u32 = 0x200;
     const SYNC_BOONE_BASE: u32 = 0x201;
+    /// Carries [`SYNC_COAT`].
+    const SYNC_PORTER_BASE: u32 = 0x210;
+    /// Takes its carried items from the porter (template flag "Inventory"), whatever its own
+    /// list says ([`SYNC_STALE`]).
+    const SYNC_TEMPLATED_BASE: u32 = 0x211;
+    const SYNC_COAT: u32 = 0x220;
+    const SYNC_STALE: u32 = 0x221;
+    const SYNC_TOOL: u32 = 0x222;
     const SYNC_CELL: u32 = 0x300;
     const SYNC_NPC_REF: u32 = 0x400;
     const SYNC_BOONE_REF: u32 = 0x401;
@@ -3069,6 +3094,10 @@ mod tests {
             d.extend(0i32.to_le_bytes());
             sub(b"AIDT", d)
         };
+        let carries = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
+        // ACBS: 22 bytes, then the template flags (bit 8: Inventory).
+        let mut inventory_from_template = vec![0; 22];
+        inventory_from_template.extend((1u16 << 8).to_le_bytes());
         let npcs = [
             record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), aidt(0, 2)]),
             record(
@@ -3083,8 +3112,29 @@ mod tests {
                 SYNC_BOONE_BASE,
                 &[sub(b"EDID", z("SyncBooneBase")), aidt(1, 3)],
             ),
+            record(
+                b"NPC_",
+                0,
+                SYNC_PORTER_BASE,
+                &[sub(b"EDID", z("SyncPorterBase")), carries(SYNC_COAT), aidt(1, 2)],
+            ),
+            record(
+                b"NPC_",
+                0,
+                SYNC_TEMPLATED_BASE,
+                &[
+                    sub(b"EDID", z("SyncTemplatedBase")),
+                    sub(b"ACBS", inventory_from_template),
+                    sub(b"TPLT", SYNC_PORTER_BASE.to_le_bytes().to_vec()),
+                    carries(SYNC_STALE),
+                    aidt(1, 2),
+                ],
+            ),
         ]
         .concat();
+        let items = [(SYNC_COAT, "SyncCoat"), (SYNC_STALE, "SyncStale"), (SYNC_TOOL, "SyncTool")]
+            .map(|(fid, edid)| record(b"MISC", 0, fid, &[sub(b"EDID", z(edid)), sub(b"DATA", vec![0; 8])]))
+            .concat();
         let cell = record(
             b"CELL",
             0,
@@ -3113,6 +3163,7 @@ mod tests {
             &cell_group(SYNC_CELL.to_le_bytes(), 9, &refs),
         );
         let groups = vec![
+            top(b"MISC", &items),
             top(b"NPC_", &npcs),
             top(
                 b"CELL",
@@ -3224,6 +3275,63 @@ mod tests {
         let rt = script.rt.as_mut().unwrap();
         assert!(!rt.game.data.is_perk(first) && !rt.game.data.is_perk(second));
         assert!(!PerkSheet::of_player(&mut rt.game, 10).perks.contains(&second));
+    }
+
+    /// An NPC defined with `clone_from` and `inventory` carries the mod's items beside the
+    /// cloned actor's, wherever those come from: its own list, or a template's (#11013).
+    #[test]
+    fn a_cloned_npc_carries_the_mods_items_beside_the_cloned_actors() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::phase2c::NpcItem;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let tool = [NpcItem { item: SYNC_TOOL, count: 2, equip: false }];
+        // (the cloned actor, the mod's items, the coats, stale items and tools carried)
+        let cases = [
+            (Some(SYNC_PORTER_BASE), &tool[..], (1, 0, 2)),
+            (Some(SYNC_PORTER_BASE), &tool[..0], (1, 0, 0)),
+            (Some(SYNC_TEMPLATED_BASE), &tool[..], (1, 0, 2)),
+            (Some(SYNC_TEMPLATED_BASE), &tool[..0], (1, 0, 0)),
+            (None, &tool[..], (0, 0, 2)),
+        ];
+        let mut defined = Vec::new();
+        for (i, (clone_from, inventory, want)) in cases.into_iter().enumerate() {
+            let key = format!("npc-{i}");
+            let form_id = bridge.allocate_runtime_form("mod-a", &key, RuntimeFormKind::Npc).unwrap();
+            bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::DefineRuntimeForm {
+                owner: test_owner("mod-a", 1),
+                token: HandleToken::new(i as u64 + 1).unwrap(),
+                form_id,
+                spec: RuntimeFormSpec::Npc(NpcDef {
+                    key,
+                    clone_from,
+                    name: "Hand".to_owned(),
+                    race: None,
+                    female: false,
+                    level: 1,
+                    health: None,
+                    factions: Vec::new(),
+                    inventory: inventory.to_vec(),
+                }),
+            })]);
+            defined.push((FormId(form_id), clone_from, want));
+        }
+        world.run_system_once(sync_phase2c_world).unwrap();
+
+        world.resource_scope(|world, mut sim: Mut<nvf_play::sim::SimState>| {
+            let mut script = world.resource_mut::<nvf_play::script::ScriptState>();
+            let rt = script.rt.as_mut().unwrap();
+            nvf_play::script::with_world(rt, &mut sim, |rt| {
+                for (base, clone_from, want) in defined {
+                    let made = rt.game.create_at(base, Some(FormId(SYNC_CELL)), [0.0; 3], [0.0; 3]).unwrap();
+                    let mut count = |item: u32| rt.game.world.item_count(made, FormId(item)).unwrap();
+                    let carried = (count(SYNC_COAT), count(SYNC_STALE), count(SYNC_TOOL));
+                    assert_eq!(carried, want, "{base} cloned from {clone_from:X?}");
+                }
+            });
+        });
     }
 
     /// Code Mods 0.4's perk extras (#6540): the picture and the requirements are the
