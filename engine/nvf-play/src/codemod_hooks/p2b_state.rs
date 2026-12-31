@@ -658,13 +658,13 @@ pub fn apply_camera_cosmetics(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Expanded Gameplay Hook Capture Queue (`hooks` — 11 commit boundaries)
+// 3. Expanded Gameplay Hook Capture Queue (`hooks` — 12 commit boundaries)
 // ---------------------------------------------------------------------------
 
 /// Maximum buffered Phase 2B hook events before dropping oldest.
 pub const MAX_HOOK_EVENTS: usize = 4096;
 
-/// One of the 11 Phase 2B gameplay hooks.
+/// One of the 12 Phase 2B gameplay hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Phase2bHook {
@@ -679,9 +679,22 @@ pub enum Phase2bHook {
     CrosshairTarget = 1 << 8,
     WeatherTick = 1 << 9,
     MovementTick = 1 << 10,
+    Explosion = 1 << 12,
 }
 
-/// Typed payload captured at each of the 11 audited commit boundaries.
+/// One explosion as a mod is told of it, in world game units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastContact {
+    pub point: [f32; 3],
+    pub radius: f32,
+    pub damage: f32,
+    pub force: f32,
+    pub weapon: u32,
+    pub explosion: u32,
+    pub shooter: u32,
+}
+
+/// Typed payload captured at each of the 12 audited commit boundaries.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase2bEvent {
     WeaponFire {
@@ -692,6 +705,7 @@ pub enum Phase2bEvent {
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
     },
+    Explosion(BlastContact),
     ProjectileHit {
         shooter: FormId,
         weapon: FormId,
@@ -765,6 +779,7 @@ impl Phase2bEvent {
     pub fn hook(&self) -> Phase2bHook {
         match self {
             Self::WeaponFire { .. } => Phase2bHook::WeaponFire,
+            Self::Explosion(..) => Phase2bHook::Explosion,
             Self::ProjectileHit { .. } => Phase2bHook::ProjectileHit,
             Self::Jump { .. } => Phase2bHook::Jump,
             Self::Reload { .. } => Phase2bHook::Reload,

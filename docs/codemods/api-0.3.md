@@ -1,5 +1,58 @@
 # Code Mods API 0.3 authoring guide
 
+## Vehicle setup and ground contact
+
+These calls use `vehicles.control` and are inherited from 0.2. Define the key first.
+Set the model convention before spawning. Scale is game units per model unit
+(0.001 to 1000). Forward accepts `+x`, `-x`, `+z` or `-z` in the Y-up model.
+When only one field is set, the renderer estimates the other from `wheel_fl`
+and `wheel_rl`, falling back to scale 1 and `-z`. Without a call the original
+placement stays in effect. Physics mounts and seat coordinates stay in game units.
+
+```luau
+assert(vehicles.set_model_transform("cart", { scale = 70, forward = "+x" }))
+local cart = assert(vehicles.spawn_vehicle("cart", pos, rot))
+assert(vehicles.set_use_prompt(cart, { label = "Board" }))
+assert(vehicles.set_use_prompt(cart, "none"))
+assert(vehicles.set_use_prompt(cart, "default"))
+```
+
+A label replaces the action word only. Use 1 to 160 UTF-8 bytes without control
+characters or all-blank text. Hiding the prompt leaves Activate alone. Default
+restores the nearest free seat or trunk action.
+
+The host can scale propulsion, including VTOL lift, from 0 to 1 without changing
+steering or braking.
+Only the host can replace the list of up to 64 references ignored by this
+vehicle's chassis and wheel rays. Both settings last for the current handle.
+Reads return committed values, so read back changes in a later callback.
+If the callback's command queue is full, the model, prompt, power and
+pass-through setters return an error and leave earlier requests in place.
+
+```luau
+assert(vehicles.set_power_limit(cart, 0.4))
+assert(vehicles.set_pass_through(cart, { gateRef }))
+-- In a later callback, restore full power and ordinary collisions.
+local previous = assert(vehicles.get_power_limit(cart))
+assert(vehicles.set_power_limit(cart, 1))
+assert(vehicles.set_pass_through(cart, {}))
+```
+
+`vehicles.get_vehicle_state(cart, true)` adds `surface` to the vehicle and each
+wheel in definition order. Only the boolean `true` requests the surface
+query. If that query fails, the call returns `nil` and the error.
+The values are `road`, `dirt`, `rock` and `sand`. Only grounded wheels
+vote. The first wheel breaks ties. On open ground a wheel reads the landscape
+texture under it. Other materials and no contact give `road`. Wasm callers can
+read the pair with `get-vehicle-surfaces` alongside the unchanged state record.
+
+```luau
+local state = assert(vehicles.get_vehicle_state(cart, true))
+for i, wheel in ipairs(state.wheels) do
+    if wheel.grounded then print(i, wheel.surface, state.surface) end
+end
+```
+
 Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly
 Component Model platform (`0.1` + `0.2`) across eight pillars. API `0.1` is
 frozen; APIs `0.2` and `0.3` are unstable until a named release freezes them and
@@ -12,6 +65,18 @@ The canonical WIT contract lives in
 [`crates/nvforever-codemod/wit-v03/world.wit`](../../crates/nvforever-codemod/wit-v03/world.wit));
 the architecture specification is in
 [`docs/design/code-mods-0.3.md`](../design/code-mods-0.3.md).
+
+## Luau numeric keys and script values
+
+All 32-bit form IDs work as numeric keys, including IDs with the high bit set.
+For example, `local seen = { [0xFF000001] = true }` makes `seen[0xFF000001]` true.
+When Luau encodes a numeric `ScriptValue`, whole numbers from −2,147,483,648
+through 2,147,483,647 use `int`. Other finite numbers use `number` (f64).
+For numeric results returned to Luau by `script.call`, a registered `int`
+return type selects `int`. All other numeric results use `number`, even 1.
+Every integer from −2^53 through 2^53 is exact. Beyond that range, consecutive
+integers can share a key. Use strings for larger identifiers. Signed 32-bit
+fields still require values in range.
 
 ## Manifest (`codemod.toml`) & capabilities
 
@@ -454,3 +519,24 @@ repeat notices. The game's quest message setting applies.
   package LIP and channels to a map of channel names to targets. Set jaw to a
   target for an amplitude-only fallback without a LIP. Optional fade_ms blends
   facial weights at the ends (0–5000 ms). Explicit weights take priority.
+
+## Pre-damage positions
+
+The inherited API 0.2 combat callback requires `combat.write`. During the callback,
+`blast_center` is the detonation point when known. `source_pos` and `victim_pos`
+are optional world positions of the attacker and target. Each can be absent.
+The existing `hit_pos` field keeps its meaning. For one notification per blast,
+including misses, use the [explosion event](explosion-event.md).
+
+```luau
+combat.on_pre_damage(function(hit)
+    if hit.blast_center and hit.victim_pos then
+        log.info("Height above blast " .. (hit.victim_pos.z - hit.blast_center.z))
+    end
+    return nil
+end)
+```
+
+Compiled mods call `combat_pipeline::get_damage_origins()` inside
+`on_pre_damage`. It returns `None` outside the callback. The original event
+record and damage decision are unchanged.

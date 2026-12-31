@@ -123,6 +123,7 @@ pub mod holotape;
 pub mod ini_file;
 pub mod interface;
 pub mod intro;
+pub mod land_material;
 pub mod levelup;
 pub mod hotkeys;
 pub mod hud;

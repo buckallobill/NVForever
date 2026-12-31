@@ -1,5 +1,18 @@
 # Code Mods API 0.4 authoring guide
 
+## Steering a model part
+
+With `vehicles.control`, read the local driver's signed steering input through
+`vehicle-motion.get-steering`. It ranges from −1 to 1, positive to the right,
+and returns zero unless the local player drives without an AI override.
+
+```luau
+local turn = assert(vehicles.get_steering(cart))
+local half = -turn * 0.5
+assert(vehicles.set_part_transform(cart, "wheel", {x=0,y=0,z=0},
+    {x=0,y=math.sin(half),z=0,w=math.cos(half)}, {x=1,y=1,z=1}))
+```
+
 Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 `0.2`, `0.3`, and `0.3.1` interfaces) that adds the character motion tier
 (WebAssembly-only, see
@@ -506,3 +519,25 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+## Local radio picks
+
+With `audio.radio`, poll your own registered station when you want to react to
+a local Pip-Boy selection. A selection leaves one pending pick. Several picks
+before a read coalesce. Switching off, automatic playback and track changes
+do not create picks. A fresh station returns false.
+
+```luau
+local picked, err = nvf.radio_audio.take_tune(station)
+if picked then
+    log.info("The player selected this station")
+end
+```
+
+The first successful read consumes the pick. A failed callback restores it.
+An uncaught Luau event error logs a warning. The next callback can retry the pick.
+[design] Travel queued by the input stage clears pending picks before physics.
+When the world builder publishes travel after scripts, it clears picks before
+portal and audio callbacks. Loading a save, unregistering and owner retirement
+also clear pending picks.
+An invalid or foreign handle returns an error. In Rust use `radio_audio::take_tune`.
