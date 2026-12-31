@@ -9597,6 +9597,7 @@ impl<'a> Game<'a> {
     /// Discard an instance's pending boxes and replies without choosing a button.
     pub fn code_mod_purge_boxes(&mut self, instance_id: u64) {
         self.gaps.travel_rules.release(instance_id);
+        self.gaps.need_rules.release(instance_id);
         if self.traits.falloff_owner == Some(instance_id) {
             self.traits.falloff_owner = None;
             self.traits.falloffs.clear();
@@ -13152,7 +13153,7 @@ impl<'a> Game<'a> {
                     _ => true,
                 }).map(|(k, v)| (*k, v.clone())).collect(),
             extra: self.extra.refs.iter().filter(|(id, _)| !omitted_misc.contains(*id) && !self.world.is_transient_reference(**id) && !self.world.spent_explosion(**id)).map(|(&id, e)| (id, RefExtra { codemod_held: false, ..e.clone() })).collect(),
-            player: self.player.clone(),
+            player: self.player_to_save(),
             form_lists: self.form_lists.clone(),
             loaded_cells: self.loaded_cells.clone(),
             moved: self.moved.difference(&omitted_misc).copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),

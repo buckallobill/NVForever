@@ -1093,6 +1093,37 @@ fn need_stages_give_their_effects() {
     assert_eq!(av(&mut g, STRENGTH), 5.0);
 }
 
+/// A code mod's SetNeedRules sets the seconds per point and keeps the stages' own effects
+/// off; they are back when its rules end, and a save made meanwhile gives them back itself.
+#[test]
+fn a_code_mod_rules_the_needs_while_it_runs() {
+    use fnv_script::vm::XVal;
+    let f = fixture();
+    let mut g = game(&f);
+    g.set_hardcore(true);
+    let rules = |r: [f64; 4]| r.map(XVal::Num);
+    g.gaps.need_rules.call(7, "SetNeedRules", &rules([5.0, 0.0, 0.0, 0.0])).unwrap().unwrap();
+    g.frames(25 * 60);
+    assert!((av(&mut g, DEHYDRATION) - 5.0).abs() < 1e-6, "{}", av(&mut g, DEHYDRATION));
+    assert!((av(&mut g, HUNGER) - 1.0).abs() < 1e-6, "the others as ever");
+    set_actor_value_current(&mut g, P, DEHYDRATION, 250.0).unwrap();
+    g.frames(1);
+    assert_eq!(av(&mut g, STRENGTH), 4.0);
+    g.gaps.need_rules.call(7, "SetNeedRules", &rules([5.0, 0.0, 0.0, 1.0])).unwrap().unwrap();
+    g.frames(1);
+    assert_eq!(av(&mut g, STRENGTH), 5.0);
+    assert!(g.player.need_stages.contains_key(&DEHYDRATION), "the stage itself is still reached");
+    let saved = g.snapshot();
+    assert!(!saved.player.need_stages.contains_key(&DEHYDRATION));
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut without = Game::restore(&f.data, world, GameConfig { strict: true, ..GameConfig::default() }, &saved).unwrap();
+    without.frames(1);
+    assert_eq!(av(&mut without, STRENGTH), 4.0, "loaded without the mod");
+    g.code_mod_purge_boxes(7);
+    g.frames(1);
+    assert_eq!(av(&mut g, STRENGTH), 4.0, "the mod is gone");
+}
+
 /// Turning Hardcore off (SetHardcore 0, the settings page's switch) sets every need back
 /// to 0 and takes their stages' effects away at once; on again, they start from 0.
 #[test]

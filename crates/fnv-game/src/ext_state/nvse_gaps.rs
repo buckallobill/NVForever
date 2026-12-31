@@ -30,6 +30,10 @@ pub struct GapsState {
     pub interaction_disabled: HashSet<FormId>,
     /// SetFastTravelBlocked, by the mod's instance.
     pub travel_rules: crate::travel_rules::TravelRules,
+    /// SetNeedRules, by the mod's instance.
+    pub need_rules: crate::need_rules::NeedRules,
+    /// The needs whose stage effect is off now, as SetNeedRules asks.
+    pub need_effects_off: std::collections::BTreeSet<u16>,
     /// SetNthEffectBase's bases: (item, effect index).
     pub effect_bases: HashMap<(FormId, usize), FormId>,
     /// Actors whose special idle scripts stopped (StopIdle, ForceStopIdle), for the

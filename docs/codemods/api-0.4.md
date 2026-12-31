@@ -470,3 +470,11 @@ unloaded or fails, and no save has it. Without it nothing changes. [design]
 takes the block back. The game's own `EnableFastTravel` is not touched. In co-op it is this
 player's own: a mod that wants the host's word to count for the guests sends it to them. Nobody
 travels to a player whose game has it on.
+
+### 21. Hardcore's needs (`script.call`, `game.write`)
+Each running mod holds its own word on its own machine; it ends when the mod is disabled,
+unloaded or fails, and no save has it. Without it nothing changes. [design]
+
+`SetNeedRules(thirst, hunger, sleep, no_effects)` sets the seconds of play per
+point, `0` for the game's own, and with `no_effects` 1 keeps the effects of the need stages off
+(radiation's stay). A save made meanwhile gives the effects back in a game without the mod.

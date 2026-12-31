@@ -128,6 +128,9 @@ impl Game<'_> {
 
     /// Seconds of play per point of a need.
     pub fn need_rate(&self, code: u16) -> f64 {
+        if let Some(rate) = self.gaps.need_rules.rate(code) {
+            return rate;
+        }
         NEEDS.iter().find(|n| n.0 == code).map_or(f64::INFINITY, |&(_, name, default)| setting(self, name, default)).max(1e-3)
     }
 
@@ -272,6 +275,26 @@ impl Game<'_> {
         }
     }
 
+    /// The player as a save keeps them: without the stages whose effect a code mod keeps off
+    /// (SetNeedRules), so that a game loaded without that mod gives the effect back as it
+    /// finds the stage reached.
+    pub(crate) fn player_to_save(&self) -> crate::game::PlayerState {
+        let mut p = self.player.clone();
+        p.need_stages.retain(|code, _| !self.gaps.need_effects_off.contains(code));
+        p
+    }
+
+    /// Take a stage's effect off the player: the record's and SetHardcoreStageEffect's
+    /// (`crate::nvse_jip11`).
+    fn drop_stage_effect(&mut self, stage: &crate::data::NeedStage) {
+        let p = FormId::PLAYER_REF;
+        let gone: Vec<FormId> = [Some(stage.spell), self.stage_spell(stage.stage, stage.spell)].into_iter().flatten().collect();
+        if let Some(x) = self.extra.get_mut(&p) {
+            x.spells.retain(|s| !gone.contains(s));
+        }
+        self.dispel(p, None, |e| gone.contains(&e.source));
+    }
+
     pub fn update_need_stage(&mut self, code: u16) {
         let data = self.data;
         let p = FormId::PLAYER_REF;
@@ -280,21 +303,32 @@ impl Game<'_> {
         let held = self.player.need_stages.get(&code).copied();
         let value = fa::actor_value(self, p, code).unwrap_or(0.0);
         let want = if code == RAD_LEVEL || hardcore { stages.iter().rev().find(|s| value >= self.stage_threshold(s.stage, s.threshold) as f64) } else { None };
+        // A code mod's SetNeedRules keeps the stage's own effect off, or no longer does.
+        let quiet = self.gaps.need_rules.no_effects(code);
+        if quiet != self.gaps.need_effects_off.contains(&code) {
+            if let Some(now) = held.and_then(|h| stages.iter().find(|s| s.stage == h)) {
+                if quiet {
+                    self.drop_stage_effect(now);
+                } else if let Some(spell) = self.stage_spell(now.stage, now.spell) {
+                    self.add_spell(p, spell);
+                }
+            }
+            if quiet {
+                self.gaps.need_effects_off.insert(code);
+            } else {
+                self.gaps.need_effects_off.remove(&code);
+            }
+        }
         if want.map(|s| s.stage) == held {
             return;
         }
         if let Some(old) = held.and_then(|h| stages.iter().find(|s| s.stage == h)) {
-            // The record's effect and SetHardcoreStageEffect's (`crate::nvse_jip11`).
-            let gone: Vec<FormId> = [Some(old.spell), self.stage_spell(old.stage, old.spell)].into_iter().flatten().collect();
-            if let Some(x) = self.extra.get_mut(&p) {
-                x.spells.retain(|s| !gone.contains(s));
-            }
-            self.dispel(p, None, |e| gone.contains(&e.source));
+            self.drop_stage_effect(old);
         }
         match want {
             Some(s) => {
                 self.player.need_stages.insert(code, s.stage);
-                if let Some(spell) = self.stage_spell(s.stage, s.spell) {
+                if let Some(spell) = self.stage_spell(s.stage, s.spell).filter(|_| !quiet) {
                     self.add_spell(p, spell);
                 }
             }
