@@ -52,6 +52,10 @@ pub(super) const BLAST_TURN: u32 = 10059;
 pub(super) const KEY_UNLOCK: u32 = 10433;
 /// Host NPC speech with a talking activator or an in-range subtitle override (#10723).
 pub(super) const LINE_SOURCES: u32 = 10723;
+/// The host's barter settings in the last part of a vendor's stock (#10692,
+/// [`crate::vendor::BarterTerms`]), host to guest only. A guest without it gets the stock
+/// alone and prices it by its own settings, as before.
+pub(super) const VENDOR_TERMS: u32 = 10692;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
@@ -72,6 +76,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
+        6396 => Some("Shared Vendors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
@@ -110,6 +115,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         BLAST_TURN => Some("Placed Explosion Turn"),
         KEY_UNLOCK => Some("Key Unlocks"),
         LINE_SOURCES => Some("Spatial Subtitles"),
+        VENDOR_TERMS => Some("Vendor Price Settings"),
         CLOAK => Some("Player Cloaks"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
@@ -363,6 +369,21 @@ mod tests {
         older.features.retain(|f| f.id != id);
         assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+    }
+
+    #[test]
+    fn shared_vendor_orders_and_counted_pickups_require_both_peers() {
+        let current = Offer::default();
+        for (id, revision) in [(6396, 2), (7762, 3)] {
+            assert!(current.features.contains(&Feature { id, revision, required: true }));
+            let mut older = current.clone();
+            older.features.iter_mut().find(|f| f.id == id).unwrap().revision -= 1;
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+            older.without(id);
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+        }
     }
 
     #[test]

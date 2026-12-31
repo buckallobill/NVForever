@@ -66,7 +66,7 @@ fn heading(source: &Source) -> (String, String) {
                 fnv_game::repair::Quote::Repair { to, cost } => format!("Condition {:.0}% → {:.0}% · {cost} caps{}", r.condition * 100.0, to * 100.0, if r.ready { "" } else { " · Insufficient caps" }),
                 fnv_game::repair::Quote::Beyond => "Beyond this vendor's Repair skill".to_owned(),
             });
-            ("Repair services".to_owned(), format!("Repair {} · Carried {} caps\n{detail}", v.skill, v.caps))
+            (v.notice.unwrap_or("Repair services").to_owned(), format!("Repair {} · Carried {} caps\n{detail}", v.skill, v.caps))
         }
     }
 }
