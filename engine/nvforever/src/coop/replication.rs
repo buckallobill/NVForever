@@ -4984,7 +4984,7 @@ mod tests {
         }
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let world = bevy::ecs::world::World::new();
-        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None), now);
+        guest_side(&mut Commands::new(&mut queue, &world), coop, sim, script, None, (None, None, None, None), now);
     }
 
     #[test]
@@ -5101,7 +5101,7 @@ mod tests {
         let at = |x| PlayerState::at(Place::Exterior(7), [x, 0.0, 0.0], 0.0);
         host.peers.entry(1).or_default().samples.push_back((1.0, at(-1.0)));
         host.repl.host_npcs.push(npc(child.0, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.0);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.0);
         assert!(host.repl.poses[&1].contains_key(&child.0));
         let enabled = |h: &Coop| h.repl.shadows[&1].of(parent.0).find_map(|v| match v {
             Value::Enabled { enabled, .. } => Some(*enabled),
@@ -5112,7 +5112,7 @@ mod tests {
         if crossed_earlier {
             host.repl.host_npcs.clear();
             host.peers.get_mut(&1).unwrap().samples.push_back((1.06, at(1.0)));
-            host_side(&mut host, &mut sim, None, (None, None), None, 1.06);
+            host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.06);
             assert!(host.repl.poses[&1].is_empty());
         }
         let check_retry = reset.is_none() && crossed_earlier;
@@ -5123,7 +5123,7 @@ mod tests {
         if let Some(event) = reset {
             host.repl.inbox.push(event);
         }
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.2);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.2);
         assert!(host.repl.poses[&1].is_empty());
         assert_eq!(enabled(&host), Some(false), "the dirty flag went out between sweeps");
         assert!(host.repl.shadows[&1].of(child.0).any(|v| matches!(v, Value::Enabled { deleted: true, .. })), "the walker's own deletion also goes");
@@ -5133,11 +5133,11 @@ mod tests {
             // old ten-second watch to three seconds from transmission.
             host.link = Some(actor_link(true));
             sim.world.set_enabled(parent, true).unwrap();
-            host_side(&mut host, &mut sim, None, (None, None), None, 4.2);
+            host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 4.2);
             assert!(host.repl.actor_flags[&1].contains(&parent));
             host.link = Some(actor_link(false));
             let before = host.repl.changes_sent[&1];
-            host_side(&mut host, &mut sim, None, (None, None), None, 4.3);
+            host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 4.3);
             assert_eq!(host.repl.changes_sent[&1] - before, 1, "retry just the flag");
             assert_eq!(host.link.as_ref().unwrap().traffic()[0].pending, 1);
             assert!(host.repl.shadows[&1].of(parent.0).all(|v| v.comp() == comp::ENABLED));
@@ -5145,9 +5145,9 @@ mod tests {
             // A session edit can select a never-materialised parent with
             // an authored flag between sweeps, without writing that parent.
             sim.world.set_deleted(child, false).unwrap();
-            host_side(&mut host, &mut sim, None, (None, None), None, 1.3);
+            host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.3);
             sim.world.set_enable_parent(child, Some(other));
-            host_side(&mut host, &mut sim, None, (None, None), None, 1.4);
+            host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.4);
             assert!(host.repl.shadows[&1].of(other.0).any(|v| matches!(v, Value::Enabled { enabled: true, .. })));
         }
     }
@@ -5219,17 +5219,17 @@ mod tests {
         let id = 0x4100;
         assert!(world_values(&sim.world, FormId(id), false).is_none());
         host.repl.host_npcs.push(npc(id, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.0);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.0);
         assert!(!host.repl.shadows[&1].of(id).any(|v| matches!(v, Value::Anim { .. })));
 
         // The queue has room again, but the actor misses the retry tick.
         // Keep the same shadow, peer, area and last pose.
         host.link = Some(actor_link(false));
         host.repl.host_npcs.clear();
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.1);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.1);
         let before = host.repl.changes_sent[&1];
         host.repl.host_npcs.push(npc(id, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.2);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.2);
         assert_eq!(host.repl.changes_sent[&1] - before, 3, "Life, Anim and Look go again before the next sweep");
         assert_eq!(host.link.as_ref().unwrap().traffic()[0].pending, 1);
         assert!(host.repl.shadows[&1].of(id).any(|v| matches!(v, Value::Anim { space: 7, .. })));
@@ -5237,25 +5237,25 @@ mod tests {
         // Life can change alone. A lost resurrection would leave Slow.dead
         // overriding even a live pose.
         host.repl.host_npcs[0].flags = npc_flag::DEAD;
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.3);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.3);
         assert!(host.repl.shadows[&1].of(id).any(|v| matches!(v, Value::Life { dead: true })));
         host.link = Some(actor_link(true));
         host.repl.host_npcs[0].flags = 0;
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.4);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.4);
         assert!(!host.repl.shadows[&1].of(id).any(|v| v.comp() == comp::LIFE));
         assert!(host.repl.shadows[&1].of(id).any(|v| v.comp() == comp::ANIM));
         host.link = Some(actor_link(false));
         let before = host.repl.changes_sent[&1];
-        host_side(&mut host, &mut sim, None, (None, None), None, 1.5);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 1.5);
         assert_eq!(host.repl.changes_sent[&1] - before, 1);
         assert_eq!(host.link.as_ref().unwrap().traffic()[0].pending, 1);
         assert!(host.repl.shadows[&1].of(id).any(|v| matches!(v, Value::Life { dead: false })));
 
         host.repl.host_npcs.clear();
-        host_side(&mut host, &mut sim, None, (None, None), None, 4.6);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 4.6);
         let before = host.repl.changes_sent[&1];
         host.repl.host_npcs.push(npc(id, 0, 0));
-        host_side(&mut host, &mut sim, None, (None, None), None, 4.7);
+        host_side(&mut host, &mut sim, None, (None, None), (None, &[]), (None, None), 4.7);
         assert_eq!(host.repl.changes_sent[&1] - before, 3, "fresh entry after the guest forgot its sample");
     }
 
@@ -5287,7 +5287,7 @@ mod tests {
         // queued old Anim must not supply space before the new RelReset.
         let item = repl::pack_changes(&[anim(2)], ITEM).remove(0);
         coop.repl.inbox.push(Event::Reliable { id: 0, item });
-        coop.repl.inbox.push(Event::Reliable { id: 0, item: repl::pack_loose(&Loose::Granted { reference: 8 }) });
+        coop.repl.inbox.push(Event::Reliable { id: 0, item: repl::pack_loose(&Loose::Granted { reference: 8, count: 1 }) });
         coop.repl.poses_in.push((7, Vec::new()));
         coop.host_disabled.current.insert(9);
         coop.repl.enabled_heard.insert(9, 1.2);
@@ -5356,11 +5356,11 @@ mod tests {
         sender.link = Some(actor_link(true));
         sender.peers.entry(1).or_default().samples.push_back((1.0, PlayerState::at(Place::Interior(HERE), [0.0; 3], 0.0)));
         let mut source = nvf_play::sim::SimState { forms, refs, world: host };
-        host_side(&mut sender, &mut source, None, (None, None), None, 1.0);
+        host_side(&mut sender, &mut source, None, (None, None), (None, &[]), (None, None), 1.0);
         assert_eq!(sender.repl.changes_sent[&1], 1);
         assert!(sender.repl.forced[&1].contains(&id.0));
         sender.link = Some(actor_link(false));
-        host_side(&mut sender, &mut source, None, (None, None), None, 1.1);
+        host_side(&mut sender, &mut source, None, (None, None), (None, &[]), (None, None), 1.1);
         assert_eq!(sender.link.as_ref().unwrap().traffic()[0].pending, 1);
         assert!(!sender.repl.forced.contains_key(&1));
         assert!(sender.repl.shadows[&1].of(id.0).any(|v| matches!(v, Value::Place { cell: HERE, .. })));
