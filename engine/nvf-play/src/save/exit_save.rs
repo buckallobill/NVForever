@@ -90,7 +90,7 @@ fn passes(world: &World, r: &SaveRequest) -> bool {
         return false;
     };
     let elsewhere = r.kind == SaveKind::Manual && path.is_absolute() && path.parent() != cfg.dir.as_deref();
-    elsewhere || world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.follows(&path))
+    elsewhere || world.get_resource::<crate::coop_progress::CoopProgress>().is_some_and(|p| p.saves.follows(&path))
 }
 
 /// Before the saves asked for are made: those a mod's rules refuse are taken out, and the
@@ -457,7 +457,8 @@ mod tests {
     #[test]
     fn a_death_gives_the_exit_save_back_where_there_is_no_other_save() {
         let die = |app: &mut App, dead: bool| {
-            let game = &mut app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game;
+            let mut st = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut st.rt.as_mut().unwrap().game;
             game.extra.entry(fnv_sim::FormId::PLAYER_REF).or_default().dead = dead;
         };
         let (mut app, dir) = app("death");
