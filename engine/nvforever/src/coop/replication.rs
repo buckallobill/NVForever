@@ -17,7 +17,9 @@
 //! - **Looks (phase 1).** For each actor in the guest's area: its base, the level and rolls of
 //!   its leveled picks, and the items it wears and holds (`World::wear_as` on the guest).
 //!   Worn items come from the actor's inventory, rolled with the world's sequential
-//!   random numbers, so two games disagree on them; they are sent.
+//!   random numbers, so two games disagree on them; they are sent. An actor the host's game
+//!   made is made here only after its look is heard, so what it wears waits for it
+//!   ([`Repl::dress_made`]).
 //! - **Actors (phase 3).** The moving actors go on the compact stream, 18 bytes each,
 //!   at 20, 10 or 3 Hz by distance and view, only when their pose changed (and once a
 //!   second while they stand), in place of the old `Npcs` message.
@@ -557,6 +559,9 @@ struct Slow {
     hostile: bool,
     /// Its interior cell or worldspace in the host's world (`net::NpcState::space`).
     space: u32,
+    /// What it wears in the host's world, heard before this game had made it
+    /// ([`Repl::dress_made`]).
+    unworn: Option<Vec<FormId>>,
 }
 
 #[derive(Default)]
@@ -2556,6 +2561,16 @@ impl Repl {
         self.slow.get(&r).is_some_and(|s| s.space != 0)
     }
 
+    /// A guest: actor `r` of the host's was just made here (`follow_looks`). Its base came
+    /// with the look that says what it wears, so that was heard before there was anyone to
+    /// dress, and the host sends it again only when it changes (#11014).
+    pub(super) fn dress_made(&mut self, world: &mut fnv_sim::World, r: FormId) {
+        let Some(items) = self.slow.get_mut(&r.0).and_then(|s| s.unworn.take()) else { return };
+        if world.wear_as(r, &items).unwrap_or(false) {
+            info!("replication: {r} dressed as in the host's game ({} items)", items.len());
+        }
+    }
+
     /// A guest: ask the host to send `rf`, and the enable parents that show or hide it,
     /// again, whole (#10425). No message of its own: a digest entry that is made to differ
     /// from what the host holds, which every host answers so. Not before this game's first
@@ -2843,6 +2858,11 @@ fn apply(sim: &mut nvf_play::sim::SimState, slow: &mut HashMap<u32, Slow>, c: &C
                 return false;
             }
             let items: Vec<FormId> = worn.iter().map(|&i| FormId(i)).filter(|&i| !is_clone_alias(i)).collect();
+            if w.peek(rf).is_none() && w.placed.get(rf).is_none() {
+                s.unworn = Some(items);
+                return false;
+            }
+            s.unworn = None;
             let dressed = w.wear_as(rf, &items).unwrap_or(false);
             if dressed {
                 info!("replication: {rf} dressed as in the host's game ({} items)", items.len());
@@ -4971,6 +4991,51 @@ mod tests {
         let c = Change { reference: FormId::FIRST_DYNAMIC.0, value };
         apply_heard(&mut guest, &mut r, &c, None, &mut commands);
         assert!(!r.slow.contains_key(&c.reference));
+    }
+
+    /// The host's word on what an actor wears comes before this game has made the actor, and
+    /// comes once: it is dressed when it is made (#11014). So is one of a base a code mod
+    /// defines, in armour the mod defines; a temporary clone's number names nothing here.
+    #[test]
+    fn an_actor_the_host_made_is_dressed_when_it_is_made_here() {
+        use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Entry, Item, ItemKind};
+        let (own, coat, hat) = (FormId(0x0001_5001), FormId(0x0001_5002), FormId(0x0001_5003));
+        let (npc, mod_npc, mod_coat) = (FormId(0x0001_5004), FormId(0xFE7F_8000), FormId(0xFE7F_8001));
+        let form = |id: FormId, sig: [u8; 4], data: BaseData| BaseForm { id, sig, edid: None, name: None, script: None, prompt: None, voice_filter: false, data };
+        let armour = |id: FormId| form(id, *b"ARMO", BaseData::Item(Item::minimal(ItemKind::Armor, None, None)));
+        let actor = |id: FormId| form(id, *b"NPC_", BaseData::Actor(ActorBase { entries: vec![Entry::new(own, 1)], attributes: None }));
+        let mut forms = fnv_sim::FormStore::default();
+        for b in [armour(own), armour(coat), armour(hat), actor(npc)] {
+            forms.sigs.insert(b.id, b.sig);
+            forms.bases.insert(b.id, b);
+        }
+        forms.upsert_runtime_base(actor(mod_npc));
+        forms.upsert_runtime_base(armour(mod_coat));
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::new(forms));
+        let refs: &'static fnv_sim::RefTable = Box::leak(Box::new(fnv_sim::RefTable::default()));
+        let mut guest = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, fnv_sim::SimConfig::default()) };
+        let mut r = Repl::default();
+        let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::new());
+        let mut commands = Commands::new(&mut queue, &world);
+
+        for (rf, base) in [(FormId(0xFF00_0001), npc), (FormId(0xFF00_0002), mod_npc)] {
+            let look = |worn: &[FormId]| Change {
+                reference: rf.0,
+                value: Value::Look { base: base.0, level: 1, all_levels: false, rolls: 0, worn: worn.iter().map(|i| i.0).collect() },
+            };
+            // Heard twice before it is made: the newest counts.
+            assert!(!apply_heard(&mut guest, &mut r, &look(&[own]), None, &mut commands));
+            assert!(!apply_heard(&mut guest, &mut r, &look(&[coat, mod_coat, FormId(HOST_CLONE)]), None, &mut commands));
+            assert!(guest.world.peek(rf).is_none());
+            guest.world.place_as(rf, base, None, [0.0; 3], [0.0; 3]).unwrap();
+            r.dress_made(&mut guest.world, rf);
+            assert_eq!(guest.world.equipment(rf), Some(vec![coat, mod_coat]), "{base}");
+
+            // Here now: a change is put on as it is heard, and nothing waits.
+            assert!(apply_heard(&mut guest, &mut r, &look(&[hat]), None, &mut commands));
+            r.dress_made(&mut guest.world, rf);
+            assert_eq!(guest.world.equipment(rf), Some(vec![hat]), "{base}");
+        }
     }
 
     #[test]
