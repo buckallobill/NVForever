@@ -180,6 +180,16 @@ impl Coop {
         Coop { table, me, view: None, names: Vec::new(), round: 0, applied: 0, asked: None }
     }
 
+    fn show_roster(&mut self, view: &View, tables: Option<&Tables>) {
+        if self.view.as_ref() != Some(view) {
+            self.view = Some(view.clone());
+            self.asked = None;
+            if let Some(t) = tables {
+                self.names = t.names.keys().map(|&p| (p, t.name(p))).collect();
+            }
+        }
+    }
+
     /// This player's place at the table, as told.
     pub fn mode(&self) -> Option<Mode> {
         self.view.as_ref()?.seat(self.me).map(|s| s.mode)
@@ -1001,7 +1011,8 @@ fn follow(
         // Exit pressed in a hand: told now so nobody deals this seat in again; the hand
         // is played out before the menu closes [design].
         s.leave_told = true;
-        if !s.betting() && tables.as_deref().is_some_and(|t| !t.host) {
+        // The host's own menu also follows the table's tells until this seat is paid.
+        if !s.betting() {
             net.ask(Intent::Leave);
         } else {
             net.leave();
@@ -1036,6 +1047,14 @@ fn follow(
         }
         return;
     }
+    if net.already_applied {
+        // Display the previous visit's result without advancing this visit's step count.
+        if let (Some(c), Some(view)) = (&mut s.coop, &net.view) {
+            c.show_roster(view, tables.as_deref());
+            s.table.rules = view.rules;
+        }
+        return;
+    }
     // Every tell in the order it came: one that ended a hand, then one that dealt the next.
     for view in std::mem::take(&mut net.queue) {
         follow_view(s, rt, &mut sim, &mut stats, &view, tables.as_deref(), now);
@@ -1050,13 +1069,7 @@ fn follow(
 fn follow_view(s: &mut Session, rt: &mut nvf_play::script::Runtime, sim: &mut SimState, stats: &mut BlackjackStats, view: &View, tables: Option<&Tables>, now: f32) {
     let (me, mut applied, new_round) = {
         let c = s.coop.as_mut().expect("a shared table");
-        if c.view.as_ref() != Some(view) {
-            c.view = Some(view.clone());
-            c.asked = None;
-            if let Some(t) = tables {
-                c.names = t.names.keys().map(|&p| (p, t.name(p))).collect();
-            }
-        }
+        c.show_roster(view, tables);
         // A new hand: this seat's steps start again.
         let new_round = view.round != c.round;
         if new_round {
@@ -1799,6 +1812,53 @@ mod tests {
     }
 
     #[test]
+    fn an_older_hosts_settled_roster_answers_arrive_without_paying_again() {
+        use crate::coop_tables::blackjack::{pump, Tell};
+
+        let mut first = Rig::new(200);
+        first.frame(0.1);
+        first.host.stack(T, &cards("Ah 9c Kd 7s"));
+        first.wait(10);
+        first.press(BlackjackInput::Deal);
+        assert_eq!(first.chips(), 208);
+        let mut reply = first.host.table(T).unwrap().view();
+        let mut net = first.app.world_mut().remove_resource::<BlackjackNet>().unwrap();
+        net.leave();
+        net.out.clear(); // The stream refused Leave.
+
+        let mut r = Rig::new(100);
+        net.arrive(T, 7, 5, 100, 100);
+        r.app.insert_resource(net).init_resource::<Time<Real>>().add_systems(Update, pump.before(follow));
+        r.app.update();
+        let tell = |r: &mut Rig, v: &View| {
+            let blob = Tell::State(v.clone()).encode().unwrap();
+            r.app.world_mut().resource_mut::<Tables>().actions_in.push((0, T, crate::coop_tables::game::BLACKJACK, blob));
+            r.app.update();
+        };
+        // The older host refreshes the chips but keeps the same settled steps.
+        reply.seats[0].chips = 100;
+        tell(&mut r, &reply);
+        r.wait(TABLE_WAIT_SECONDS as u64 + 1);
+        r.app.update();
+        assert!(r.s().leaving.is_none());
+        assert!(r.s().between_hands());
+        reply.seats[0].bet = 10;
+        tell(&mut r, &reply);
+        assert_eq!(r.s().coop.as_ref().unwrap().view.as_ref(), Some(&reply));
+        assert_eq!(r.s().table.rounds, 0);
+        assert_eq!(r.chips(), 100);
+
+        // Even the same cards in a fresh round must be played once.
+        reply.round += 1;
+        reply.seats[0].bet = 5;
+        reply.seats[0].chips = 108;
+        tell(&mut r, &reply);
+        tell(&mut r, &reply);
+        assert_eq!(r.s().table.rounds, 1);
+        assert_eq!(r.chips(), 108);
+    }
+
+    #[test]
     fn a_player_with_too_few_chips_can_only_watch() {
         let mut r = Rig::new(3);
         r.frame(0.1);
@@ -1834,6 +1894,50 @@ mod tests {
     }
 
     #[test]
+    fn the_host_getting_up_in_a_hand_stays_for_settlement_while_the_guest_plays_on() {
+        let mut r = Rig::new(500);
+        // Use the real pump for the host's own menu, including its local delivery of tells.
+        r.app.init_resource::<Time<Real>>().add_systems(Update, crate::coop_tables::blackjack::pump.before(follow));
+        r.s().coop = Some(Coop::new(T, 0));
+        {
+            let mut tables = r.app.world_mut().resource_mut::<Tables>();
+            tables.me = Some(0);
+            tables.host = true;
+        }
+        r.app.update();
+        let send = |app: &mut App, i: Intent| {
+            app.world_mut().resource_mut::<Tables>().actions_in.push((2, T, crate::coop_tables::game::BLACKJACK, i.encode()));
+        };
+        send(&mut r.app, Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 });
+        r.app.update();
+        {
+            let mut net = r.app.world_mut().resource_mut::<BlackjackNet>();
+            net.host.stack(T, &cards("10h 9c 7s 9d 8c 8h 3d"));
+            net.ask(Intent::Deal { chips: 500 });
+        }
+        r.app.update();
+        assert_eq!(r.chips(), 495);
+        r.app.world_mut().write_message(BlackjackInput::Exit);
+        r.app.update();
+        r.app.update();
+        r.app.update();
+        assert!(r.s().table.waiting);
+        assert_eq!(r.app.world().resource::<BlackjackNet>().at, Some(T));
+        send(&mut r.app, Intent::Act { action: Action::Stay, chips: 295 });
+        r.app.update();
+        assert_eq!(r.chips(), 505, "19 beats 18");
+        let net = r.app.world().resource::<BlackjackNet>();
+        assert!(net.at.is_none());
+        let table = net.host.table(T).unwrap();
+        assert!(table.seat_of(0).is_none());
+        assert_eq!(table.seat_of(2).unwrap().chips, 295);
+        r.wait(20);
+        r.app.update();
+        assert!(r.s().leaving.is_some());
+        assert_eq!(r.chips(), 505);
+    }
+
+    #[test]
     fn a_guest_exiting_on_its_turn_is_paid_once_and_the_menu_closes() {
         let mut r = Rig::new(500);
         r.frame(0.1);
@@ -1856,6 +1960,50 @@ mod tests {
         assert!(r.s().leaving.is_some());
         r.frame(LEAVE_SECONDS + 0.1);
         assert!(matches!(r.app.world().resource::<NextState<PlayState>>(), NextState::Pending(PlayState::Playing)));
+    }
+
+    #[test]
+    fn later_rosters_cannot_turn_a_departing_guests_loss_into_a_refund() {
+        use crate::coop_tables::blackjack::{pump, Tell, QUEUE_MAX};
+
+        let mut r = Rig::new(200);
+        r.frame(0.1);
+        r.other(Intent::Arrive { casino: 7, min: 5, max: 100, chips: 200 });
+        r.host.stack(T, &cards("9c 10h 8h 6d 7s 5c 5h"));
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        r.wait(10);
+        r.press(BlackjackInput::Play(Action::Stay));
+        r.wait(10);
+        r.press(BlackjackInput::Exit);
+        r.app.update();
+        assert!(r.s().table.waiting);
+        assert_eq!(r.chips(), 195);
+
+        // Hold the result (15 loses to 18), removal and later activity for one pump.
+        r.host.handle(r.t, 2, T, &Intent::Act { action: Action::Stay, chips: 195 }, &lookup);
+        let mut backlog = r.host.tells();
+        for bet in 6..6 + QUEUE_MAX as u32 {
+            r.host.handle(r.t, 2, T, &Intent::Seat { bet, chips: 195 }, &lookup);
+            backlog.extend(r.host.tells());
+        }
+        for _ in 0..QUEUE_MAX {
+            let chips = r.host.table(T).unwrap().seat_of(2).unwrap().chips;
+            r.host.stack(T, &cards("Ah 9c Kd 7s"));
+            r.host.handle(r.t, 2, T, &Intent::Deal { chips }, &lookup);
+            backlog.extend(r.host.tells());
+        }
+        r.app.init_resource::<Time<Real>>().add_systems(Update, pump.before(follow));
+        {
+            let mut tables = r.app.world_mut().resource_mut::<Tables>();
+            for (id, view) in backlog {
+                tables.actions_in.push((0, id, crate::coop_tables::game::BLACKJACK, Tell::State(view).encode().unwrap()));
+            }
+        }
+        r.app.update();
+        assert_eq!(r.chips(), 195);
+        assert_eq!(r.s().table.phase, Phase::Over);
+        assert!(r.app.world().resource::<BlackjackNet>().at.is_none());
     }
 
     #[test]
