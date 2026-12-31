@@ -449,6 +449,28 @@ impl Inventory {
         out
     }
 
+    /// Remove only matching free units, unworn first. Leave the stack's
+    /// token and the order of its remaining groups intact.
+    pub fn remove_matching(&mut self, item: FormId, n: i32, matches: impl Fn(Extra) -> bool) -> i32 {
+        let Some(stack) = self.items.get_mut(&item) else { return 0 };
+        let mut left = n;
+        for equipped in [false, true] {
+            for (extra, count) in &mut stack.groups {
+                if left > 0 && !extra.live && extra.equipped == equipped && matches(*extra) {
+                    let take = left.min(*count);
+                    *count -= take;
+                    left -= take;
+                }
+            }
+        }
+        stack.groups.retain(|g| g.1 > 0);
+        if stack.groups.is_empty() {
+            self.items.remove(&item);
+        }
+        self.sync_equipped(item);
+        n - left
+    }
+
     /// Remove up to `n` of `item`; returns how many were removed.
     pub fn remove(&mut self, item: FormId, n: i32) -> i32 {
         self.take(item, n).iter().map(|g| g.1).sum()

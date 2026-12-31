@@ -272,6 +272,7 @@ pub(super) fn tick(
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     (mut active, quick): (Option<ResMut<ActiveMenu>>, Option<Res<nvf_play::quick_loot::QuickLoot>>),
     lobby: Option<Res<LobbySettings>>,
+    pack: Option<ResMut<nvf_play::coop_companions::GuestSide>>,
     mut picked: MessageReader<nvf_play::RefChanged>,
     mut taken: MessageReader<ItemsTaken>,
     mut history: Option<ResMut<nvf_play::save::GuestLoot>>,
@@ -314,6 +315,13 @@ pub(super) fn tick(
             tell_story(&mut coop.repl.loot, &mut sim, script.as_deref_mut());
         }
     } else {
+        // Once this body belongs to shared loot, its stock is authoritative.
+        // A late pack decision must not look like a new put into the body.
+        if let (true, Some(mut pack), Some(reference)) = (
+            on, pack, active.as_deref().and_then(|a| a.0.as_ref()).and_then(shared_container),
+        ) {
+            pack.shared_body(FormId(reference));
+        }
         let current = open_container(active.as_deref(), quick.as_deref());
         // The same words `super::send` tells the host this player is loading by.
         let loading = state.as_deref().is_some_and(|s| *s.get() == PlayState::Loading) || loading.as_deref().is_some_and(|l| l.travelling());
@@ -374,10 +382,7 @@ fn after_loading(st: &State, arrived: &mut Option<f32>, loading: bool, now: f32,
 /// hold something [design].
 fn open_container(active: Option<&ActiveMenu>, quick: Option<&QuickLoot>) -> Option<u32> {
     match active.and_then(|a| a.0.as_ref()) {
-        Some(m) => match m.mode {
-            Mode::Container(rf) if m.steal.is_none() => Some(rf.0),
-            _ => None,
-        },
+        Some(m) => shared_container(m),
         None => quick.and_then(|q| match &q.shown {
             Some(s) => (s.kind != Kind::Pocket).then_some(s.holder.0),
             None => q.empty_in.map(|r| r.0),
@@ -932,6 +937,13 @@ fn guest_tick(st: &mut State, sim: &mut nvf_play::sim::SimState, mut active: Opt
     out
 }
 
+fn shared_container(m: &nvf_play::menu::model::MenuModel) -> Option<u32> {
+    match m.mode {
+        Mode::Container(rf) if m.steal.is_none() && !m.companion_pack => Some(rf.0),
+        _ => None,
+    }
+}
+
 /// A guest's words to the host for this frame, in the order they go out: `current` is the
 /// container whose menu is open (none: no container menu).
 ///
@@ -993,7 +1005,7 @@ pub(super) fn counts(st: &State) -> (u64, u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     #[test]
@@ -1011,13 +1023,24 @@ mod tests {
         assert!(!is_on(Some(&l)), "before the host's word: its defaults");
     }
 
+    #[test]
+    fn a_living_companions_menu_is_left_to_the_companion_exchange() {
+        let mut sim = host_world();
+        let mut st = State::default();
+        let mut menu = nvf_play::menu::model::MenuModel::open_container(&mut sim.world, FormId(NPC_BODY)).unwrap();
+        menu.companion_pack = true;
+        assert!(guest_reads(&mut st, &mut sim, shared_container(&menu)).is_empty());
+        menu.companion_pack = false;
+        assert_eq!(guest_reads(&mut st, &mut sim, shared_container(&menu)), [Loot::Open { reference: NPC_BODY }]);
+    }
+
     use fnv_sim::forms::{ActorBase, BaseData, BaseForm, Container, Item, ItemKind};
 
     const CELL: u32 = 0x0010_C000;
     const CAN: u32 = 0x0010_0001;
-    const NPC_BODY: u32 = 0x0010_0002;
+    pub(in crate::coop) const NPC_BODY: u32 = 0x0010_0002;
     const ANIMAL_BODY: u32 = 0x0010_0003;
-    const CAPS: u32 = 0x0000_000F;
+    pub(in crate::coop) const CAPS: u32 = 0x0000_000F;
     const STIMPAK: u32 = 0x0001_5169;
 
     fn base(id: u32, sig: &[u8; 4], data: BaseData) -> BaseForm {
@@ -1041,9 +1064,10 @@ mod tests {
 
     /// The host's world: a container, an NPC's body and an animal's body, each holding some
     /// caps and a stimpak.
-    fn host_world() -> nvf_play::sim::SimState {
+    pub(in crate::coop) fn host_world() -> nvf_play::sim::SimState {
         let mut forms = fnv_sim::forms::FormStore::default();
         for (id, sig, data) in [
+            (FormId::PLAYER_BASE.0, b"NPC_", BaseData::Actor(ActorBase { entries: Vec::new(), attributes: None })),
             (CAPS, b"MISC", item()),
             (STIMPAK, b"ALCH", item()),
             (0x0020_0001, b"CONT", BaseData::Container(Container { respawns: false, entries: Vec::new() })),
