@@ -152,6 +152,10 @@ pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// Temporary scene placements with guest-local base identities.
 pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
 
+/// Negotiated optional Party mode opening of a talk or a box on the screen of the guest whose
+/// use of an object led to it (`engine/nvf-coop/features/party-use-screen.wire`, #9950).
+pub const PARTY_USE_FEATURE: u32 = features::PARTY_USE;
+
 pub const MAX_GUESTS: usize = 5;
 pub const SEND_HZ: u32 = 20;
 /// A peer that sends nothing for this long is lost (shown frozen, still in its slot).
@@ -2532,6 +2536,9 @@ impl Session {
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
+            // Party must see a downing even when the player is already up
+            // again by the time the host drains these events.
+            let upright = self.is_host() && matches!(&e, Event::State { state, .. } if !state.has(flag::DOWN));
             // The same player's last one still waiting, unless something else about the
             // player came after it.
             for old in self.events.iter_mut().rev() {
@@ -2541,6 +2548,9 @@ impl Session {
                     _ => false,
                 };
                 if same {
+                    if upright && matches!(old, Event::State { state, .. } if state.has(flag::DOWN)) {
+                        break;
+                    }
                     *old = e;
                     return;
                 }
@@ -6585,6 +6595,20 @@ mod tests {
         assert_eq!(s.events.iter().filter(|e| matches!(e, Event::Left(_))).count(), 16, "other events still fit");
         let oldest = s.events.iter().find_map(|e| if let Event::Voice(f) = e { Some(f.seq) } else { None });
         assert_eq!(oldest, Some((VOICE_EVENTS_MAX * 2) as u16), "the oldest were the ones dropped");
+    }
+
+    #[test]
+    fn a_host_keeps_down_before_coalescing_the_upright_poses() {
+        let (h, _) = pair(addr(1), addr(2));
+        let mut s = Session::host_on(Box::new(h), Box::new(secret()));
+        let down = PlayerState { flags: flag::DOWN, ..state(0.0) };
+        s.push_event(Event::State { id: 1, seq: 1, state: down });
+        s.push_event(Event::State { id: 1, seq: 2, state: state(1.0) });
+        s.push_event(Event::State { id: 1, seq: 3, state: state(2.0) });
+        assert_eq!(s.take_events(), vec![
+            Event::State { id: 1, seq: 1, state: down },
+            Event::State { id: 1, seq: 3, state: state(2.0) },
+        ]);
     }
 
     /// Waiting events stay bounded when the game takes none: a player's state replaces

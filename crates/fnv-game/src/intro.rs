@@ -10,7 +10,7 @@
 
 use crate::cond::Condition;
 use crate::data::{GameData, UnitId};
-use fnv_script::ir::{Expr, Program, Stmt, Token};
+use fnv_script::ir::{Call, Expr, Program, Stmt, Token};
 use fnv_script::unit::RefSlot;
 use fnv_sim::{FormId, RefTable};
 use std::collections::{BTreeMap, BTreeSet};
@@ -75,11 +75,22 @@ pub fn quest_scope<'d>(data: &'d GameData, refs: &RefTable, quests: Vec<FormId>)
     Intro { quests, units, conditions }
 }
 
-fn expr_calls(e: &Expr, out: &mut BTreeMap<u16, u64>) {
-    for t in &e.0 {
-        if let Token::Call { call } = t {
-            *out.entry(call.opcode).or_default() += 1;
+/// Visit the calls in one statement, including those in its classic expressions.
+/// The program walker visits the statements nested in branches and loops.
+pub(crate) fn visit_calls(s: &Stmt, visit: &mut impl FnMut(&Call)) {
+    fn expression(e: &Expr, visit: &mut impl FnMut(&Call)) {
+        for token in &e.0 {
+            if let Token::Call { call } = token {
+                visit(call);
+            }
         }
+    }
+    match s {
+        Stmt::Set { expr, .. } => expression(expr, visit),
+        Stmt::If { arms, .. } => arms.iter().for_each(|a| expression(&a.cond, visit)),
+        Stmt::Call { call } => visit(call),
+        Stmt::Unmatched { cond: Some(c), .. } => expression(c, visit),
+        _ => {}
     }
 }
 
@@ -87,13 +98,18 @@ fn expr_calls(e: &Expr, out: &mut BTreeMap<u16, u64>) {
 pub fn calls(p: &Program, out: &mut BTreeMap<u16, u64>) {
     let mut st: Vec<&Stmt> = Vec::new();
     p.walk(&mut |s| st.push(s));
+    count_calls(&st, out);
+}
+
+/// [`calls`] in the blocks of the event `event` alone.
+pub fn event_calls(p: &Program, event: u16, out: &mut BTreeMap<u16, u64>) {
+    let mut st: Vec<&Stmt> = Vec::new();
+    p.walk_event(event, &mut |s| st.push(s));
+    count_calls(&st, out);
+}
+
+fn count_calls(st: &[&Stmt], out: &mut BTreeMap<u16, u64>) {
     for s in st {
-        match s {
-            Stmt::Set { expr, .. } => expr_calls(expr, out),
-            Stmt::If { arms, .. } => arms.iter().for_each(|a| expr_calls(&a.cond, out)),
-            Stmt::Call { call } => *out.entry(call.opcode).or_default() += 1,
-            Stmt::Unmatched { cond: Some(c), .. } => expr_calls(c, out),
-            _ => {}
-        }
+        visit_calls(s, &mut |call| *out.entry(call.opcode).or_default() += 1);
     }
 }

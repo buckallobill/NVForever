@@ -61,6 +61,25 @@ fn a_guest_run_opening_nothing_keeps_the_host_pipboy() {
     assert!(menu_events(&g, mark).is_empty());
 }
 
+#[test]
+fn a_guests_button_leaves_the_same_scripts_queued_host_reply_unread() {
+    use crate::game::{FormlessBox, MessageBox};
+    use fnv_sim::FormId;
+
+    let (data, forms, refs) = data();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.cfg.modal_message_boxes = true;
+    let state = MessageBox { message: FormId(0), buttons: 2, owner: Some("device".into()), pressed: None, hidden: vec![] };
+    let queued = FormlessBox { state: state.clone(), labels: vec!["A".into(), "B".into()] };
+    g.enqueue_box(FormId(0), 2, Some(queued), None);
+    g.set_front_box_button(0).unwrap();
+    g.close_menu();
+    let mine = MessageBox { pressed: Some(1), ..state };
+    let (answer, _, _) = g.party_box_swap(1, None, &BTreeMap::new(), Some(mine), |g| g.take_box_button("device"));
+    assert_eq!(answer, Some(1));
+    assert_eq!(g.take_box_button("device"), Some(0));
+}
+
 /// A message box the run opens waits over the Pip-Boy, as one does outside Party mode;
 /// closing it gives the Pip-Boy back.
 #[test]
@@ -75,4 +94,29 @@ fn a_guest_run_message_box_waits_over_the_host_pipboy() {
     assert!(!menu_events(&g, mark).contains(&EventKind::MenuClosed { menu: menus::INVENTORY }));
     g.close_menu();
     assert_eq!(g.open_menu_code(), Some(menus::INVENTORY));
+}
+
+#[test]
+fn a_guests_trade_does_not_notify_mods_of_a_host_inventory_change() {
+    use crate::code_mod::{Event, State};
+    use fnv_sim::FormId;
+
+    let (data, forms, refs) = data();
+    let mut g = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+    g.code_mod_events = Some(State::default());
+    let item = FormId(0x700);
+    let exchange = |g: &mut Game| {
+        g.emit(EventKind::ItemRemoved { from: FormId::PLAYER_REF, item, count: 1, silent: false });
+        g.emit(EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count: 2, silent: false });
+    };
+    let other = FormId(0x701);
+    g.party_swap(1, &BTreeMap::new(), None, |g| {
+        exchange(g);
+        g.emit(EventKind::ItemAdded { to: other, item, count: 3, silent: false });
+    });
+    assert!(matches!(g.next_code_mod_event(), Some(Event::Item { holder, count: 3, .. }) if holder == other));
+    assert!(g.next_code_mod_event().is_none());
+    exchange(&mut g);
+    assert!(matches!(g.next_code_mod_event(), Some(Event::Item { count: -1, .. })));
+    assert!(matches!(g.next_code_mod_event(), Some(Event::Item { count: 2, .. })));
 }
