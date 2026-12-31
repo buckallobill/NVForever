@@ -239,6 +239,21 @@ pub struct QuickLoot {
     /// The target last seen with zero listable items: not reopened every frame until the
     /// crosshair leaves it (lets the native `[Empty]` crosshair prompt show instead) [design].
     empty_on: Option<u32>,
+    /// The empty container or body the crosshair is on (a body's for its ash pile), where the
+    /// list would show if it held something. A co-op guest asks the host about it: its own copy
+    /// may be the only empty one [design].
+    pub empty_in: Option<FormId>,
+}
+
+/// Open the same list the crosshair would show, for the engine's co-op tests.
+#[cfg(feature = "test-fixtures")]
+#[doc(hidden)]
+pub fn fixture(sim: &mut SimState, rt: &mut crate::script::Runtime, holder: FormId, kind: Kind) -> QuickLoot {
+    let target = crate::activate::Targeted {
+        form_id: holder.0, name: "Test".into(), action: Action::Open, distance: 50.0,
+        source: crate::activate::pick::Source::Collision, crime: false, empty: false, through: None,
+    };
+    QuickLoot { shown: open(&target, kind, sim, rt), ..QuickLoot::default() }
 }
 
 /// The rows' words: what [`layout`] lays out.
@@ -790,6 +805,17 @@ fn wanted(t: &crate::activate::Targeted, container: bool, g: &mut fnv_game::Game
     Some(kind)
 }
 
+/// Whose items are missing from target `t` when only its emptiness keeps the list away
+/// ([`QuickLoot::empty_in`]); `container`: its base is a container.
+fn empty_holder(t: &crate::activate::Targeted, container: bool, g: &fnv_game::Game) -> Option<FormId> {
+    let id = FormId(t.form_id);
+    let kind = kind_of(&t.action, container).filter(|k| t.empty && *k != Kind::Pocket && by_hand_default(id, g))?;
+    Some(match kind {
+        Kind::Body => g.ash_pile_source(id).unwrap_or(id),
+        _ => id,
+    })
+}
+
 /// Whether activating `id` by hand comes to the default action: not refused, not
 /// parent-only, and its script has no OnActivate block or one that passes the activation
 /// on whatever happens (`Compiled::on_activate_passes_on`, #9700: Primm's residents). A
@@ -984,6 +1010,11 @@ pub(crate) fn follow(
         ql.closed_on = None;
     }
     clear_stale_empty_on(&mut ql.empty_on, t);
+    ql.empty_in = t.filter(|t| t.empty && Some(t.form_id) != ql.closed_on).and_then(|t| {
+        let container = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)).is_some_and(|b| matches!(b.data, BaseData::Container(_)));
+        let rt = script.as_mut().and_then(|s| s.rt.as_mut())?;
+        crate::script::with_world(rt, &mut sim, |rt| empty_holder(t, container, &rt.game))
+    });
     let t = t.filter(|t| Some(t.form_id) != ql.closed_on && Some(t.form_id) != ql.empty_on);
     // The list on the target: kept while it stays what it was, opened anew on another or when
     // the same reference's action changed (a pocket whose owner stood up, died or was
@@ -1028,7 +1059,9 @@ pub(crate) fn follow(
         }
         if s.rows().is_empty() {
             info!("quick loot: 0x{:08X} \"{}\" became empty: hidden", s.target, s.title);
+            let holder = (s.kind != Kind::Pocket).then_some(s.holder);
             ql.empty_on = Some(s.target);
+            ql.empty_in = holder;
             ql.shown = None;
             HOLDS.store(false, Ordering::Relaxed);
             return;
@@ -1116,7 +1149,7 @@ pub(crate) fn follow(
         info!("quick loot: picked up reference {id} lying beside 0x{:08X}", s.target);
         changed.write(RefChanged::picked_up(id.0, FormId::PLAYER_REF.0));
     }
-    if cmd == Command::TakeAll && !a.taken.is_empty() {
+    if cmd == Command::TakeAll && (!a.taken.is_empty() || !a.picked.is_empty()) {
         sounds.write(crate::ui_sounds::UiSound { menu: crate::ui_sounds::UiMenu::Container, event: crate::ui_sounds::UiEvent::TakeAll });
     }
     // No "X added" corner message for a take through the box: the Quick Loot mod shows none
@@ -1153,7 +1186,9 @@ pub(crate) fn follow(
     }
     if s.rows().is_empty() {
         info!("quick loot: 0x{:08X} \"{}\" is now empty: hidden", s.target, s.title);
+        let holder = (s.kind != Kind::Pocket).then_some(s.holder);
         ql.empty_on = Some(s.target);
+        ql.empty_in = holder;
         ql.shown = None;
         // `HOLDS` stays set this frame so the Activate that took the last item does not also
         // open the now-empty container menu; next frame falls back to the `[Empty]` prompt.
@@ -1165,6 +1200,7 @@ pub(crate) fn follow(
 fn leave_play(mut ql: ResMut<QuickLoot>) {
     ql.shown = None;
     ql.empty_on = None;
+    ql.empty_in = None;
     HOLDS.store(false, Ordering::Relaxed);
 }
 
@@ -2247,6 +2283,9 @@ End");
         clear_stale_empty_on(&mut empty_on, Some(&target));
         assert_eq!(empty_on, Some(target.form_id));
         assert_eq!(wanted(&target, true, &mut rt.game), None);
+        // A guest can ask the host about it, but not about what is no container.
+        assert_eq!(empty_holder(&target, true, &rt.game), Some(FormId(0x810)));
+        assert_eq!(empty_holder(&target, false, &rt.game), None);
 
         // Once filled again (by menu, script, or co-op player), `t.empty` flips false,
         // `empty_on` clears immediately, and Quick Loot wants the container again.
@@ -2254,6 +2293,7 @@ End");
         clear_stale_empty_on(&mut empty_on, Some(&target));
         assert_eq!(empty_on, None);
         assert_eq!(wanted(&target, true, &mut rt.game), Some(Kind::Container));
+        assert_eq!(empty_holder(&target, true, &rt.game), None);
 
         // Pockets do not set `t.empty`, so `empty_on` holds while the crosshair stays on
         // the same target, and clears when looking away or leaving play.
@@ -2267,6 +2307,7 @@ End");
             empty: false,
             through: None,
         };
+        assert_eq!(empty_holder(&crate::activate::Targeted { empty: true, ..pocket.clone() }, false, &rt.game), None);
         let mut ql = QuickLoot { empty_on: Some(pocket.form_id), ..QuickLoot::default() };
         clear_stale_empty_on(&mut ql.empty_on, Some(&pocket));
         assert_eq!(ql.empty_on, Some(pocket.form_id));
