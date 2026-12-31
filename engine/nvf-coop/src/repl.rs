@@ -1388,6 +1388,11 @@ impl Shadow {
         true
     }
 
+    /// A refused change must still be sent when this component is next sampled.
+    pub fn forget_component(&mut self, reference: u32, component: u8) {
+        self.held.remove(&(reference, component));
+    }
+
     /// The guest no longer has `reference` as sent (a digest said otherwise): every
     /// component goes again.
     pub fn forget(&mut self, reference: u32) {
@@ -1875,6 +1880,9 @@ mod tests {
         assert!(!s.take(1, &v));
         assert!(s.take(1, &Value::Open(false)));
         assert!(s.take(1, &Value::Enabled { enabled: true, deleted: false }));
+        s.forget_component(1, comp::OPEN);
+        assert!(s.take(1, &Value::Open(false)));
+        assert!(!s.take(1, &Value::Enabled { enabled: true, deleted: false }));
         s.forget(1);
         assert!(!s.has(1, comp::OPEN));
         assert!(s.take(1, &Value::Open(false)));
