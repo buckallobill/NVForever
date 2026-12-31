@@ -287,6 +287,12 @@ pub struct ClaimLedger {
 }
 
 impl ClaimLedger {
+    /// A local script paid this character directly. Leave any pending receipt
+    /// for a delayed Party reply alone, even when a repeatable stage runs again.
+    pub(crate) fn note_local_karma(&mut self, source: Source) {
+        award(&mut self.live, source).karma = true;
+    }
+
     /// Karma of `source` came live: whether it is to be given (not when its replay did).
     pub fn karma_arrived(&mut self, source: Source) -> bool {
         if let Some(i) = self.paid.iter().position(|a| a.source == source && a.karma) {

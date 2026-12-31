@@ -352,6 +352,9 @@ pub enum Subject<'a> {
 /// built-in ones, on what they let through.
 pub trait Rule: Send + Sync {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict;
+
+    /// Retire a departed or restarted guest before admitting its successor.
+    fn end_run(&self, _id: u8) {}
 }
 
 /// What the guard dropped so far.
@@ -445,9 +448,16 @@ impl Guard {
         self.item_buckets.retain(|(g, _), _| *g != id);
     }
 
+    pub(crate) fn end_run(&self, id: u8) {
+        for rule in self.rules.values().flatten() {
+            rule.end_run(id);
+        }
+    }
+
     /// Guest `id` left (or a new guest takes its slot): everything kept of it goes.
     pub fn drop_guest(&mut self, id: u8) {
         self.forget(id);
+        self.end_run(id);
         self.bad.remove(&id);
     }
 

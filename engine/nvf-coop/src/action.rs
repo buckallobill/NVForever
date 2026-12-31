@@ -31,6 +31,13 @@ pub const ACTION: u8 = 0x40;
 pub const CHAT: u8 = 70;
 /// Reliable radio actions require agreement on feature 5462.
 pub const AUDIO: u8 = 13;
+/// The Party action and its optional terminal choice tag (feature 9684).
+pub const PARTY: u8 = 41;
+pub const TERMINAL_CHOICE: u8 = 14;
+
+pub(crate) fn is_terminal_choice(item: &[u8]) -> bool {
+    item.starts_with(&[ACTION, PARTY]) && item.get(HEAD) == Some(&TERMINAL_CHOICE)
+}
 
 pub(crate) fn is_audio(item: &[u8]) -> bool {
     item.starts_with(&[ACTION, AUDIO])

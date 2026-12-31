@@ -359,6 +359,8 @@ impl GameRule for Party {
                 Some(forms) if !forms.explosion(explosion) => Verdict::Drop(Reason::Rule("party: not an explosion")),
                 _ => Verdict::Accept,
             },
+            Some(Msg::TerminalChoice { reference: 0, .. } | Msg::TerminalChoice { menu: 0, .. }) => Verdict::Drop(Reason::Bounds),
+            Some(Msg::TerminalChoice { .. }) => Verdict::Accept,
             Some(Msg::Listeners { lent, .. }) if !lent_in_bounds(&lent) => Verdict::Drop(Reason::Bounds),
             Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. } | Msg::Listeners { .. }) => Verdict::Accept,
             Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
@@ -790,6 +792,19 @@ pub(super) fn pump(
     };
     let chat_peers = agreed(chat, nvf_coop::net::CHAT_FEATURE);
     let listen_peers = agreed(listen, nvf_coop::net::LISTEN_FEATURE);
+    let queued_stream = tables.terminal_stream;
+    let stream = if on && !host { link.terminal_stream() } else { None };
+    if queued_stream != stream {
+        tables.terminal_stream = stream;
+    }
+    // The last place seen before a loading screen or a lost link is no proof of reach.
+    let mut terminal_peers: Vec<u8> = coop.peers.iter().filter_map(|(&id, peer)| {
+        (host && !peer.lost && !peer.newest()?.loading() && link.supports_peer(id, nvf_coop::net::TERMINAL_CHOICE_FEATURE)).then_some(id)
+    }).collect();
+    terminal_peers.sort_unstable();
+    if tables.terminal_peers != terminal_peers {
+        tables.terminal_peers = terminal_peers;
+    }
     // The guests a Party-mode box's numbers go to (#8621, optional feature 8621).
     let mut box_vars_peers: Vec<u8> = if host { coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::PARTY_BOX_VARS_FEATURE)).collect() } else { Vec::new() };
     box_vars_peers.sort_unstable();
@@ -867,7 +882,25 @@ pub(super) fn pump(
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
-    for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+    let mut actions = std::mem::take(&mut tables.actions_out).into_iter();
+    while !actions.as_slice().is_empty() {
+        if let Some(n) = nvf_play::coop_party::terminal_batch_len(actions.as_slice()) {
+            let batch = actions.by_ref().take(n);
+            if let Some(stream) = queued_stream.filter(|s| Some(*s) == stream) {
+                let items: Option<Vec<_>> = batch.map(|(table, game, blob)| Action { game, from: ANYONE, table, blob }.encode()).collect();
+                if !items.is_some_and(|items| link.send_terminal(stream, items)) {
+                    warn!("co-op terminal: could not queue the complete choice");
+                }
+            } else {
+                batch.for_each(drop);
+            }
+            continue;
+        }
+        let Some((table, g, blob)) = actions.next() else { break };
+        // A choice without its snapshot cannot be attached to a new stream.
+        if g == game::PARTY && blob.first() == Some(&action::TERMINAL_CHOICE) {
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -1997,6 +2030,11 @@ mod tests {
         let blast = |x| Msg::Blast { explosion: 5, at: [x, 0.0, 0.0] }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(1.0), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(f32::NAN), now), Verdict::Drop(Reason::Rule("party: unreadable")));
+        let terminal = |reference, menu| Msg::TerminalChoice { seq: 3, reference, menu, item: 0, password: false }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0x911), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 1, terminal(0xB10, 0x911), now), Verdict::Drop(Reason::Rule("party: not for the host")));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0, 0x911), now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0), now), Verdict::Drop(Reason::Bounds));
         // A guest cannot give itself karma, perks or reputation: the report is the host's to send (#8660).
         let traits = Msg::Traits { karma: 500.0, perks: vec![(1, 1)], reps: vec![(2, 0.0, 9.0)], source: None }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, traits, now), Verdict::Drop(Reason::HostOnly));
@@ -2204,6 +2242,7 @@ mod tests {
         g_app.update();
         let tables = g_app.world().resource::<Tables>();
         assert!(!tables.chat && !tables.listen);
+        assert!(tables.terminal_stream.is_none(), "no terminal choices to a host that has not agreed");
         assert!(tables.chat_peers.is_empty() && tables.listen_peers.is_empty());
         assert!(tables.actions_in.is_empty());
     }

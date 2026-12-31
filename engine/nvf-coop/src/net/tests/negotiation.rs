@@ -495,6 +495,113 @@ fn a_lobby_does_not_admit_a_mixed_pair_for_ash_piles() {
 }
 
 #[test]
+fn terminal_choices_are_optional_and_need_both_sides() {
+    for (on_host, on_guest) in [(true, true), (false, true), (true, false)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !on_host {
+            host.offer.without_feature(features::TERMINAL_CHOICE);
+        }
+        if !on_guest {
+            guest.offer.without_feature(features::TERMINAL_CHOICE);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1), "an older build still joins");
+        assert_eq!(guest.supports_peer(0, TERMINAL_CHOICE_FEATURE), on_host && on_guest);
+    }
+}
+
+#[test]
+fn host_paid_terminal_choices_require_matching_revisions_on_each_link() {
+    for (old_host, revision) in [(false, 1), (true, 1), (false, 2), (true, 2), (false, 3), (true, 3)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut current = guest(&hub, 2);
+        let mut old = guest(&hub, 3);
+        old.offer.terminal_revision(revision);
+        if old_host {
+            host.offer.terminal_revision(revision);
+        }
+        let now = Instant::now();
+        current.tick(now);
+        old.tick(now);
+        host.tick(now);
+        current.tick(now);
+        old.tick(now);
+        assert_eq!((current.id(), old.id()), (Some(1), Some(2)));
+        assert_eq!(host.supports_peer(1, 9684), !old_host);
+        assert_eq!(current.supports_peer(0, 9684), !old_host);
+        assert_eq!(host.supports_peer(2, 9684), old_host);
+        assert_eq!(old.supports_peer(0, 9684), old_host);
+        assert!(current.supports_peer(0, REWARD_EARLY_FEATURE));
+    }
+}
+
+#[test]
+fn a_terminal_snapshot_cannot_cross_a_same_slot_welcome() {
+    use crate::action::{Action, ANYONE, PARTY, TERMINAL_CHOICE};
+    let hub = Hub::new();
+    let mut g = guest(&hub, 2);
+    let now = Instant::now();
+    let welcome = |agreed| Msg::Welcome { id: 1, proof: secret().answer(2, Some(1)), agreed };
+    let start = || Msg::Rel { epoch: 17, frame: Frame { ack: 0, first: 0, items: vec![] } };
+    let request = || [4, 0, TERMINAL_CHOICE].map(|tag| Action { game: PARTY, from: ANYONE, table: 0, blob: vec![tag] }.encode().unwrap()).to_vec();
+    let agreed = g.offer.clone();
+    g.guest_handle(welcome(agreed.clone()), addr(1), now);
+    assert_eq!(g.id(), Some(1));
+    assert!(g.terminal_stream().is_none());
+    assert!(g.send_reliable(None, request().pop().unwrap()));
+    assert_eq!(g.rel.pending(), 0, "no pre-stream pick");
+
+    g.guest_handle(start(), addr(1), now);
+    let first = g.terminal_stream().unwrap();
+    assert!(g.send_terminal(first, request()));
+    assert_eq!(g.rel.pending(), 3);
+    for _ in 3..crate::rel::MAX_UNACKED - 1 {
+        assert!(g.rel.push(vec![1]));
+    }
+    assert!(!g.send_terminal(first, request()));
+    assert_eq!(g.rel.pending(), crate::rel::MAX_UNACKED - 1, "no partial snapshot");
+    g.guest_handle(welcome(agreed.clone()), addr(1), now);
+    g.guest_handle(start(), addr(1), now);
+    let second = g.terminal_stream().unwrap();
+    assert_ne!(first, second);
+    assert!(g.send_terminal(first, request()));
+    assert_eq!(g.rel.pending(), 0, "neither the old queue nor a late snapshot survives");
+    let mut older = agreed;
+    older.without_feature(features::TERMINAL_CHOICE);
+    g.guest_handle(welcome(older), addr(1), now);
+    g.guest_handle(start(), addr(1), now);
+    assert!(g.terminal_stream().is_none());
+    assert!(g.send_terminal(second, request()));
+    assert!(g.send_reliable(None, request().pop().unwrap()));
+    assert_eq!(g.rel.pending(), 0);
+}
+
+#[test]
+fn terminal_choices_can_be_negotiated_without_numbered_rewards() {
+    for old_host in [false, true] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut g = guest(&hub, 2);
+        let offer = if old_host { &mut host.offer } else { &mut g.offer };
+        offer.without_reward_early();
+        let now = Instant::now();
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+        assert!(host.supports_peer(1, TERMINAL_CHOICE_FEATURE));
+        assert!(g.supports_peer(0, TERMINAL_CHOICE_FEATURE));
+        assert!(!host.supports_peer(1, REWARD_EARLY_FEATURE));
+        assert!(!g.supports_peer(0, REWARD_EARLY_FEATURE));
+    }
+}
+
+#[test]
 fn guest_place_requires_matching_builds() {
     for missing_on_host in [false, true] {
         let hub = Hub::new();
