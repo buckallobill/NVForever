@@ -136,6 +136,8 @@ pub const FAMILY: u32 = 256;
 // Since the negotiated family, lanes are features (`features/*.wire`): the host's sneak view
 // of each guest ([`crate::sneak`], feature 8176, optional) is one.
 
+/// Optional addresses for directed chat, in addition to CHAT_FEATURE.
+pub const WHISPER_FEATURE: u32 = features::WHISPER;
 /// Negotiated optional text chat lane (`engine/nvf-coop/features/coop-chat.wire`).
 pub const CHAT_FEATURE: u32 = features::CHAT;
 /// Optional self-animating object requests on the Party action stream.
@@ -1117,6 +1119,8 @@ struct Peer {
     /// The host's record of a guest: its address and token. Unused for a guest's peers.
     addr: Option<SocketAddr>,
     token: u64,
+    /// Public chat address of this run, independent of the private join token.
+    chat_address: u64,
     last_heard: Instant,
     last_seq: Option<u32>,
     /// The newest state's number before its last Hello, until the next state (host only): a
@@ -1141,7 +1145,7 @@ struct Peer {
 
 impl Peer {
     fn new(id: u8, now: Instant) -> Self {
-        Self { agreed: None, id, addr: None, token: 0, last_heard: now, last_seq: None, seq_before: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
+        Self { agreed: None, id, addr: None, token: 0, chat_address: new_token(), last_heard: now, last_seq: None, seq_before: None, lost: false, look: None, name: String::new(), rel: Reliable::new(), epoch: 0, hits: VecDeque::new(), copies: Copies::default(), block_hits: 0 }
     }
 
     /// Keep `look`; whether it is new.
@@ -1273,6 +1277,9 @@ struct PendingWelcome {
     assembler: Option<join_diag::ProfileAssembler>,
 }
 
+/// Host snapshot of negotiated chat slots, each with a public address and wire name.
+pub type ChatRoster = HashMap<u8, (u64, String)>;
+
 /// One side of the link, ticked by [`Link`]'s thread (or by hand in tests).
 pub struct Session {
     offer: Offer,
@@ -1297,6 +1304,7 @@ pub struct Session {
     pw_key: Option<u64>,
     /// The host's own name, and when every player's names last went.
     own_name: String,
+    chat_address: u64,
     last_names: Option<Instant>,
     events: Vec<Event>,
     /// Events dropped past [`EVENTS_MAX`].
@@ -1393,6 +1401,7 @@ impl Session {
             lobby: None,
             pw_key: None,
             own_name: String::new(),
+            chat_address: new_token(),
             last_names: None,
             events: Vec::new(),
             events_dropped: 0,
@@ -1613,6 +1622,32 @@ impl Session {
             self.last_look = None;
         }
         self.look = Some(look);
+    }
+
+    fn chat_roster(&self) -> ChatRoster {
+        let mut roster = ChatRoster::new();
+        if self.is_host() && self.offer.has(CHAT_FEATURE) {
+            roster.insert(0, (self.chat_address, self.own_name.clone()));
+            for p in &self.peers {
+                if p.agreed.as_ref().is_some_and(|a| a.has(CHAT_FEATURE)) {
+                    roster.insert(p.id, (p.chat_address, p.name.clone()));
+                }
+            }
+        }
+        roster
+    }
+
+    // A replacement can arrive after events were drained. Even a full event queue
+    // cannot hide the change from this check, made under the lock that queues the item.
+    fn send_chat(&mut self, id: u8, address: u64, extended: bool, item: Vec<u8>) -> bool {
+        if !self.supports_peer(id, CHAT_FEATURE) || (extended && !self.supports_peer(id, WHISPER_FEATURE)) {
+            return false;
+        }
+        // A returning token alone cannot identify the run until its first State or Ping.
+        if self.is_host() && !self.peers.iter().any(|p| p.id == id && p.chat_address == address && p.seq_before.is_none()) {
+            return false;
+        }
+        self.send_reliable(Some(id), item)
     }
 
     /// Queue `item` on the reliable stream: a host's to guest `to` (None: every guest), a
@@ -2516,6 +2551,13 @@ impl Session {
 
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        // A Hello, State or Ping can reveal a new run. Retire its old address even
+        // if the event queue is full when the restart is recognized.
+        if let Event::Restarted { id } = &e {
+            if let Some(p) = self.peers.iter_mut().find(|p| p.id == *id) {
+                p.chat_address = new_token();
+            }
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
@@ -2833,6 +2875,13 @@ impl Session {
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
+                    // Check before queuing. The slot can be gone or reused by the time
+                    // the game drains a public goodbye.
+                    if (item.starts_with(&[crate::action::ACTION, crate::action::CHAT]) && !self.supports_peer(id, CHAT_FEATURE))
+                        || (crate::action::extended_chat(&item) && !self.supports_peer(id, WHISPER_FEATURE))
+                    {
                         continue;
                     }
                     // Each item passes the host's rules for its kind before the game has it.
@@ -3318,6 +3367,11 @@ impl Session {
                 }
                 for item in self.rel.receive_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
+                    if (item.starts_with(&[crate::action::ACTION, crate::action::CHAT]) && !self.supports_peer(0, CHAT_FEATURE))
+                        || (crate::action::extended_chat(&item) && !self.supports_peer(0, WHISPER_FEATURE))
+                    {
                         continue;
                     }
                     if crate::progress::is_spawn(&item) && !self.supports(from, features::GUEST_PLACE) {
@@ -3815,6 +3869,17 @@ impl Link {
     /// None while waiting for the host, including a reconnect. Keep existing holds until it answers.
     pub fn guest_weapon_checks(&self) -> Option<bool> {
         self.with(|s| s.host_agreement.as_ref().filter(|_| s.pending_welcome.is_none()).map(|a| a.has(features::WEAPON_CHECK)))
+    }
+
+    /// Drain events and observe exactly the occupants at the end of that batch.
+    pub fn events_with_chat(&self) -> (Vec<Event>, ChatRoster) {
+        self.with(|s| (s.take_events(), s.chat_roster()))
+    }
+
+    /// A host names the occupant from the snapshot. A guest sends only to the host.
+    #[must_use]
+    pub fn send_chat(&self, id: u8, address: u64, extended: bool, item: Vec<u8>) -> bool {
+        self.with(|s| s.send_chat(id, address, extended, item))
     }
 
     /// [`Session::send_reliable`].
@@ -5277,6 +5342,48 @@ mod tests {
         (hub, host, a, clock)
     }
 
+    #[test]
+    fn a_replacement_cannot_receive_a_copy_for_the_previous_occupant() {
+        let (hub, mut host, guest, mut clock) = host_with_raw_guest();
+        let old = host.chat_roster()[&1].0;
+        assert!(host.send_chat(1, old, true, vec![1]));
+        // Even if neither slot event fits, the game learns of the replacement
+        // from the address change before the first new state.
+        host.events.resize(EVENTS_MAX, Event::Back(1));
+        host.drop_peer(1);
+        let hello = Msg::Hello { token: 42, lobby: 0, proof: guest.admission.hello(), name: "A".into(), offer: Offer::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        let new = host.chat_roster()[&1].0;
+        assert_ne!(old, new);
+        assert!(!host.send_chat(1, old, false, vec![2]));
+        assert!(host.take_events().iter().all(|e| matches!(e, Event::Back(1))));
+        assert!(!host.send_chat(1, old, true, vec![3]));
+        assert!(host.send_chat(1, new, true, vec![4]));
+    }
+
+    #[test]
+    fn a_public_goodbye_uses_the_agreement_at_arrival() {
+        use crate::action::{Action, Actions, AnyBlob, ANYONE, CHAT};
+        for agreed in [false, true] {
+            let (_, mut host, _guest, now) = host_with_raw_guest();
+            let mut rules = Actions::default();
+            rules.register(CHAT, crate::guard::Rate { burst: 4.0, per_sec: 1.0 }, Box::new(AnyBlob));
+            host.add_rule(Actions::kind(), Box::new(rules));
+            if !agreed {
+                host.peers[0].agreed.as_mut().unwrap().without_feature(CHAT_FEATURE);
+            }
+            let epoch = host.peers[0].epoch;
+            let item = Action { game: CHAT, from: ANYONE, table: u32::MAX, blob: vec![0, 255, 255, 0, 0, 0, 1, b'x'] }.encode().unwrap();
+            let frame = Frame { ack: 0, first: 0, items: vec![item] };
+            host.take_events();
+            host.host_take(Msg::Rel { epoch, frame }, Some(1), addr(2), now);
+            host.drop_peer(1);
+            assert_eq!(host.take_events().iter().any(|e| matches!(e, Event::Reliable { id: 1, .. })), agreed);
+        }
+    }
+
     /// The world's messages only the host sends are dropped from a guest, and counted
     /// against it.
     #[test]
@@ -5558,18 +5665,23 @@ mod tests {
         host.take_events();
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
         let token = *token;
-        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
-        raw.send_to(&hello(token), addr(1)).unwrap();
+        let original = host.chat_roster()[&1].0;
+        let hello = |token, name: &str| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: name.into(), offer: Default::default() });
+        raw.send_to(&hello(token, "A"), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         let seen = host.take_events();
         assert!(seen.contains(&Event::RelReset { id: 1 }));
         assert!(!seen.iter().any(|e| matches!(e, Event::Restarted { .. })), "a known token coming back is no restart: {seen:?}");
-        raw.send_to(&hello(token ^ 0x5555), addr(1)).unwrap();
+        assert_eq!(host.chat_roster()[&1].0, original);
+        assert!(!host.send_chat(1, original, false, vec![1]), "the returning run is still unknown");
+        raw.send_to(&hello(token ^ 0x5555, "B"), addr(1)).unwrap();
         clock += Duration::from_millis(10);
         host.tick(clock);
         let seen = host.take_events();
         assert!(seen.contains(&Event::Restarted { id: 1 }), "a game started again: {seen:?}");
+        assert_ne!(host.chat_roster()[&1].0, original);
+        assert_eq!(host.chat_roster()[&1].1, "B");
     }
 
     /// A known token from another port on this PC is the same game's next run (split
@@ -6874,12 +6986,16 @@ mod tests {
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
         let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
         let mut say = |msgs: &[Vec<u8>]| {
+            let address = host.chat_roster()[&1].0;
             for m in msgs {
                 raw.send_to(m, addr(1)).unwrap();
             }
             clock += Duration::from_millis(10);
             host.tick(clock);
-            host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count()
+            let restarts = host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count();
+            assert_eq!(host.chat_roster()[&1].0 != address, restarts != 0, "only a new run changes the chat address");
+            assert_eq!(host.send_chat(1, address, false, vec![1]), restarts == 0, "a new run refuses the old address");
+            restarts
         };
         let at = |seq| encode(&Msg::State { id: 1, seq, state: state(1.0) });
         assert_eq!(say(&[at(5_000)]), 0);

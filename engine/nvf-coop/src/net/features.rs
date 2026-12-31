@@ -14,6 +14,7 @@ pub(super) const PARTY_GUEST_MENU: u32 = 8122;
 pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
+pub(super) const WHISPER: u32 = 6648;
 pub(super) const CHAT: u32 = 8124;
 pub(super) const MECHANISMS: u32 = 9023;
 /// Listen to Conversation (#5218). A peer without it is told nothing of it: it is no
@@ -94,6 +95,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
         MECHANISMS => Some("Shared Mechanisms"),
+        WHISPER => Some("Whisper Addresses"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
@@ -274,6 +276,17 @@ mod tests {
     fn spatial_subtitles_use_the_issue_id_in_packets_and_offers() {
         assert_eq!(LINE_SOURCES, 10723);
         assert!(LOCAL.contains(&Feature { id: LINE_SOURCES, revision: 1, required: false }));
+    }
+
+    #[test]
+    fn an_older_chat_link_keeps_public_chat_without_whisper_addresses() {
+        let current = Offer::default();
+        let mut old = current.clone();
+        old.without(6648);
+        assert!(current.select(&current).unwrap().has(6648));
+        for agreed in [old.select(&current).unwrap(), current.select(&old).unwrap()] {
+            assert!(agreed.has(CHAT) && !agreed.has(6648));
+        }
     }
 
     #[test]

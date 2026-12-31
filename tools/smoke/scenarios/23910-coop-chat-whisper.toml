@@ -1,0 +1,20 @@
+[[scenario]]
+name = "coop-chat-whisper"
+source = "[design] docs/design/coop-social.md, Text chat. The host whispers to the connected guest and receives its own copy."
+note = "A local lobby with one headless guest. Check both directions and both echoes, including a guest request using the negotiated roster. Keep the chat log in the smoke home."
+areas = ["menus"]
+paths = ["engine/nvf-play/src/coop_chat.rs", "engine/nvf-play/src/coop_tables.rs", "engine/nvf-play/src/pipboy/data.rs", "engine/nvforever/src/coop.rs", "engine/nvforever/src/coop/social.rs", "engine/nvforever/src/coop/test_service.rs", "engine/nvf-coop/features/whisper.wire", "engine/nvf-coop/src/net.rs", "engine/nvf-coop/src/net/features.rs", "engine/nvf-coop/src/action.rs"]
+env = { NVFOREVER_HOME = "coop-chat-home", NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27996", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "ChatGuest", NVF_COOP_TEST_GUEST_WHISPER = "reply!", NVF_COOP_PASSWORD = "smoke", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit,19:admit", NVF_PLAY_TEST_CHAT = "28:whisper=1=hello" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice"]
+run_seconds = 42
+expect = [
+  { text = "co-op test guest: ChatGuest welcomed as player 2", label = "the test guest joins" },
+  { text = "co-op chat: a message from player 2 (6 characters)", label = "the host accepts an addressed guest whisper" },
+  { text = "co-op test guest: ChatGuest got Whisper from slot 1 for slot 0 (6 bytes)", label = "the guest sees its directed echo" },
+  { text = "co-op chat: a message from player 1 (5 characters)", label = "the host receives its copy" },
+  { text = "co-op test guest: ChatGuest got Whisper from slot 0 for slot 1 (5 bytes)", label = "the guest receives a whisper addressed to it" },
+]
+forbid = [
+  { text = "panicked", label = "no panic" },
+  { re = 'co-op chat: the chat log for .* cannot be written', label = "no chat log write error" },
+]
