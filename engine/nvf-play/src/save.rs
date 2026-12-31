@@ -94,6 +94,8 @@ use std::sync::{
 };
 
 mod death_recovery;
+mod guest_loot;
+pub use guest_loot::{remember_guest_loot, GuestLoot};
 mod null_floats;
 
 pub const BODY_FORMAT: &str = "nvf.save.body/1";
@@ -947,6 +949,7 @@ fn save_as(world: &mut World, r: &SaveRequest, ends: bool) -> Result<(), String>
     if std::env::var("NVF_PLAY_TEST_SAVE_UNKNOWN_FORMAT").is_ok_and(|n| n == name) {
         game.format = "fnv.game.state/2".into();
     }
+    guest_loot::protect_visit(world);
     let engine = engine_snapshot(world);
     let mut header = header(world, r.kind, &game, &engine);
     // Test aid: this save reads as one a nightly of this release made (smoke
@@ -1588,6 +1591,9 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
     };
     e.no_active_quest = e.active_quest.is_none() && game.is_some_and(|g| g.ui.no_active_quest);
     e.coop = world.get_resource::<CoopEngineState>().map(|c| c.0.clone()).unwrap_or_default();
+    if let Some(loot) = world.get_resource::<GuestLoot>() {
+        loot.save(&mut e);
+    }
     let hooks = world.resource::<SaveHooks>().0.clone();
     for h in hooks {
         if let Some(v) = (h.save)(world) {
@@ -1607,7 +1613,8 @@ fn engine_snapshot(world: &World) -> EngineSnapshot {
 /// the host comes then, and the markers around the host were found there) (#7744). Neither
 /// holds a marker only the host found, nor one found in this run before the kept game was
 /// loaded (another save's or character's): `found_here` is this game's own walking since it
-/// was kept, never a save's set nor the host's (#6221).
+/// was kept, never a save's set nor the host's (#6221). And what it took beside the hosts it
+/// visited ([`GuestLoot`], #6098).
 fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game::game::PlayerState, found_here: &std::collections::BTreeSet<u32>) -> EngineSnapshot {
     let mut e = solo.clone();
     let mut found = std::mem::take(&mut now.claims.markers);
@@ -1636,7 +1643,7 @@ fn guest_engine(solo: &EngineSnapshot, live: &EngineSnapshot, now: &mut fnv_game
 /// triggers, the sky, the fall top, the residents' package progress), the reputation ranks
 /// already announced (`reputation_shown`, which go with its own game's reputation) and the
 /// menus' and HUD's (`item_places`, the `hide_hud` mark).
-const GUEST_CHARACTER_KEYS: &[&str] = &["hotkeys", "hotkeys_gone"];
+const GUEST_CHARACTER_KEYS: &[&str] = &["hotkeys", "hotkeys_gone", guest_loot::KEY];
 
 /// The map markers a co-op guest found while visiting go into its own game's found set:
 /// the character's knowledge of the places it has been, so fast travel to them stays when
@@ -1713,6 +1720,13 @@ fn keep_solo(world: &mut World) {
     let header = header(world, SaveKind::Auto, &game, &engine);
     info!("save: this game kept as the co-op guest's own: {} at {:?}; its saves come back here", header.location, header.place.feet);
     world.insert_resource(SoloBase(Some(Box::new(Solo { game, engine, header }))));
+    // Watch from the snapshot boundary. A script may refill stock before
+    // the pickup reader runs in the next update.
+    if world.contains_resource::<GuestLoot>() {
+        world.resource_scope(|world, mut loot: Mut<GuestLoot>| {
+            loot.start_waiting(world);
+        });
+    }
     // Its guest saves add only what it finds from here on, never what an earlier save of
     // this run found (#7744).
     if let Some(mut data) = world.get_resource_mut::<crate::pipboy::data::DataState>() {
@@ -1729,6 +1743,8 @@ fn apply_engine(world: &mut World) {
         return;
     }
     let Some(PendingEngine(e, path, order)) = world.remove_resource::<PendingEngine>() else { return };
+    // Before the parts' hooks: a save without them has none, whatever the game before had.
+    world.insert_resource(GuestLoot::load(&e));
     // The game that was loaded is not the one a console line was entered in: whatever
     // the console held across a change of state is dropped with the old game (#8482).
     if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {
