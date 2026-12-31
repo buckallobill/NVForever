@@ -1599,6 +1599,8 @@ impl Session {
     /// ([`crate::rel::MAX_UNACKED`]): the other side is not acknowledging, and the layer
     /// above sends its whole state again when the stream starts again
     /// ([`Event::RelReset`]).
+    /// Guest vendor traffic also waits for the new stream and any host change
+    /// notice to reach the game, so a queued retry cannot cross host runs.
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
         // Filter before numbering items, including targeted relays. Skipping a
@@ -1610,6 +1612,8 @@ impl Session {
             let plain = crate::progress::reward_without_award(&item);
             // One that did not agree to a placed blast's angles gets the blast without them.
             let unturned = crate::repl::blast_without_turn(&item);
+            // One that did not agree to the host's barter settings gets the stock without them.
+            let bare = crate::vendor::stock_without_terms(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
                 if radio && !p.agreed.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)) {
@@ -1620,10 +1624,18 @@ impl Session {
                 }
                 let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
                 let turned = p.agreed.as_ref().is_some_and(|a| a.has(features::BLAST_TURN));
-                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).unwrap_or(&item);
+                let priced = p.agreed.as_ref().is_some_and(|a| a.has(features::VENDOR_TERMS));
+                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).or(bare.as_ref().filter(|_| !priced)).unwrap_or(&item);
                 all &= p.rel.push(item.clone());
             }
             all
+        } else if item.first() == Some(&crate::repl::kind::VENDOR)
+            && (self.host_epoch_before.is_some()
+                || self.events.iter().any(|e| matches!(e, Event::HostNewRun | Event::HostRestarting)))
+        {
+            // A Welcome can precede the first frame by several ticks. Items
+            // queued in that interval survive the change of epoch.
+            false
         } else if radio && !self.radio_sync() {
             true
         } else {
@@ -6677,6 +6689,50 @@ mod tests {
         let mut other = Session::join(&[addr], 0, secret(), "G0", token ^ 0x5555).unwrap();
         run(&mut [&mut host, &mut next, &mut other], &mut clock, step, |seen| welcomed(&seen[2]));
         assert_ne!(other.id(), Some(id));
+    }
+
+    /// The host's barter settings are an optional part of its stock (#10692): a guest
+    /// without them joins all the same and gets the stock an older build sends.
+    #[test]
+    fn an_older_guest_gets_the_vendor_stock_without_the_hosts_terms() {
+        use crate::vendor::{self, BarterTerms, Body, Vendor};
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut new = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "New", 1);
+        let mut old = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "Old", 2);
+        old.offer.without_feature(features::VENDOR_TERMS);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let stock = |barter| vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Stock { repair: None, barter, caps: 3, last: true, lines: vec![] } });
+        let priced = stock(Some(BarterTerms { no_selling: true, ..Default::default() }));
+        assert!(host.send_reliable(None, priced.clone()));
+        let seen = settle(&mut [&mut host, &mut new, &mut old], &mut clock, step);
+        for (g, want) in [(1, priced), (2, stock(None))] {
+            let got: Vec<_> = seen[g].iter().filter_map(|e| match e {
+                Event::Reliable { id: 0, item } if item.first() == Some(&crate::repl::kind::VENDOR) => Some(item.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(got, [want], "guest {g}");
+        }
+    }
+
+    #[test]
+    fn vendor_retries_wait_for_the_replacement_stream_and_host_notice() {
+        use crate::vendor::{self, Body, Vendor};
+        let hub = Hub::new();
+        let mut guest = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let order = vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Open { repair: false } });
+        guest.host_epoch = Some(9);
+        guest.hear_anew();
+        assert!(!guest.send_reliable(None, order.clone()));
+        guest.host_epoch_before = None;
+        guest.host_epoch = Some(5000);
+        guest.push_event(Event::HostNewRun);
+        assert!(!guest.send_reliable(None, order.clone()));
+        assert_eq!(guest.rel.pending(), 0);
+        assert!(guest.take_events().contains(&Event::HostNewRun));
+        assert!(guest.send_reliable(None, order));
     }
 
     /// The host's game closed and started again (a new session on the same port, with
