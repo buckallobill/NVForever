@@ -8247,7 +8247,7 @@ mod tests {
         {
             let mut coop = w.resource_mut::<Coop>();
             let Coop { host_disabled, npcs, .. } = &mut *coop;
-            host_disabled.hear(npcs, BODY, false);
+            host_disabled.hear(npcs, None, BODY, false, false);
         }
         // The host can still send the disabled actor as knocked down.
         tell_down(&mut w, true);
