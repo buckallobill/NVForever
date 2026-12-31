@@ -476,7 +476,13 @@ impl BlackjackNet {
         match tell {
             Tell::State(v) => {
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
-                    if self.queue.len() >= QUEUE_MAX {
+                    // A full log supersedes earlier updates of this round. Preserve
+                    // the settlement just before a departing seat leaves the roster.
+                    if self.queue.last().is_some_and(|old| {
+                        old.round == v.round && old.seat(me).is_none_or(|seat| v.seat(me).is_some_and(|new| new.steps.starts_with(&seat.steps)))
+                    }) {
+                        self.queue.pop();
+                    } else if self.queue.len() >= QUEUE_MAX {
                         self.queue.remove(0);
                     }
                     self.queue.push(v.clone());
@@ -500,7 +506,10 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let Some(mut tables) = tables else { return };
     if !tables.on {
         if net.at.is_some() || net.view.is_some() || !net.host.is_empty() || !net.out.is_empty() {
-            *net = BlackjackNet::default();
+            // The menu still owes any settlements received before the link went.
+            let mut queue = std::mem::take(&mut net.queue);
+            queue.retain(|v| v.phase == Phase::Over);
+            *net = BlackjackNet { queue, ..default() };
         }
         return;
     }
@@ -612,6 +621,35 @@ mod tests {
         t.act(0, Action::Split, 495, 1.0).unwrap();
         t.act(1, Action::Double, 295, 1.0).unwrap();
         t.view()
+    }
+
+    #[test]
+    fn roster_updates_cannot_evict_a_leaving_seats_queued_settlement() {
+        let mut net = BlackjackNet { at: Some(T), ..default() };
+        let mut host = TableHost::default();
+        for p in 0..2 {
+            host.handle(0.0, p, T, &arrive(100), &lookup);
+        }
+        host.stack(T, &cards(DEAL));
+        host.handle(0.0, 0, T, &Intent::Deal { chips: 100 }, &lookup);
+        for (table, v) in host.tells() {
+            net.hear(table, Tell::State(v), 1);
+        }
+        host.handle(1.0, 1, T, &Intent::Leave, &lookup);
+        host.handle(2.0, 0, T, &Intent::Act { action: Action::Stay, chips: 95 }, &lookup);
+        for (table, v) in host.tells() {
+            net.hear(table, Tell::State(v), 1);
+        }
+        for i in 0..QUEUE_MAX {
+            host.handle(3.0, 0, T, &Intent::Seat { bet: 5 + (i % 2) as u32, chips: 95 }, &lookup);
+            for (table, v) in host.tells() {
+                net.hear(table, Tell::State(v), 1);
+            }
+        }
+        assert_eq!(net.queue.len(), 2);
+        assert!(matches!(net.queue[0].seat(1).unwrap().steps.last(), Some(Step::Settle { .. })));
+        assert!(net.queue[1].seat(1).is_none());
+        assert_eq!(net.queue[1].seat(0).unwrap().bet, 6);
     }
 
     #[test]

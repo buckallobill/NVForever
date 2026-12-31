@@ -150,6 +150,8 @@ mods' own scripts when those are installed, not by native code [design].
 
 ## 9. Roulette (shared wheel)
 
+[design] Shared roulette and slots (§10) run at 1x for players and spectators regardless of Casino Speed, so the host sets the pace for each round.
+
 NVForever's own addition, on the same layer. Code: nvf-minigames `coop_tables/roulette.rs` (the
 messages and the host's wheels), `roulette.rs` (the menu), nvforever `coop/casino_tables.rs`
 (the host's checks on guests). Game byte `ROULETTE` (2); the table is the wheel's reference in
