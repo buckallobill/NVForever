@@ -795,6 +795,7 @@ impl Game<'_> {
             e.furniture = None;
         }
         self.deaths.push(r);
+        self.note_killed_by_line(r);
         // A creature with a destruction stage (a turret) killed by a hit blows up
         // (`crate::turret_death`, #8149, #9129).
         self.blow_up_if_destructible(r, killer, fatal.is_some());

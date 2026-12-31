@@ -3190,6 +3190,59 @@ fn a_speaker_killed_by_its_own_line_finishes_the_line_with_its_end_script() {
     }
 }
 
+fn responses_said(g: &Game) -> usize {
+    g.events.iter().filter(|e| matches!(e.kind, EventKind::ResponseSaid { .. })).count()
+}
+
+/// Issue #10854: in co-op another player can kill the speaker in the middle of its line. It
+/// says no further response and offers nothing, the line's end script runs once, and the
+/// conversation closes, whether or not the shared world stands still. Single player keeps
+/// the line (`a_speaker_killed_by_its_own_line_finishes_the_line_with_its_end_script`).
+#[test]
+fn a_speaker_killed_in_co_op_says_no_further_response_and_the_talk_closes() {
+    let f = fixture();
+    for world_runs in [false, true] {
+        let mut g = game(&f);
+        g.coop_game = true;
+        g.world_runs_in_menu = world_runs;
+        g.start_dialogue(actor(), None).unwrap();
+        g.frames(3);
+        assert_eq!((out(&g), responses_said(&g)), (1.0, 1));
+        g.extra.entry(actor()).or_default().dead = true;
+        g.tick();
+        assert!(g.dialogue.is_none(), "world runs {world_runs}: closed at once");
+        assert_eq!(out(&g), 2.0, "the line's end script ran");
+        g.frames(600);
+        assert_eq!(responses_said(&g), 1, "world runs {world_runs}: no further response");
+        let count = |of: fn(&EventKind) -> bool| g.events.iter().filter(|e| of(&e.kind)).count();
+        assert_eq!(count(|k| matches!(k, EventKind::ResultScript { on: Some(a), .. } if *a == actor())), 2, "the begin and the end script, once each");
+        assert_eq!(count(|k| matches!(k, EventKind::ChoicesOffered { .. })), 0);
+        assert_eq!(count(|k| matches!(k, EventKind::DialogueEnded { reason: "actor_gone", .. })), 1);
+    }
+}
+
+/// Issue #7220 in co-op: a line whose own begin script kills its speaker is still said to
+/// its end there (Benny's scene waits for it).
+#[test]
+fn a_line_that_kills_its_own_speaker_is_said_to_its_end_in_co_op() {
+    let kill = unit(0, &[le16(0x1C), le16(1), st(0x108B, &le16(0))].concat(), &[], &[NPC1_REF]);
+    let extra = topic(0x9B0, "KillsSpeaker", "", topic_type::TOPIC, 0, 50.0, vec![L { id: 0xFB2, quest: QA, begin_raw: Some(kill), ..L::default() }]);
+    let mut f = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &extra)].concat());
+    let begin = f.data.infos[&FormId(0xFB2)].begin.unwrap();
+    f.data.infos.get_mut(&FormId(A_FIRST)).unwrap().begin = Some(begin);
+    let mut g = game(&f);
+    g.coop_game = true;
+    g.world_runs_in_menu = true;
+    g.start_dialogue(actor(), None).unwrap();
+    assert!(g.is_dead(actor()) && g.killed_by_own_line(actor()));
+    g.tick();
+    assert!(g.dialogue.as_ref().is_some_and(|c| c.line.is_some()), "the line goes on");
+    listen(&mut g);
+    assert!(g.dialogue.is_none());
+    assert_eq!((responses_said(&g), out(&g)), (2, 2.0), "both responses, then the end script");
+    assert!(!g.killed_by_own_line(actor()));
+}
+
 #[test]
 fn skipping_a_response_ends_it_early_and_the_line_still_runs_its_end_script() {
     let f = fixture();

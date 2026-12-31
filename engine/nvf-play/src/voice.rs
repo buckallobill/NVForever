@@ -25,7 +25,9 @@
 //!   container, a message box, a conversation with the player), so its sound is paused
 //!   there and resumed after; a line of the conversation itself goes on in real time and
 //!   is held only by a message box on top of it; the pause menu holds every line. One log
-//!   line each way (`voice: … held` / `goes on`).
+//!   line each way (`voice: … held` / `goes on`). The host times its own lines, so one can
+//!   be over there while a guest's menu holds its sound: that sound is not cut, and plays
+//!   to its end once it is let go (`Playing::plays_out`, #10854) [design].
 //! - **Heard where it is said** (since 2026-10-11, owner request: "audio volume based on
 //!   the distance … if the NPC is out of hearing range we shouldn't show the
 //!   subtitle"). A line said outside the conversation with the player (SayTo, Say, a
@@ -308,6 +310,8 @@ struct Playing {
     started_at: f64,
     /// Real seconds the sound has stood still so far (`held`).
     held_secs: f64,
+    /// A line of the host's ([`Said::remote`]).
+    remote: bool,
     /// Seconds into the file at which the sound began: one cry of a long generic death
     /// file starts inside it ([`one_cry`]); 0 otherwise.
     offset: f64,
@@ -321,6 +325,12 @@ impl Playing {
     fn stand_still(&mut self, dt: f64) {
         self.ends_at += dt;
         self.held_secs += dt;
+    }
+
+    /// The host's line ran out while this player's menu held its sound: what is left of the
+    /// sound is still to be heard. Not a line the host cut short, which had time left.
+    fn plays_out(&self, now: f64) -> bool {
+        self.remote && self.held_secs > 0.0 && self.remaining < HOST_LINE_OVER && (self.held || now < self.ends_at)
     }
 }
 
@@ -389,7 +399,7 @@ impl VoiceState {
     pub fn test_say(&mut self, speaker: FormId, path: &str, now: f64, seconds: f64) {
         self.playing.insert(
             speaker,
-            Playing { info: FormId(0), place: speaker, through: false, via: None, response: 0, entity: None, ends_at: now + seconds, conversation: true, held: false, remaining: seconds, path: Some(path.to_string()), started_at: now, held_secs: 0.0, offset: 0.0, pan: None },
+            Playing { info: FormId(0), place: speaker, through: false, via: None, response: 0, entity: None, ends_at: now + seconds, conversation: true, held: false, remaining: seconds, path: Some(path.to_string()), started_at: now, held_secs: 0.0, remote: false, offset: 0.0, pan: None },
         );
     }
 
@@ -551,6 +561,8 @@ struct Said {
     /// Said as a 2D sound (Say's is2D, `fnv_game::game::Speech::two_d`): heard flat and
     /// whole wherever the player is, as the conversation's line is.
     two_d: bool,
+    /// A line of the host's (`fnv_game::game::Speech::remote`), timed by the host.
+    remote: bool,
 }
 
 /// Every response being said: the SayTo and Say lines, and the conversation's line.
@@ -560,20 +572,33 @@ struct Said {
 /// would take turns with it, each starting the sound over. No line is remote outside
 /// co-op.
 fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
-    let hosts: Vec<FormId> = g.speech.iter().filter(|s| s.remote).map(|s| s.speaker).collect();
+    // Older hosts append their conversation after the speaker's cry. The guest
+    // has already skipped echoes and lines first heard too late to start.
+    let mut first_remote = HashMap::new();
+    for (i, s) in g.speech.iter().enumerate().filter(|(_, s)| s.remote) {
+        first_remote.entry(s.speaker).or_insert(i);
+    }
     let mut out: Vec<Said> =
-        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).filter_map(|s| {
+        g.speech.iter().enumerate().filter(|(i, s)| first_remote.get(&s.speaker).is_none_or(|first| first == i)).filter_map(|(_, s)| {
             let via = s.heard_through();
             if via == Some(FormId(0)) && !s.two_d {
                 return None;
             }
             let through = said_through_activator(g, s);
-            Some(Said { speaker: s.speaker, place: via.unwrap_or(s.speaker), through, intercom: through, via, speaks_as: s.speaks_as, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d })
+            Some(Said { speaker: s.speaker, place: via.unwrap_or(s.speaker), through, intercom: through, via, speaks_as: s.speaks_as, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d, remote: s.remote })
         }).collect();
     if let Some((c, line)) = g.dialogue.as_ref().and_then(|c| Some((c, c.line.as_ref()?))) {
+        // Another player can kill the speaker mid-line. The conversation ends on the
+        // game's next step (`Game::update_dialogue`): until then the cry has the voice
+        // and the dead speaker's line does not start over (#10854). A line whose own
+        // script killed its speaker goes on.
+        let killed = g.coop_game && c.through.is_none() && g.is_dead(c.actor) && !g.killed_by_own_line(c.actor);
+        if killed || first_remote.contains_key(&c.actor) {
+            return out;
+        }
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
         if let Some(&r) = order.get(line.response) {
-            out.push(Said { speaker: c.actor, place: c.actor, through: false, intercom: c.through.is_some(), via: c.through, speaks_as: None, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false });
+            out.push(Said { speaker: c.actor, place: c.actor, through: false, intercom: c.through.is_some(), via: c.through, speaks_as: None, info: line.info, response: r, remaining: line.remaining, conversation: true, two_d: false, remote: false });
         }
     }
     out
@@ -652,6 +677,11 @@ pub fn silent_text(text: &str) -> bool {
 /// A sound whose line stopped this long before the sound's end is left to finish (the
 /// line's clock and the sound's are not the same clock); earlier, it is stopped.
 pub const TAIL_SECONDS: f64 = 0.25;
+
+/// A host's line with less than this left when it was last seen here ran out there
+/// ([`Playing::plays_out`]); with more, the host cut it. The guest hears of the end late, by
+/// about one update of the host's lines (0.25 s) and a slow frame [design].
+const HOST_LINE_OVER: f64 = 0.5;
 
 fn load(mut state: ResMut<VoiceState>, play: Option<Res<PlayWorld>>, assets: Option<Res<nvf_assets::GameData>>) {
     if state.bank.is_some() {
@@ -743,9 +773,13 @@ fn play(
     // Lines cut to one cry this frame: (speaker, line, seconds), told to the game after.
     let mut cuts: Vec<(FormId, FormId, f64)> = Vec::new();
     // Lines no longer said: stop a sound that is not nearly over (the line was cut).
-    // A held sound cannot finish by itself: it is stopped as well.
+    // A held sound cannot finish by itself: it is stopped as well, but for the host's lines
+    // that ran out while it was held.
     st.playing.retain(|speaker, p| {
         let said = said_now.iter().any(|s| s.speaker == *speaker && s.info == p.info);
+        if !said && g.coop_game && p.plays_out(now) && !said_now.iter().any(|s| s.speaker == *speaker) {
+            return true;
+        }
         if !said && (p.held || now < p.ends_at - TAIL_SECONDS) {
             if let Some(e) = p.entity.take() {
                 stop_sound(&mut commands, e, StopReason::Voice);
@@ -875,7 +909,7 @@ fn play(
             info!("voice: {who} line {} response {number} plays its sound {}{}", g.data.name(s.info), g.data.name(sound), if out_of_hearing.is_some() { " [out of hearing]" } else { "" });
             st.playing.insert(
                 s.speaker,
-                Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity: None, ends_at: now + fitted, remaining: s.remaining, path: None, started_at: now, held_secs: 0.0, conversation: s.conversation, held: false, pan, offset: 0.0 },
+                Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity: None, ends_at: now + fitted, remaining: s.remaining, path: None, started_at: now, held_secs: 0.0, remote: s.remote, conversation: s.conversation, held: false, pan, offset: 0.0 },
             );
             continue;
         }
@@ -1044,7 +1078,7 @@ fn play(
         st.unheard += u64::from(out_of_hearing.is_some());
         st.playing.insert(
             s.speaker,
-            Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity, ends_at: now + seconds, remaining: s.remaining, path: file, started_at: now, held_secs: 0.0, conversation: s.conversation, held: false, pan, offset },
+            Playing { info: s.info, place: s.place, through: s.through, via: s.via, response: k, entity, ends_at: now + seconds, remaining: s.remaining, path: file, started_at: now, held_secs: 0.0, remote: s.remote, conversation: s.conversation, held: false, pan, offset },
         );
     }
     // The lines cut to one cry end with it (and DeathResponse comes then).
@@ -1268,6 +1302,171 @@ mod tests {
         assert_eq!(step(Some((a, 1, 1.9, here)), b, 0, 5.0, here), Step::Start(0));
         // The same line said again: its time left went up.
         assert_eq!(step(Some((a, 0, 0.4, here)), a, 0, 4.0, here), Step::Start(0));
+    }
+
+    fn overlapping_lines(actor: FormId, greeting: FormId, death: FormId) -> ScriptState {
+        use fnv_game::data::InfoDef;
+        use fnv_game::dialogue::{Conversation, Line};
+        use fnv_game::game::LineLook;
+
+        let mut state = ScriptState::over_plugins_with(&[], |data| {
+            for info in [greeting, death] {
+                data.infos.insert(info, InfoDef { responses: vec![Default::default()], ..Default::default() });
+            }
+        });
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = Some(Conversation {
+            actor, through: None, choices: vec![], topic_list: false, lines: 1, then: None, ending: false,
+            line: Some(Line { topic: FormId(0x301), info: greeting, response: 0, remaining: 4.0 }),
+        });
+        g.speech.push(Speech {
+            speaker: actor, target: None, topic: FormId(0x302), info: death, remaining: 1.0,
+            say_to: false, greeting: false, farewell: false, conversation: None, earlier_topics: vec![],
+            hello: false, look: LineLook::Both, response: 0, force_subtitles: false, local_subtitles: false, remote_source: None, two_d: false,
+            end_ran: false, remote: true, leads_on: false, through: None, speaks_as: None,
+        });
+        state
+    }
+
+    #[test]
+    fn a_remote_death_cry_takes_priority_over_the_same_actors_greeting() {
+        let (actor, other) = (FormId(0x201), FormId(0x202));
+        let (greeting, death) = (FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+
+        // #10854: while the timers stand still, the greeting must not replace the cry each frame.
+        let mut playing = None;
+        for expected in [Step::Start(0), Step::Keep] {
+            let now = said_now(g, &sim);
+            assert_eq!(now.len(), 1);
+            let s = &now[0];
+            assert_eq!((s.speaker, s.info), (actor, death));
+            let source = (s.place, s.through);
+            assert_eq!(step(playing, s.info, s.response, s.remaining, source), expected);
+            playing = Some((s.info, s.response, s.remaining, source));
+        }
+
+        let lines = |g: &Game| said_now(g, &sim).iter().map(|s| (s.speaker, s.info)).collect::<Vec<_>>();
+        g.speech[0].speaker = other;
+        assert_eq!(lines(g), [(other, death), (actor, greeting)]);
+        g.speech.clear();
+        assert_eq!(lines(g), [(actor, greeting)]);
+    }
+
+    #[test]
+    fn a_host_plays_the_cry_and_not_the_dead_speakers_line() {
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.speech[0].remote = false;
+        g.extra.entry(actor).or_default().dead = true;
+        assert!(said_now(g, &sim).iter().any(|s| s.conversation), "solo dialogue is unchanged");
+
+        g.coop_game = true;
+        g.world_runs_in_menu = true;
+        let now = said_now(g, &sim);
+        assert_eq!(now.len(), 1);
+        assert_eq!(now[0].info, death);
+        g.speech.clear();
+        assert!(said_now(g, &sim).is_empty(), "the dead speaker does not start its line over");
+        g.dialogue.as_mut().unwrap().through = Some(FormId(0x203));
+        assert_eq!(said_now(g, &sim)[0].info, greeting, "a line through an activator goes on");
+    }
+
+    /// #10854: the host's lines run on its clock, so one can end while this guest's menu
+    /// holds its sound. Returns the seconds the cry's sound ran in all, with its line
+    /// dropped by the host with `left` seconds to go, and whether it was still there when
+    /// the menu let it go.
+    fn cry_held_past_its_line(left: f64) -> (f64, bool) {
+        use fnv_vfs::Vfs;
+        const STEP: f64 = 0.05;
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let temp = tempfile::tempdir().unwrap();
+        let bank = VoiceBank::new(Default::default(), Arc::new(Vfs::open(temp.path(), &[]).unwrap()));
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        (g.coop_game, g.coop_guest) = (true, true);
+        g.extra.entry(actor).or_default().dead = true;
+        g.speech[0].remaining = 4.0;
+        assert!(g.time_held(), "the conversation holds the guest's world");
+        let mut app = App::new();
+        app.add_plugins(MinimalPlugins)
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_secs_f64(STEP)))
+            .insert_resource(state)
+            .insert_resource(crate::sim::test_world::sim(vec![], vec![]))
+            .insert_resource(VoiceSettings { play: false, ..Default::default() })
+            .insert_resource(VoiceState { bank: Some(Arc::new(bank)), ..Default::default() })
+            .insert_resource(crate::pause::Paused(false))
+            .add_message::<PlaySound>()
+            .add_message::<ActorSound>()
+            .add_systems(Update, play);
+        fn game(app: &mut App) -> &mut Game<'static> {
+            &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
+        }
+        let playing = |app: &App| app.world().resource::<VoiceState>().spoken().any(|s| s.info == death);
+        for _ in 0..4 {
+            app.update();
+        }
+        assert!(playing(&app));
+        game(&mut app).speech[0].remaining = left;
+        app.update();
+        game(&mut app).speech.clear();
+        for _ in 0..20 {
+            app.update();
+        }
+        let kept = playing(&app);
+        game(&mut app).dialogue = None;
+        let mut heard = 0.0;
+        while playing(&app) && heard < 60.0 {
+            let now = app.world().resource::<Time<Real>>().elapsed_secs_f64();
+            heard = app.world().resource::<VoiceState>().spoken().next().unwrap().position(now);
+            app.update();
+        }
+        (heard, kept)
+    }
+
+    #[test]
+    fn a_cry_a_pause_held_is_heard_to_its_end() {
+        let whole = fnv_game::game::fitted_seconds(0);
+        let (heard, kept) = cry_held_past_its_line(0.1);
+        assert!(kept, "the cry waits for the pause to end");
+        assert!((heard - whole).abs() <= 0.11, "heard {heard} of {whole} s, then over");
+        // One the host cut short is not finished here.
+        assert_eq!(cry_held_past_its_line(3.0), (0.0, false));
+    }
+
+    #[test]
+    fn an_older_hosts_two_lines_use_one_voice_slot() {
+        let (actor, greeting, death) = (FormId(0x201), FormId(0x401), FormId(0x402));
+        let sim = crate::sim::test_world::sim(vec![], vec![]);
+        let mut state = overlapping_lines(actor, greeting, death);
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = None;
+        g.coop_game = true;
+        g.coop_guest = true;
+        let mut cry = g.speech.pop().unwrap();
+        let talk = Speech { info: greeting, topic: FormId(0x301), remaining: 4.0, ..cry.clone() };
+        let mut playing = None;
+        for expected in [Step::Start(0), Step::Keep] {
+            g.set_remote_speech(vec![cry.clone(), talk.clone()], |_| false);
+            let now = said_now(g, &sim);
+            assert_eq!(now.len(), 1);
+            let s = &now[0];
+            assert_eq!((s.speaker, s.info), (actor, death));
+            let source = (s.place, s.through);
+            assert_eq!(step(playing, s.info, s.response, s.remaining, source), expected);
+            playing = Some((s.info, s.response, s.remaining, source));
+            cry.remaining -= 0.1;
+        }
+
+        // A new listener first hears the cry with too little time left.
+        g.set_remote_speech(Vec::new(), |_| false);
+        cry.remaining = 0.01;
+        g.set_remote_speech(vec![cry, talk], |_| false);
+        assert_eq!(said_now(g, &sim)[0].info, greeting);
     }
 
     /// One talking actor's line said through a second activator while a menu holds its

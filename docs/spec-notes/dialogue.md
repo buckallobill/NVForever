@@ -1004,6 +1004,10 @@ All of it is in `GameSnapshot`.
   `vBennySexTimer.bSexSceneDone`, which lifts the scene's MQ08AllBlackedOutISFX blackout
   (SCPT 0x001672AF) [documented: FalloutNV.esm via `fnvtool script decompile`]; whether the
   original says the line to its end is observer check 7220-speaker-killed-by-own-line].
+  In a co-op game the world goes on behind a conversation, so another player or an enemy can
+  kill the speaker: it then says no more of its line, whose end result runs at once, and the
+  conversation closes (`Game::killed_mid_line`) [design, issue #10854]. A line that kills its
+  own speaker is still said to its end there.
 - **A chosen line with the Goodbye flag holds the player until it is said**, like the
   lines before it, and ends the conversation when it is over (`Game::finish_line`)
   [owner statement 2026-11-11, issue #2157: the last line of a conversation must hold
