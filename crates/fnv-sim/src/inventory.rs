@@ -496,10 +496,6 @@ impl Inventory {
         }
     }
 
-    pub(crate) fn group_count(&self, item: FormId) -> usize {
-        self.items.get(&item).map_or(0, |stack| stack.groups.len())
-    }
-
     /// Every unit of `item` carried, live ones ([`Extra::live`]) included.
     pub fn count(&self, item: FormId) -> i32 {
         self.items.get(&item).map_or(0, Stack::total)

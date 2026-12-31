@@ -254,6 +254,15 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
   the host's world stays out cold on the guest. The guest takes off only flags it put on; a
   snapshot cannot tell an awake actor from one out of the area or past the nearest 64.
 
+## Optional repeat of drop numbers (`#10368` optional feature `10368`) [design]
+
+- `engine/nvf-coop/features/drop-repeats.wire` (`10368 1 optional`): no message of its own.
+  A guest that agreed gets the host's `Loose::Made` for each of its drops again when its
+  reliable stream starts again, since the first one may have gone with the old stream. It
+  ignores one it has already had (docs/design/coop-social.md).
+- A guest without it reads a second `Made` as "picked up before the host made it" and asks
+  for the item, which can then be lost for everyone. The host repeats none to it.
+
 ## Optional angles of a placed blast (`#10059` optional feature `10059`) [design]
 
 - `engine/nvf-coop/features/blast-turn.wire` (`10059 1 optional`): the reliable blast item
@@ -272,7 +281,10 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
 - The guest sends it when an item it dropped, carries or has just let go of comes into the
   volume of a trap's model in its game, at most once a second for a trap and an item. A drop
   is named by the number the host gave it, so one that falls through a trap goes to the host
-  at once, not when it lies still, and the message follows the host's answer.
+  at once, not when it lies still, and the message follows the host's answer. That holds
+  too for a drop that keeps its own number in the guest's game because the host's is taken
+  there (#10368). A drop taken back before the answer is not told of, and a new stream or a
+  departure forgets what was waiting.
 - The host takes it for an item and a trap loaded in the guest's space, the guest and the
   item within 2,048 units of the trap (`coop::checks::crossed`), when the reference named
   has a trap's volume. The item then enters the trap once, unless the host's own copy came

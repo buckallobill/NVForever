@@ -967,7 +967,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, out_cold::actors.after(take_events))
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
-            .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks).before(leave::guest_leaves))
             .add_systems(Update, vendors::tick.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
@@ -3544,6 +3544,7 @@ fn take_events(
             }
         }
         if let Some(id) = guest_started_over(&e, is_host) {
+            coop.repl.forget_guest_drops(id);
             forget_player(&coop.social_open, id);
             // Only actions after this event belong to the new occupant of the slot.
             coop.actions_in.retain(|(from, item)| {

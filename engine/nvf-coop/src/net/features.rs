@@ -64,6 +64,10 @@ pub(super) const VENDOR_TERMS: u32 = 10692;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
+/// The host's drop assignments again after a stream restart (#10368): the plain
+/// [`crate::repl::Loose::Made`], sent again only to a guest that has this. One without it
+/// reads the repeat as its own pickup and can lose the item, so it is told nothing, as before.
+pub(super) const DROP_REPEATS: u32 = 10368;
 /// A guest's item through a trap's volume (#10904): [`crate::repl::Trap::Crossed`], guest to
 /// host only. Neither side sends it without the feature: a guest's item then sets off no
 /// tripwire, as before.
@@ -127,6 +131,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         LINE_SOURCES => Some("Spatial Subtitles"),
         VENDOR_TERMS => Some("Vendor Price Settings"),
         CLOAK => Some("Player Cloaks"),
+        DROP_REPEATS => Some("Repeated Drop Numbers"),
         CROSSINGS => Some("Items Through Traps"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
