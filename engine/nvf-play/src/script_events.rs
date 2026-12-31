@@ -127,8 +127,8 @@ pub enum QuestNotice {
 pub struct Objective {
     /// The quest's FormID: a waiting list takes only its own quest's objectives.
     pub quest: u32,
-    /// The objective's index in its quest, for the log only (`quest_messages::describe`):
-    /// two objectives are the same line by quest, text and state, as before it was kept.
+    /// Native indices are signed and used only for logging. For code mods this
+    /// holds the bits of a u32 ID. The HUD uses the registration to tell them apart.
     pub index: i32,
     pub text: String,
     pub completed: bool,

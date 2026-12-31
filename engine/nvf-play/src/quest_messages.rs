@@ -156,9 +156,16 @@ pub(crate) fn objective_text(o: &Objective) -> String {
 /// A line for the log. Each objective is followed by its quest's FormID and its index
 /// ("[quest 0010A214, objective 3]"), so a check can name the objective without its text.
 pub fn describe(n: &QuestNotice) -> String {
+    describe_from(n, &None)
+}
+
+fn describe_from(n: &QuestNotice, source: &Source) -> String {
     match n {
         QuestNotice::Added(name) | QuestNotice::Completed(name) | QuestNotice::Failed(name) | QuestNotice::Discovered(name) => format!("{}: {}", label(n).unwrap_or_default(), name.to_uppercase()),
-        QuestNotice::Objectives(list) => list.iter().map(|o| format!("{} [quest {:08X}, objective {}]", objective_text(o), o.quest, o.index)).collect::<Vec<_>>().join(" | "),
+        QuestNotice::Objectives(list) => list.iter().map(|o| {
+            let index = if source.is_some() { i64::from(o.index.cast_unsigned()) } else { i64::from(o.index) };
+            format!("{} [quest {:08X}, objective {}]", objective_text(o), o.quest, index)
+        }).collect::<Vec<_>>().join(" | "),
     }
 }
 
@@ -170,10 +177,22 @@ fn seconds(n: &QuestNotice) -> f32 {
     }
 }
 
+type Source = Option<std::sync::Weak<(String, String)>>;
+
+fn same_source(a: &Source, b: &Source) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => a.ptr_eq(b),
+        _ => false,
+    }
+}
+
 /// The lines waiting and the one on screen.
 #[derive(Resource, Default)]
 pub struct QuestMessages {
-    waiting: VecDeque<QuestNotice>,
+    waiting: VecDeque<(QuestNotice, Source)>,
+    showing_source: Source,
+    mod_waiting: bool,
     /// The line on screen and the seconds it has been there.
     showing: Option<(QuestNotice, f32)>,
     /// AutoDisplayObjectives is on (`fnv_game::game::PlayerState::auto_objectives`): a
@@ -208,58 +227,114 @@ impl Hidden {
 }
 
 impl QuestMessages {
-    /// Whether this line waits or is on screen now.
+    /// Whether a native line already waits or is on screen. A mod with the
+    /// same title can disappear before the host's quest result is shown.
     pub fn holds(&self, n: &QuestNotice) -> bool {
-        self.showing.as_ref().is_some_and(|(s, _)| s == n) || self.waiting.contains(n)
+        (self.showing_source.is_none() && self.showing() == Some(n))
+            || self.waiting.iter().any(|(line, source)| source.is_none() && line == n)
     }
 
-    /// Add a line behind those waiting. Objectives join a list of their own quest's that
-    /// waits last; a line
-    /// that says what the last one says is left out, and so is any when too many wait.
+    /// Add a native line behind those waiting. Objectives join the last list for the
+    /// same quest. At capacity a new line can displace a waiting mod notice.
     pub fn push(&mut self, n: QuestNotice) {
+        self.push_from(n, None);
+    }
+
+    fn discard_retired(&mut self) {
+        if self.mod_waiting {
+            self.mod_waiting = false;
+            self.waiting.retain(|(_, source)| {
+                let Some(source) = source else {
+                    return true;
+                };
+                let live = source.strong_count() != 0;
+                self.mod_waiting |= live;
+                live
+            });
+        }
+    }
+
+    pub fn push_from(&mut self, n: QuestNotice, source: Source) {
         if self.hidden.hides(&n) {
             return;
         }
         let quest = |l: &[Objective]| l.first().map(|o| o.quest);
-        if let (QuestNotice::Objectives(more), Some(QuestNotice::Objectives(list))) = (&n, self.waiting.back_mut()) {
-            if quest(more) != quest(list) {
-                return self.queue(n);
+        self.discard_retired();
+        if let (QuestNotice::Objectives(more), Some((QuestNotice::Objectives(list), prior))) =
+            (&n, self.waiting.back_mut())
+        {
+            if !same_source(&source, prior) || quest(more) != quest(list) {
+                return self.queue(n, source);
             }
             // One completed before its list was on screen is shown completed, once.
             for o in more {
-                match list.iter_mut().find(|e| e.text == o.text) {
+                match list.iter_mut().find(|e| {
+                    if source.is_some() { e.index == o.index } else { e.text == o.text }
+                }) {
+                    Some(e) if source.is_some() => e.clone_from(o),
                     Some(e) => e.completed = o.completed,
                     None => list.push(o.clone()),
                 }
             }
             return;
         }
-        self.queue(n);
+        self.queue(n, source);
     }
 
-    fn queue(&mut self, n: QuestNotice) {
-        let last = self.waiting.back().or(self.showing.as_ref().map(|s| &s.0));
-        if last != Some(&n) && self.waiting.len() < MAX_WAITING {
-            self.waiting.push_back(n);
+    fn queue(&mut self, n: QuestNotice, source: Source) {
+        let repeats = |last: &QuestNotice, prior: &Source| {
+            if !same_source(prior, &source) || last != &n {
+                return false;
+            }
+            // Native equality ignores indices. Two mod steps can share a label.
+            match (last, &n) {
+                (QuestNotice::Objectives(a), QuestNotice::Objectives(b)) if source.is_some() => {
+                    a.iter().zip(b).all(|(x, y)| x.index == y.index)
+                }
+                _ => true,
+            }
+        };
+        let duplicate = match self.waiting.back() {
+            Some((last, prior)) => repeats(last, prior),
+            None => self.showing().is_some_and(|last| repeats(last, &self.showing_source)),
+        };
+        if duplicate {
+            return;
         }
+        if self.waiting.len() == MAX_WAITING {
+            if source.is_some() || !self.mod_waiting {
+                return;
+            }
+            // Keep the oldest lines and make room for a native or host result.
+            let Some(index) = self.waiting.iter().rposition(|(_, src)| src.is_some()) else {
+                return;
+            };
+            self.waiting.remove(index);
+        }
+        self.mod_waiting |= source.is_some();
+        self.waiting.push_back((n, source));
     }
 
     /// Let `dt` seconds pass; `true` when another line (or none) is now on screen.
     pub fn step(&mut self, dt: f32) -> bool {
         let mut changed = false;
+        self.discard_retired();
         let hold = self.hold_objectives && self.waiting.is_empty();
         if let Some((n, age)) = &mut self.showing {
             *age += dt;
             if hold && matches!(n, QuestNotice::Objectives(_)) {
                 *age = age.min(seconds(n));
             }
-            if *age >= seconds(n) + FADE {
+            let retired = self.showing_source.as_ref().is_some_and(|s| s.strong_count() == 0);
+            if retired || *age >= seconds(n) + FADE {
                 self.showing = None;
+                self.showing_source = None;
                 changed = true;
             }
         }
         if self.showing.is_none() {
-            if let Some(next) = self.waiting.pop_front() {
+            if let Some((next, source)) = self.waiting.pop_front() {
+                self.showing_source = source;
                 self.showing = Some((next, 0.0));
                 changed = true;
             }
@@ -554,7 +629,7 @@ fn draw(
                 spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc, over);
                 return;
             }
-            info!("quest message on screen: {} ({} waiting)", describe(n), quests.waiting());
+            info!("quest message on screen: {} ({} waiting)", describe_from(n, &quests.showing_source), quests.waiting());
             spawn_area(&mut commands, n, kit, data.as_deref(), &mut images, bc, over);
             // Script override (`SetUIUpdateSound`), else the player's tweak for a discovered
             // place [design: docs/design/tweaks.md], else the default sound EDID.
@@ -607,6 +682,87 @@ mod tests {
 
     fn objectives(list: &[(&str, bool)]) -> QuestNotice {
         QuestNotice::Objectives(list.iter().enumerate().map(|(i, (t, c))| Objective { quest: 1, index: i as i32, text: t.to_string(), completed: *c }).collect())
+    }
+
+    #[test]
+    fn native_indices_stay_signed_and_do_not_split_identical_lines_in_slot_fe() {
+        let line = |index| QuestNotice::Objectives(vec![Objective {
+            quest: crate::codemod_hooks::consts::CODEMOD_QUEST_FORM_BASE,
+            index,
+            text: "Find parts".into(),
+            completed: false,
+        }]);
+        let mut hud = QuestMessages::default();
+        hud.push(line(-1));
+        hud.push(line(1));
+        hud.step(0.0);
+        assert_eq!(describe(hud.showing().unwrap()), "Find parts [quest FE7F0000, objective -1]");
+        hud.push(line(2));
+        assert_eq!(hud.waiting(), 0);
+
+        let owner = std::sync::Arc::new(("salvage".to_string(), "repair".to_string()));
+        let source = Some(std::sync::Arc::downgrade(&owner));
+        hud.push_from(line(-1), source);
+        assert!(hud.step(10.0));
+        assert_eq!(describe_from(hud.showing().unwrap(), &hud.showing_source), "Find parts [quest FE7F0000, objective 4294967295]");
+    }
+
+    #[test]
+    fn a_mod_cannot_suppress_a_host_quest_with_the_same_title() {
+        use std::sync::Arc;
+        let owner = Arc::new(("salvage".to_string(), "repair".to_string()));
+        let mut hud = QuestMessages::default();
+        let end = QuestNotice::Completed("Scrap Run".into());
+        hud.push_from(end.clone(), Some(Arc::downgrade(&owner)));
+        assert!(!hud.holds(&end));
+        hud.step(0.0);
+        assert!(!hud.holds(&end));
+        hud.push(end.clone());
+        assert!(hud.holds(&end));
+        drop(owner);
+        assert!(hud.step(0.0));
+        assert!(hud.holds(&end));
+        assert_eq!(hud.waiting(), 0);
+    }
+
+    #[test]
+    fn a_native_result_survives_a_full_mixed_queue_and_mod_retirement() {
+        use std::sync::Arc;
+        let owner = Arc::new(("salvage".to_string(), "repair".to_string()));
+        let mut hud = QuestMessages::default();
+        let first = QuestNotice::Added("First".into());
+        let last = QuestNotice::Added("Last".into());
+        let result = QuestNotice::Completed("Scrap Run".into());
+        hud.push(first.clone());
+        for i in 0..MAX_WAITING - 2 {
+            hud.push_from(QuestNotice::Added(format!("Mod {i}")), Some(Arc::downgrade(&owner)));
+        }
+        hud.push(last.clone());
+        hud.push(last.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(!hud.holds(&result));
+        hud.push(result.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(hud.holds(&result));
+
+        drop(owner);
+        for expected in [first, last, result] {
+            assert!(hud.step(10.0));
+            assert_eq!(hud.showing(), Some(&expected));
+        }
+        assert_eq!(hud.waiting(), 0);
+    }
+
+    #[test]
+    fn a_full_native_queue_keeps_its_original_lines() {
+        let mut hud = QuestMessages::default();
+        for i in 0..MAX_WAITING {
+            hud.push(QuestNotice::Added(i.to_string()));
+        }
+        let overflow = QuestNotice::Failed("Overflow".into());
+        hud.push(overflow.clone());
+        assert_eq!(hud.waiting(), MAX_WAITING);
+        assert!(!hud.holds(&overflow));
     }
 
     /// Letters 14 wide and lines of 36, about font 7; capitals 22 wide, about font 8.
