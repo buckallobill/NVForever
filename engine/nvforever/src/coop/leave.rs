@@ -201,7 +201,6 @@ pub(super) fn guest_exit_hold(
 pub(super) fn guest_leaves(
     mut commands: Commands,
     real: Res<Time<Real>>,
-    sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut coop: ResMut<Coop>,
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
