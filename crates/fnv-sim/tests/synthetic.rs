@@ -2693,6 +2693,48 @@ fn rerolled_inventory_sources_replace_and_clear_the_created_source_without_chang
     }
 }
 
+/// A code mod's own actor base (a runtime form no plugin has) that takes its carried items
+/// from a template has the items its own list names too, whenever they are rolled (#11013).
+/// A plugin's base has its source's alone.
+#[test]
+fn a_runtime_base_carries_its_own_items_beside_its_inventory_sources() {
+    use fnv_sim::forms::{ActorBase, BaseForm};
+    let (source, authored, modded) = (id(0x9000), id(0x9001), id(0xFE7F_8000));
+    let (coat, stale, tool) = (id(0x9010), id(0x9011), id(0x9012));
+    let actor = |id: FormId, item: FormId| BaseForm {
+        id,
+        sig: *b"NPC_",
+        edid: None,
+        name: None,
+        script: None,
+        prompt: None,
+        voice_filter: false,
+        data: BaseData::Actor(ActorBase { entries: vec![Entry::new(item, 1)], attributes: None }),
+    };
+    let mut forms = FormStore::default();
+    for b in [actor(source, coat), actor(authored, stale)] {
+        forms.sigs.insert(b.id, b.sig);
+        forms.bases.insert(b.id, b);
+    }
+    forms.upsert_runtime_base(actor(modded, tool));
+    let refs = RefTable::default();
+    let mut w = World::new(&forms, &refs, SimConfig::default());
+
+    let made = w.place(modded, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.give_items_of(made, source).unwrap();
+    let carried = |w: &mut World| (w.item_count(made, coat).unwrap(), w.item_count(made, tool).unwrap());
+    assert_eq!(carried(&mut w), (1, 1));
+    assert!(w.reset_inventory(made).unwrap());
+    assert_eq!(carried(&mut w), (1, 1), "rolled again");
+    w.remove_item(made, tool, 1).unwrap();
+    assert_eq!(w.restock_inventory(made).unwrap(), [(tool, 1)], "made up again");
+    assert_eq!(carried(&mut w), (1, 1));
+
+    let plain = w.place(authored, None, [0.0; 3], [0.0; 3], 1).unwrap();
+    w.give_items_of(plain, source).unwrap();
+    assert_eq!((w.item_count(plain, coat).unwrap(), w.item_count(plain, stale).unwrap()), (1, 0));
+}
+
 /// The run-time state a snapshot carries since #1084 (a created reference's inventory
 /// source, the power armour flag, carry bonuses and weight rules), and what it leaves
 /// to the session: game settings, leveled lists and base containers edited by script are
