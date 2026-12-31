@@ -418,7 +418,7 @@ pub fn answer(
         Some(r) => {
             let named = match r {
                 Refusal::NoBottle => bottle_refusal(&travel_bottle_names(&mut sim)),
-                Refusal::Script => mod_text,
+                Refusal::Script => mod_text.map(|t| (t.clone(), t)),
                 _ => None,
             };
             let (shown, says) = named.unwrap_or_else(|| match setting_str(&sim, r.setting()) {
