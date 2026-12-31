@@ -58,9 +58,14 @@
 //!   player's conversation, that player's body is not drawn on its screen: the camera
 //!   stands at its eye ([`hide_speaker_while_listening`], `nvf_play::coop_listen`).
 //!
-//! Not shared: what the host's scripts put on or take from the host's player (story gear
-//! and checkpoints are the progress side's; [`SceneView::worn`] goes empty), and the
-//! player packages its scripts give the host's
+//! - **Hand-outs worn.** What the host's scripts put on the host's player and it still wears
+//!   ([`SceneView::worn`]): a guest puts on the ones among them its host's quests just handed
+//!   it, locked on as the host's are (`fnv_game::Game::coop_wear_hand_outs`; Dead Money's
+//!   collar). An older host sends none and an older guest ignores them: the hand-out is then
+//!   carried and not worn.
+//!
+//! Not shared: anything else the host's scripts put on or take from the host's player
+//! (checkpoints are the progress side's), and the player packages its scripts give the host's
 //! player (the guests' copies of the host are drawn where the host is, and a guest held
 //! still needs no package).
 //!
@@ -189,7 +194,8 @@ fn shared_modifiers(held: bool, active: &[(FormId, f64)], script: &std::collecti
 
 /// A host's scene now: its scripts' locks, and its screen's modifiers while one is held.
 /// (A host holds nothing for another: `coop_host_locks` is clear.)
-pub(super) fn scene_view(g: &fnv_game::Game, waiting: Option<(u32, Vec<u8>)>) -> SceneView {
+/// `gear` is what its scripts put on it ([`fnv_game::Game::story_gear_in`]).
+pub(super) fn scene_view(g: &fnv_game::Game, gear: &[(FormId, bool)], waiting: Option<(u32, Vec<u8>)>) -> SceneView {
     // Its scripts' locks only [design]: the host's own menus and the things it uses hold
     // the host alone. (On a host `coop_host_locks` is clear, so these are its own.)
     // Not an in-world mini-game's: every drinker at a contest holds its own controls and
@@ -201,8 +207,7 @@ pub(super) fn scene_view(g: &fnv_game::Game, waiting: Option<(u32, Vec<u8>)>) ->
     let active: Vec<(FormId, f64)> = g.image_modifiers.iter().map(|m| (m.modifier, m.elapsed)).collect();
     let animated = |m: FormId| g.data.image_modifiers.get(&m).is_some_and(|d| is_brief(d.animatable, d.duration));
     let mods = shared_modifiers(locks != 0, &active, &g.script_image_modifiers, animated);
-    // Story gear is the progress side's (piece 3): none sent.
-    let worn = Vec::new();
+    let worn = gear.iter().map(|&(item, locked)| (item.0, locked)).take(net::SCENE_MODS_MAX).collect();
     let swaps = if locks == 0 { Vec::new() } else { scene_swaps(&g.texture_swaps) };
     SceneView { locks, mods, worn, swaps, waiting }
 }
@@ -436,7 +441,8 @@ pub(super) fn share_scene(
                 None => None,
             };
             let players: Vec<(u8, FormId)> = coop.peers.iter().filter_map(|(id, p)| p.actor.map(|a| (*id, a))).collect();
-            link.set_scene(scene_view(&rt.game, story_waiting(live, &players)));
+            let gear = sim.as_deref().map_or_else(Vec::new, |s| rt.game.story_gear_in(&s.world));
+            link.set_scene(scene_view(&rt.game, &gear, story_waiting(live, &players)));
         }
         return;
     }
@@ -453,6 +459,20 @@ pub(super) fn share_scene(
     let heard = s.heard.as_ref().filter(|(_, at)| guest && !lost && solo.is_some() && now - at < STALE).map(|(v, _)| v.clone());
     if !guest {
         s.heard = None;
+    }
+    // Hand-outs the host's script also put on its player (module notes). Not heard: no word
+    // of the host's either way.
+    let run = &coop.story.host_run;
+    let due = rt.game.coop_gear_missing_in_run(|q| run.heard(q));
+    let played = if due || rt.game.coop_hand_outs_wait() { sim.as_deref_mut() } else { None };
+    if let (Some(view), Some(sim)) = (heard.as_ref(), played) {
+        let gear: Vec<(FormId, bool)> = view.worn.iter().map(|&(item, locked)| (FormId(item), locked)).collect();
+        nvf_play::script::with_world(rt, sim, |rt| {
+            if due {
+                rt.game.coop_lend_missing_gear_in_run(|q| run.heard(q));
+            }
+            rt.game.coop_wear_hand_outs_in_run(&gear, view.worn.len() < net::SCENE_MODS_MAX, |q| run.heard(q));
+        });
     }
     let view = heard.unwrap_or_default();
     let g = &mut rt.game;
@@ -1074,10 +1094,10 @@ mod tests {
         let g = &mut script.rt.as_mut().unwrap().game;
         g.other.alt_locks.insert(nvf_minigames::drink_contest::LOCK_KEY.into(), [true, true, true, false, true, true, true]);
         assert!(scene_holds_view(g.controls_locked()), "the drinker itself is held");
-        assert_eq!(scene_view(g, None).locks, 0, "nothing is sent to the guests");
+        assert_eq!(scene_view(g, &[], None).locks, 0, "nothing is sent to the guests");
         assert_eq!(hidden_because(g.scene_locks(), false, false, false), None, "the drinkers see each other");
         g.player.controls_disabled = [true; 7];
-        assert_eq!(scene_view(g, None).locks, 0b111_1111);
+        assert_eq!(scene_view(g, &[], None).locks, 0b111_1111);
         assert_eq!(hidden_because(g.scene_locks(), false, false, false), Some("the scene holds the view"));
     }
 
