@@ -12,6 +12,33 @@ from the host's world, including placed actors. The guest ignores a pose until
 it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
 same tick, this only delays the first frame.
 
+[design] Outdoors, sharing a worldspace can still put the players many cells
+apart. Once the guest has heard nearby host actors for three seconds, it also
+checks within 3,000 units of its own feet. A living actor drawn here but missing
+from that stream for another three seconds is hidden. An undrawn corpse can
+have no walker to send, so this check leaves the dead alone. The check around
+the settled host still includes the dead, even where the two areas overlap.
+A quiet area alone gives no evidence of a guest-side copy (#9773).
+
+[design] Near the edge of the host's drawn cells the host also simulates
+undrawn cells within the guest's hide radius. Silence does not override a
+private actor, a companion the guest leads, a local clone or an enable parent.
+A fresh, live pose can undo the guest's hide. A reliable enable can do so
+without a pose for a placed actor. For a hidden created actor, the guest
+waits for a Look on this stream that names the same base. Another world's
+actor can have the same number. A hit alone cannot identify it either.
+A disable, deletion or stream restart cancels the waiting enable.
+Showing the actor refreshes its enable children too.
+
+[design] Disconnect clears the old lobby's replication state even if the
+stream restarted and no new NPC tracks have arrived.
+
+[design] After a reliable stream restart, discard old tracks and both
+absence waits. The host radius needs three seconds in the same place on
+the current stream, even if the host never moved. The guest radius needs
+nearby samples in the current space again. Only then can a missing actor's
+three seconds begin. The restart does not delay placement of fresh poses.
+
 [design] Within one exterior worldspace, a guest brings a placed actor without
 a walker from an unloaded cell to the host's position only if the grid maps
 that position to a loaded cell. It reports the move so the resident system can
