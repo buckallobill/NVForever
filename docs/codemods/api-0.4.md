@@ -114,9 +114,10 @@ beyond 4,096 units updating every fourth frame. Extra updates require both
 the pose claim and the rig handle that set the root mode. Releasing just
 the pose claim leaves distance measured at the physics root. If another
 handle keeps the rig alive after the driver leaves, the root returns to
-kinematic unless a new driver takes over in that step. Returning the root
-to kinematic restores ordinary distance checks. Suspended distant roots
-use no slot. Only loaded actors qualify. No extra cells are loaded.
+kinematic unless a new driver takes over in that step. If no handle is left,
+the rig itself goes. Either way a living actor stands up where its body lies.
+Returning the root to kinematic restores ordinary distance checks. Suspended
+distant roots use no slot. Only loaded actors qualify. No extra cells are loaded.
 
 ### Luau package
 
