@@ -15,7 +15,7 @@ pub struct FailingMods(pub fn() -> Vec<(String, String)>);
 
 pub use p2b_state::{
     actors_in_radius, collect_spatial_candidates, filter_and_sort_spatial, get_biome,
-    parse_control_name, refs_in_radius, sample_terrain_height, set_ragdoll, BodyVisibility,
+    parse_control_name, refs_in_radius, sample_terrain_height, set_ragdoll, BlastContact, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
     TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
@@ -447,8 +447,16 @@ pub struct SeatSnapshotView {
     pub occupant: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VehicleUsePromptView {
+    Default,
+    None,
+    Label(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct VehicleSeatSnapshotView {
+    pub use_prompt: VehicleUsePromptView,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -488,6 +496,9 @@ pub struct PreDamageInput {
     pub is_critical: bool,
     pub is_headshot: bool,
     pub hit_pos: Option<[f32; 3]>,
+    pub blast_center: Option<[f32; 3]>,
+    pub source_pos: Option<[f32; 3]>,
+    pub victim_pos: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug)]
@@ -568,6 +579,7 @@ pub trait CombatVatsAudioHooks: Send + Sync {
     ) -> Option<(f32, f32, bool)>;
     fn active_stem_descriptors(&self) -> Vec<StemDescriptorView>;
     fn active_radio_stations(&self) -> Vec<(HandleId, String, String, f32)>;
+    fn note_radio_pick(&self, token: HandleId);
     fn active_radio_playback(&self, token: HandleId) -> Option<(String, String, f32)>;
     fn read_package_asset(&self, owner_mod_id: &str, asset: &str) -> Result<Vec<u8>, String>;
 }
@@ -602,8 +614,9 @@ pub trait CodemodSession: Send + Sync {
     ) -> Option<Vec<String>>;
     fn run_pre_damage(
         &mut self,
-        game: &mut fnv_game::Game<'_>,
-        event: &PreDamageInput,
+        rt: &mut Runtime,
+        sim: &mut SimState,
+        event: &dyn Fn(&SimState) -> PreDamageInput,
     ) -> Option<FoldedDamageOutput>;
     fn dispatch_custom_activate(
         &mut self,
@@ -766,13 +779,13 @@ pub fn run_hook(
 pub fn run_pre_damage(
     rt: &mut Runtime,
     sim: &mut SimState,
-    event: &PreDamageInput,
+    event: impl Fn(&SimState) -> PreDamageInput,
 ) -> Option<FoldedDamageOutput> {
     if !rt.codemods.as_ref().is_some_and(|m| m.is_host_active()) {
         return None;
     }
     let mut mods = rt.codemods.take()?;
-    let out = crate::script::with_world(rt, sim, |rt| mods.run_pre_damage(&mut rt.game, event));
+    let out = mods.run_pre_damage(rt, sim, &event);
     rt.codemods = Some(mods);
     out
 }

@@ -3,6 +3,7 @@
 
 ## Core Documentation
 - docs/codemods/README.md: Overview, installation layout, and manifest basics.
+- docs/codemods/explosion-event.md: Blast subscriptions and pre-damage positions.
 - docs/codemods/api-0.3.md: Code Mods API 0.3 authoring guide (all 8 pillars, live toggle, vehicle axes).
 - docs/codemods/api-0.4.md: Code Mods API 0.4 authoring guide (0.3.1 superset, zero-ESP radio/music, custom VATS, cutscenes, destructibles, procedural textures/meshes, opt-in external bridge, streaming worlds, render/VFX, rig locomotion/proxies, dialogue scenes, Luau host, motion tier index).
 - docs/codemods/script-host.md: Luau (mlua) script-host authoring.

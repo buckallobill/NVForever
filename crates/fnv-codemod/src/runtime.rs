@@ -272,6 +272,7 @@ struct Data {
     audio_hook_categories: std::collections::BTreeSet<String>,
     audio_clamp_warned: bool,
     api: ApiVersion,
+    has_explosion_callback: bool,
     scope: ownership::TierScope,
     /// `motion-kernels` matrices this instance uploaded.
     kernels: crate::motion_kernels::Matrices,
@@ -663,7 +664,16 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v04 = v04_linker(script_engine)?;
+        let mut script_linker_v04 = v04_linker(script_engine)?;
+        // Private to the bundled interpreter. A warned callback still returns normally.
+        script_linker_v04.root().func_wrap(
+            "callback-failed",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                let scope = &store.data().scope;
+                scope.state().callback_failed(&scope.owner);
+                Ok(())
+            },
+        )?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -1719,6 +1729,7 @@ impl Host {
             Data {
                 id: id.clone(),
                 api: manifest.api_version()?,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::clone(&self.scope),
                     OwnerScope::new(self.session, id.as_str(), start.generation, tier)
@@ -1792,6 +1803,19 @@ impl Host {
             .get_func(&mut store, "on-event")
             .map(|f| f.typed(&store))
             .transpose()?;
+        // Older guests may already use this name for an unrelated function.
+        // Require a matching signature only when subscribing to explosions.
+        let on_explosion = if !side
+            && store.data().api >= ApiVersion::V02
+            && manifest.permissions.contains("events")
+        {
+            instance
+                .get_func(&mut store, "on-explosion")
+                .and_then(|f| f.typed(&store).ok())
+        } else {
+            None
+        };
+        store.data_mut().has_explosion_callback = on_explosion.is_some();
         let on_event_v02 = instance
             .get_func(&mut store, "on-event-v02")
             .map(|f| f.typed(&store))
@@ -1923,6 +1947,7 @@ impl Host {
             on_visual_tick,
             call_function,
             on_event,
+            on_explosion,
             on_event_v02,
             on_event_v03,
             on_pipboy_input,
@@ -2182,6 +2207,7 @@ impl Host {
             Data {
                 id: scratch_id.clone(),
                 api: ApiVersion::V04,
+                has_explosion_callback: false,
                 scope: ownership::TierScope::new(
                     Arc::new(Mutex::new(ScopeState::default())),
                     OwnerScope::new(
@@ -2402,7 +2428,10 @@ impl Host {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
                 continue;
             };
-            if tier.on_event_v02.is_none() {
+            if match &wit_event {
+                v02::EventCallback::Standard(_) => tier.on_event_v02.is_none(),
+                v02::EventCallback::Explosion(_) => tier.on_explosion.is_none(),
+            } {
                 continue;
             }
             let data = tier.store.data();
@@ -2708,6 +2737,7 @@ impl Host {
             return None;
         }
         let wit_event = v02::to_wit_pre_damage_event(event);
+        let origins = v02::to_wit_damage_origins(event);
         let mut decisions = Vec::new();
         for index in 0..self.mods.len() {
             let Some(tier) = self.mods[index].gameplay.as_ref() else {
@@ -2726,7 +2756,7 @@ impl Host {
             if let Ok((bridge::GuestOutput::PreDamage(decision), _)) = self.run_gameplay(
                 index,
                 game.as_deref_mut(),
-                GuestCall::PreDamage(wit_event),
+                GuestCall::PreDamage(wit_event, origins),
             ) {
                 decisions.push(v02::from_wit_damage_decision(decision));
             }
@@ -3053,6 +3083,7 @@ impl Host {
                 GuestCall::Function {
                     id,
                     args: &args,
+                    returns: signature.returns,
                     context: &context,
                 },
             )
@@ -3060,14 +3091,7 @@ impl Host {
         let bridge::GuestOutput::Function(value) = returned else {
             unreachable!("function result");
         };
-        let value = bridge::from_wit(value.map_err(GuestError::from)?);
-        if !signature.returns.accepts(&value) {
-            return Err(GuestError::new(
-                types::ErrorCode::WrongType,
-                "code-mod return value does not match its signature",
-            ));
-        }
-        Ok(value)
+        value
     }
 
     fn purge_faulted_boxes(&mut self, game: Option<&mut Game<'_>>) {
@@ -3514,6 +3538,7 @@ impl Host {
                                 let (decisions,) = Bridge::without_game(
                                     func.call_async(&mut tier.store, (batch,)),
                                 )?;
+                                tier.store.data().scope.finish_audio_callback();
                                 for (slot, raw_dec) in
                                     matching_indices.into_iter().zip(decisions)
                                 {
@@ -3532,6 +3557,7 @@ impl Host {
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
+                            tier.store.data().scope.finish_audio_callback();
                         }
                     }
                     if dt > 0.0 && dt.is_finite() {
@@ -3606,6 +3632,7 @@ struct Tier {
     bindings: CodeModHost,
     on_visual_tick: Option<TypedFunc<(f32,), ()>>,
     on_event: Option<TypedFunc<(nvforever::api::events::Event,), ()>>,
+    on_explosion: Option<TypedFunc<(v02::events_v02::ExplosionInfo,), ()>>,
     on_event_v02: Option<TypedFunc<(v02::events_v02::EventV02,), ()>>,
     on_event_v03: Option<TypedFunc<(v03::events_v03::EventV03,), ()>>,
     on_pipboy_input: Option<TypedFunc<(String,), ()>>,

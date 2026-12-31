@@ -205,6 +205,8 @@ const MAX_TRANSACTION_ACTIONS: usize = 4096;
 /// restores the registries and drops the events.
 #[derive(Default)]
 struct Transaction {
+    radio_picks: Vec<HandleToken>,
+    radio_callback_start: usize,
     weather: crate::surface_weather::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
@@ -416,6 +418,21 @@ impl ScopeState {
 
     pub(super) fn set_phase4b(&mut self, host: Arc<dyn Phase4bHost>) {
         self.phase4b = Some(host);
+    }
+
+    pub(super) fn take_tune(&mut self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let Some(tx) = self.open.get_mut(owner) else {
+            return false;
+        };
+        if self
+            .phase4b
+            .as_ref()
+            .is_some_and(|host| host.take_tune(owner, token))
+        {
+            tx.radio_picks.push(token);
+            return true;
+        }
+        false
     }
 
     pub(super) fn phase4b(&self) -> Option<Arc<dyn Phase4bHost>> {
@@ -1476,6 +1493,14 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn callback_failed(&mut self, owner: &OwnerScope) {
+        if let (Some(tx), Some(host)) = (self.open.get_mut(owner), &self.phase4b) {
+            for token in tx.radio_picks.drain(tx.radio_callback_start..) {
+                host.restore_tune(owner, token);
+            }
+        }
+    }
+
     pub(super) fn surface_request(
         &mut self,
         owner: &OwnerScope,
@@ -1754,6 +1779,11 @@ impl ScopeState {
         let Some(transaction) = self.open.remove(owner) else {
             return;
         };
+        if let Some(host) = &self.phase4b {
+            for token in transaction.radio_picks {
+                host.restore_tune(owner, token);
+            }
+        }
         for undo in transaction.undo.into_iter().rev() {
             match undo {
                 Undo::LayerRestore(target, name, entry) => {
@@ -1851,14 +1881,14 @@ impl ScopeState {
     }
 
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        Self::try_push_bounded_action(owner, transaction, action);
+        let _ = Self::try_push_bounded_action(owner, transaction, action);
     }
 
     fn try_push_bounded_action(
         owner: &OwnerScope,
         transaction: &mut Transaction,
         action: ScopeAction,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             // Index only accepted actions. Commit still publishes the original sequence.
             match &action {
@@ -1872,7 +1902,7 @@ impl ScopeState {
                 _ => {}
             }
             transaction.actions.push(action);
-            return true;
+            return Ok(());
         }
         if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
             tracing::warn!(
@@ -1880,7 +1910,7 @@ impl ScopeState {
                  dropping further commands in this call"
             );
         }
-        false
+        Err("per-call command queue is full")
     }
 
     pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) {
@@ -1930,7 +1960,7 @@ impl ScopeState {
     ) -> bool {
         if let Some(transaction) = self.open.get_mut(owner) {
             let action = ScopeAction::Phase2c(command);
-            return Self::try_push_bounded_action(owner, transaction, action);
+            return Self::try_push_bounded_action(owner, transaction, action).is_ok();
         }
         if let Some(phase2c) = &self.phase2c {
             phase2c.apply_actions(&[Phase2cAction::Command(command)]);
@@ -1959,8 +1989,16 @@ impl ScopeState {
         owner: &OwnerScope,
         command: Phase2dCommand,
     ) {
+        let _ = self.try_record_phase2d_command(owner, command);
+    }
+
+    pub(super) fn try_record_phase2d_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase2dCommand,
+    ) -> Result<(), &'static str> {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(
+            Some(transaction) => Self::try_push_bounded_action(
                 owner,
                 transaction,
                 ScopeAction::Phase2d {
@@ -1975,6 +2013,7 @@ impl ScopeState {
                         command,
                     }]);
                 }
+                Ok(())
             }
         }
     }
@@ -2695,6 +2734,14 @@ impl TierScope {
         self.state().begin(&self.owner);
     }
 
+    // A warning affects only the current callback. Keep earlier reads in
+    // the transaction in case a trap rolls back the entire audio pass.
+    pub(super) fn finish_audio_callback(&self) {
+        if let Some(tx) = self.state().open.get_mut(&self.owner) {
+            tx.radio_callback_start = tx.radio_picks.len();
+        }
+    }
+
     pub(super) fn commit(&self) {
         self.state().commit(&self.owner);
     }
@@ -3127,6 +3174,55 @@ mod tests {
                 value: 1.0,
             },
         }
+    }
+
+    #[test]
+    fn a_failed_callback_leaves_the_station_pick_available() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Station(AtomicBool);
+        impl Phase4bHost for Station {
+            fn execute(&self, _: Phase4bCommand) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn take_tune(&self, _: &OwnerScope, _: HandleToken) -> bool {
+                self.0.swap(false, Ordering::Relaxed)
+            }
+
+            fn restore_tune(&self, _: &OwnerScope, _: HandleToken) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut state = ScopeState::default();
+        let station = HandleToken::new(1).unwrap();
+        let owner = owner(1);
+        state.register(&owner);
+        state.set_phase4b(Arc::new(Station(AtomicBool::new(true))));
+        state.begin(&owner);
+        assert!(state.take_tune(&owner, station));
+        assert!(!state.take_tune(&owner, station));
+        state.rollback(&owner);
+        state.begin(&owner);
+        assert!(state.take_tune(&owner, station));
+        state.commit(&owner);
+        state.begin(&owner);
+        assert!(!state.take_tune(&owner, station));
+        state.commit(&owner);
+
+        // A subsequent warning leaves the first callback's read alone,
+        // but a trap still rolls back the entire pass on a surviving station.
+        let scope = TierScope::new(SharedScope::default(), owner.clone());
+        scope.state().set_phase4b(Arc::new(Station(AtomicBool::new(true))));
+        scope.begin();
+        assert!(scope.state().take_tune(&owner, station));
+        scope.finish_audio_callback();
+        scope.state().callback_failed(&owner);
+        assert!(!scope.state().take_tune(&owner, station));
+        scope.rollback();
+        scope.begin();
+        assert!(scope.state().take_tune(&owner, station));
+        scope.commit();
     }
 
     #[test]
