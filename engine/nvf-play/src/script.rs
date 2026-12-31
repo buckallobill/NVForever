@@ -494,6 +494,8 @@ pub struct Runtime {
     player_cell: Option<FormId>,
     /// The player's inventory after the last script run (changes since are the menus').
     inventory: InvView,
+    /// Menu transfers by base until the next inventory observation.
+    pub(crate) pickup_sources: std::collections::BTreeMap<FormId, Vec<FormId>>,
     /// The newest created reference seen (a newer one of a removed item is a drop).
     created_seen: Option<FormId>,
     /// References seen marked for delete (MarkForDelete has no trace event).
@@ -1205,6 +1207,7 @@ impl Runtime {
             codemods: None,
             player_cell: None,
             inventory: InvView::default(),
+            pickup_sources: Default::default(),
             created_seen: None,
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),
@@ -1243,6 +1246,11 @@ impl Runtime {
         let corpses = rt.game.extra.values().filter(|e| e.dead).count();
         info!("new game: {corpses} placed actors start dead (Base Health 0)");
         rt
+    }
+
+    /// Identifies this runtime even when a new game starts with the same load order.
+    pub fn runtime_id(&self) -> u64 {
+        self.runtime_id
     }
 
     /// Monotonic counter incremented when a save restore commits (unchanged on failed loads).
@@ -1473,6 +1481,7 @@ impl Runtime {
 
     /// The player's inventory and the newest created reference, as scripts left them.
     fn snapshot_inventory(&mut self) {
+        self.pickup_sources.clear();
         let w = &self.game.world;
         self.inventory = InvView::of(w.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         self.created_seen = w.created().map(|(id, _)| id).last().or(self.created_seen);
@@ -1483,6 +1492,7 @@ impl Runtime {
     /// [hypothesis: the item's script runs on the player's copy, per change, not per
     /// unit; items stored into a container run nothing here].
     pub(crate) fn observe_inventory(&mut self) {
+        let sources = std::mem::take(&mut self.pickup_sources);
         let g = &mut self.game;
         let now = InvView::of(g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()));
         let changes = script_events::inventory_changes(&self.inventory, &now);
@@ -1494,7 +1504,11 @@ impl Runtime {
         let player = Some(Value::Ref(FormId::PLAYER_REF.0));
         for (item, n) in &changes.added {
             debug!("script: {n} x {item} reached the player's inventory outside scripts");
-            g.item_event(FormId::PLAYER_REF, *item, event::ON_ADD, player);
+            if let Some(from) = sources.get(item) {
+                g.menu_item_added(from, *item, *n);
+            } else {
+                g.item_event(FormId::PLAYER_REF, *item, event::ON_ADD, player);
+            }
         }
         // What was taken off before what was put on, as the other equip paths do
         // (docs/spec-notes/ext-events.md; #1616): on a swap the old item's OnUnequip
@@ -4730,6 +4744,7 @@ impl ScriptState {
             codemods: None,
             player_cell: None,
             inventory: InvView::default(),
+            pickup_sources: Default::default(),
             created_seen: None,
             marked: BTreeSet::new(),
             skip: BTreeSet::new(),
