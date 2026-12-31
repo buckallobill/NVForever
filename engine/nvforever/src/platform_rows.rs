@@ -4918,6 +4918,7 @@ scene-reflections=1
             assert!(!changed_rows(world, &baseline).contains(&row));
         }
         std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
 

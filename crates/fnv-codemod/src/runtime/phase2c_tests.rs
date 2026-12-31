@@ -76,6 +76,9 @@ fn normalize_commands(actions: &[Phase2cAction]) -> Vec<String> {
                 Phase2cCommand::SpawnWorldRef { ref_id, spec, .. } => {
                     format!("spawn:{:08x}:base={:08x}", ref_id, spec.base)
                 }
+                Phase2cCommand::ChangeSpawnEquipment { ref_id, change, .. } => {
+                    format!("equipment:{ref_id:08x}:{change:?}")
+                }
                 Phase2cCommand::InjectLeveledItem {
                     list_id,
                     item,

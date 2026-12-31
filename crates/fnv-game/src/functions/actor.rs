@@ -800,7 +800,12 @@ pub fn kill_actor(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // BodyPart::location and GECK KillActor use indices 0 (torso) through 14 (weapon).
     let limb = a.int(1).ok().filter(|location| (0..=14).contains(location) && r != FormId::PLAYER_REF);
     let cause = a.int(2).ok();
-    if g.kill_scripted(r, killer, limb, cause) {
+    let death = if r == FormId::PLAYER_REF && !g.is_dead(r) {
+        g.scripted_death_snapshot(ctx)
+    } else {
+        None
+    };
+    if g.kill_scripted(r, killer, limb, cause, death) {
         if let Some(cause) = cause {
             g.extra.entry(r).or_default().death_cause = Some(cause);
         }
@@ -1618,6 +1623,10 @@ pub fn factions_relation(g: &Game, mine: &[FormId], o: FormId) -> i64 {
 ///
 /// A flagged faction's own reaction does not count: a crime among the player's friends
 /// stays a crime.
+///
+/// With co-op's shared faction standing on, a flag that only guests' crimes set
+/// (`SharedStanding::guest_flags`) is passed over when the actor is also in a disguise's
+/// armour faction that is the player's friend and not flagged, whatever the order [design].
 pub fn player_enemy_of_factions(g: &Game, mine: &[FormId], theirs: &[FormId]) -> bool {
     player_enemy_of_factions_by(g, mine, theirs, &|x, y| reaction(g, x, y))
 }
@@ -1633,8 +1642,13 @@ pub fn player_enemy_of_factions_by(g: &Game, mine: &[FormId], theirs: &[FormId],
     if mine.iter().any(|&x| !enemy_of.contains(&x) && towards(x, 2)) {
         return false;
     }
+    let by_guests = &g.coop_standing.guest_flags;
+    let covered = g.coop_standing.on && !by_guests.is_empty() && mine.iter().any(|&x| !enemy_of.contains(&x) && g.is_disguise_armor(x) && towards(x, 3));
     for &x in mine {
         if enemy_of.contains(&x) {
+            if covered && by_guests.contains(&x) {
+                continue;
+            }
             return true;
         }
         if towards(x, 3) {

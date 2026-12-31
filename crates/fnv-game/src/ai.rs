@@ -37,6 +37,14 @@ const GET_RANDOM_PERCENT: u16 = 77;
 /// away) would otherwise cut the next one on its first frame].
 pub const CUT_TALK_WAIT: f64 = 5.0;
 
+/// Which conversation the world interrupted [design].
+pub(crate) enum CutTalk {
+    /// The active conversation on this player's screen.
+    Local,
+    /// A guest's choice stored on the host between replies.
+    Guest,
+}
+
 /// How long, in seconds of [`Game::time`] (the clock GetSecondsPassed reads), a script
 /// package whose goal was met stays the actor's current package (reading DONE) before a
 /// choice lets it go: 14.4 s, 0.12 game hours at TimeScale 30 [observed: packages.md §4,
@@ -444,6 +452,10 @@ impl<'a> Game<'a> {
                 }
                 tracing::info!("use weapon: {} {actor} takes up {} again, its volleys spent", self.data.name(actor), self.data.name(p));
                 self.restart_package_or_hold(actor, p);
+            } else if let Some(p) = package.filter(|&p| self.use_weapon_kill_unfinished(actor, p)) {
+                // A scripted kill whose volleys left its target alive (#10965).
+                tracing::info!("use weapon: {} {actor} fires on in {}: its volleys are spent and its target lives", self.data.name(actor), self.data.name(p));
+                self.fire_on(actor, p);
             }
             return;
         }
@@ -701,6 +713,7 @@ impl<'a> Game<'a> {
     /// runs until that periodic choice, so a Find on its way to a greeting ends by its own rule
     /// (`fnv-ai`'s talk tests) [design].
     pub(crate) fn let_go_talked_package(&mut self, actor: FormId, through: Option<FormId>) {
+        self.cut_talks.remove(&actor);
         if !self.runs_packages() || self.is_dead(actor) {
             return;
         }
@@ -727,13 +740,23 @@ impl<'a> Game<'a> {
     /// [design, #10678: in the original the world stands still behind a conversation and
     /// cannot cut one; before, a talk cut before its line's script ran was marked as had, and
     /// its package was left out for as long as its conditions passed].
-    pub(crate) fn offer_cut_talk_again(&mut self, actor: FormId, through: Option<FormId>) -> bool {
+    pub(crate) fn offer_cut_talk_again(&mut self, actor: FormId, through: Option<FormId>, source: CutTalk) -> bool {
         if !self.runs_packages() || through.is_some() || self.is_dead(actor) {
             return false;
         }
-        let Some(p) = self.extra.get(&actor).and_then(|e| e.current_package.filter(|p| e.script_package != Some(*p))) else { return false };
+        let Some(e) = self.extra.get(&actor) else { return false };
+        let Some(p) = e.current_package.filter(|p| e.script_package != Some(*p)) else { return false };
         let for_player = self.package_def(&p).is_some_and(|d| {
-            d.ty == crate::package::PackageType::Dialogue && d.target.map(|t| t.kind) == Some(crate::package::TargetKind::Reference(Some(FormId::PLAYER_REF)))
+            if d.ty != crate::package::PackageType::Dialogue {
+                return false;
+            }
+            match source {
+                CutTalk::Local => d.target.map(|t| t.kind) == Some(TargetKind::Reference(Some(FormId::PLAYER_REF))),
+                // Only an unfinished greeting on the host can still be due after a guest's talk.
+                CutTalk::Guest => {
+                    !e.package_goal_met && !d.dialogue.is_some_and(|talk| talk.say_to) && self.package_target(actor, d) == Some(FormId::PLAYER_REF)
+                }
+            }
         });
         if !for_player || self.check_package(actor, p) != PackageCheck::Valid {
             return false;

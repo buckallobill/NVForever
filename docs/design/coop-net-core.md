@@ -267,3 +267,20 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
 - The angles go only to guests that agreed to the feature; the others get the same blast
   without them (`Session::send_reliable`), as with the award number of feature 8652. A guest
   sends none: only its own player's blasts leave its game, and no script placed those.
+
+## A guest's items through the traps (`#10904` optional feature `10904`) [design]
+
+- `engine/nvf-coop/features/item-crossings.wire` (`10904 1 optional`): one more message of
+  the reliable trap item (`nvf_coop::repl::Trap::Crossed`, tag 6): the trap's reference and
+  the item's, each `u32`, neither 0 nor the same. Guest to host only.
+- The guest sends it when an item it dropped, carries or has just let go of comes into the
+  volume of a trap's model in its game, at most once a second for a trap and an item. A drop
+  is named by the number the host gave it, so one that falls through a trap goes to the host
+  at once, not when it lies still, and the message follows the host's answer.
+- The host takes it for an item and a trap loaded in the guest's space, the guest and the
+  item within 2,048 units of the trap (`coop::checks::crossed`), when the reference named
+  has a trap's volume. The item then enters the trap once, unless the host's own copy came
+  into it within the last second.
+- **An older peer.** The feature is optional, so both still play together. A guest with an
+  older host sends nothing and its drops go when at rest; a host with an older guest hears
+  nothing. Either way it is as before: a guest's item through a tripwire sets nothing off.

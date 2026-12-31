@@ -45,6 +45,8 @@ pub mod kind {
     /// Both ways: an impact (a bullet's spark, decal, blood and sound) that took place in the
     /// sender's world ([`super::Impact`]).
     pub const IMPACT: u8 = 0x18;
+    /// NPC barter and repair, independent of shared loot (issue #6396).
+    pub const VENDOR: u8 = 0x19;
 }
 
 /// What an inventory entry carries beyond its base form, as the game's inventory keeps it
@@ -671,7 +673,8 @@ pub enum Loose {
     /// Host to guest: the guest's `Took` of `reference` was first and in reach: the pickup
     /// is the guest's, and only now does the item go into its inventory (the guest holds
     /// the units its game picked up until this or a [`Loose::Refused`] comes).
-    Granted { reference: u32 },
+    /// A vendor may already have sold part of a placed stack.
+    Granted { reference: u32, count: i32 },
 }
 
 pub fn pack_loose(l: &Loose) -> Vec<u8> {
@@ -706,9 +709,10 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             u(count as u32);
             data.write(&mut b);
         }
-        Loose::Granted { reference } => {
+        Loose::Granted { reference, count } => {
             u(4);
             u(reference);
+            u(count as u32);
         }
     }
     b
@@ -731,7 +735,7 @@ pub fn unpack_loose(item: &[u8]) -> Option<Loose> {
         1 => Loose::Made { local: r.u32()?, host: r.u32()? },
         2 => Loose::Took { reference: r.u32()? },
         3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()?, data: ItemData::read(&mut r)? },
-        4 => Loose::Granted { reference: r.u32()? },
+        4 => Loose::Granted { reference: r.u32()?, count: r.i32().filter(|n| *n > 0)? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -905,6 +909,10 @@ pub enum Trap {
     /// Host to disarmer only. Zero item means the reward is in the world.
     /// Otherwise grant this item directly, retaining its owner (zero for none).
     Disarmed { reference: u32, item: u32, owner: u32 },
+    /// Guest to host: the guest's item `item` (one it dropped, carries or threw, by the
+    /// host's number) came into the volume of the trap `trap` in the guest's game. The host
+    /// lets it enter the trap once. Only with feature 10904 (`features/item-crossings.wire`).
+    Crossed { trap: u32, item: u32 },
 }
 
 pub fn pack_trap(t: &Trap) -> Vec<u8> {
@@ -937,6 +945,11 @@ pub fn pack_trap(t: &Trap) -> Vec<u8> {
             u(reference);
             u(item);
             u(owner);
+        }
+        Trap::Crossed { trap, item } => {
+            u(6);
+            u(trap);
+            u(item);
         }
         Trap::Fuse { reference, millis } => {
             u(3);
@@ -982,6 +995,11 @@ pub fn unpack_trap(item: &[u8]) -> Option<Trap> {
             let (reference, item, owner) = (r.u32()?, r.u32()?, r.u32()?);
             if reference == 0 || (item == 0 && owner != 0) { return None; }
             Trap::Disarmed { reference, item, owner }
+        }
+        6 => {
+            let (trap, item) = (r.u32()?, r.u32()?);
+            if trap == 0 || item == 0 || trap == item { return None; }
+            Trap::Crossed { trap, item }
         }
         _ => return None,
     };
@@ -1361,6 +1379,10 @@ impl Shadow {
         if self.held.get(&key) == Some(value) {
             return false;
         }
+        // The next pose may arrive several ticks after the new life.
+        if matches!(value, Value::Life { .. }) {
+            self.forget_pose(reference);
+        }
         self.owed.remove(&key);
         self.held.insert(key, value.clone());
         true
@@ -1391,6 +1413,11 @@ impl Shadow {
     /// go again among them.
     pub fn told(&self, comp: u8) -> impl Iterator<Item = (u32, &Value)> {
         self.held.iter().chain(&self.owed).filter(move |((_, c), _)| *c == comp).map(|((r, _), v)| (*r, v))
+    }
+
+    /// A rise or a new push can end a rest without changing life.
+    pub fn forget_pose(&mut self, reference: u32) {
+        self.held.remove(&(reference, comp::POSE));
     }
 
     /// The references the guest holds a value of component `comp` for, as sent.
@@ -1632,7 +1659,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::VENDOR];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1641,11 +1668,27 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_pose_after_a_life_change_is_new_even_on_a_later_tick() {
+        let mut s = Shadow::default();
+        let pose = Value::Pose { bones: vec![] };
+        assert!(s.take(1, &Value::Life { dead: false }));
+        assert!(s.take(1, &pose));
+        assert!(!s.take(1, &Value::Life { dead: false }));
+        assert!(!s.take(1, &pose));
+        s.forget_pose(1);
+        assert!(s.take(1, &pose));
+        assert!(!s.take(1, &pose));
+        assert!(s.take(1, &Value::Life { dead: true }));
+        assert!(!s.take(1, &Value::Life { dead: true }));
+        assert!(s.take(1, &pose));
+    }
+
     /// Piece 1's kinds are 0x00-0x0F and the world's 0x10-0x2F; every one is a kind the
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::VENDOR];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
@@ -1668,6 +1711,7 @@ mod tests {
             Trap::Disarm { reference: 18, pick_up: true },
             Trap::Disarmed { reference: 17, item: 0, owner: 0 },
             Trap::Disarmed { reference: 18, item: 19, owner: 20 },
+            Trap::Crossed { trap: 0x0016_5269, item: 0xFF00_0003 },
         ];
         for t in all {
             assert_eq!(unpack_trap(&pack_trap(&t)), Some(t));
@@ -1687,6 +1731,9 @@ mod tests {
         bad[9] = 2;
         assert_eq!(unpack_trap(&bad), None);
         assert_eq!(unpack_trap(&pack_trap(&Trap::Disarmed { reference: 17, item: 0, owner: 1 })), None);
+        for (trap, item) in [(0, 5), (5, 0), (5, 5)] {
+            assert_eq!(unpack_trap(&pack_trap(&Trap::Crossed { trap, item })), None, "no trap, no item, or one and the same");
+        }
         assert_eq!(unpack_trap(&[kind::TRAP, 9, 0, 0, 0]), None, "a tag there is not");
         assert_eq!(unpack_trap(&[kind::TRAP, 0, 0, 0, 0, 0, 2, 0, 0]), None, "a flag that is neither 0 nor 1");
         assert_eq!(unpack_trap(&[kind::TRAP, 3, 0, 0, 0, 1, 0, 0, 0, 0, 0, 1, 0]), None, "a fuse past 65 seconds");
@@ -2078,7 +2125,7 @@ mod tests {
             Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3, data: ItemData::default() },
             Loose::Dropped { local: 3, base: 0x15169, count: 1, cell: 0x33, pos: [1.0; 3], rot: [0.0; 3], data: DAMAGED },
             Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 1, data: DAMAGED },
-            Loose::Granted { reference: 0xFF00_0042 },
+            Loose::Granted { reference: 0xFF00_0042, count: 3 },
             // An empty magazine is a magazine of 0, not no magazine.
             Loose::Dropped { local: 4, base: 0x15169, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData { magazine: Some(0), ..DAMAGED } },
         ];
@@ -2090,6 +2137,10 @@ mod tests {
             long.push(0);
             assert_eq!(unpack_loose(&long), None, "trailing bytes");
             assert!(unpack_carry(&b).is_none() && unpack_changes(&b).is_none());
+        }
+        for count in [0, -1] {
+            let grant = Loose::Granted { reference: 42, count };
+            assert!(unpack_loose(&pack_loose(&grant)).is_none());
         }
         for bad in [f32::NAN, f32::NEG_INFINITY] {
             let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3], data: ItemData::default() };

@@ -880,11 +880,7 @@ fn first_start(path: &Path) -> (bool, bool) {
 /// The INI at `path` marked as started with (`fnv_install::FIRST_START_KEY`), on every
 /// machine, so only the first start counts.
 fn mark_started(path: &Path) {
-    let done = std::fs::read_to_string(path)
-        .map_err(|e| e.to_string())
-        .and_then(|t| fnv_install::guard_write(path, None).map(|_| t).map_err(|e| e.to_string()))
-        .and_then(|t| fnv_install::write_whole(path, fnv_install::after_first_start(&t).as_bytes()).map_err(|e| e.to_string()));
-    if let Err(e) = done {
+    if let Err(e) = nvf_play::ini_file::edit(path, "first start", fnv_install::after_first_start) {
         warn!("first start: {} not marked as started with: {e}", path.display());
     }
 }

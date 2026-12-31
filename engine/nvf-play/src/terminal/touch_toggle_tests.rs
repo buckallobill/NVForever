@@ -93,6 +93,7 @@ fn registered_terminal_switch_restores_from_ini_without_replacing_legacy_prefere
     tap(&mut restored, w, at(&app, 14));
     assert_eq!(restored.world().resource::<TerminalStats>().guesses, 0);
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 
@@ -175,5 +176,6 @@ fn standalone_restored_terminal_on_accepts_fresh_contact_without_a_wrapper_take(
     assert_eq!(hacking(&app).puzzle.state, GameState::Granted);
     assert_eq!(app.world().resource::<TerminalStats>().hacked, 1);
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

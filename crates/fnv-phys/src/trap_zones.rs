@@ -83,6 +83,16 @@ impl PhysWorld {
         std::mem::take(&mut self.zones.events)
     }
 
+    /// Reference `item` came into the volume of `trap` in another player's game (co-op, a
+    /// guest's item, #10904): it crossed it here too. False when `trap` has no volume here.
+    pub fn crossed_elsewhere(&mut self, trap: u32, item: u32) -> bool {
+        let known = self.zones.built.iter().any(|z| z.0 == trap);
+        if known {
+            self.zones.events.crossed.insert((trap, item));
+        }
+        known
+    }
+
     /// Whether body `object` of reference `form_id` can set off a trap, by the layer its
     /// own model gives it ([`layer_sets_off_traps`]), whatever a script has made of it
     /// since. A body this world knows no such layer of can.
@@ -324,6 +334,10 @@ mod tests {
             w.add_ref(&pose(ITEM, [0.0; 3]), &[object([2.0; 3], Motion::Dynamic)]);
             assert_eq!(w.take_zone_events().arrived.contains(&ITEM), arrived);
         }
+        // Another player's game saw one cross: reported once, for a volume there is.
+        assert!(w.crossed_elsewhere(TRAP, 0x32) && !w.crossed_elsewhere(0x11, 0x32));
+        assert_eq!(w.take_zone_events().crossed, BTreeSet::from([(TRAP, 0x32)]));
+        assert!(w.take_zone_events().crossed.is_empty());
         w.set_zones(Vec::new());
         w.step();
         assert_eq!(w.take_zone_events(), ZoneEvents::default());

@@ -35,7 +35,7 @@ use crate::carry::{Activity, AiEvent};
 use crate::{goal, Ai};
 use fnv_game::game::Game;
 use fnv_game::idles::IdleSource;
-use fnv_game::rearm::{Fetch, Leg, Rank, Take};
+use fnv_game::rearm::{Fetch, Holder, Leg, Rank, Take};
 use fnv_nav::{NavGraph, Place};
 use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
@@ -107,6 +107,19 @@ struct Found {
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Whether `r` lies too far from `feet` to be looked at, by its position alone. `false` for
+/// one whose position is not known: [`Ai::look_for_weapon`] leaves it out itself.
+pub(crate) fn out_of_reach(game: &Game, r: FormId, feet: [f32; 3], reach: f32) -> bool {
+    let at = match game.world.peek(r) {
+        Some(s) => s.pos,
+        None => match game.world.placed.get(r) {
+            Some(p) => p.pos,
+            None => return false,
+        },
+    };
+    flat(at, feet) > reach || (at[2] - feet[2]).abs() > REACH_HEIGHT
 }
 
 /// Whether a weapon of rank `found` is worth a fetch over `held` (`None`: no usable
@@ -232,6 +245,11 @@ impl Ai {
         let mut ammo: Vec<Leg> = Vec::new();
         let forms = game.world.forms;
         for r in crate::errand::cells_around(game, feet, reach) {
+            // Nearly all that the cells round it hold lies out of reach, and where a
+            // reference lies is the cheapest to ask, so that comes first [engineering choice].
+            if out_of_reach(game, r, feet.pos, reach) {
+                continue;
+            }
             if r == actor || given_up.contains(&r) || !game.present(r) {
                 continue;
             }
@@ -294,6 +312,8 @@ impl Ai {
             }
         }
         let mut out: Option<Found> = None;
+        // Its combat style and skills are asked once for all the weapons found.
+        let mut holder = Holder::default();
         for (weapon, condition, leg) in weapons {
             let accepted = game.accepted_ammo(weapon);
             let mut legs = vec![leg];
@@ -309,7 +329,7 @@ impl Ai {
                     legs.push(source);
                 }
             }
-            let Some(rank) = game.weapon_rank(actor, weapon, condition, true) else { continue };
+            let Some(rank) = game.weapon_rank_by(actor, &mut holder, weapon, condition, true) else { continue };
             if !worth_fetching(rank, held) {
                 continue;
             }

@@ -4947,16 +4947,8 @@ impl SettingsTabStore {
 
 /// `[UI] <key>=<value>` written into the INI at `path`, its other lines kept.
 fn write_ui(path: &Path, key: &str, value: &str) -> Result<(), String> {
-    fnv_install::guard_write(path, None).map_err(|e| e.to_string())?;
-    let old = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, fnv_install::ini_set(&old, TAB_SECTION, key, value)).map_err(|e| format!("{}: {e}", path.display()))
+    let (key, value) = (key.to_string(), value.to_string());
+    crate::ini_file::edit(path, "settings page", move |old| fnv_install::ini_set(old, TAB_SECTION, &key, &value))
 }
 
 /// Read the kept tab, the categories' state and the Tweaks group at start (module notes).

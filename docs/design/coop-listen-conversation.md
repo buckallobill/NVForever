@@ -30,7 +30,8 @@ script reads the guest's own values), and when a listener comes or goes the
 guest asks for its list again (`Request::Refresh`, `Game::party_refresh`), which the host
 builds from the same line with the new values, saying nothing and running no script. The
 choices stay on screen and can be picked meanwhile; a refresh the host was too busy for or
-did not answer is asked again. The
+did not answer is asked again. The guest sends the same request before it says a trade or a
+service line of its own, and the host refuses when the speaker died or fights (#10630). The
 host's own listeners lend to the host's own conversation only: a guest's run on the host
 sets the host's boost and offered line aside (`Game::party_swap`).
 

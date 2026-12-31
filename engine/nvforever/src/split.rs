@@ -1686,6 +1686,7 @@ fn start_p2(dir: &Path, (at, size): (IVec2, UVec2), game: Option<&PremadeData>) 
     let theirs = fnv_install::EngineHome::new(&home);
     std::fs::create_dir_all(theirs.saves()).map_err(|e| NotStarted::io(&theirs.saves(), e))?;
     // Player 2 plays with player 1's settings (the game's folder among them) and load order.
+    nvf_play::ini_file::finish(nvf_play::ini_file::FINISH_WAIT);
     let _ = std::fs::copy(mine.config_file(), theirs.config_file());
     if mine.plugins_file().is_file() {
         let _ = std::fs::copy(mine.plugins_file(), theirs.plugins_file());

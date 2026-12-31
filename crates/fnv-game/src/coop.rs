@@ -1447,6 +1447,50 @@ impl Game<'_> {
         choices.iter().any(|c| self.guest_offers(c))
     }
 
+    /// An owned box is a stock fallback, not evidence that its owner trades.
+    /// Dialogue can open a shop even when the actor sells no item categories.
+    pub fn guest_barter_vendor(&mut self, actor: FormId) -> bool {
+        use crate::services::*;
+        let items = WEAPONS | ARMOR | ALCOHOL | BOOKS | FOOD | CHEMS | STIMPAKS | MISC;
+        self.services(actor) & items != 0 || self.merchant_container(actor).is_some()
+            || self.guest_menu(actor, SHOW_BARTER_MENU)
+    }
+
+    pub fn guest_repair_vendor(&mut self, actor: FormId) -> bool {
+        self.services(actor) & crate::services::REPAIR != 0 || self.guest_menu(actor, SHOW_REPAIR_MENU)
+    }
+
+    /// Follow the speaker's choices and learned topics (e.g. Cliff's store).
+    /// A doctor, cashier or Caravan line alone authorizes neither menu.
+    fn guest_menu(&mut self, actor: FormId, opcode: u16) -> bool {
+        let data = self.data;
+        let opens = |def: &InfoDef| def.begin.into_iter().chain(def.end).any(|unit| {
+            let mut calls = BTreeMap::new();
+            crate::intro::calls(&data.unit(unit).program, &mut calls);
+            calls.contains_key(&opcode)
+        });
+        // The guest may have different learned topics or player conditions. A menu
+        // explicitly assigned to this speaker need not be in the host's choices.
+        let base = crate::functions::base_of(self, actor);
+        if self.guest_lines().iter().filter_map(|id| data.infos.get(id)).any(|def| {
+            def.speaker.is_some_and(|s| s == actor || Some(s) == base) && opens(def)
+        }) {
+            return true;
+        }
+        let Some(greeting) = data.greeting else { return false };
+        let mut pending = self.guest_opening(actor, greeting);
+        let mut seen = BTreeSet::new();
+        while let Some(choice) = pending.pop() {
+            if !seen.insert(choice.info) || !self.guest_lines().contains(&choice.info) { continue; }
+            let Some(def) = data.infos.get(&choice.info) else { continue };
+            if opens(def) { return true; }
+            for &topic in def.choices.iter().chain(&def.add_topics) {
+                pending.extend(self.offer_topic(actor, topic));
+            }
+        }
+        false
+    }
+
     /// Whether `c` gives a guest something to do: not the game's GOODBYE and not a line of
     /// the speaker's own that only takes leave ([`only_takes_leave`]), which
     /// [`Game::guest_choices`] keeps as the way out.

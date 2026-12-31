@@ -29,6 +29,10 @@ use rand_core::RngCore;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
+mod choosing;
+pub(crate) use choosing::TriedOrder;
+use choosing::{Choosing, QuestGate};
+
 /// The Editor ID of the speech challenge's failure topic (DIAL 0x000000FD in both masters)
 /// [documented: GECK wiki Topics Tab; observed: FalloutNV.esm, Fallout3.esm].
 pub const SPEECH_CHALLENGE_FAILURE: &str = "SpeechChallengeFailure";
@@ -302,14 +306,18 @@ pub enum Blocked {
 /// the first line without the flag, or through the first one with Random End
 /// ([`Game::select_line`], rule 3). Shared by the game and the debugger.
 pub(crate) fn group_end(dv: &crate::dialogue_edits::DialogueView, lines: &[FormId], at: usize) -> usize {
-    let flag = |i: &FormId, f: u16| dv.info(i).is_some_and(|d| d.has(f));
-    if !flag(&lines[at], info_flag::RANDOM) {
+    group_end_by(lines.len(), at, |k, f| dv.info(&lines[k]).is_some_and(|d| d.has(f)))
+}
+
+/// [`group_end`] over `len` lines, `flag` telling whether the line at a place has a flag.
+fn group_end_by(len: usize, at: usize, flag: impl Fn(usize, u16) -> bool) -> usize {
+    if !flag(at, info_flag::RANDOM) {
         return at + 1;
     }
     let mut end = at;
-    while end < lines.len() && flag(&lines[end], info_flag::RANDOM) {
+    while end < len && flag(end, info_flag::RANDOM) {
         end += 1;
-        if flag(&lines[end - 1], info_flag::RANDOM_END) {
+        if flag(end - 1, info_flag::RANDOM_END) {
             break;
         }
     }
@@ -378,21 +386,21 @@ impl<'a> Game<'a> {
     /// their own; their quest vDialogueEDE has GetIsID on the three ED-Es, so its ED-E
     /// says them].
     pub(crate) fn fixed_speaker_refuses(&self, def: &InfoDef, speaker: FormId) -> bool {
-        let quest_names = def
-            .quest
-            .and_then(|q| self.data.quests.get(&q))
-            .is_some_and(|q| q.conditions.iter().any(is_own_speaker_condition));
-        def.speaker.is_some_and(|s| !def.conditions.iter().any(is_own_speaker_condition) && !quest_names && s != speaker && Some(s) != crate::functions::base_of(self, speaker))
+        // Most lines name no fixed speaker: the quest's conditions are looked at last.
+        let Some(s) = def.speaker else { return false };
+        if s == speaker || Some(s) == crate::functions::base_of(self, speaker) || def.conditions.iter().any(is_own_speaker_condition) {
+            return false;
+        }
+        !def.quest.and_then(|q| self.data.quests.get(&q)).is_some_and(|q| q.conditions.iter().any(is_own_speaker_condition))
     }
 
     /// Whether every line of `topic` ([`GameData::lines_tried`]) fails the fixed-speaker
     /// check for `speaker` ([`Game::fixed_speaker_refuses`]), decided from the data alone:
     /// the case in which a script's Say or SayTo says a fixed speaker's line in the
     /// speaker's stead ([`Game::say_by_script`]). A topic with no lines is not one.
-    pub(crate) fn no_line_for_speaker(&self, speaker: FormId, topic: FormId) -> bool {
-        let data = self.data;
+    pub(crate) fn no_line_for_speaker(&mut self, speaker: FormId, topic: FormId) -> bool {
         let dv = self.dialogue_view();
-        let lines = data.lines_tried(topic);
+        let lines = self.tried(topic);
         !lines.is_empty() && lines.iter().all(|i| dv.info(i).is_some_and(|def| self.fixed_speaker_refuses(def, speaker)))
     }
 
@@ -416,18 +424,37 @@ impl<'a> Game<'a> {
 
     /// [`Game::line_verdict`]; with `spent`, as if a Say Once line had not been said yet.
     fn line_verdict_after(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says, spent: bool) -> Result<Vec<CondResult>, Blocked> {
+        self.line_rules(speaker, listener, info, says, spent, None)
+    }
+
+    /// The rules of [`Game::line_verdict_after`]. With `now`, one line of a choice among
+    /// several ([`Game::select_among`]), of which only whether it can be said is asked: what
+    /// the lines before it settled is not asked again ([`Choosing`]), and the evaluated
+    /// conditions of the answer are left empty. `speaker` and `listener` are those of the
+    /// whole choice.
+    fn line_rules(&mut self, speaker: FormId, listener: Option<FormId>, info: FormId, says: Says, spent: bool, mut now: Option<&mut Choosing>) -> Result<Vec<CondResult>, Blocked> {
         let data = self.data;
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return Err(Blocked::NotALine) };
-        let listener = listener.map(|l| self.conditions_target(l));
+        let listener = match now.as_deref_mut() {
+            Some(n) => n.listener(self, listener),
+            None => listener.map(|l| self.conditions_target(l)),
+        };
         if !spent && def.say_once && self.said_once(info) {
             return Err(Blocked::SaidOnce);
         }
         // Low / High Intelligence lines: for a dim player, and for one who is not
         // ([`Game::player_dim`]).
         let (low, high) = (def.has(info_flag::LOW_INTELLIGENCE), def.has(info_flag::HIGH_INTELLIGENCE));
-        if (low || high) && self.player_dim() != low {
-            return Err(Blocked::Intelligence { low });
+        if low || high {
+            let dim = self.player_dim();
+            // It reads an actor value, which may bring the player's effects up to date first.
+            if let Some(n) = now.as_deref_mut() {
+                n.forget();
+            }
+            if dim != low {
+                return Err(Blocked::Intelligence { low });
+            }
         }
         if def.has(info_flag::SAY_ONCE_A_DAY) {
             if let Some(&at) = self.said_day.get(&speaker).and_then(|m| m.get(&info)) {
@@ -441,17 +468,36 @@ impl<'a> Game<'a> {
             return Err(Blocked::Speaker(s));
         }
         if let Some(q) = def.quest {
-            // A save can hold a running quest that no plugin defines any more (deleted, or its
-            // plugin gone): its conditions, which said whose the line is, are gone too.
-            if !data.quests.contains_key(&q) || !self.quests.get(&q).is_some_and(|s| s.running) {
-                return Err(Blocked::QuestNotRunning(q));
-            }
-            // A list a script changed (One111's SetConditionFormThree… with −1, `crate::nvse_one111`).
-            let quest_conds = data.quests.get(&q).map(|d| self.condition_list(crate::ext_state::nvse_one111::ListKey::Three(q, -1, 0), &d.conditions));
-            if let Some(c) = quest_conds.filter(|c| !c.is_empty()) {
-                let r = self.eval_conditions(&c, Some(speaker), listener, &format!("QUST {q} dialogue"));
-                if !crate::cond::combine_results(&r) {
-                    return Err(Blocked::QuestConditions(q, r));
+            match now.as_deref().and_then(|n| n.quest(q)) {
+                Some(QuestGate::Open) => {}
+                Some(QuestGate::NotRunning) => return Err(Blocked::QuestNotRunning(q)),
+                Some(QuestGate::Refuses) => return Err(Blocked::QuestConditions(q, Vec::new())),
+                None => {
+                    // A save can hold a running quest that no plugin defines any more (deleted, or its
+                    // plugin gone): its conditions, which said whose the line is, are gone too.
+                    if !data.quests.contains_key(&q) || !self.quests.get(&q).is_some_and(|s| s.running) {
+                        if let Some(n) = now.as_deref_mut() {
+                            n.keep_quest(q, QuestGate::NotRunning, listener);
+                        }
+                        return Err(Blocked::QuestNotRunning(q));
+                    }
+                    // A list a script changed (One111's SetConditionFormThree… with −1, `crate::nvse_one111`).
+                    let quest_conds = data.quests.get(&q).map(|d| self.condition_list(crate::ext_state::nvse_one111::ListKey::Three(q, -1, 0), &d.conditions));
+                    let label = || format!("QUST {q} dialogue");
+                    if let Some(n) = now.as_deref_mut() {
+                        let answer = self.settle_conditions(quest_conds.as_deref().unwrap_or_default(), Some(speaker), listener, &label, n);
+                        if answer.settled {
+                            n.keep_quest(q, if answer.passed { QuestGate::Open } else { QuestGate::Refuses }, listener);
+                        }
+                        if !answer.passed {
+                            return Err(Blocked::QuestConditions(q, Vec::new()));
+                        }
+                    } else if let Some(c) = quest_conds.filter(|c| !c.is_empty()) {
+                        let r = self.eval_conditions(&c, Some(speaker), listener, &label());
+                        if !crate::cond::combine_results(&r) {
+                            return Err(Blocked::QuestConditions(q, r));
+                        }
+                    }
                 }
             }
         }
@@ -462,16 +508,29 @@ impl<'a> Game<'a> {
         // their quest vDialogueEDE has GetIsID on the three ED-Es, voice type RobotEDE
         // lacks the flag; hypothesis: the original counts the quest's conditions, since
         // its ED-E says them] (#2378, docs/spec-notes/actor-flags.md §9).
-        if says != Says::Station && speaker != FormId::PLAYER_REF && def.speaker.is_none() && self.voice_without_default(speaker) {
+        if says != Says::Station && speaker != FormId::PLAYER_REF && def.speaker.is_none() {
+            let without_default = match now.as_deref_mut() {
+                Some(n) => n.who(self, speaker).voice.is_some_and(|v| data.voices_without_default.contains(&v)),
+                None => self.voice_without_default(speaker),
+            };
             let gate = |c: &crate::cond::Condition| VOICE_GATE_FUNCTIONS.contains(&c.function);
-            let quest_gates = def.quest.and_then(|q| data.quests.get(&q)).is_some_and(|q| q.conditions.iter().any(gate));
-            if !quest_gates && !def.conditions.iter().any(gate) {
+            let quest_gates = || def.quest.and_then(|q| data.quests.get(&q)).is_some_and(|q| q.conditions.iter().any(gate));
+            if without_default && !quest_gates() && !def.conditions.iter().any(gate) {
                 return Err(Blocked::VoiceType);
             }
         }
         // A list a script changed (One111's SetConditionFormOne…, `crate::nvse_one111`).
         let conds = self.condition_list(crate::ext_state::nvse_one111::ListKey::One(info), &def.conditions);
-        let label = format!("INFO {info}");
+        let label = || format!("INFO {info}");
+        if let Some(n) = now {
+            let passed = if listener == Some(FormId::PLAYER_REF) {
+                self.with_listen_boost(|g| g.settle_conditions(&conds, Some(speaker), listener, &label, n)).passed
+            } else {
+                self.settle_conditions(&conds, Some(speaker), listener, &label, n).passed
+            };
+            return if passed { Ok(Vec::new()) } else { Err(Blocked::Conditions(Vec::new())) };
+        }
+        let label = label();
         // Co-op: listeners' skills count in this player's lines (`crate::coop_listen`).
         let r = if listener == Some(FormId::PLAYER_REF) {
             self.with_listen_boost(|g| g.eval_conditions(&conds, Some(speaker), listener, &label))
@@ -538,8 +597,7 @@ impl<'a> Game<'a> {
 
     /// [`Game::select_line_where`] for an actor or a radio station ([`Game::can_say_as`]).
     pub(crate) fn select_line_as(&mut self, speaker: FormId, listener: Option<FormId>, topic: FormId, keep: impl Fn(&InfoDef) -> bool, says: Says) -> Option<FormId> {
-        let data = self.data;
-        let lines = data.lines_tried(topic);
+        let lines = self.tried(topic);
         self.select_among(speaker, listener, &lines, &keep, says)
     }
 
@@ -589,12 +647,17 @@ impl<'a> Game<'a> {
         // Once for all the lines: a talking activator listens as its talking actor
         // ([`Game::line_verdict`], [`Game::conditions_target`]).
         let listener = listener.map(|l| self.conditions_target(l));
-        let kept = |i: &FormId| !passed_over.contains(i) && dv.info(i).is_some_and(keep);
+        let defs: Vec<Option<&InfoDef>> = lines.iter().map(|i| dv.info(i)).collect();
+        // What one line settles about the speaker and the quests holds for the next ones.
+        let mut now = Choosing::default();
         let mut at = 0;
         while at < lines.len() {
-            let end = group_end(&dv, lines, at);
+            let end = group_end_by(lines.len(), at, |k, f| defs[k].is_some_and(|d| d.has(f)));
             // A plain line is a group of one; a Random pool may be more.
-            let sayable: Vec<FormId> = lines[at..end].iter().copied().filter(|i| kept(i) && self.can_say_as(speaker, listener, *i, says)).collect();
+            let sayable: Vec<FormId> = (at..end)
+                .filter(|&k| !passed_over.contains(&lines[k]) && defs[k].is_some_and(keep) && self.line_rules(speaker, listener, lines[k], says, false, Some(&mut now)).is_ok())
+                .map(|k| lines[k])
+                .collect();
             let fresh: Vec<FormId> = sayable.iter().copied().filter(|i| !stale.contains(i)).collect();
             let sayable = if fresh.is_empty() { sayable } else { fresh };
             match sayable.len() {
@@ -2264,12 +2327,16 @@ impl<'a> Game<'a> {
     /// script runs again when it is said again.
     fn keep_unanswered_line(&mut self, speaker: FormId) {
         let Some(info) = self.last_line_said else { return };
-        let dv = self.dialogue_view();
-        let unanswered = dv.info(&info).is_some_and(|d| d.say_once && !d.choices.is_empty() && !d.has(info_flag::GOODBYE));
-        if unanswered && self.said.contains(&(speaker, info)) {
+        if self.unanswered_info(speaker, info) {
             self.said.remove_info(info);
             tracing::info!("dialogue: {} {info} was cut off before its choices were answered: it may be said again", self.data.name(speaker));
         }
+    }
+
+    /// A stored Party offer has its own last line and keeps its completed results.
+    pub(crate) fn unanswered_info(&self, speaker: FormId, info: FormId) -> bool {
+        self.dialogue_view().info(&info).is_some_and(|d| d.say_once && !d.choices.is_empty() && !d.has(info_flag::GOODBYE))
+            && self.said.contains(&(speaker, info))
     }
 
     /// The line being said is about to be cut by an end that is ours alone
@@ -2331,8 +2398,7 @@ impl<'a> Game<'a> {
         // Its Dialogue package is done with the conversation (#6807), unless that went
         // through a talking activator (#10301) or the world cut it short (#10678).
         let cut = matches!(reason, ended::BROKEN | ended::COMBAT | ended::ACTOR_GONE);
-        if !(cut && self.offer_cut_talk_again(c.actor, c.through)) {
-            self.cut_talks.remove(&c.actor);
+        if !(cut && self.offer_cut_talk_again(c.actor, c.through, crate::ai::CutTalk::Local)) {
             self.let_go_talked_package(c.actor, c.through);
         }
         // A force greet held by the last line's end script ([`Game::hold_force_greet`]),

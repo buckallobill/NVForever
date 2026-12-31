@@ -144,6 +144,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::LOOT), Box::new(LootRule));
+    add(Kind::Item(kind::VENDOR), Box::new(VendorRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
     add(Kind::Item(kind::IMPACT), Box::new(ImpactRule));
     add(Kind::Item(kind::PERKS), Box::new(PerksRule));
@@ -315,7 +316,7 @@ pub fn check_impact(ctx: &Ctx, i: &Impact) -> Verdict {
 /// A guest's mine messages (module notes).
 pub fn check_trap(ctx: &Ctx, t: &Trap) -> Verdict {
     match *t {
-        Trap::Skills { .. } | Trap::Disarm { .. } => Verdict::Accept,
+        Trap::Skills { .. } | Trap::Disarm { .. } | Trap::Crossed { .. } => Verdict::Accept,
         Trap::Lay { proj, pos, heading, .. } => {
             if proj == 0 || !finite(&pos) || !heading.is_finite() {
                 return Verdict::Drop(Reason::Bounds);
@@ -459,6 +460,27 @@ impl Rule for LooseRule {
     }
 }
 
+struct VendorRule;
+
+impl Rule for VendorRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        use crate::vendor::Body;
+        let v = match item(subject, crate::vendor::unpack) {
+            Ok(v) => v,
+            Err(why) => return why,
+        };
+        let lines = match v.body {
+            Body::Open { .. } | Body::Close => return Verdict::Accept,
+            Body::Trade { lines, .. } | Body::Repair { lines, .. } => lines,
+            _ => return Verdict::Drop(Reason::HostOnly),
+        };
+        if ctx.forms.is_some_and(|f| lines.iter().any(|l| !f.vendor_item(l.base) || !f.item_data(l.base, &l.data))) {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        Verdict::Accept
+    }
+}
+
 /// [`check_loot`] on [`kind::LOOT`] items.
 pub struct LootRule;
 
@@ -518,6 +540,7 @@ mod tests {
     const GUN: u32 = 0x0E37;
     const KNIFE: u32 = 0x0E38;
     const BAD: u32 = 0x0BAD;
+    const CARD: u32 = 0x0C01;
 
     struct Forms;
 
@@ -532,7 +555,10 @@ mod tests {
             true
         }
         fn item(&self, form: u32) -> bool {
-            form != BAD
+            form != BAD && form != CARD
+        }
+        fn vendor_item(&self, form: u32) -> bool {
+            self.item(form) || form == CARD
         }
         /// A gun has mod slots 1 and 2 only; a knife none.
         fn item_data(&self, form: u32, data: &ItemData) -> bool {
@@ -722,6 +748,7 @@ mod tests {
         assert_eq!(check_trap(&c, &Trap::Lay { proj: 0, cell: 0, pos: [0.0; 3], heading: 0.0 }), Verdict::Drop(Reason::Bounds), "no projectile");
         assert_eq!(check_trap(&ctx(Kind::Item(kind::TRAP), None, now, None), &lay([0.0; 3])), refused(why::NO_STATE));
         assert_eq!(check_trap(&c, &Trap::Skills { explosives: 255, light_step: true }), Verdict::Accept, "clamped by the host's game side");
+        assert_eq!(check_trap(&c, &Trap::Crossed { trap: 17, item: 18 }), Verdict::Accept, "judged by the host's game side");
         // Only the host gives a mine back or counts a fuse down.
         assert_eq!(check_trap(&c, &Trap::Disarm { reference: 17, pick_up: true }), Verdict::Accept);
         assert_eq!(check_trap(&c, &Trap::Disarmed { reference: 17, item: 1, owner: 0 }), Verdict::Drop(Reason::HostOnly));
@@ -752,7 +779,7 @@ mod tests {
         assert_eq!(check_loose(&c, &Loose::Took { reference: 0xFF00_0042 }), Verdict::Accept);
         assert_eq!(check_loose(&c, &Loose::Made { local: 1, host: 2 }), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_loose(&c, &Loose::Refused { reference: 1, base: 2, count: 3, data: ItemData::default() }), Verdict::Drop(Reason::HostOnly));
-        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
+        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1, count: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
     }
 
     #[test]
@@ -977,6 +1004,28 @@ mod tests {
         // Changes are the host's.
         let change = repl::pack_changes(&[repl::Change { reference: 1, value: repl::Value::Open(true) }], 1100).remove(0);
         assert_eq!(g.admit_item(1, &change, now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
+    fn vendor_orders_are_bounded_and_only_the_host_can_grant_them() {
+        use crate::vendor::{self, Body, Line, Vendor};
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let item = |body| vendor::pack(&Vendor { merchant: 12, id: 1, body });
+        let line = Line { base: GUN, count: 1, data: ItemData { condition: Some(0.5), mods: 1, ..Default::default() } };
+        let order = |lines| item(Body::Trade { skill: 50.0, discount: 0, paid: -10, lines });
+        let bytes = order(vec![line; vendor::LINES]);
+        assert!(bytes.len() <= crate::rel::ITEM_MAX);
+        assert_eq!(g.admit_item(1, &bytes, now), Verdict::Accept);
+        let card = Line { base: CARD, count: 1, data: ItemData::default() };
+        assert!(!Forms.item(CARD));
+        assert_eq!(g.admit_item(1, &order(vec![card]), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &order(vec![Line { base: BAD, ..card }]), now), Verdict::Drop(Reason::Bounds));
+        assert!(vendor::unpack(&bytes[..bytes.len() - 1]).is_none());
+        assert!(vendor::unpack(&order(vec![line; vendor::LINES + 1])).is_none());
+        assert!(vendor::unpack(&order(vec![Line { count: i32::MIN, ..line }])).is_none());
+        assert_eq!(g.admit_item(1, &item(Body::Granted(vec![line])), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Stock { repair: None, barter: None, caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]

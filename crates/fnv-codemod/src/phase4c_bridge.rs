@@ -301,6 +301,22 @@ pub fn validate_resolved_ip(
     Ok(())
 }
 
+/// Fill `buf` with cryptographically secure random bytes from the OS RNG.
+pub fn fill_random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    getrandom::fill(buf).map_err(|e| format!("CSPRNG entropy source failed: {e}"))
+}
+
+/// Transport-framing and hop-by-hop headers managed exclusively by the host HTTP/1.1 client.
+pub fn is_host_managed_http_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("content-length")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("trailer")
+}
+
 pub fn validate_http_request(spec: &HttpRequestSpec) -> Result<ParsedEndpoint, String> {
     let endpoint = parse_http_url(&spec.url)?;
     if spec.headers.len() > MAX_HTTP_HEADERS {
@@ -323,6 +339,13 @@ pub fn validate_http_request(spec: &HttpRequestSpec) -> Result<ParsedEndpoint, S
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
         {
             return Err(format!("invalid HTTP header name {:?}", h.name));
+        }
+        if is_host_managed_http_header(&h.name) && !h.name.eq_ignore_ascii_case("content-length")
+        {
+            return Err(format!(
+                "HTTP header {:?} is managed by the host and cannot be set by code mods",
+                h.name
+            ));
         }
         if h.value.len() > MAX_HTTP_HEADER_VALUE_BYTES
             || h.value.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0)
@@ -629,5 +652,55 @@ mod tests {
                 "net.http must allow public {addr}"
             );
         }
+    }
+
+    #[test]
+    fn http_validation_rejects_framing_and_hop_by_hop_headers() {
+        for forbidden in [
+            "Transfer-Encoding",
+            "TE",
+            "Upgrade",
+            "Proxy-Connection",
+            "Keep-Alive",
+            "Trailer",
+        ] {
+            let spec = HttpRequestSpec {
+                method: HttpMethod::Post,
+                url: "http://127.0.0.1:8080/api".into(),
+                headers: vec![HttpHeader {
+                    name: forbidden.into(),
+                    value: "0".into(),
+                }],
+                body: b"payload".to_vec(),
+                timeout_ms: 1000,
+            };
+            let err = validate_http_request(&spec).unwrap_err();
+            assert!(
+                err.contains("managed by the host"),
+                "expected host-managed rejection for {forbidden}, got: {err}"
+            );
+        }
+
+        // Ordinary application headers remain accepted.
+        let ok = HttpRequestSpec {
+            method: HttpMethod::Post,
+            url: "http://127.0.0.1:8080/api".into(),
+            headers: vec![HttpHeader {
+                name: "Content-Type".into(),
+                value: "application/json".into(),
+            }],
+            body: b"{}".to_vec(),
+            timeout_ms: 1000,
+        };
+        assert!(validate_http_request(&ok).is_ok());
+    }
+
+    #[test]
+    fn csprng_fill_produces_distinct_non_zero_keys() {
+        let mut a = [0u8; 16];
+        let mut b = [0u8; 16];
+        fill_random_bytes(&mut a).unwrap();
+        fill_random_bytes(&mut b).unwrap();
+        assert_ne!(a, b);
     }
 }

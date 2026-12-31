@@ -10,16 +10,16 @@ use fnv_codemod::modifiers::{BlendMode, LayerName, OwnerScope};
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2c::{
     ActivatorTarget, AiOrderSpec, DialogueCheck, DialogueChoice, DialogueResponse, DialogueTarget,
-    EncounterSpawnerSpec, FormLayerPatch, Phase2cAction, Phase2cCommand, Phase2cHost,
-    RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, CODEMOD_RUNTIME_FORM_BASE,
-    CODEMOD_RUNTIME_FORM_END,
+    EncounterSpawnerSpec, EquipmentChange, FormLayerPatch, Phase2cAction, Phase2cCommand,
+    Phase2cHost, RuntimeFormKind, RuntimeFormSpec, SpawnRefSpec, SpawnTarget,
+    CODEMOD_RUNTIME_FORM_BASE, CODEMOD_RUNTIME_FORM_END, MAX_NPC_ITEMS,
 };
 use fnv_codemod::ScopeEvent;
 use fnv_save::{RuntimeFormBinding, RuntimeFormsSection};
 use fnv_sim::forms::{BaseData, BaseForm, Entry, Item, ItemKind, LeveledEntry};
 use fnv_sim::FormId;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// One active `.glb`/`.gltf`/`procedural:*` model swap or runtime world object visual
 /// consumed by `engine/nvforever/src/codemod_content.rs`.
@@ -105,9 +105,68 @@ pub struct ActiveCodemodVoice {
     pub duration: f32,
     /// Normalized 0.0..=1.0 amplitude envelope sampled at ~30 Hz for jaw lip-sync fallback.
     pub envelope: Vec<f32>,
+    lip: Option<VoiceLip>,
+}
+
+#[derive(Clone, Debug)]
+struct VoiceLip {
+    track: Arc<fnv_voice::Lip>,
+    seconds: f64,
+    // Negative while waiting for the device (real seconds), then clip seconds.
+    // Without an audio clock, headless callers can still tick the line.
+    playback: Option<f64>,
+}
+
+/// A jaw fallback can move an existing face. Only a loaded track needs its own.
+#[derive(Clone, Copy, Debug)]
+pub struct ActiveMouth {
+    pub weights: [f32; fnv_voice::lip::PHONEMES],
+    pub has_lip: bool,
+}
+
+// [design] Use the same package limits as facial voices in codemod_p2a.
+fn load_voice_lip(
+    bridge: &crate::codemod_p2a::Phase2aBridge,
+    owner: &str,
+    path: &str,
+) -> Option<fnv_voice::Lip> {
+    let bytes = bridge
+        .read_package_asset(owner, path, &[".lip"], 2 << 20)
+        .ok()?;
+    let declared = u32::from_le_bytes(bytes.get(4..8)?.try_into().ok()?);
+    if declared > 4 << 20 {
+        return None;
+    }
+    let mut lip = fnv_voice::Lip::parse(&bytes).ok()?;
+    if lip.frames.is_empty() {
+        return None;
+    }
+    // Bound guest weights before interpolation. Ignore head and expression channels.
+    for frame in &mut lip.frames {
+        for weight in &mut frame[..fnv_voice::lip::PHONEMES] {
+            *weight = weight.clamp(0.0, 1.0);
+        }
+    }
+    Some(lip)
 }
 
 impl ActiveCodemodVoice {
+    fn phonemes(&self) -> [f32; fnv_voice::lip::PHONEMES] {
+        let mut mouth = [0.0; fnv_voice::lip::PHONEMES];
+        if let Some(lip) = &self.lip {
+            let t = lip.playback.unwrap_or(f64::from(self.elapsed));
+            if t < 0.0 || t >= lip.seconds {
+                return mouth;
+            }
+            if let Some(frame) = lip.track.sample(t) {
+                mouth.copy_from_slice(&frame[..fnv_voice::lip::PHONEMES]);
+            }
+        } else {
+            mouth[0] = self.jaw_open();
+        }
+        mouth
+    }
+
     pub fn jaw_open(&self) -> f32 {
         if self.duration <= 0.0 || self.elapsed >= self.duration {
             return 0.0;
@@ -149,6 +208,7 @@ struct SpawnedRefRecord {
     token: HandleToken,
     ref_id: u32,
     world_ref_id: Option<u32>,
+    pending_equipment: Vec<EquipmentChange>,
     spec: SpawnRefSpec,
 }
 
@@ -211,6 +271,7 @@ fn push_pending_voice_bounded(queue: &mut Vec<CodemodVoiceRequest>, req: Codemod
 struct Phase2cState {
     next_form_id: u32,
     next_ref_id: u32,
+    legacy_refs: BTreeSet<u32>,
     world_instance: Option<u64>,
     next_av_write: u64,
     /// Durable `(mod_id, content_key) -> form_id` bindings (persisted in `runtime_forms_v1`).
@@ -220,7 +281,7 @@ struct Phase2cState {
     runtime_forms: BTreeMap<u32, RuntimeFormRecord>,
     /// Active spawned world refs.
     spawned_refs: BTreeMap<u32, SpawnedRefRecord>,
-    /// Mapping from bridge-allocated ref IDs (`0xFF80_0000..`) to actual `World::place` ref IDs (`0xFF00_0001..`).
+    /// Map each active spawn alias to its live `World::place` reference.
     bridge_to_world: BTreeMap<u32, u32>,
     /// Reverse mapping from actual `World::place` ref IDs back to bridge-allocated ref IDs.
     world_to_bridge: BTreeMap<u32, u32>,
@@ -284,7 +345,8 @@ struct Phase2cState {
     visual_epoch: u64,
 }
 
-const WORLD_REF_ALIAS_BASE: u32 = 0xFF80_0000;
+const WORLD_REF_ALIAS_BASE: u32 = fnv_sim::world::WORLD_REF_ALIASES.start;
+const WORLD_REF_ALIAS_END: u32 = fnv_sim::world::WORLD_REF_ALIASES.end;
 
 impl Phase2cState {
     fn ensure_allocators(&mut self) {
@@ -298,7 +360,8 @@ impl Phase2cState {
 
     fn actor_key(&self, id: u32) -> Option<u32> {
         self.bridge_to_world.get(&id).copied().or_else(|| {
-            (id < WORLD_REF_ALIAS_BASE || self.spawned_refs.contains_key(&id)).then_some(id)
+            let alias = (WORLD_REF_ALIAS_BASE..WORLD_REF_ALIAS_END).contains(&id);
+            (!alias || self.legacy_refs.contains(&id) || self.spawned_refs.contains_key(&id)).then_some(id)
         })
     }
 
@@ -620,12 +683,13 @@ impl Phase2cBridge {
 
     /// Reset per-world runtime overlays and pending queues on save load or new game while
     /// preserving durable `(mod_id, content_key) -> form_id` bindings.
-    pub(crate) fn reset_for_new_session(&self, world_instance: u64) {
+    pub(crate) fn reset_for_new_session(&self, world_instance: u64, legacy: impl IntoIterator<Item = u32>) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-        Self::reset_world_state(&mut st, world_instance);
+        Self::reset_world_state(&mut st, world_instance, legacy);
     }
 
-    fn reset_world_state(st: &mut Phase2cState, world_instance: u64) {
+    fn reset_world_state(st: &mut Phase2cState, world_instance: u64, legacy: impl IntoIterator<Item = u32>) {
+        st.legacy_refs = legacy.into_iter().collect();
         st.world_instance = Some(world_instance);
         st.spawned_refs.clear();
         st.bridge_to_world.clear();
@@ -883,6 +947,36 @@ impl Phase2cBridge {
     /// Return active PCM amplitude jaw-open amount (`0.0..=1.0`) for `actor`, if speaking a
     /// Code Mod `say-line` / dialogue response (resolving bridge/world ref aliases).
     pub fn jaw_open(&self, actor: u32) -> Option<f32> {
+        self.with_voice(actor, ActiveCodemodVoice::jaw_open)
+    }
+
+    /// Sample just the mouth, falling back to the usual jaw weight without a sidecar.
+    pub fn phonemes(&self, actor: u32) -> Option<[f32; fnv_voice::lip::PHONEMES]> {
+        self.with_voice(actor, ActiveCodemodVoice::phonemes)
+    }
+
+    /// Mouths keyed by drawn world reference, including silent frames of active lines.
+    pub fn active_mouths(&self) -> BTreeMap<u32, ActiveMouth> {
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut mouths = BTreeMap::new();
+        for (&id, voice) in &st.active_voices {
+            // A line may predate placement. Prefer a direct world entry, as with_voice does.
+            let actor = st.bridge_to_world.get(&id).copied().unwrap_or(id);
+            if actor == id || !st.active_voices.contains_key(&actor) {
+                mouths.insert(actor, ActiveMouth {
+                    weights: voice.phonemes(),
+                    has_lip: voice.lip.is_some(),
+                });
+            }
+        }
+        mouths
+    }
+
+    fn with_voice<T>(
+        &self,
+        actor: u32,
+        sample: impl FnOnce(&ActiveCodemodVoice) -> T,
+    ) -> Option<T> {
         let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.active_voices
             .get(&actor)
@@ -896,7 +990,7 @@ impl Phase2cBridge {
                     .get(&actor)
                     .and_then(|w| st.active_voices.get(w))
             })
-            .map(ActiveCodemodVoice::jaw_open)
+            .map(sample)
     }
 
     /// Return the most recent active subtitle from `say-line`, if any.
@@ -920,6 +1014,24 @@ impl Phase2cBridge {
         duration: f32,
         envelope: Vec<f32>,
     ) {
+        self.push_active_voice_with_lip(owner_mod_id, actor, text, duration, envelope, None);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn test_voice_lip(&self, actor: u32, lip: fnv_voice::Lip) {
+        let lip = VoiceLip { track: Arc::new(lip), seconds: 1.0, playback: None };
+        self.push_active_voice_with_lip("speaker".into(), actor, "Line".into(), 1.0, vec![], Some(lip));
+    }
+
+    fn push_active_voice_with_lip(
+        &self,
+        owner_mod_id: String,
+        actor: u32,
+        text: String,
+        duration: f32,
+        envelope: Vec<f32>,
+        lip: Option<VoiceLip>,
+    ) {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         let live_actor = st.bridge_to_world.get(&actor).copied().unwrap_or(actor);
         if !st.active_voices.contains_key(&live_actor) && st.active_voices.len() >= MAX_ACTIVE_VOICES {
@@ -941,6 +1053,7 @@ impl Phase2cBridge {
                 elapsed: 0.0,
                 duration: duration.max(0.25),
                 envelope,
+                lip,
             },
         );
     }
@@ -1019,7 +1132,7 @@ impl Phase2cBridge {
         (sets, clears)
     }
 
-    /// Translate a bridge-allocated ref ID (`0xFF80_0000..`) to its live `World::place` ref ID.
+    /// Translate a spawn alias to its live `World::place` reference.
     pub fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         self.state
             .lock()
@@ -1043,6 +1156,23 @@ impl Phase2cBridge {
 }
 
 impl Phase2cHost for Phase2cBridge {
+    fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
+        if !(WORLD_REF_ALIAS_BASE..WORLD_REF_ALIAS_END).contains(&raw) {
+            return SpawnTarget::Live(raw);
+        }
+        let st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if st.legacy_refs.contains(&raw) {
+            return SpawnTarget::Live(raw);
+        }
+        let Some(rec) = st.spawned_refs.get(&raw).filter(|rec| &rec.owner == owner) else {
+            return SpawnTarget::Invalid;
+        };
+        rec.world_ref_id.map_or(
+            SpawnTarget::Pending(rec.pending_equipment.len()),
+            SpawnTarget::Live,
+        )
+    }
+
     fn resolve_world_ref(&self, ref_id: u32) -> u32 {
         // The inherent lookup: its map from the ids `spawn-world-ref` hands out (#8461).
         Phase2cBridge::resolve_world_ref(self, ref_id)
@@ -1085,11 +1215,14 @@ impl Phase2cHost for Phase2cBridge {
     fn allocate_world_ref(&self, _base: u32) -> Result<u32, String> {
         let mut st = self.state.lock().unwrap_or_else(PoisonError::into_inner);
         st.ensure_allocators();
+        while st.next_ref_id < WORLD_REF_ALIAS_END && st.legacy_refs.contains(&st.next_ref_id) {
+            st.next_ref_id += 1;
+        }
         let id = st.next_ref_id;
-        st.next_ref_id = st
-            .next_ref_id
-            .checked_add(1)
-            .ok_or("Code Mods 0.2 world reference range exhausted")?;
+        if id >= WORLD_REF_ALIAS_END {
+            return Err("Code Mods 0.2 world reference range exhausted".into());
+        }
+        st.next_ref_id += 1;
         Ok(id)
     }
 
@@ -1214,9 +1347,23 @@ impl Phase2cHost for Phase2cBridge {
                                 token: *token,
                                 ref_id: *ref_id,
                                 world_ref_id: None,
+                                pending_equipment: Vec::new(),
                                 spec: *spec,
                             },
                         );
+                    }
+                    Phase2cCommand::ChangeSpawnEquipment {
+                        owner,
+                        ref_id,
+                        change,
+                    } => {
+                        if let Some(rec) = st.spawned_refs.get_mut(ref_id).filter(|rec| {
+                            &rec.owner == owner
+                                && rec.world_ref_id.is_none()
+                                && rec.pending_equipment.len() < MAX_NPC_ITEMS
+                        }) {
+                            rec.pending_equipment.push(*change);
+                        }
                     }
                     Phase2cCommand::InjectLeveledItem {
                         owner,
@@ -1707,6 +1854,7 @@ pub(crate) fn sync_phase2c_world(
     mut script: ResMut<nvf_play::script::ScriptState>,
     mut combat: Option<ResMut<nvf_play::combat::Combat>>,
     mut pcm_assets: Option<ResMut<Assets<nvf_play::sfx::PcmSound>>>,
+    out: Option<Res<nvf_play::audio_out::AudioOut>>,
     bridge2a: Option<Res<crate::codemod_p2a::Phase2aBridge>>,
     mut changed: Option<ResMut<Messages<nvf_play::RefChanged>>>,
 ) {
@@ -1714,8 +1862,13 @@ pub(crate) fn sync_phase2c_world(
         let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
         let world_instance = sim.world.instance_id();
         match st.world_instance {
-            Some(previous) if previous != world_instance => Phase2cBridge::reset_world_state(&mut st, world_instance),
-            None => st.world_instance = Some(world_instance),
+            Some(previous) if previous != world_instance => {
+                Phase2cBridge::reset_world_state(&mut st, world_instance, sim.world.legacy_spawn_ids());
+            }
+            None => {
+                st.world_instance = Some(world_instance);
+                st.legacy_refs = sim.world.legacy_spawn_ids().collect();
+            }
             _ => {}
         }
         if let Some(rt) = script.rt.as_mut() {
@@ -1918,6 +2071,7 @@ pub(crate) fn sync_phase2c_world(
                         continue;
                     };
                     rec.world_ref_id = Some(actual.0);
+                    let equipment = std::mem::take(&mut rec.pending_equipment);
                     st.bridge_to_world.insert(ref_id, actual.0);
                     st.world_to_bridge.insert(actual.0, ref_id);
                     if let Some(vis) = st.runtime_visuals.remove(&ref_id) {
@@ -1937,6 +2091,13 @@ pub(crate) fn sync_phase2c_world(
                     merge_actor_layers(&mut st.confidence_layers, ref_id, actual.0);
                     if st.dirty_confidence.remove(&ref_id) {
                         st.dirty_confidence.insert(actual.0);
+                    }
+                    // Equipment verbs can dispatch events back into the bridge.
+                    drop(st);
+                    for change in equipment {
+                        if let Err(error) = change.apply_to_spawn(&mut rt.game, actual.0) {
+                            warn!("code mod equipment for {actual}: {error}");
+                        }
                     }
                 } else {
                     let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -2095,7 +2256,10 @@ pub(crate) fn sync_phase2c_world(
     }
 
     // 4. Play any queued `say-line` voice clips + compute PCM amplitude envelope for `lips.rs`.
+    // Share live decodes within this drain without pinning replaced voices or stale files.
+    let mut lips = BTreeMap::new();
     for req in voices {
+        let mut lip = None;
         let mut envelope = Vec::new();
         if let (Some(ref asset_path), Some(ref b2a)) = (&req.audio_asset, &bridge2a) {
             if let Ok(bytes) = b2a.read_mod_asset(
@@ -2110,6 +2274,17 @@ pub(crate) fn sync_phase2c_world(
                     nvf_play::sfx::PcmSound::from_encoded(bytes)
                 };
                 if let Ok(pcm) = decoded {
+                    let key = (req.owner_mod_id.clone(), fnv_voice::lip::lip_path(asset_path));
+                    let track = lips.get(&key).and_then(Weak::upgrade).or_else(|| {
+                        let track = Arc::new(load_voice_lip(b2a, &key.0, &key.1)?);
+                        lips.insert(key, Arc::downgrade(&track));
+                        Some(track)
+                    });
+                    lip = track.map(|track| VoiceLip {
+                        track,
+                        seconds: pcm.seconds(),
+                        playback: out.as_ref().map(|o| -o.added_delay().as_secs_f64()),
+                    });
                     envelope = pcm.pcm_envelope_30hz();
                     if let Some(ref mut assets) = pcm_assets {
                         let handle = assets.add(pcm);
@@ -2125,7 +2300,14 @@ pub(crate) fn sync_phase2c_world(
                 }
             }
         }
-        bridge.push_active_voice(req.owner_mod_id, req.actor, req.text, req.duration_secs, envelope);
+        bridge.push_active_voice_with_lip(
+            req.owner_mod_id,
+            req.actor,
+            req.text,
+            req.duration_secs,
+            envelope,
+            lip,
+        );
     }
 }
 
@@ -2309,11 +2491,7 @@ fn build_base_form(forms: &fnv_sim::FormStore, id: FormId, spec: &RuntimeFormSpe
             BaseData::Item(Item::minimal(ItemKind::Misc, m.value.map(|v| v as i32), Some(m.weight.unwrap_or(1.0))))
         }
         RuntimeFormSpec::Npc(n) => BaseData::Actor(fnv_sim::forms::ActorBase {
-            entries: n
-                .inventory
-                .iter()
-                .map(|i| Entry::new(FormId(i.item), i.count as i32))
-                .collect(),
+            entries: npc_entries(n).collect(),
             attributes: None,
         }),
         RuntimeFormSpec::WorldObject(wo) => match wo.kind {
@@ -2393,8 +2571,20 @@ fn apply_spec_to_base_form(base: &mut BaseForm, spec: &RuntimeFormSpec) {
                 }
             }
         }
+        // On top of what the cloned actor carries (#11013).
+        RuntimeFormSpec::Npc(n) => {
+            if let BaseData::Actor(ref mut actor) = base.data {
+                actor.entries.extend(npc_entries(n));
+            }
+        }
         _ => {}
     }
+}
+
+/// The items a mod gives its NPC, as an actor base carries them: marked as added, so they
+/// stay when the cloned actor's own come from a template.
+fn npc_entries(npc: &fnv_codemod::phase2c::NpcDef) -> impl Iterator<Item = Entry> + '_ {
+    npc.inventory.iter().map(|i| Entry::added(FormId(i.item), i.count as i32))
 }
 
 /// Process pending `open-dialogue` calls, keyboard/click choice selection, and
@@ -2595,12 +2785,33 @@ fn codemod_dialogue_draw(
     });
 }
 
+// Existing PCM voices continue in menus. Use the rate applied to the sinks last
+// PostUpdate, before Update can change it or start another line. Leave subtitles alone.
+fn advance_voice_lips(
+    bridge: Res<Phase2cBridge>,
+    real: Option<Res<Time<Real>>>,
+    speed: Option<Res<nvf_play::audio_out::SoundSpeed>>,
+) {
+    let (Some(real), Some(speed)) = (real, speed) else { return };
+    let rate = f64::from(speed.0);
+    let dt = real.delta_secs_f64();
+    let mut st = bridge.state.lock().unwrap_or_else(PoisonError::into_inner);
+    for lip in st.active_voices.values_mut().filter_map(|v| v.lip.as_mut()) {
+        let t = lip.playback.get_or_insert(0.0);
+        // Speed changes affect only the part of this step after the buffer delay.
+        let wait = (-*t).clamp(0.0, dt);
+        *t += wait;
+        *t += (dt - wait) * rate;
+    }
+}
+
 pub struct Phase2cPlugin;
 
 impl Plugin for Phase2cPlugin {
     fn build(&self, app: &mut App) {
         nvf_play::ScriptStep::CodeModForms.configure(app);
         app.init_resource::<Phase2cBridge>()
+            .add_systems(PreUpdate, advance_voice_lips.run_if(crate::codemods::host_active_or_standalone))
             .add_systems(
                 Update,
                 (sync_phase2c_world, codemod_dialogue_input)
@@ -2703,6 +2914,8 @@ mod tests {
                 },
             }),
         ]);
+        // This voice starts before its actor is placed.
+        bridge.push_active_voice("mod-a".into(), bridge_actor, "Early".into(), 2.0, vec![0.25]);
         {
             let mut st = bridge.state.lock().unwrap();
             st.spawned_refs.get_mut(&bridge_actor).unwrap().world_ref_id = Some(live_actor);
@@ -2760,9 +2973,11 @@ mod tests {
         assert!(bridge.find_dialogue_root_for_mod("mod-b", live_actor, None, Some("root")).is_none());
         assert!(bridge.find_dialogue_root_for_mod("mod-a", live_actor, None, Some("root")).is_some());
 
-        // Voice lip-sync works when pushed with bridge_actor and queried with live_actor.
+        assert_eq!(bridge.active_mouths()[&live_actor].weights[0], 0.25);
+        // A subsequent line keyed by the live actor takes precedence.
         bridge.push_active_voice("mod-a".into(), bridge_actor, "Hello".into(), 2.0, vec![0.75]);
         assert!((bridge.jaw_open(live_actor).unwrap() - 0.75).abs() < 1e-4);
+        assert_eq!(bridge.active_mouths()[&live_actor].weights[0], 0.75);
 
         // AI Follow translates BOTH actor and target to live world ref IDs.
         let (sets, _) = bridge.drain_ai_updates();
@@ -2787,6 +3002,7 @@ mod tests {
         let (_, clears) = bridge.drain_ai_updates();
         assert_eq!(clears, vec![live_actor]);
         assert!(bridge.jaw_open(live_actor).is_none());
+        assert!(bridge.active_mouths().is_empty());
         let st = bridge.state.lock().unwrap();
         assert!(!st.dirty_companions.contains(&live_actor));
         assert!(st.pending_despawn_refs.contains(&live_actor));
@@ -3004,6 +3220,218 @@ mod tests {
         assert!(tombstones.is_empty(), "vanilla FormIDs must never be tombstoned");
     }
 
+    fn line_wav() -> Vec<u8> {
+        // 128 ms of mono PCM, long enough to outlast the two-frame track.
+        let mut wav = b"RIFF\x24\x08\0\0WAVEfmt \x10\0\0\0\x01\0\x01\0".to_vec();
+        wav.extend(8000u32.to_le_bytes());
+        wav.extend(16000u32.to_le_bytes());
+        wav.extend(b"\x02\0\x10\0data\0\x08\0\0");
+        wav.extend([0u8, 64].repeat(1024));
+        wav
+    }
+
+    fn queue_line(bridge: &Phase2cBridge, owner: &str, actor: u32, path: &str) {
+        bridge.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SayLine {
+            owner: test_owner(owner, 1),
+            actor,
+            text: "Over here.".into(),
+            audio_asset: Some(path.into()),
+            duration_secs: 1.0,
+        })]);
+    }
+
+    #[test]
+    fn voiced_lines_use_only_their_own_lip_phonemes_or_the_usual_jaw() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_voice::lip::{CHANNELS, PHONEMES};
+
+        let dir = tempfile::tempdir().unwrap();
+        let assets = dir.path().join("assets");
+        std::fs::create_dir_all(&assets).unwrap();
+        let package = crate::codemod_p2a::Phase2aBridge::default();
+        package.register_package_root("speaker", dir.path().to_path_buf());
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(package.clone());
+        assert!(bridge.phonemes(SYNC_NPC_REF).is_none());
+
+        let wav = line_wav();
+        std::fs::write(assets.join("line.wav"), &wav).unwrap();
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(other.join("assets")).unwrap();
+        std::fs::write(other.join("assets/line.wav"), wav).unwrap();
+        package.register_package_root("other", other);
+        let play = |world: &mut World| {
+            queue_line(&bridge, "speaker", SYNC_NPC_REF, "assets/line.wav");
+            world.run_system_once(sync_phase2c_world).unwrap();
+            bridge.phonemes(SYNC_NPC_REF).unwrap()
+        };
+        let plain = play(&mut world);
+        assert_eq!(plain[0], 1.0, "expected the decoded PCM envelope");
+        assert!(!bridge.active_mouths()[&SYNC_NPC_REF].has_lip);
+        assert!(plain[1..].iter().all(|&w| w == 0.0));
+
+        let path = assets.join("line.lip");
+        let mut frame = [0.0; CHANNELS];
+        frame[2] = 0.75;
+        frame[PHONEMES] = 1.0;
+        let mut lip = fnv_voice::Lip {
+            version: 1,
+            flag: 1,
+            start_frame: 0,
+            frames: vec![frame; 2],
+        };
+        std::fs::write(&path, lip.to_bytes()).unwrap();
+        assert!(load_voice_lip(&package, "other", "assets/line.lip").is_none());
+        let mut expected = [0.0; PHONEMES];
+        expected[2] = 0.75;
+        queue_line(&bridge, "speaker", SYNC_BOONE_REF, "assets/line.wav");
+        queue_line(&bridge, "other", 0x402, "assets/line.wav");
+        assert_eq!(play(&mut world), expected);
+        assert_eq!(bridge.phonemes(0x402), Some(plain));
+        {
+            let st = bridge.state.lock().unwrap();
+            let first = st.active_voices[&SYNC_NPC_REF].lip.as_ref().unwrap();
+            let second = st.active_voices[&SYNC_BOONE_REF].lip.as_ref().unwrap();
+            assert!(Arc::ptr_eq(&first.track, &second.track));
+        }
+        bridge.tick_voices(0.1);
+        assert_eq!(bridge.phonemes(SYNC_NPC_REF), Some([0.0; PHONEMES]));
+
+        std::fs::write(&path, b"bad").unwrap();
+        assert_eq!(play(&mut world), plain);
+        let mut truncated = lip.to_bytes();
+        truncated.truncate(fnv_voice::lip::HEADER_BYTES);
+        std::fs::write(&path, truncated).unwrap();
+        assert_eq!(play(&mut world), plain);
+        // Each file parses and crosses just one package limit.
+        lip.frames = vec![frame; 32_000];
+        let unpacked = lip.to_bytes();
+        assert!(unpacked.len() < 2 << 20 && fnv_voice::Lip::parse(&unpacked).is_ok());
+        assert!(u32::from_le_bytes(unpacked[4..8].try_into().unwrap()) > 4 << 20);
+        std::fs::write(&path, unpacked).unwrap();
+        assert_eq!(play(&mut world), plain);
+        lip.frames = vec![[0.1; CHANNELS]; 16_000];
+        let packed = lip.to_bytes();
+        assert!(packed.len() > 2 << 20 && fnv_voice::Lip::parse(&packed).is_ok());
+        assert!(u32::from_le_bytes(packed[4..8].try_into().unwrap()) < 4 << 20);
+        std::fs::write(&path, packed).unwrap();
+        assert_eq!(play(&mut world), plain);
+        lip.frames.clear();
+        std::fs::write(path, lip.to_bytes()).unwrap();
+        assert_eq!(play(&mut world), plain);
+        bridge.tick_voices(1.0);
+        assert!(bridge.phonemes(SYNC_NPC_REF).is_none());
+    }
+
+    fn write_voiced_line(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("line.wav"), line_wav()).unwrap();
+        let mut frame = [0.0; fnv_voice::lip::CHANNELS];
+        frame[2] = 0.75;
+        let lip = fnv_voice::Lip { version: 1, flag: 1, start_frame: 0, frames: vec![frame; 2] };
+        std::fs::write(dir.join("line.lip"), lip.to_bytes()).unwrap();
+    }
+
+    #[test]
+    fn game_audio_uses_the_pcm_jaw_even_with_a_readable_game_lip() {
+        use bevy::ecs::system::RunSystemOnce;
+
+        let game = tempfile::tempdir().unwrap();
+        write_voiced_line(&game.path().join("sound"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let package = crate::codemod_p2a::Phase2aBridge::default();
+        package.register_package_root("speaker", dir.path().to_path_buf());
+        package.register_game_capable("speaker");
+        package.set_game_vfs(Arc::new(fnv_vfs::Vfs::open(game.path(), &[]).unwrap()));
+        let bytes = package.read_mod_asset("speaker", "game:/sound/line.lip", &[".lip"], 2 << 20).unwrap();
+        assert!(fnv_voice::Lip::parse(&bytes).is_ok());
+
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(package);
+        queue_line(&bridge, "speaker", SYNC_NPC_REF, "game:/sound/line.wav");
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mouth = bridge.active_mouths()[&SYNC_NPC_REF];
+        assert!(!mouth.has_lip);
+        assert_eq!(mouth.weights[0], 1.0, "the game WAV still decoded");
+        assert_eq!(mouth.weights[2], 0.0);
+    }
+
+    #[test]
+    fn lip_rests_from_the_first_draw_until_the_output_delay_passes() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_voice::lip::PHONEMES;
+        use nvf_play::audio_out::{AudioOut, SoundSpeed};
+        use std::time::Duration;
+
+        let dir = tempfile::tempdir().unwrap();
+        write_voiced_line(&dir.path().join("assets"));
+        let package = crate::codemod_p2a::Phase2aBridge::default();
+        package.register_package_root("speaker", dir.path().to_path_buf());
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        world.insert_resource(package);
+        world.insert_resource(AudioOut::test_with_added_delay(Duration::from_millis(80)));
+        world.insert_resource(SoundSpeed(0.5));
+        let mut real = Time::<Real>::default();
+        real.update_with_duration(Duration::ZERO);
+        world.insert_resource(real);
+        queue_line(&bridge, "speaker", SYNC_NPC_REF, "assets/line.wav");
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let mouth = || bridge.active_mouths()[&SYNC_NPC_REF];
+        assert!(mouth().has_lip);
+        assert_eq!(mouth().weights, [0.0; PHONEMES], "before the first PreUpdate");
+
+        let advance = |world: &mut World| {
+            world.resource_mut::<Time<Real>>().update_with_duration(Duration::from_millis(40));
+            world.run_system_once(advance_voice_lips).unwrap();
+        };
+        advance(&mut world);
+        assert_eq!(mouth().weights, [0.0; PHONEMES], "still waiting for the device");
+        world.resource_mut::<SoundSpeed>().0 = 1.0;
+        advance(&mut world);
+        assert_eq!(mouth().weights[2], 0.75, "frame zero at sound start");
+    }
+
+    #[test]
+    fn lip_follows_sound_speed_while_the_line_timer_is_stopped() {
+        use fnv_voice::lip::CHANNELS;
+        use std::time::Duration;
+
+        let bridge = Phase2cBridge::default();
+        let mut frames = vec![[0.0; CHANNELS]; 10];
+        frames[1][2] = 0.25;
+        frames[2][2] = 0.75;
+        frames[4][2] = 0.875;
+        frames[5][2] = 0.875;
+        frames[7][2] = 1.0;
+        frames[8][2] = 1.0;
+        let track = Arc::new(fnv_voice::Lip { version: 1, flag: 1, start_frame: 0, frames });
+        let lip = VoiceLip { track, seconds: 0.2, playback: None };
+        bridge.push_active_voice_with_lip("speaker".into(), 1, "Line".into(), 1.0, vec![], Some(lip));
+        let mut app = App::new();
+        app.insert_resource(bridge.clone()).add_plugins(Phase2cPlugin);
+        let world = app.world_mut();
+        world.insert_resource(State::new(nvf_play::PlayState::Menu));
+        world.insert_resource(nvf_play::audio_out::SoundSpeed(0.5));
+        let mut real = Time::<Real>::default();
+        real.update_with_duration(Duration::ZERO);
+        world.insert_resource(real);
+        // No dialogue ticks. Three real steps reach frames 1.5, 4.5 and 7.5.
+        let advance = |world: &mut World| {
+            world.resource_mut::<Time<Real>>().update_with_duration(Duration::from_millis(100));
+            world.run_schedule(PreUpdate);
+            bridge.active_mouths()[&1].weights[2]
+        };
+        assert!((advance(world) - 0.5).abs() < 1e-5);
+        world.resource_mut::<nvf_play::audio_out::SoundSpeed>().0 = 1.0;
+        assert_eq!(advance(world), 0.875);
+        assert_eq!(advance(world), 0.0, "clip ended before the track");
+        assert_eq!(bridge.active_subtitle().as_deref(), Some("Line"));
+    }
+
     #[test]
     fn voice_queues_are_bounded_and_uncommitted_allocate_does_not_leak_export() {
         let bridge = Phase2cBridge::default();
@@ -3069,8 +3497,26 @@ mod tests {
             d.extend(0i32.to_le_bytes());
             sub(b"AIDT", d)
         };
+        let carried = |item: u32| sub(b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
+        let armor = |id, mask: u32| {
+            record(
+                b"ARMO",
+                0,
+                id,
+                &[
+                    sub(b"BMDT", [mask.to_le_bytes(), [0; 4]].concat()),
+                    sub(b"DATA", vec![0; 12]),
+                ],
+            )
+        };
         let npcs = [
             record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), aidt(0, 2)]),
+            record(
+                b"NPC_",
+                0,
+                0x202,
+                &[sub(b"EDID", z("Outfitter")), carried(0x500), carried(0x501)],
+            ),
             record(
                 b"NPC_",
                 0,
@@ -3113,6 +3559,7 @@ mod tests {
             &cell_group(SYNC_CELL.to_le_bytes(), 9, &refs),
         );
         let groups = vec![
+            top(b"ARMO", &[armor(0x500, 4), armor(0x501, 1)].concat()),
             top(b"NPC_", &npcs),
             top(
                 b"CELL",
@@ -3139,6 +3586,128 @@ mod tests {
         world.init_resource::<Messages<nvf_play::save::SaveDone>>();
         world.init_resource::<Messages<AppExit>>();
         world
+    }
+
+    #[test]
+    fn spawn_equipment_respects_legacy_refs_on_load() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::sim::SimState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let old = FormId(WORLD_REF_ALIAS_BASE);
+        let original = {
+            let mut sim = world.resource_mut::<SimState>();
+            let actor = sim.world.place(FormId(0x202), None, [0.0; 3], [0.0; 3], 1).unwrap();
+            let mut save = sim.world.snapshot();
+            let state = save.refs.remove(&actor).unwrap();
+            save.refs.insert(old, state);
+            save.deleted_created.insert(FormId(old.0 + 1), FormId(0x202));
+            save.next_dynamic = old.0 + 2;
+            let restored = fnv_sim::World::restore(sim.world.forms, sim.world.placed, &save).unwrap();
+            std::mem::replace(&mut sim.world, restored)
+        };
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let owner = test_owner("sample", 1);
+        assert_eq!(bridge.spawn_target(&owner, old.0), SpawnTarget::Live(old.0));
+        assert_eq!(bridge.allocate_world_ref(0x202).unwrap(), old.0 + 2);
+        assert_eq!(bridge.state.lock().unwrap().actor_key(old.0), Some(old.0));
+        assert_eq!(bridge.resolve_world_ref(old.0), old.0);
+
+        // Changing worlds forgets the old references without recycling aliases.
+        world.resource_mut::<SimState>().world = original;
+        world.run_system_once(sync_phase2c_world).unwrap();
+        assert_eq!(bridge.spawn_target(&owner, old.0), SpawnTarget::Invalid);
+        assert_eq!(bridge.allocate_world_ref(0x202).unwrap(), old.0 + 3);
+    }
+
+    #[test]
+    fn spawn_equipment_leaves_an_ordinary_actor_alone() {
+        let bridge = Phase2cBridge::default();
+        let owner = test_owner("sample", 1);
+        let actor = SYNC_NPC_REF;
+        assert_eq!(bridge.spawn_target(&owner, actor), SpawnTarget::Live(actor));
+        assert!(bridge.state.lock().unwrap().spawned_refs.is_empty());
+    }
+
+    #[test]
+    fn spawn_equipment_follows_the_owned_alias_once_on_a_guest() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::sim::SimState;
+
+        let dir = tempfile::tempdir().unwrap();
+        let bridge = Phase2cBridge::default();
+        let mut world = build_actor_play_world(dir.path(), &bridge);
+        let mut host = fnv_codemod::Host::new(None, 777, std::time::Duration::ZERO).unwrap();
+        host.set_phase2c_host(Arc::new(bridge.clone())).unwrap();
+        std::fs::write(
+            dir.path().join("codemod.toml"),
+            r#"id = "outfitter"
+name = "Equipment test"
+version = "1.0.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Exercise equipment on a spawned NPC."
+permissions = ["content.define", "game.write", "game.read"]
+function-prefix = "Outfit_"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.luau"),
+            r#"
+local ref = assert(content.spawn_world_ref({
+    base = 0x202, cell = 0x300, position = { x = 0, y = 0, z = 0 },
+    rotation = { x = 0, y = 0, z = 0 }, scale = 1,
+})).ref_id
+actors.unequip(ref, 0x500, true)
+actors.equip(ref, 0x500, true)
+actors.unequip(ref, 0x501, true)
+assert(#actors.equipped(ref) == 0)
+"#,
+        )
+        .unwrap();
+        let package = fnv_codemod::Package::open(dir.path()).unwrap();
+        world.resource_scope(|world, mut sim: Mut<SimState>| {
+            let mut script = world.resource_mut::<nvf_play::script::ScriptState>();
+            nvf_play::script::with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| {
+                host.load_package_in_game(&package, dir.path(), None, &mut rt.game)
+                    .unwrap();
+            });
+        });
+        let owner = host.scope_owner("outfitter", TierKind::Gameplay).unwrap();
+        let alias = WORLD_REF_ALIAS_BASE;
+        assert_eq!(bridge.spawn_target(&owner, alias), SpawnTarget::Pending(3));
+        let other = test_owner("other", 1);
+        assert_eq!(bridge.spawn_target(&other, alias), SpawnTarget::Invalid);
+        let guest = FormId(0xFF80_0000);
+        world
+            .resource_mut::<SimState>()
+            .world
+            .number_created_from(guest.0);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        for id in [alias, guest.0] {
+            assert_eq!(bridge.spawn_target(&owner, id), SpawnTarget::Live(guest.0));
+            assert_eq!(Phase2cHost::resolve_world_ref(&bridge, id), guest.0);
+        }
+        assert_eq!(bridge.spawn_target(&other, alias), SpawnTarget::Invalid);
+        {
+            let mut sim = world.resource_mut::<SimState>();
+            assert_eq!(sim.world.equipment(guest).unwrap(), [FormId(0x500)]);
+            sim.world.unequip(guest, FormId(0x500)).unwrap();
+        }
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let sim = world.resource::<SimState>();
+        assert!(sim.world.equipment(guest).unwrap().is_empty());
+        bridge.reset_for_new_session(sim.world.instance_id(), sim.world.legacy_spawn_ids());
+        assert_eq!(bridge.spawn_target(&owner, alias), SpawnTarget::Invalid);
+        assert_ne!(bridge.allocate_world_ref(0x202).unwrap(), alias);
+        bridge.state.lock().unwrap().next_ref_id = WORLD_REF_ALIAS_END;
+        assert!(bridge.allocate_world_ref(0x202).is_err());
     }
 
     fn save_and_read_body(world: &mut World, name: &str) -> nvf_play::save::SaveBody {
@@ -3322,13 +3891,13 @@ mod tests {
         claim(&last, 1, Some(0x20));
         retire(&last);
         assert_eq!(bridge.revive_item_claim(), Some(FormId(0x10)), "a retired mod's claim is gone");
-        bridge.reset_for_new_session(1);
+        bridge.reset_for_new_session(1, []);
         assert_eq!(bridge.revive_item_claim(), None);
 
         assert!(bridge.coop_downed_peers().is_empty());
         bridge.set_coop_downed_peers(vec![2, 3]);
         assert_eq!(bridge.coop_downed_peers(), vec![2, 3]);
-        bridge.reset_for_new_session(2);
+        bridge.reset_for_new_session(2, []);
         assert!(bridge.coop_downed_peers().is_empty());
     }
 
@@ -3353,10 +3922,11 @@ mod tests {
         assert_eq!((got.mod_id.as_str(), got.word.as_str(), got.activate_word.as_deref()), ("mod-a", "Light fire", Some("Craft")));
         assert_eq!(bridge.second_action_for(0x502), None, "another reference has none");
         // One a mod spawned: the crosshair has the world's id, the mod the bridge's.
-        bridge.state.lock().unwrap().world_to_bridge.insert(0xFF00_0801, 0xFF80_0001);
-        claim(&last, 1, Some((0xFF80_0001, "Kick over", None)));
+        let alias = WORLD_REF_ALIAS_BASE + 1;
+        bridge.state.lock().unwrap().world_to_bridge.insert(0xFF00_0801, alias);
+        claim(&last, 1, Some((alias, "Kick over", None)));
         let got = bridge.second_action_for(0xFF00_0801).unwrap();
-        assert_eq!((got.mod_id.as_str(), got.target), ("mod-b", 0xFF80_0001), "told by the id it claimed");
+        assert_eq!((got.mod_id.as_str(), got.target), ("mod-b", alias), "told by the id it claimed");
         claim(&last, 1, Some((0x501, "Kick over", None)));
         assert_eq!(bridge.second_action_for(0x501).unwrap().mod_id, "mod-b", "the later mod's");
         // A mod's new claim replaces its old one.
@@ -3373,7 +3943,7 @@ mod tests {
         })]);
         assert_eq!(bridge.second_action_for(0x501), None, "a retired mod's claim is gone");
         claim(&first, 0, Some((0x501, "Light fire", None)));
-        bridge.reset_for_new_session(1);
+        bridge.reset_for_new_session(1, []);
         assert_eq!(bridge.second_action_for(0x501), None);
     }
 
@@ -3841,5 +4411,48 @@ function-prefix = "AiOwn_"
             assert_eq!(actor_value(&mut rt.game, npc, AGGRESSION).unwrap(), 1.0);
             assert_eq!(actor_value(&mut rt.game, npc, CONFIDENCE).unwrap(), 2.0);
         });
+    }
+
+    /// An NPC a mod defines from another actor carries that actor's things and the mod's
+    /// own; one with no list of its own, the cloned actor's alone (#11013).
+    #[test]
+    fn a_cloned_npc_carries_the_mods_items_on_top_of_the_cloned_actors() {
+        use fnv_codemod::phase2c::{NpcDef, NpcItem};
+        let (source, clothes, rifle, ammo) = (FormId(0x0001_5001), FormId(0x0001_5002), FormId(CODEMOD_RUNTIME_FORM_BASE + 1), FormId(0x0001_5003));
+        let mut forms = fnv_sim::FormStore::default();
+        forms.bases.insert(source, BaseForm {
+            id: source,
+            sig: *b"NPC_",
+            edid: None,
+            name: None,
+            script: None,
+            prompt: None,
+            voice_filter: false,
+            data: BaseData::Actor(fnv_sim::forms::ActorBase { entries: vec![Entry::new(clothes, 1)], attributes: None }),
+        });
+        let npc = |clone_from: Option<FormId>, inventory: &[(FormId, u32)]| {
+            let spec = RuntimeFormSpec::Npc(NpcDef {
+                key: "scout".into(),
+                clone_from: clone_from.map(|f| f.0),
+                name: "Scout".into(),
+                race: None,
+                female: false,
+                level: 1,
+                health: None,
+                factions: Vec::new(),
+                inventory: inventory.iter().map(|&(item, count)| NpcItem { item: item.0, count, equip: false }).collect(),
+            });
+            match build_base_form(&forms, FormId(CODEMOD_RUNTIME_FORM_BASE), &spec).data {
+                BaseData::Actor(a) => {
+                    assert!(a.entries.iter().all(|e| e.added == (e.item != clothes)), "the mod's own are marked, the cloned actor's are not");
+                    a.entries.iter().map(|e| (e.item, e.count as u32)).collect::<Vec<_>>()
+                }
+                _ => panic!("not an actor"),
+            }
+        };
+        let own = [(rifle, 1), (ammo, 40)];
+        assert_eq!(npc(Some(source), &own), [(clothes, 1), (rifle, 1), (ammo, 40)]);
+        assert_eq!(npc(Some(source), &[]), [(clothes, 1)]);
+        assert_eq!(npc(None, &own), own);
     }
 }

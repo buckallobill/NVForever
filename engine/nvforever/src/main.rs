@@ -2953,7 +2953,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     deferred_present::install(&mut app);
     #[cfg(uikit)]
     app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
+    nvf_play::ini_file::in_background();
     let exit = app.run();
+    // The settings changed last are on the disk before anything below can end the process.
+    nvf_play::ini_file::finish(nvf_play::ini_file::FINISH_WAIT);
     // The App and its renderer are already gone here (the comment before `dlss::shutdown`), so
     // their driver calls happen before `exit_now`'s `_exit`, which skips only the driver's own
     // exit code [observed: code]. It stays so (#8480, item 5): that drop is the teardown that

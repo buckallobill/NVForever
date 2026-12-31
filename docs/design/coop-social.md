@@ -404,7 +404,8 @@ ends. Issue #7762 (superseding #6567).
   remain local to its game, a forged guest could still inject up to `PUT_MAX` items per request within
   that rate limit.
 - **Wire.** One new reliable item, kind 0x17 (`nvf_coop::loot::Loot`); the setting itself needs no
-  wire change. Negotiated games require feature 7762 revision 2 (see coop-net-core.md).
+  wire change. Negotiated games require feature 7762 revision 3. The pickup grant carries
+  the remaining count after a partial sale (see [guest services](../spec-notes/coop-guest-services.md)).
 
 ## How a staked darts or pool match ends (#5457) [design]
 

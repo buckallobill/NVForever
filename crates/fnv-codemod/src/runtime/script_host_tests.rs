@@ -1553,3 +1553,119 @@ end
     h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
     assert_eq!(h.snapshot()["forms-ui"].storage["done"], b"1");
 }
+
+// Exercise the guide itself so its error handling and read results stay in sync with Luau.
+fn spawn_equipment_examples() -> impl Iterator<Item = &'static str> {
+    let (_, section) = include_str!("../../../../docs/codemods/api-0.3.md")
+        .split_once("## Equipping a spawned actor")
+        .unwrap();
+    let (section, _) = section.split_once("\n## ").unwrap();
+    section
+        .split("```luau")
+        .skip(1)
+        .map(|block| block.split_once("```").unwrap().0)
+}
+
+#[test]
+fn spawn_equipment_luau_event_errors_publish_prior_requests_and_explicit_release() {
+    use crate::phase2b::EventV02;
+    use crate::phase2c::{
+        Phase2cAction::{Command, Scope},
+        Phase2cCommand::{ChangeSpawnEquipment, SpawnWorldRef},
+        RecordingPhase2cHost,
+    };
+
+    let example = spawn_equipment_examples().next().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.3.1",
+        r#""events", "content.define", "game.write""#,
+        &format!(
+            r#"
+local npcBase, oldHat = 0x108, 0x120
+events.subscribe("tick")
+assert(events_v02.subscribe("jump"))
+function on_event()
+    local newHat = 0x110
+    {example}
+    error("after queuing both changes")
+end
+function on_event_v02()
+    local newHat = 0 -- the second call fails after the first was accepted
+    {example}
+end
+"#
+        ),
+    );
+    let (log, _guard) = capture_logs();
+    let world = WorldFixture::apparel();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = RecordingPhase2cHost::new();
+    h.set_phase2c_host(bridge.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(matches!(bridge.actions().as_slice(), [
+        Command(SpawnWorldRef { ref_id, .. }),
+        Command(ChangeSpawnEquipment { ref_id: first, change: a, .. }),
+        Command(ChangeSpawnEquipment { ref_id: second, change: b, .. }),
+    ] if ref_id == first && first == second && !a.equip && b.equip));
+
+    bridge.clear();
+    h.dispatch_event_v02(Some(&mut game), EventV02::Jump { actor: 0x106, feet: [0.0; 3] });
+    assert!(matches!(bridge.actions().as_slice(), [
+        Command(SpawnWorldRef { token, .. }),
+        Command(ChangeSpawnEquipment { .. }),
+        Scope(ScopeEvent::HandlesReleased { released, .. }),
+    ] if released.len() == 1 && released[0].0 == *token));
+    assert!(h.gameplay_active("forms-ui"));
+    let bytes = log.0.lock().unwrap();
+    let messages = String::from_utf8_lossy(&bytes);
+    assert!(messages.contains("after queuing both changes"), "{messages}");
+    assert!(messages.contains("invalid item or full spawn queue"), "{messages}");
+}
+
+#[test]
+fn spawn_equipment_luau_pending_reads_and_missing_item_refusal() {
+    use crate::phase2c::{
+        Phase2cAction::Command, Phase2cCommand::ChangeSpawnEquipment, RecordingPhase2cHost,
+    };
+    use fnv_sim::FormId;
+
+    let examples = spawn_equipment_examples().collect::<Vec<_>>().join("\n");
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.3.1",
+        r#""content.define", "game.write", "game.read""#,
+        &format!(
+            r#"
+local npcBase, oldHat, newHat = 0x108, 0x120, 0x110
+{examples}
+assert(worn and #worn == 0, "expected an empty equipment list before placement")
+assert(weapon == nil and err and err.code == "not-found", "expected a pending weapon query error")
+"#
+        ),
+    );
+    let world = WorldFixture::apparel();
+    let mut game = world.game();
+    let mut h = host();
+    let bridge = RecordingPhase2cHost::new();
+    h.set_phase2c_host(bridge.clone()).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
+
+    // Only an Err reaches the equipment warning in sync_phase2c_world.
+    let actions = bridge.actions();
+    let Some(Command(ChangeSpawnEquipment { change, .. })) = actions.last() else {
+        panic!("expected the queued equip after the pending reads");
+    };
+    assert!(change.equip && change.item == 0x110);
+    let actor = game.create_at(FormId(0x108), None, [0.0; 3], [0.0; 3]).unwrap();
+    assert_eq!(game.world.item_count(actor, FormId(change.item)).unwrap(), 0);
+    change.apply_to_spawn(&mut game, actor.0).unwrap();
+    let inventory = game.world.inspect_inventory(actor).unwrap();
+    assert!(!inventory.is_equipped(FormId(change.item)));
+    assert!(change.apply_to_spawn(&mut game, 0).is_err());
+}

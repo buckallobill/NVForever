@@ -318,6 +318,86 @@ fn gameplay_imports_enforce_permissions_before_linking() {
 }
 
 #[test]
+fn spawn_equipment_reports_a_full_transaction() {
+    use super::v02::content;
+    use crate::owned_handles::{HandleKind, HandleToken};
+    use crate::phase2c::{
+        Phase2cCommand, Phase2cHost, RecordingPhase2cHost, SpawnRefSpec, SpawnTarget,
+    };
+
+    let mut host = host();
+    let spawns = RecordingPhase2cHost::new();
+    host.set_phase2c_host(spawns.clone()).unwrap();
+    let previous = spawns.allocate_world_ref(ACTOR).unwrap();
+    host.load(&allowed(), &fixture("", "", "", "", "")).unwrap();
+    let mut tier = host.mods[0].gameplay.take().unwrap();
+    let data = tier.store.data_mut();
+    let bridge = data.bridge.clone();
+    let owner = data.scope.owner.clone();
+    data.scope.begin();
+    {
+        let mut state = data.scope.state();
+        state.record_phase2c_command(
+            &owner,
+            Phase2cCommand::SpawnWorldRef {
+                owner: owner.clone(),
+                token: HandleToken::new(1).unwrap(),
+                ref_id: COLD_ACTOR,
+                spec: SpawnRefSpec {
+                    base: ACTOR,
+                    cell: None,
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                },
+            },
+        );
+        for _ in 1..4096 {
+            assert!(state.record_phase2c_command(
+                &owner,
+                Phase2cCommand::SetHeldDown {
+                    owner: owner.clone(),
+                    actor: PLAYER,
+                    held: true,
+                },
+            ));
+        }
+        let target = state.spawn_target(&owner, COLD_ACTOR);
+        assert_eq!(target, SpawnTarget::Pending(0));
+    }
+    let equip = actors::Host::equip(data, COLD_ACTOR, ITEM, true);
+    let error = bridge.drive(&mut host, None, equip).unwrap().unwrap_err();
+    assert!(error.message.ends_with("command queue full"), "{}", error.message);
+    assert_eq!(
+        data.scope.state().spawn_target(&owner, COLD_ACTOR),
+        SpawnTarget::Pending(0)
+    );
+
+    // A rejected spawn must consume neither an alias nor a handle.
+    data.api = crate::ApiVersion::V02;
+    data.permissions.insert("content.define".into());
+    let zero = || types::Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let spawn = content::Host::spawn_world_ref(
+        data,
+        content::SpawnRefSpec {
+            base: ACTOR,
+            cell: None,
+            position: zero(),
+            rotation: zero(),
+            scale: 1.0,
+        },
+    );
+    let error = spawn.unwrap_err();
+    assert!(error.message.ends_with("command queue full"), "{}", error.message);
+    assert_eq!(spawns.allocate_world_ref(ACTOR).unwrap(), previous + 1);
+    assert_eq!(
+        data.scope.state().handles().owner_kind_len(&owner, HandleKind::WorldReference),
+        0
+    );
+    data.scope.rollback();
+}
+
+#[test]
 fn typed_imports_operate_on_a_real_game_and_enforce_stage_and_budget() {
     let fixture_game = WorldFixture::new();
     let mut game = fixture_game.game();
@@ -1106,8 +1186,9 @@ impl crate::phase2c::Phase2cHost for AliasHost {
 
 #[test]
 fn gameplay_calls_take_spawned_reference_ids() {
-    const ALIAS: u32 = 0xFF80_0001;
-    let fixture_game = WorldFixture::new();
+    const ALIAS: u32 = fnv_sim::world::WORLD_REF_ALIASES.start + 1;
+    const COAT: u32 = 0x110;
+    let fixture_game = WorldFixture::apparel();
     let mut game = fixture_game.game();
     // Something in the live reference's cell for `refs-near` to find.
     let cell = Some(FormId(0x00C0_0001));
@@ -1153,6 +1234,13 @@ fn gameplay_calls_take_spawned_reference_ids() {
     run!(inventory::Host::add(data, ALIAS, ITEM, 4, true)).unwrap();
     assert_eq!(run!(inventory::Host::count(data, PLAYER, ITEM)), 4);
     assert_eq!(run!(inventory::Host::count(data, ALIAS, ITEM)), 4);
+    // A host with only the live mapping still supports all three equipment calls.
+    run!(inventory::Host::add(data, ALIAS, COAT, 1, true)).unwrap();
+    run!(actors::Host::equip(data, ALIAS, COAT, true)).unwrap();
+    assert_eq!(run!(actors::Host::equipped(data, PLAYER)), [COAT]);
+    assert_eq!(run!(actors::Host::equipped(data, ALIAS)), [COAT]);
+    run!(actors::Host::unequip(data, ALIAS, COAT, true)).unwrap();
+    assert!(run!(actors::Host::equipped(data, PLAYER)).is_empty());
     // script.call: the reference it runs on and a form argument naming the alias.
     let x = run!(script::Host::call(
         data,
@@ -1178,4 +1266,39 @@ fn gameplay_calls_take_spawned_reference_ids() {
     assert!(run!(actor_control_v04::Host::set_held_down(data, ALIAS, true)).is_ok());
     let near = run!(world_read_v04::Host::refs_near(data, ALIAS, 1000.0, Vec::new(), 8)).unwrap();
     assert_eq!(near, [item.0]);
+
+    // Release an already live handle while the engine still maps the alias.
+    let (_, handle) = data
+        .mint_bounded_handle(
+            crate::owned_handles::HandleKind::WorldReference,
+            u64::from(ALIAS),
+            256,
+            "content world-reference",
+        )
+        .unwrap();
+    data.scope.begin();
+    super::v02::mod_scope::Host::release_handle(data, handle).unwrap();
+    assert_eq!(
+        run!(actor_query::Host::get_equipped_weapon(data, ALIAS)).unwrap_err().code,
+        ErrorCode::NotFound
+    );
+    for name in ["EquipItem", "eQuIpObJeCt", "UnequipItem", "GetEquipped"] {
+        let result = run!(script::Host::call(
+            data,
+            name.into(),
+            Some(ALIAS),
+            vec![types::Value::Form(COAT)]
+        ));
+        assert_eq!(result.unwrap_err().code, ErrorCode::NotFound, "{name}");
+    }
+    assert!(run!(actors::Host::equipped(data, PLAYER)).is_empty());
+    data.scope.rollback();
+    run!(script::Host::call(
+        data,
+        "EquipObject".into(),
+        Some(ALIAS),
+        vec![types::Value::Form(COAT)]
+    ))
+    .unwrap();
+    assert_eq!(run!(actors::Host::equipped(data, PLAYER)), [COAT]);
 }

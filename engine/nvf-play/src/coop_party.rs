@@ -198,6 +198,11 @@ fn get_choice(r: &mut R) -> Option<Choice> {
     Some(Choice { topic, info, chars: usize::from(chars), prompt: flags & C_PROMPT != 0, goodbye: flags & C_GOODBYE != 0, darkened: flags & C_DARKENED != 0, challenge, dumb: flags & C_DUMB != 0 })
 }
 
+/// Recognize a quest strike without decoding other party messages.
+pub fn is_blast(blob: &[u8]) -> bool {
+    blob.first() == Some(&T_BLAST) && matches!(Msg::decode(blob), Some(Msg::Blast { .. }))
+}
+
 impl Msg {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = W::default();
@@ -563,8 +568,6 @@ struct Held {
     last_mechanism: Option<u32>,
     /// The host: its rule that listeners' skills count (`crate::coop_listen::SKILLS_ROW`) is off.
     skills_off: bool,
-    /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
-    blasts: HashMap<u8, f64>,
 }
 
 // Other Party requests can use the high bit for host-initiated replies.
@@ -599,13 +602,19 @@ fn talks(
         g.party = Default::default();
         held.items.clear();
         held.mechanisms.clear();
-        held.blasts.clear();
+        if let Some(tables) = tables.as_deref_mut() {
+            tables.quest_blasts.clear();
+        }
         held.last_mechanism = None;
         held.pending = None;
         held.refresh = None;
         held.menu_pending = None;
         return;
     };
+    // On the host too: how often a guest's quest weapon may go off here is counted on it.
+    if let Some(time) = time.as_deref() {
+        g.party.clock = time.elapsed_secs_f64();
+    }
     if tables.host {
         // Where each actor is drawn in the host's current place (`phys.location()`), for the
         // reach checks: only while a guest's request waits. Keyed by reference, so an actor's
@@ -625,8 +634,6 @@ fn talks(
             g.party.drawn = phys.standing_drawn().map(|(id, f)| (FormId(id), f)).collect();
             g.party.drawn.extend(phys.npcs.keys().filter_map(|&id| phys.npc_drawn_feet(id).map(|f| (FormId(id), f))));
         }
-    } else if let Some(time) = time.as_deref() {
-        g.party.clock = time.elapsed_secs_f64();
     }
     // In the played world: outside it the game holds an empty stand-in, so the items a guest
     // told the host of were none, and what the host's scripts gave or took never reached it.
@@ -663,16 +670,18 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     // sequence. Forget the old run before taking any new request fragments.
     for id in std::mem::take(&mut tables.started_over) {
         held.mechanisms.remove(&id);
-        held.blasts.remove(&id);
+        tables.quest_blasts.remove(&id);
         held.items.remove(&id);
         g.party_leave(id);
+        // Its unanswered questions and pending companion pick go too, not to the new run.
+        g.party.retain_talks(|guest| *guest != id);
         g.party_menu_forget(id);
         g.party.traits.remove(&id);
         g.party.echo.remove(&id);
     }
     // A departed guest is already absent from names. Let party_leave finish
     // the speaker's Dialogue package before pruning any remaining talks.
-    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    g.party.retain_talks(|id| tables.names.contains_key(id));
     held.mechanisms.retain(|id, _| tables.mechanism_peers.contains(id));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
     g.party.echo.retain(|id, _| tables.names.contains_key(id));
@@ -765,13 +774,15 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} picks item {item} of {}: {}", tables.name(from), g.data.name(FormId(base)), menu_outcome(&r));
                 tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
+            Msg::Blast { .. } if tables.quest_blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY) => {
+                info!("co-op: {}'s quest weapon is still cooling down", tables.name(from));
+            }
             Msg::Blast { explosion, at } => {
-                let soon = held.blasts.get(&from).is_some_and(|t| (g.party.clock - t).abs() < BLAST_EVERY);
-                let gone_off = !soon && g.explode_for_guest(from, FormId(explosion), at);
+                let gone_off = g.explode_for_guest(from, FormId(explosion), at);
                 info!("co-op: {}'s quest weapon sets off {} at {at:?}: {}", tables.name(from), g.data.name(FormId(explosion)), if gone_off { "in this world" } else { "not here (another place, or refused)" });
                 if gone_off {
-                    held.blasts.insert(from, g.party.clock);
-                } else if !soon {
+                    tables.quest_blasts.insert(from, g.party.clock);
+                } else {
                     tables.send(u32::from(from), game::PARTY, Msg::Blast { explosion, at }.encode());
                 }
             }
@@ -790,7 +801,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Listeners { seq, refresh: true, .. } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_refresh(from, at, &items);
-                info!("party mode: {} asks for its choices again (its listeners changed): {}", tables.name(from), outcome(&r));
+                info!("party mode: {} asks for its choices again: {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } => {}
@@ -856,6 +867,8 @@ fn guest_talks(
         info!("party mode: {} for this game", if on { "on" } else { "off" });
         g.party.remote = on;
     }
+    // Only a host with Listen to Conversation answers a refresh ([`Msg::Listeners`]).
+    g.party.asks_first = tables.listen;
     if !on {
         g.party_menu_clear();
         held.menu_pending = None;
@@ -1056,6 +1069,7 @@ mod tests {
         ];
         for m in msgs {
             assert_eq!(Msg::decode(&m.encode()), Some(m.clone()), "{m:?}");
+            assert_eq!(is_blast(&m.encode()), matches!(m, Msg::Blast { .. }));
         }
     }
 
@@ -1451,6 +1465,7 @@ mod tests {
     const DELIVER: FormId = FormId(0xA03);
     const VALVE: FormId = FormId(0x345);
     const BLAST: FormId = FormId(0x346);
+    const STRIKE: u32 = 0xB03;
 
     /// A clerk in a shop with a greeting, a chat, a goodbye and a delivery: offered to a player
     /// holding a token (`GetItemCount >= 1` on the target), its result takes the token and
@@ -1470,8 +1485,8 @@ mod tests {
             let params = [&2u16.to_le_bytes()[..], b"r", &slot.to_le_bytes(), b"n", &count.to_le_bytes()].concat();
             [&0x1Cu16.to_le_bytes()[..], &1u16.to_le_bytes(), &op.to_le_bytes(), &(params.len() as u16).to_le_bytes(), &params].concat()
         };
-        let unit = |code: &[u8], refs: &[u32]| {
-            let head = [&[0u8; 4][..], &(refs.len() as u32).to_le_bytes(), &(code.len() as u32).to_le_bytes(), &[0; 4], &0u16.to_le_bytes(), &1u16.to_le_bytes()].concat();
+        let unit = |kind: u16, code: &[u8], refs: &[u32]| {
+            let head = [&[0u8; 4][..], &(refs.len() as u32).to_le_bytes(), &(code.len() as u32).to_le_bytes(), &[0; 4], &kind.to_le_bytes(), &1u16.to_le_bytes()].concat();
             let mut out = vec![sub(b"SCHR", head)];
             if !code.is_empty() {
                 out.push(sub(b"SCDA", code.to_vec()));
@@ -1485,14 +1500,14 @@ mod tests {
             let trdt = [id(0), id(50), vec![0; 4], vec![1, 0, 0, 0], id(0), vec![0; 4]].concat();
             let mut line = vec![sub(b"DATA", vec![0, 0, goodbye, 0]), sub(b"QSTI", id(0x900)), sub(b"TRDT", trdt), sub(b"NAM1", z(edid)), sub(b"NAM2", z("")), sub(b"NAM3", z(""))];
             line.extend(cond.map(|c| sub(b"CTDA", c)));
-            line.extend(unit(&[], &[]));
+            line.extend(unit(0, &[], &[]));
             line.push(sub(b"NEXT", vec![]));
             line.extend(end);
             line.push(sub(b"ANAM", id(0x920)));
             let subs = [sub(b"EDID", z(edid)), sub(b"FULL", z(edid)), sub(b"PNAM", 50f32.to_le_bytes().to_vec()), sub(b"DATA", vec![kind, flags])];
             [record(b"DIAL", form, &subs), group(form.to_le_bytes(), 7, &record(b"INFO", info, &line))].concat()
         };
-        let deliver = unit(&[call(0x1052, 2, 1), call(0x1002, 3, 5)].concat(), &[FormId::PLAYER_REF.0, TOKEN.0, PAY.0]);
+        let deliver = unit(0, &[call(0x1052, 2, 1), call(0x1002, 3, 5)].concat(), &[FormId::PLAYER_REF.0, TOKEN.0, PAY.0]);
         let misc = |form: u32, edid: &str| record(b"MISC", form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
         let npc = |form: u32, edid: &str| record(b"NPC_", form, &[sub(b"EDID", z(edid))]);
         let quest = record(b"QUST", 0x900, &[sub(b"EDID", z("ShopQuest")), sub(b"DATA", vec![1, 50, 0, 0, 0, 0, 0, 0])]);
@@ -1500,31 +1515,44 @@ mod tests {
         placed.extend(record(b"REFR", VALVE.0, &[sub(b"NAME", id(0x925)), sub(b"DATA", vec![0; 24])]));
         // Compile from synthetic source. An unconditional play makes a replay observable.
         let mut valve = vec![sub(b"EDID", z("ShopValveScript"))];
-        valve.extend(unit(&[0x1D, 0, 0, 0], &[]));
+        valve.extend(unit(0, &[0x1D, 0, 0, 0], &[]));
         let source = "scn ShopValveScript\nstring_var scratch\nshort turns\n\
                       begin OnActivate\nPlayGroup Right 1\nset turns to turns + 1\nend\n\
                       begin GameMode\nif turns > 3\nset turns to 0\nendif\nend\n";
         valve.push(sub(b"SCTX", source.as_bytes().to_vec()));
         // A quest weapon whose OnFire starts a scripted quest and names an explosion.
         let mut fire = vec![sub(b"EDID", z("ShopFireScript"))];
-        fire.extend(unit(&[0x1D, 0, 0, 0], &[]));
+        fire.extend(unit(0, &[0x1D, 0, 0, 0], &[]));
         let source = "scn ShopFireScript\nstring_var scratch\nbegin OnFire\nStartQuest ShopShot\nPlaceAtMe ShopBlast 1\nend\n";
         fire.push(sub(b"SCTX", source.as_bytes().to_vec()));
         let shot = record(b"QUST", 0x927, &[sub(b"EDID", z("ShopShot")), sub(b"SCRI", id(0x928)), sub(b"DATA", vec![0; 8])]);
+        // A synthetic quest weapon for the real host validator. Its OnFire starts
+        // a scripted quest and the weapon script names the explosion (#10012).
+        let stmt = |op: u16, body: &[u8]| [&op.to_le_bytes()[..], &(body.len() as u16).to_le_bytes(), body].concat();
+        let start = stmt(0x1036, &[1, 0, b'r', 1, 0]);
+        let block = [&fnv_game::game::event::ON_FIRE.to_le_bytes()[..], &((start.len() + 4) as u32).to_le_bytes()].concat();
+        let strike = [stmt(0x1D, &[]), stmt(0x10, &block), start, stmt(0x11, &[])].concat();
+        let launcher = record(b"WEAP", 0xB00, &[sub(b"EDID", z("TestLauncher")), sub(b"SCRI", id(0xB01))]);
+        let launch = record(b"SCPT", 0xB01, &[vec![sub(b"EDID", z("TestFire"))], unit(0, &strike, &[0xB02, STRIKE])].concat());
+        let procedure = record(b"QUST", 0xB02, &[sub(b"EDID", z("TestStrike")), sub(b"SCRI", id(0xB04)), sub(b"DATA", vec![0; 8])]);
+        let body = unit(1, &stmt(0x1D, &[]), &[]);
+        let script = record(b"SCPT", 0xB04, &[vec![sub(b"EDID", z("TestProcedure"))], body].concat());
         let shop = [record(b"CELL", SHOP.0, &[sub(b"EDID", z("Shop")), sub(b"DATA", vec![1])]), group(SHOP.0.to_le_bytes(), 6, &group(SHOP.0.to_le_bytes(), 9, &placed))].concat();
-        let end = || unit(&[], &[]);
+        let end = || unit(0, &[], &[]);
         let bytes = [
             record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
             group(*b"MISC", 0, &[misc(TOKEN.0, "ShopToken"), misc(PAY.0, "ShopPay")].concat()),
             group(*b"NPC_", 0, &[npc(FormId::PLAYER_BASE.0, "Player"), npc(0x920, "ShopClerk")].concat()),
-            group(*b"QUST", 0, &[quest, shot].concat()),
+            group(*b"QUST", 0, &[quest, shot, procedure].concat()),
             group(*b"SCPT", 0, &[
                 record(b"SCPT", 0x926, &valve),
-                record(b"SCPT", 0x928, &unit(&[], &[])),
+                record(b"SCPT", 0x928, &unit(0, &[], &[])),
                 record(b"SCPT", 0x929, &fire),
+                launch,
+                script,
             ].concat()),
-            group(*b"WEAP", 0, &record(b"WEAP", 0x92A, &[sub(b"EDID", z("ShopGun")), sub(b"SCRI", id(0x929))])),
-            group(*b"EXPL", 0, &record(b"EXPL", BLAST.0, &[sub(b"EDID", z("ShopBlast"))])),
+            group(*b"WEAP", 0, &[record(b"WEAP", 0x92A, &[sub(b"EDID", z("ShopGun")), sub(b"SCRI", id(0x929))]), launcher].concat()),
+            group(*b"EXPL", 0, &[record(b"EXPL", BLAST.0, &[sub(b"EDID", z("ShopBlast"))]), record(b"EXPL", STRIKE, &[sub(b"EDID", z("TestBlast"))])].concat()),
             group(*b"ACTI", 0, &record(b"ACTI", 0x925, &[sub(b"SCRI", id(0x926))])),
             group(
                 *b"DIAL",
@@ -1617,6 +1645,85 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    /// A stopped clock would hold back every quest weapon blast of a guest after its first
+    /// ([`BLAST_EVERY`]).
+    #[test]
+    fn the_party_clock_runs_in_the_hosts_game_as_in_a_guests() {
+        for host in [true, false] {
+            let mut app = player_app(host);
+            app.init_resource::<Time<Real>>();
+            app.update();
+            let before = play(&mut app, |g| g.party.clock);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY));
+            app.update();
+            let after = play(&mut app, |g| g.party.clock);
+            assert!((after - before - BLAST_EVERY).abs() < 1e-3, "host {host}: {before} then {after}");
+        }
+    }
+
+    #[test]
+    fn a_blast_waits_only_for_that_guests_last_success() {
+        let mut app = player_app(true);
+        app.init_resource::<Time<Real>>();
+        play(&mut app, |g| g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SHOP));
+        let blast = Msg::Blast { explosion: STRIKE, at: [100.0, 0.0, 0.0] }.encode();
+        let count = |app: &mut App| play(app, |g| g.combat_requests.iter().filter(|r| {
+            matches!(r, fnv_game::combat::CombatRequest::Explode { explosion: FormId(STRIKE), .. })
+        }).count());
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            tables.names.insert(2, String::new());
+            tables.spots.insert(2, (SHOP.0, [100.0, 0.0, 0.0]));
+            for id in [1, 1, 2] {
+                tables.actions_in.push((id, 0, game::PARTY, blast.clone()));
+            }
+        }
+        app.update();
+        assert_eq!(count(&mut app), 2, "one per guest, even with a duplicate");
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+        let advance = |app: &mut App| app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs_f64(BLAST_EVERY / 2.0));
+        advance(&mut app);
+        app.world_mut().resource_mut::<Tables>().actions_in.push((1, 0, game::PARTY, blast.clone()));
+        app.update();
+        assert_eq!(count(&mut app), 2);
+        advance(&mut app);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            tables.spots.get_mut(&1).unwrap().0 = 0x201;
+            tables.actions_in.push((1, 0, game::PARTY, blast.clone()));
+        }
+        app.update();
+        assert_eq!(count(&mut app), 2);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            assert_eq!(tables.actions_out, vec![(1, game::PARTY, blast.clone())]);
+            tables.spots.get_mut(&1).unwrap().0 = SHOP.0;
+            tables.actions_in.push((1, 0, game::PARTY, blast));
+        }
+        app.update();
+        assert_eq!(count(&mut app), 3, "eligible at the deadline, a refusal did not extend it");
+    }
+
+    #[test]
+    fn a_loading_host_returns_the_strike_even_with_party_mode_off() {
+        let mut host = player_app(true);
+        let mut guest = player_app(false);
+        for app in [&mut host, &mut guest] {
+            app.world_mut().remove_resource::<LobbySettings>();
+            play(app, |g| g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SHOP));
+        }
+        play(&mut host, |g| g.loading = true);
+        play(&mut guest, |g| g.party.out.push(Request::Blast { explosion: FormId(STRIKE), at: [100.0, 0.0, 0.0] }));
+        guest.update();
+        let asked = deliver_messages(&mut guest, 1, &mut host);
+        assert!(matches!(asked.as_slice(), [Msg::Blast { explosion: STRIKE, .. }]));
+        assert!(host.world().resource::<Tables>().quest_blasts.is_empty());
+        assert!(play(&mut host, |g| g.combat_requests.is_empty()));
+        assert_eq!(deliver_messages(&mut host, 0, &mut guest), asked);
+        assert_eq!(play(&mut guest, |g| std::mem::take(&mut g.combat_requests)), [fnv_game::combat::CombatRequest::ShowBlast { explosion: FormId(STRIKE), at: [100.0, 0.0, 0.0] }]);
+        assert!(guest.world().resource::<Tables>().actions_out.is_empty());
     }
 
     #[test]
@@ -1823,6 +1930,7 @@ mod tests {
         set_listening(&mut guest, true, &[]);
         let asked = open_talk(&mut guest, &mut host);
         assert!(!asked.iter().any(|m| matches!(m, Msg::Listeners { .. })), "nobody listens: {asked:?}");
+        assert!(play(&mut guest, |g| g.party.asks_first), "and this host is asked before a trade");
         assert!(listened_to(&mut guest), "the choices are on screen");
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);
@@ -1868,6 +1976,7 @@ mod tests {
         listened_to(&mut guest);
         guest.update();
         assert!(guest.world().resource::<Tables>().actions_out.is_empty(), "no refresh goes out");
+        assert!(!play(&mut guest, |g| g.party.asks_first), "a trade is said at once");
         play(&mut guest, |g| g.choose(0)).unwrap();
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);

@@ -120,6 +120,7 @@ pub mod grab;
 pub mod hitvol;
 pub mod inertia;
 pub mod holotape;
+pub mod ini_file;
 pub mod interface;
 pub mod intro;
 pub mod levelup;

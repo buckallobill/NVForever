@@ -213,6 +213,14 @@ pub fn store_choice(home: &EngineHome, on: bool) -> Result<Reports, String> {
             eprintln!("reports: {gone} benchmark result(s) not sent yet were deleted with reports turned off");
         }
     }
+    // Read and written with the home's lock held, after the settings on their way (#10911).
+    let file = home.config_file();
+    nvf_play::ini_file::alone(&file, || store(home, &r, on))??;
+    Ok(r)
+}
+
+/// The answer `r` in the INI, and the settings page's row for it.
+fn store(home: &EngineHome, r: &Reports, on: bool) -> Result<(), String> {
     r.save(home).map_err(|e| e.to_string())?;
     // The settings page stores its rows in [Settings]; its row for this must agree, or the
     // page would put the old value back at the next start.
@@ -220,10 +228,10 @@ pub fn store_choice(home: &EngineHome, on: bool) -> Result<Reports, String> {
     if let Ok(text) = std::fs::read_to_string(&file) {
         let text = fnv_install::ini_set(&text, "Settings", SETTING_KEY, if on { "1" } else { "0" });
         if fnv_install::guard_write(&file, None).is_ok() {
-            let _ = std::fs::write(&file, text);
+            let _ = fnv_install::write_whole(&file, text.as_bytes());
         }
     }
-    Ok(r)
+    Ok(())
 }
 
 /// Why reports are off for a run that may not ask or send, if one of the reasons holds.

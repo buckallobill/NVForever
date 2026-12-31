@@ -567,6 +567,8 @@ pub struct Locomotion {
     /// in `step_body`. A local person waits for the fade to end to avoid dropping
     /// the old set's pose (half crouched, say) in one frame [design, #3670].
     pub set_off_across_sets: bool,
+    /// The host reports movement at either end of the drawn step (#9588).
+    pub(crate) remote_walk: bool,
 }
 
 /// [design, #2352] The creature set's pose-only idle below movement, stance, aim,
@@ -628,7 +630,7 @@ impl Locomotion {
     pub fn new(set: Arc<ClipSet>, phase: f32) -> Locomotion {
         let mut blend = Blend::new(Move::Idle, phase);
         blend.set_off_at_once = true;
-        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, script_rate: 1.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false }
+        Locomotion { stand: set.clone(), set, blend, prev_set: None, velocity: [0.0; 2], turn: 0.0, script_rate: 1.0, hold: false, sneak: None, hurt: None, hurt_alert: None, sneaking: false, limping: false, swim: None, swimming: false, alert: None, alerted: false, pace: 1.0, gait_speed: 0.0, in_air: false, jump: Default::default(), armed: None, armed_on: false, armed_logged: Vec::new(), idle_under: false, under: Under::default(), clipless_logged: 0, baseless_logged: false, bed_fade: false, set_off_across_sets: false, remote_walk: false }
     }
 
     /// The standing set now (kNVSE's SetActorAnimationPath swaps it, anim_paths.rs).
@@ -855,6 +857,11 @@ impl Locomotion {
         let v = [self.velocity[0] / pace, self.velocity[1] / pace];
         let speed = v[0].hypot(v[1]);
         self.gait_speed += (speed - self.gait_speed) * (1.0 - (-dt.max(0.0) / GAIT_SMOOTHING).exp());
+        // [design, #9588] A followed step already cleared the correction
+        // threshold in world units. Scale and pace can put it below the
+        // standing threshold in clip units. A rejected step has zero speed.
+        // A standing push can clear it too, so require a host walk.
+        let speed = if remote && self.remote_walk && speed > 0.0 { speed.max(fnv_actor::locomotion::STAND_SPEED) } else { speed };
         let (mut choice, mut dir) = choose_with_speed(|m| set.info(m), v, speed, self.turn);
         // [design, docs/spec-notes/guest-npc-gait.md] A remote strafe
         // without a matching clip still needs a gait under the moving body.
@@ -876,7 +883,7 @@ impl Locomotion {
         self.bed_fade &= self.prev_set.is_some();
         // A short correction can end before the gait has faded in. Reverse
         // that same-set fade at its current weight instead of finishing it.
-        if remote && speed == 0.0 && self.prev_set.is_none() && cur.is_moving()
+        if remote && dir.is_none() && self.prev_set.is_none() && cur.is_moving()
             && self.blend.prev.is_some_and(|p| p.mv == choice.mv)
         {
             self.reverse_fade();
@@ -1369,7 +1376,10 @@ fn drive_one(item: &mut ActorAnimItem<'_, '_>, written: bool, dt: f32, now: f32,
     }
     // A fighter's aim and attack (`attack_anims.rs`) over all of it; a creature's blow
     // shows on its head and neck while it moves.
-    let moving = lo.velocity[0].hypot(lo.velocity[1]) >= fnv_actor::locomotion::STAND_SPEED;
+    // A scaled guest walker can be below the threshold even with a gait
+    // playing. Keep its legs free under a creature's blow too (#9588).
+    let speed = lo.velocity[0].hypot(lo.velocity[1]);
+    let moving = speed >= fnv_actor::locomotion::STAND_SPEED || (*remote && lo.remote_walk && speed > 0.0 && lo.blend.cur.mv.is_moving());
     if let Some(p) = pose.as_mut() {
         p.moving = moving;
         p.layers(player, drawn, dt);
@@ -1937,6 +1947,32 @@ mod tests {
     }
 
     #[test]
+    fn guest_npc_keeps_the_hosts_walk_when_the_local_game_sneaks() {
+        let mut app = App::new();
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game.extra.entry(fnv_sim::FormId(7)).or_default().force_sneak = true;
+        app.insert_resource(script).add_plugins(crate::sneaking::SneakingPlugin);
+        let rig = crate::limbs::ActorRig { reference: 7, base: 8, body: 8, skeleton: String::new(), skel: default(), nodes: vec![], base_scale: 1.0 };
+        let mut lo = Locomotion::new(set(), 0.0);
+        let mut crouch = set();
+        Arc::make_mut(&mut crouch).clips.retain(|m, _| !m.is_moving());
+        lo.sneak = Some(crouch);
+        lo.velocity = [0.0, 18.0 / 4.0];
+        lo.remote_walk = true;
+        let actor = app.world_mut().spawn((rig, crate::coop::Remote, lo)).id();
+        app.update();
+        {
+            let mut lo = app.world_mut().get_mut::<Locomotion>(actor).unwrap();
+            lo.step_body(0.02, true);
+            assert_eq!(lo.blend.cur.mv, Move::Forward);
+            assert!(!lo.sneaking);
+        }
+        app.world_mut().entity_mut(actor).remove::<crate::coop::Remote>();
+        app.update();
+        assert!(app.world().get::<Locomotion>(actor).unwrap().sneaking);
+    }
+
+    #[test]
     fn guest_npc_short_correction_fades_back_as_soon_as_it_stops() {
         let mut lo = Locomotion::new(set(), 0.0);
         lo.velocity = [0.0, 30.0];
@@ -1971,6 +2007,68 @@ mod tests {
         lo.velocity = [61.0, 0.0];
         lo.step_body(0.3, true);
         assert_eq!(lo.blend.cur.mv, Move::Forward, "no sideways clip in this set");
+    }
+
+    #[test]
+    fn guest_npc_walk_survives_scale_and_pace() {
+        let pose = crate::residents::RemotePose { feet: [0.0; 3], heading: 0.0, moving: true, furniture: None, space: 7, in_air: false };
+        let dt = 0.02;
+        assert!(pose.walks(18.0 * dt, dt));
+        let mut lo = Locomotion::new(set(), 0.0);
+        lo.velocity = [0.0, 18.0 / 2.0];
+        lo.pace = 2.0;
+        lo.remote_walk = true;
+        lo.step_body(dt, false);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+        lo.step_body(dt, true);
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
+        lo.velocity = [0.0; 2];
+        lo.step_body(dt, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+    }
+
+    #[test]
+    fn guest_npc_scaled_creature_keeps_its_only_gait_under_attacks() {
+        use crate::attack_anims::CombatPose;
+        let mut clips = (*set()).clone();
+        let gait = clips.clips.remove(&Move::Forward).unwrap();
+        clips.clips.remove(&Move::Backward);
+        clips.clips.insert(Move::FastForward, gait);
+        let mut lo = Locomotion::new(Arc::new(clips), 0.0);
+        lo.remote_walk = true;
+        lo.velocity = [18.0 / 4.0, 0.0];
+        let player = BlendPlayer::new(vec![], Arc::new(vec![]));
+        let mut world = World::new();
+        world.insert_resource(Time::<()>::default());
+        world.init_resource::<ActorAnimCost>();
+        let actor = world.spawn((crate::coop::Remote, lo, player, CombatPose::default())).id();
+        let id = world.register_system(drive);
+        frame(&mut world, id, 0.02);
+        assert_eq!(world.get::<Locomotion>(actor).unwrap().blend.cur.mv, Move::FastForward);
+        assert!(world.get::<CombatPose>(actor).unwrap().moving);
+        {
+            let mut lo = world.get_mut::<Locomotion>(actor).unwrap();
+            lo.velocity = [0.0; 2];
+            lo.turn = 2.0;
+        }
+        frame(&mut world, id, 0.3);
+        assert_eq!(world.get::<Locomotion>(actor).unwrap().blend.cur.mv, Move::TurnLeft);
+        assert!(!world.get::<CombatPose>(actor).unwrap().moving);
+    }
+
+    #[test]
+    fn guest_npc_floor_neither_starts_nor_extends_a_walk_for_a_standing_push() {
+        let mut lo = Locomotion::new(set(), 0.0);
+        lo.velocity = [0.0, 17.5 / 2.0];
+        lo.pace = 2.0;
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle);
+        lo.remote_walk = true;
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Forward);
+        lo.remote_walk = false;
+        lo.step_body(0.02, true);
+        assert_eq!(lo.blend.cur.mv, Move::Idle, "pushed during the walk fade");
     }
 
     #[test]

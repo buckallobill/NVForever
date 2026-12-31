@@ -84,18 +84,10 @@ pub fn write_choice(text: &str, chosen: Option<&Path>) -> String {
 
 /// Keep the choice in the INI at `ini` (NVForever's own `NVForever.ini`), changing only
 /// `[Photo] Folder`. The write passes [`fnv_install::guard_write`] and is whole or not at
-/// all ([`fnv_install::write_whole`]).
+/// all (`nvf_play::ini_file`).
 pub fn store_choice(ini: &Path, chosen: Option<&Path>) -> Result<(), String> {
-    fnv_install::guard_write(ini, None).map_err(|e| e.to_string())?;
-    let old = match std::fs::read_to_string(ini) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", ini.display())),
-    };
-    if let Some(dir) = ini.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    fnv_install::write_whole(ini, write_choice(&old, chosen).as_bytes()).map_err(|e| e.to_string())
+    let chosen = chosen.map(Path::to_path_buf);
+    nvf_play::ini_file::edit(ini, "photo folder", move |old| write_choice(old, chosen.as_deref()))
 }
 
 /// The chosen folder kept in the INI at `ini`, as [`read_choice`] reads it; `None` when the

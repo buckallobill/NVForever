@@ -1698,6 +1698,9 @@ fn door_script_admits_reads_the_guards_of_activate() {
         let s = sim_with_locked_m1(&f, &[]);
         assert_eq!(s.game.door_script_admits(traveller, FormId(M1)), t, "traveller: {body}");
         assert_eq!(s.game.door_script_admits(lodger, FormId(M1)), l, "lodger: {body}");
+        // Whom the script could admit at all takes in whoever it does.
+        let may = fnv_game::npc_doors::MayAdmit::read(&f.data, FormId(SCRIPT_DOOR_BASE));
+        assert!((may.covers(traveller) || !t) && (may.covers(lodger) || !l), "{may:?}: {body}");
     }
 }
 
@@ -6882,6 +6885,23 @@ fn knife_fighter(f: &Fixture, weapon: u32, offset: [f32; 3], target: [f32; 3], s
     fighting(&mut s, R_SB_NOTHING, [feet[0] + target[0], feet[1] + target[1], 0.0]);
     s.run(secs);
     s
+}
+
+/// Weapons ranked for one actor one after another rank as each does alone.
+#[test]
+fn weapons_ranked_together_rank_as_each_does_alone() {
+    let f = with_arms(fixture());
+    let mut s = sim(&f, &[R_SB_NOTHING, R_HOUND]);
+    s.run(1.0);
+    for actor in [R_SB_NOTHING, R_HOUND].map(FormId) {
+        let mut holder = fnv_game::rearm::Holder::default();
+        for weapon in [ROUNDS, KNIFE, PISTOL, AXE, FLAMER, INCINERATOR, CLEAVER, PISTOL].map(FormId) {
+            for (condition, ammo) in [(1.0, true), (0.4, false), (0.0, true)] {
+                let alone = s.game.weapon_rank(actor, weapon, condition, ammo);
+                assert_eq!(s.game.weapon_rank_by(actor, &mut holder, weapon, condition, ammo), alone, "{actor}: {weapon} at {condition}");
+            }
+        }
+    }
 }
 
 /// #7228: a knife fighter with its target beside it fights on, though a better melee

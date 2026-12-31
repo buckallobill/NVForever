@@ -3,7 +3,7 @@ name = "combat-face"
 source = "owner request 2026-10-18: fighters look angry, as in the base game (docs/spec-notes/combat-face.md)"
 note = "the combat-target-killed setup: Violet (FiendVioletRef 0x000F570B) is set on the player at 9 s, kills the player (health 10 by the console at 8 s) and goes back to Normal; her CombatAnger weight rises to 1 over 1 s on entering Combat and falls back to 0 on leaving it. lips.rs draws the weight (FaceMorphs, lipsync.md §5.4); combat-face-frames checks the drawn face"
 areas = ["combat", "alert", "faces"]
-paths = ["engine/nvforever/src/combat_face.rs", "engine/nvforever/src/face_morphs.rs", "engine/nvforever/src/lips.rs", "crates/fnv-game/src/awareness.rs"]
+paths = ["engine/nvforever/src/combat_face.rs", "engine/nvforever/src/face_morphs.rs", "engine/nvforever/src/lips.rs", "engine/nvforever/src/lips/reuse.rs", "crates/fnv-game/src/awareness.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "8:player.setav health 10;8.3:close", NVF_PLAY_TEST_SCRIPT = "9:combat:0x000F570B:player" }
 args = ["--cell", "Goodsprings", "--pos=-45900,64896,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "FiendVioletRef"]
 run_seconds = 30

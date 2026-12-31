@@ -329,11 +329,21 @@ pub struct Entry {
     /// COED that follows the CNTO: condition and owner of these items.
     #[serde(skip_serializing_if = "Extra::is_plain")]
     pub extra: Extra,
+    /// A code mod's own item for an actor it defined, not one of the record's: the actor
+    /// carries it whichever base its other items come from (a template's Inventory source,
+    /// [`crate::World::give_items_of`]) (#11013) [design].
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub added: bool,
 }
 
 impl Entry {
     pub fn new(item: FormId, count: i32) -> Entry {
-        Entry { item, count, extra: Extra::default() }
+        Entry { item, count, extra: Extra::default(), added: false }
+    }
+
+    /// A code mod's own item ([`Entry::added`]).
+    pub fn added(item: FormId, count: i32) -> Entry {
+        Entry { added: true, ..Entry::new(item, count) }
     }
 }
 

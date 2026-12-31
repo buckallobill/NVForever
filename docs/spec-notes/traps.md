@@ -70,8 +70,13 @@ trap models read with `fnvtool nif decode`, the placed references read from the 
   so one lying in a trap's volume there has come onto the trap and enters it [design]
   (`PhysWorld::will_have_fallen`). Until then it counted as already lying there, and
   neither a bear trap nor a plate went off [observed: NVForever f99355eddf, two games,
-  2026-12-30, #10031]. The way the item fell is not told to the host, so one that comes to
-  rest beyond a tripwire does not set it off (#10904). Far from the host's player the host
+  2026-12-30, #10031]. The host never sees the way a guest's
+  item goes, only where it is carried to or comes to rest, so one through a tripwire set
+  nothing off. So the guest's game watches the volumes for the items its own player dropped,
+  carries or has just let go of, and tells the host which came into which (#10904,
+  `nvf_coop::repl::Trap::Crossed`) [design]; then a battery that falls through the tripwire in
+  TestTraps sets it off, once [observed: NVForever, two games, 2026-12-30, #10904].
+  Far from the host's player the host
   has no collision, so the item gets no body: it is on the traps that its model's shapes
   reach from where it lies, tested once as the drop is made, and it stays inside until it
   is moved or taken or the trap's cell unloads [design, #10933]

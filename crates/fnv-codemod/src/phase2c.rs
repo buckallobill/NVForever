@@ -939,6 +939,20 @@ pub fn validate_say_line(
 // Host Commands, Action Stream & Bridge Trait
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpawnTarget {
+    Live(u32),
+    Pending(usize),
+    Invalid,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EquipmentChange {
+    pub item: u32,
+    pub equip: bool,
+    pub silent: bool,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase2cCommand {
     DefineRuntimeForm {
@@ -952,6 +966,11 @@ pub enum Phase2cCommand {
         token: HandleToken,
         ref_id: u32,
         spec: SpawnRefSpec,
+    },
+    ChangeSpawnEquipment {
+        owner: OwnerScope,
+        ref_id: u32,
+        change: EquipmentChange,
     },
     InjectLeveledItem {
         owner: OwnerScope,
@@ -1138,6 +1157,12 @@ impl CoopReviveEvent {
 
 /// Engine bridge for Code Mods 0.2 Phase 2C.
 pub trait Phase2cHost: Send + Sync {
+    /// Equipment uses the ordinary live mapping unless the host tracks owned,
+    /// pending or retired spawn aliases and can distinguish those cases.
+    fn spawn_target(&self, _owner: &OwnerScope, raw: u32) -> SpawnTarget {
+        SpawnTarget::Live(self.resolve_world_ref(raw))
+    }
+
     /// Allocate or return the existing durable runtime FormID for `(mod_id, key)`.
     /// Called during `define-*` before committing the transaction; if the transaction
     /// rolls back, the FormID binding remains reserved cleanly without publishing the form.

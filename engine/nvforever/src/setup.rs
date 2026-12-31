@@ -168,7 +168,8 @@ pub fn game_install(cli: Option<&Path>, benchmark: bool, tell: &dyn Fn(&str)) ->
         }
     }
     let game = ask(&home, problem)?;
-    Config { game_dir: Some(game.root.clone()), ..cfg }.save(&home, Some(&game)).map_err(|e| e.to_string())?;
+    let cfg = Config { game_dir: Some(game.root.clone()), ..cfg };
+    nvf_play::ini_file::alone(&home.config_file(), || cfg.save(&home, Some(&game)))?.map_err(|e| e.to_string())?;
     eprintln!("setup: game folder {} stored in {}", game.root.display(), home.config_file().display());
     Ok(game)
 }

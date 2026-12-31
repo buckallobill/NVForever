@@ -767,6 +767,14 @@ impl AudioOut {
         (AudioOut { mixer, categories, watcher: tx, stats: Arc::new(Stats::default()), bus, muted: false }, rx)
     }
 
+    /// A mixer without a device or watcher, with a fixed output delay for lip-sync tests.
+    #[cfg(feature = "test-support")]
+    pub fn test_with_added_delay(delay: Duration) -> Self {
+        let (out, _) = Self::new(&SoundVolumes::default());
+        out.stats.added_us.store(delay.as_micros() as u64, Ordering::Relaxed);
+        out
+    }
+
     #[cfg(test)]
     pub(crate) fn drain_samples(&self, samples: usize) -> Vec<f32> {
         let mut output = Vec::with_capacity(samples);

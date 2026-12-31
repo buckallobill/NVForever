@@ -137,6 +137,8 @@ fn held(world: &World) -> (String, String) {
 }
 
 fn finish_for_handoff(world: &mut World) {
+        // The new run reads the settings.
+        nvf_play::ini_file::finish(nvf_play::ini_file::FINISH_WAIT);
         crate::frame_telemetry::finish_for_exit(world);
         // A pipeline-cache save still running makes driver calls: waited for, with a
         // limit, as in `main` (#8480).

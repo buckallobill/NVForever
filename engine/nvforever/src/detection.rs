@@ -828,6 +828,26 @@ struct KeptSights {
     sights: HashMap<(u32, u32, bool), KeptSight>,
 }
 
+/// A line of sight to cast: its pair, where from, its key in [`KeptSights`], the target's
+/// chest and eyes.
+type Cast = (usize, [f32; 3], (u32, u32, bool), [f32; 3], [f32; 3]);
+
+/// The order lines of sight are cast in over the budget: the `first` pairs' ([`uncapped`]),
+/// then the oldest answers of the `last` measurement, never answered before the oldest;
+/// equals stay as they were. Each line's age is looked up once, not at every comparison (some
+/// 20 times a line at 2,500 lines).
+fn oldest_first(cast: &mut [Cast], first: &[bool], last: &HashMap<(u32, u32, bool), KeptSight>) {
+    cast.sort_by_cached_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(last.get(&key).map_or(u32::MAX, |s| s.age))));
+}
+
+/// The lines of sight of `asks`, cast with `cast` for the `wanted` ones only; the others
+/// `None`.
+fn wanted_sights<A: Copy>(asks: &[A], wanted: &[bool], cast: impl FnOnce(&[A]) -> Vec<bool>) -> Vec<Option<bool>> {
+    let some: Vec<A> = asks.iter().zip(wanted).filter(|(_, w)| **w).map(|(a, _)| *a).collect();
+    let mut answers = cast(&some).into_iter();
+    wanted.iter().map(|&w| if w { answers.next() } else { None }).collect()
+}
+
 /// A band change: detector and target (indices into the people), distance, the band
 /// before, the detection, and how the target was in sight.
 type BandChange = (usize, usize, f64, Option<Band>, fnv_game::detection::Detection, &'static str);
@@ -1203,7 +1223,8 @@ fn measure(
     let last_answers = kept_all.sights;
     let empty = HashMap::new();
     let kept_before = if fresh { &last_answers } else { &empty };
-    let mut kept_now: HashMap<(u32, u32, bool), KeptSight> = HashMap::new();
+    // About as many as last time.
+    let mut kept_now: HashMap<(u32, u32, bool), KeptSight> = HashMap::with_capacity(last_answers.len());
     let check = sight_check();
     let world = world.as_deref();
     let impacts = std::mem::take(&mut state.impacts);
@@ -1318,8 +1339,7 @@ fn measure(
             let firsts = cast.iter().filter(|c| first[c.0]).count();
             if cast.len() > budget.max(firsts) {
                 counts.over_budget += 1;
-                let age = |key: &(u32, u32, bool)| last_answers.get(key).map_or(u32::MAX, |s| s.age);
-                cast.sort_by_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(age(&key))));
+                oldest_first(&mut cast, &first, &last_answers);
                 for (k, _, key, ..) in cast.split_off(budget.max(firsts)) {
                     match last_answers.get(&key) {
                         Some(s) => {
@@ -1455,10 +1475,21 @@ fn measure(
         let in_view_of = sights(phys.as_deref_mut(), land, world, exterior, &asks, &mut counts);
         beside = beside.into_iter().zip(in_view_of).filter_map(|(b, clear)| clear.then_some(b)).collect();
         let asks: Vec<_> = hearers.iter().map(|&(e, i, _)| (people[i].eyes, [evs[e].at, evs[e].at])).collect();
-        let heard_sight = sights(phys.take(), land, world, exterior, &asks, &mut counts);
+        // One in Combat ignores every event, however well it hears it (`Game::hear_event`):
+        // in a battle that is nearly everyone, for every shot in flight and every impact, and
+        // no budget holds these lines back. Its line is not cast.
+        let deaf = |g: &fnv_game::game::Game, i: usize| g.awareness.state(FormId(people[i].id)) == State::Combat;
+        let wanted: Vec<bool> = hearers.iter().map(|&(_, i, _)| !deaf(g, i)).collect();
+        let heard_sight = wanted_sights(&asks, &wanted, |asks| sights(phys.as_deref_mut(), land, world, exterior, asks, &mut counts));
         events += evs.len();
-        for (&(e, i, dist), clear) in hearers.iter().zip(heard_sight) {
+        for (k, (&(e, i, dist), clear)) in hearers.iter().zip(heard_sight).enumerate() {
             let (ev, d) = (evs[e], &people[i]);
+            // In Combat no longer since the lines were cast: its line now.
+            let clear = match clear {
+                Some(clear) => clear,
+                None if deaf(g, i) => false,
+                None => sights(phys.as_deref_mut(), land, world, exterior, &asks[k..=k], &mut counts)[0],
+            };
             {
                 let sit = Situation {
                     distance: dist as f64,
@@ -1561,7 +1592,9 @@ fn measure(
     st.most_pairs = st.most_pairs.max(pairs);
     for (i, j, dist, before, det, sight) in changes {
         let (d, t) = (&people[i], &people[j]);
-        let line = format!(
+        // Put together only where it is logged: a battle's changes are nearly all between
+        // actors, told at debug.
+        let line = std::cell::LazyCell::new(|| format!(
             "detection: {} → {}: {} → {} (value {:.1}: sound {:.1}, visual {:.1}, skills {:.1} against {:.1}; {:.0} units, {}, light {:.0}{}{})",
             d.label,
             t.label,
@@ -1583,20 +1616,20 @@ fn measure(
             } else {
                 ""
             },
-        );
+        ));
         let k = det.band as usize;
         if j == 0 {
             st.player_changes[k] += 1;
-            info!("{line}");
+            info!("{}", *line);
         } else if i == 0 {
             st.own_changes[k] += 1;
             if det.band == Band::Detected {
                 st.player_saw.insert(t.id);
             }
-            debug!("{line}");
+            debug!("{}", *line);
         } else {
             st.actor_changes[k] += 1;
-            debug!("{line}");
+            debug!("{}", *line);
         }
     }
     log_alerts(st, &people, &alert_changes, &barks, &heard, events, hurt);
@@ -1834,6 +1867,55 @@ mod tests {
         let mut lost = fights.clone();
         lost[1] = [None, Some(ids[52])];
         assert!(uncapped(1, 52, &ids, &lost) && !uncapped(1, 53, &ids, &lost));
+    }
+
+    /// Over the budget the lines of sight go in the same order whether each one's age is
+    /// looked up once or at every comparison: random lines, many of one age, some never
+    /// answered, some that always go first.
+    #[test]
+    fn lines_over_the_budget_keep_their_order_with_each_age_read_once() {
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        for round in 0..200 {
+            let n = below(700) as usize;
+            let first: Vec<bool> = (0..n).map(|_| below(8) == 0).collect();
+            let cast: Vec<Cast> = (0..n).map(|k| (k, [k as f32; 3], (below(60) as u32, below(60) as u32, below(9) == 0), [0.0; 3], [1.0; 3])).collect();
+            let mut last = HashMap::new();
+            for c in &cast {
+                if below(5) > 0 {
+                    last.insert(c.2, KeptSight { from: c.1, chest: c.3, eyes: c.4, clear: below(2) == 0, cast: false, age: below(6) as u32 });
+                }
+            }
+            let mut before = cast.clone();
+            before.sort_by_key(|&(k, _, key, ..)| (!first[k], std::cmp::Reverse(last.get(&key).map_or(u32::MAX, |s| s.age))));
+            let mut now = cast.clone();
+            oldest_first(&mut now, &first, &last);
+            assert_eq!(before, now, "round {round}");
+            let firsts = first.iter().filter(|f| **f).count();
+            assert!(now.iter().take(firsts).all(|c| first[c.0]), "round {round}: the first pairs lead");
+        }
+    }
+
+    /// Lines left out are not cast, and the others get the answers a cast of them all gives.
+    #[test]
+    fn only_the_wanted_lines_are_cast() {
+        let asks: Vec<u32> = (0..50).collect();
+        let answer = |a: u32| a % 3 == 0;
+        for skip in 1..6 {
+            let wanted: Vec<bool> = asks.iter().map(|a| a % skip != 0).collect();
+            let mut asked = Vec::new();
+            let got = wanted_sights(&asks, &wanted, |some| {
+                asked = some.to_vec();
+                some.iter().map(|a| answer(*a)).collect()
+            });
+            assert_eq!(asked, asks.iter().copied().filter(|a| a % skip != 0).collect::<Vec<_>>());
+            assert_eq!(got, asks.iter().map(|a| (a % skip != 0).then(|| answer(*a))).collect::<Vec<_>>());
+        }
     }
 
     #[test]

@@ -21,6 +21,8 @@
 //!   pose (so an arm rests on the chest instead of inside it, and overlapping neighbours
 //!   do not fight their joints).
 //!
+//! - **Steering** [design]: a falling ragdoll can be drawn towards where the same fall went
+//!   in another game ([`PhysWorld::steer_ragdoll`]).
 //! - **Rest** [design]: a ragdoll that has come to rest is held with fixed bodies until a
 //!   hit or a blast ([`PhysWorld::set_ragdoll_at_rest`]). Before that the game settles it
 //!   ([`PhysWorld::settle_ragdoll`]: damping raised over a fraction of a second or two), so
@@ -41,7 +43,10 @@ use std::sync::Arc;
 
 pub mod calm;
 mod motors;
+mod steer;
 pub use motors::{axis_angles, BodyMode, MotorTarget, RigTouch};
+pub(crate) use steer::Steering;
+pub use steer::{RagdollSteer, SteerParams};
 
 /// Largest friction given to a ragdoll collider [design: some stored values (10 on the
 /// human pelvis) would glue a body to a slope].
@@ -906,6 +911,7 @@ impl PhysWorld {
 
     /// Remove an actor's ragdoll.
     pub fn remove_ragdoll(&mut self, form_id: u32) -> bool {
+        self.steering.remove(&form_id);
         self.kept_cuts.remove(&form_id);
         let Some(r) = self.ragdolls.remove(&form_id) else {
             // Bodies of a build that stopped part way (a panic its caller caught) are

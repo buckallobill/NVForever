@@ -500,7 +500,7 @@ pub fn remove_me(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         }
     }
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
-        g.instances.remove(&key);
+        g.scripted_item_removed(key);
     }
     mark_item_menu_refresh(g);
     g.request_return();

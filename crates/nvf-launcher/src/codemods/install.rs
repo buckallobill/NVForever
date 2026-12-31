@@ -1,7 +1,9 @@
 use super::{needs, *};
+use fnv_install::home_lock::{lock_home, HomeLock};
+pub(crate) use fnv_install::home_lock::checked_metadata as metadata;
 use fnv_install::{guard_write, ini_get, ini_pairs, ini_set, plugins, EngineHome, GameInstall};
 use sha2::{Digest, Sha256};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{self, Cursor, Write};
 use std::path::{Component, Path, PathBuf};
 
@@ -10,7 +12,7 @@ const RECEIPT: &str = ".nvforever-source.json";
 /// The installed package's SHA-256, in its own file: a launcher from before it refuses a
 /// receipt with a field it doesn't know.
 const RECEIPT_HASH: &str = ".nvforever-source.sha256";
-const BROWSER: &str = ".codemod-browser";
+const BROWSER: &str = fnv_install::home_lock::LOCK_DIR;
 /// Which sources are switched off, in the browser's own folder: `codemod_sources.toml` has
 /// `deny_unknown_fields`, so a launcher from before must find that file as it always was [design].
 const OFF: &str = "sources-off.json";
@@ -1201,21 +1203,6 @@ pub(super) fn disable_all(home: &EngineHome, ids: &[&str]) -> Result<(), String>
     Ok(())
 }
 
-/// RAII guard for the engine-home codemod lock file.
-///
-/// Explicitly calls [`File::unlock`] before closing the handle so an
-/// open-file-description lock (`flock(2)` on Linux, `UnlockFileEx` on Windows)
-/// is released immediately even if a concurrently spawned child process
-/// transiently inherited a duplicate descriptor before `execve` (`O_CLOEXEC`)
-/// [documented: Linux flock(2) / Rust std::fs::File::unlock].
-pub(crate) struct HomeLock(File);
-
-impl Drop for HomeLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
-
 #[cfg(test)]
 std::thread_local! {
     static LOCK_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -1226,51 +1213,20 @@ fn take_lock_calls() -> usize {
     LOCK_CALLS.with(|calls| calls.replace(0))
 }
 
+/// How long the launcher waits for the game to write its settings (`nvf_play::ini_file`).
+const LOCK_WAIT: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The home's lock, which the game takes too while it writes its settings (#10911).
 pub(crate) fn lock(home: &EngineHome) -> Result<HomeLock, String> {
     #[cfg(test)]
     LOCK_CALLS.with(|calls| calls.set(calls.get() + 1));
-    guard_write(&home.root, None).map_err(string)?;
-    fs::create_dir_all(&home.root).map_err(string)?;
-    let state = home.root.join(BROWSER);
-    make_dir(&state).map_err(string)?;
-    let path = state.join("lock");
-    regular_file(&path).map_err(string)?;
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)
-        .map_err(string)?;
-    lock.try_lock().map_err(|e| {
+    lock_home(&home.root, LOCK_WAIT).map_err(|e| {
         format!("NVForever settings or the Code Mods browser are busy. Try again: {e}")
-    })?;
-    Ok(HomeLock(lock))
+    })
 }
 
 fn string(error: impl std::fmt::Display) -> String {
     error.to_string()
-}
-
-pub(crate) fn metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
-    match fs::symlink_metadata(path) {
-        Ok(data) => {
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::MetadataExt;
-                const REPARSE_POINT: u32 = 0x400;
-                if data.file_attributes() & REPARSE_POINT != 0 {
-                    return Err(io::Error::other("Refusing a filesystem reparse point."));
-                }
-            }
-            if data.is_symlink() {
-                return Err(io::Error::other("Refusing a filesystem symbolic link."));
-            }
-            Ok(Some(data))
-        }
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(err),
-    }
 }
 
 fn directory_exists(path: &Path) -> io::Result<bool> {

@@ -62,6 +62,10 @@ pub trait Admission: Send {
     fn answered(&self, token: u64, id: Option<u8>, proof: u64) -> bool {
         self.answer(token, id) == proof
     }
+    /// Guest: the transport itself authenticates even answers without a proof.
+    fn authenticated_host(&self) -> bool {
+        false
+    }
     /// Host: whether the Hello from `from` carrying `proof` and `token` may be let in. An
     /// admission that knows who is at an address (an authenticating transport) decides by
     /// that; the default is [`Admission::admits`].
@@ -73,11 +77,27 @@ pub trait Admission: Send {
             Admit::No
         }
     }
+    /// The key proved on the current route. Save it when assigning a guest slot.
+    fn key_at(&self, _at: SocketAddr) -> Option<[u8; 32]> {
+        None
+    }
+    /// Apply a hold or ban to the admitted key even if the route has changed.
+    /// Returns true only for a lasting ban.
+    fn kick_key(&mut self, _key: [u8; 32], _ban: bool) -> bool {
+        false
+    }
     /// Host: the player at `at` is banned while the lobby lasts (Kick with Ban); false when
     /// this admission cannot tell players apart (a shared secret).
     fn ban(&mut self, at: SocketAddr) -> bool {
-        let _ = at;
-        false
+        self.key_at(at).is_some_and(|key| self.kick_key(key, true))
+    }
+    /// Host: the player at `at` was kicked without a ban: refused ([`Admit::Kicked`]) for a
+    /// short while, so a game of theirs that was starting again when the kick went out, and
+    /// never heard it, does not walk back in.
+    fn kicked(&mut self, at: SocketAddr) {
+        if let Some(key) = self.key_at(at) {
+            self.kick_key(key, false);
+        }
     }
     /// Take the admission of a network transport beside this one ([`TogetherAdmission`]).
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
@@ -208,8 +228,22 @@ impl Admission for TogetherAdmission {
         }
     }
 
+    fn key_at(&self, at: SocketAddr) -> Option<[u8; 32]> {
+        self.net.as_ref()?.key_at(at)
+    }
+
+    fn kick_key(&mut self, key: [u8; 32], ban: bool) -> bool {
+        self.net.as_mut().is_some_and(|net| net.kick_key(key, ban))
+    }
+
     fn ban(&mut self, at: SocketAddr) -> bool {
         self.net.as_mut().is_some_and(|n| n.ban(at)) || self.local.ban(at)
+    }
+
+    fn kicked(&mut self, at: SocketAddr) {
+        if let Some(net) = self.net.as_mut() {
+            net.kicked(at);
+        }
     }
 
     fn attach_network(&mut self, net: Box<dyn Admission>) -> Result<(), Box<dyn Admission>> {
@@ -235,6 +269,8 @@ pub enum Admit {
     No,
     /// Told it is banned ([`crate::net::Msg::Kicked`]), so its game stops asking.
     Banned,
+    /// Told it was kicked (the same message, no ban): kicked a moment ago.
+    Kicked,
 }
 
 /// The lobby's secret, shared by its host and guests, never 0 (module notes and

@@ -1,0 +1,16 @@
+[[scenario]]
+name = "severed-head-collar-save"
+source = "#10964 (player report): Vulpes' collar was drawn out into a long spike to his severed head after loading a save; the first half: his head comes off in play, his body is carried away from it and the game is saved"
+note = "Vulpes (0x0013BF5B, his own outfit: a pelt of his head's part over his shoulders) is brought to open ground east of Goodsprings and restrained, so that he stays in the picture. The knife takes his head as sever-chet's does; Z carries his body about 1,100 units away from it (on a build without the fix a strip of cloth ran from the neck the whole way to the head once loaded; with the head beside the body nothing could be seen). The save is read by severed-head-collar-load"
+areas = ["combat", "save"]
+paths = ["engine/nvforever/src/dismember.rs", "engine/nvf-assets/src/actor.rs"]
+env = { NVFOREVER_HOME = "severed-collar-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_LOOK = "4:0:-20", NVF_PLAY_TEST_CONSOLE = "5:0013BF5B.enable;5.2:0013BF5B.setrestrained 1;5.4:0013BF5B.moveto player 0 90 0;5.6:close;24:save nvf-severed-collar;25:close", NVF_PLAY_TEST_HIT = "8:vLegionaryVulpesIncultaREF:900:WeapKnife:limb=PerceptionCondition,10:vLegionaryVulpesIncultaREF:30:WeapKnife:limb=PerceptionCondition,10.5:vLegionaryVulpesIncultaREF:30:WeapKnife:limb=PerceptionCondition,11:vLegionaryVulpesIncultaREF:30:WeapKnife:limb=PerceptionCondition,11.5:vLegionaryVulpesIncultaREF:30:WeapKnife:limb=PerceptionCondition", NVF_PLAY_TEST_GRAB = "15:z:7:170:at=0013BF5B", NVF_PLAY_TEST_MOVE = "17:1:0,21:0:0", NVF_PLAY_TEST_SHOTS = "13:collar_cut.png,23:collar_carried.png" }
+args = ["--cell", "Goodsprings", "--pos=-61000,4500,8500", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
+run_seconds = 27
+expect = [
+  { re = 'dismember: .* 0x0013BF5B: Head severed', label = "a knife severs his head" },
+  { re = 'dismember: 0013BF5B cut apart for severed \[1\]: 8 shapes, .*the stump reaches (?P<n>\d+) units past the cut', range = [1, 40], label = "cut in play, the stump ends where the head stood" },
+  { re = 'grab: dropped .*0013BF5B\) after .*, \d{3,4}\.\d units from where it was picked up', label = "his body is carried away from it" },
+  { re = 'save: wrote .*nvf-severed-collar\.nvfsave', label = "saved" },
+]
+manual = "collar_carried.png: the body with a capped neck, no strip of cloth or pelt from it to the head"

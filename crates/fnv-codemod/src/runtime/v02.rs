@@ -3170,6 +3170,9 @@ impl content::Host for Data {
             256,
             "content world-reference",
         )?;
+        if self.scope.state().command_queue_full(&self.scope.owner) {
+            return Err(p2b_host_err("command queue full".into()));
+        }
         let ref_id = match self.phase2c_host() {
             Some(host) => host
                 .allocate_world_ref(domain.base)

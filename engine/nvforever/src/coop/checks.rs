@@ -70,6 +70,10 @@ pub const TAKE_REACH: f32 = 300.0;
 /// (units) [design: a crosshair over a large container's middle or a body's far end, with
 /// room; the guest stands still in the menu].
 pub const LOOT_REACH: f32 = 500.0;
+/// How far from a trap a guest, and the item it says crossed the trap, may be (units)
+/// [design: a thrown item flies on at up to 600 units a second while the word of it is on
+/// its way].
+pub const CROSSING_REACH: f32 = 2048.0;
 /// The most mines a guest may have lying armed in the host's world at once; another thrown
 /// is refused until one is disarmed or goes off [design: a handful of mines is a play
 /// style, a field of hundreds is a flood].
@@ -115,6 +119,8 @@ pub mod why {
     pub const LOOT_LOCKED: &str = "shared loot of a locked container";
     pub const LOOT_REACH: &str = "shared loot out of reach";
     pub const DISARM_REACH: &str = "disarm out of reach";
+    pub const CROSSING_TARGET: &str = "crossing of a trap by no loose thing loaded";
+    pub const CROSSING_REACH: &str = "crossing out of reach";
     pub const LAY_SPACE: &str = "mine thrown in another space";
     pub const LAY_FORM: &str = "mine that is no mine projectile";
     pub const LAY_MANY: &str = "more mines thrown than a guest may have lying";
@@ -476,6 +482,14 @@ pub fn took(w: &dyn HostWorld, g: &Guest, reference: u32, shared_loot: bool) -> 
     Ok(())
 }
 
+/// A vendor must be in talking range. Its service and stock are checked by the menu.
+pub fn vendor(w: &SimWorld<'_>, g: &Guest, reference: u32) -> bool {
+    let Some(t) = w.thing(reference) else { return false };
+    let talker = t.kind == ThingKind::Actor || (t.kind == ThingKind::Activator
+        && w.sim.refs.get(fnv_sim::FormId(reference)).and_then(|p| w.sim.forms.sig(p.base)) == Some(*b"TACT"));
+    talker && reference != fnv_sim::FormId::PLAYER_REF.0 && near(g, &t, ACTIVATE_REACH)
+}
+
 /// A guest's open of a container or a dead body, and each request on it (shared loot,
 /// `nvf_coop::loot`): a loaded container that is not locked, or an actor that is dead
 /// (`dead`, the host's script world's word), in the guest's space within [`LOOT_REACH`].
@@ -500,6 +514,18 @@ pub fn disarmed(w: &dyn HostWorld, g: &Guest, reference: u32) -> Verdict {
     let t = w.thing(reference).ok_or(why::TAKE_TARGET)?;
     if !near(g, &t, ACTIVATE_REACH) {
         return Err(why::DISARM_REACH);
+    }
+    Ok(())
+}
+
+/// A guest's item through a trap (`Trap::Crossed`): both loaded in the guest's space, the
+/// item a loose thing, and the guest and the item within [`CROSSING_REACH`] of the trap.
+/// Whether `trap` is a trap is the physics world's to say (`PhysWorld::crossed_elsewhere`).
+pub fn crossed(w: &dyn HostWorld, g: &Guest, trap: u32, item: u32) -> Verdict {
+    let t = w.thing(trap).ok_or(why::CROSSING_TARGET)?;
+    let i = w.thing(item).filter(|i| i.space == g.space && (i.kind == ThingKind::Item || (i.kind == ThingKind::Other && i.loose))).ok_or(why::CROSSING_TARGET)?;
+    if !near(g, &t, CROSSING_REACH) || dist(i.pos, t.pos) > CROSSING_REACH {
+        return Err(why::CROSSING_REACH);
     }
     Ok(())
 }
@@ -1164,6 +1190,22 @@ mod tests {
         let far = Guest { feet: [2000.0, 0.0, 0.0], ..guest() };
         assert_eq!(took(&w, &far, CAN, true), Err(why::TAKE_REACH));
         assert_eq!(took(&w, &Guest { space: SPACE + 1, ..guest() }, CAN, true), Err(why::TAKE_REACH));
+    }
+
+    /// #10904: a guest's item through a trap: two loaded things, the item a loose one, near
+    /// each other and the guest.
+    #[test]
+    fn a_crossing_needs_a_loose_item_near_the_trap_and_the_guest() {
+        let w = world();
+        let trap = ROCK;
+        assert_eq!(crossed(&w, &guest(), trap, CAN), Ok(()));
+        for item in [NPC, DOOR, SAFE, 0x999] {
+            assert_eq!(crossed(&w, &guest(), trap, item), Err(why::CROSSING_TARGET), "{item:#x}");
+        }
+        assert_eq!(crossed(&w, &guest(), 0x999, CAN), Err(why::CROSSING_TARGET));
+        let far = Guest { feet: [5000.0, 0.0, 0.0], ..guest() };
+        assert_eq!(crossed(&w, &far, trap, CAN), Err(why::CROSSING_REACH));
+        assert_eq!(crossed(&w, &Guest { space: SPACE + 1, ..guest() }, trap, CAN), Err(why::CROSSING_TARGET));
     }
 
     fn carried(reference: u32, pos: [f32; 3]) -> Carry {

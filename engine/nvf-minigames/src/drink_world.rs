@@ -527,7 +527,7 @@ fn test_aid(time: nvf_play::pause::AidTime, mut done: Local<bool>, mut script: O
     let mut drinkers = vec![crate::drink_contest::player_drinker(rt, &mut sim, 0, tr("You"))];
     if npcs > 0 {
         let me = sim.world.peek(FormId::PLAYER_REF).map_or([0.0; 3], |s| s.pos);
-        // Only people drink (no creature, child, dead, out cold or fighting actor).
+        // Only people drink (no creature, child, dead, out cold, fighting or disabled actor).
         let near = with_world(rt, &mut sim, |rt| crate::drink_contest::near_with_fit(&rt.game));
         for r in crate::drink_contest::nearest_drinkers(near, me, npcs.min(dt::MARKS - 1)) {
             drinkers.push(crate::drink_contest::npc_drinker(rt, &mut sim, r));

@@ -354,14 +354,15 @@ fn remembered(file: Option<&crate::settings::SettingsFile>) -> Option<String> {
 /// Remember `name` as the target in the home's INI (other lines kept); nothing without one.
 fn remember(file: Option<&crate::settings::SettingsFile>, name: &str) {
     let Some(path) = file.and_then(|f| f.0.as_ref()) else { return };
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    if fnv_install::ini_get(&text, INI_SECTION, INI_TARGET).is_some_and(|v| v == name) {
-        return;
-    }
-    if fnv_install::guard_write(path, None).is_ok() {
-        if let Err(e) = std::fs::write(path, fnv_install::ini_set(&text, INI_SECTION, INI_TARGET, name)) {
-            warn!("editor: could not remember the target in {}: {e}", path.display());
+    let name = name.to_string();
+    let kept = crate::ini_file::edit(path, "editor target", move |text| {
+        if fnv_install::ini_get(text, INI_SECTION, INI_TARGET).is_some_and(|v| v == name) {
+            return text.to_string();
         }
+        fnv_install::ini_set(text, INI_SECTION, INI_TARGET, &name)
+    });
+    if let Err(e) = kept {
+        warn!("editor: could not remember the target in {}: {e}", path.display());
     }
 }
 

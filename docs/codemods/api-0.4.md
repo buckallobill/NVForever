@@ -265,6 +265,11 @@ are Wasm-only.
   response, `<= 32` headers, `<= 8` in-flight HTTP, `<= 4` open WebSockets at
   `<= 256 KiB`/msg), and deliver responses via `events-v04`
   (`net-http-response`, `net-ws-message`, `net-ws-closed`).
+- The host silently drops mod-supplied `Host`, `Connection`, and
+  `Content-Length` headers. It sends the actual body length, including zero
+  for empty `POST`, `PUT`, and `PATCH` requests. It refuses `Transfer-Encoding`,
+  `TE`, `Upgrade`, `Proxy-Connection`, `Keep-Alive`, and `Trailer`.
+- UDP telemetry always maps `localhost` to `127.0.0.1` without DNS.
 - **What is blocked:** `net.localhost` allows loopback only (`127.0.0.0/8`,
   `::1`, IPv4-mapped `::ffff:127.0.0.0/104`, plus loopback UDP
   `telemetry-broadcast` at `<= 120` msgs/s, `<= 8192` B). `net.http` allows
@@ -318,6 +323,22 @@ are Wasm-only.
   `close-dialogue-scene`.
 - Subscribe to `events-v04::dialogue-choice` and `dialogue-closed`. Modal input
   leases always release cleanly on close, `Esc`, interrupt, or mod unload.
+
+#### Lip files for voiced lines (`dialogue-audio`, `dialogue.write`)
+
+[design] With `dialogue.write`, a decoded package `.ogg` or `.wav` used by
+`say_line` or a dialogue reply can have a matching `.lip` beside it. For example,
+package `assets/guide.lip` alongside the sound used here.
+
+```luau
+dialogue_audio.say_line(actor, "Meet me outside.", "assets/guide.ogg", 1.5)
+```
+
+While the line is active, the face samples the 16 phoneme weights at the
+voice's playback speed, even in menus that stop the dialogue timer. The mouth
+rests outside the file's frames or once the clip ends. Missing, unreadable,
+empty or malformed files leave the usual jaw motion in place. The file limit
+is 2 MiB and the declared unpacked size limit is 4 MiB.
 
 ### 11. Apparel stats (`forms-v04`, `game.read`)
 - `apparel(form)` answers for an ARMO form: `damage-threshold`,

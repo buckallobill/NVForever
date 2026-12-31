@@ -1639,6 +1639,15 @@ references with collision against `fnvtool phys cell`'s 849 [observed: `nvforeve
 debug log: 18 references not in the world, the 8 that `fnvtool` also counts as Initially
 Disabled and 10 that the simulation disables through their enable parents].
 
+A placed reference a script moved (MoveTo, SetPos) belongs to the cell the simulation has it
+in, not to the one its plugin lists it under (#10949): moved into a loaded cell from one that
+is not, it gets its collision there and is drawn there (`PhysState::admit_moved`,
+`script_draw.rs`), now and each time that cell loads; moved out, it leaves the collision of
+the cell that lists it. Before, such an item was neither solid nor seen [observed:
+NVForever, a skull moved into Doc Mitchell's house, 2026-12-30]. Not covered: a light moved in
+shows its model without its light, and one moved away while its own cell stays loaded is
+still drawn by that cell, at the place it was moved to [design].
+
 While a cell is loaded the same rule is applied again to every reference a change names
 (`RefChanged` → `PhysState::sync_ref`): a script's Enable or Disable of a reference names
 it and every reference under it as an enable parent, at every level

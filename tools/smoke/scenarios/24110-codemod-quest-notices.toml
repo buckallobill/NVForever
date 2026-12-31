@@ -1,0 +1,19 @@
+[[scenario]]
+name = "codemod-quest-notices"
+source = "[design] A Luau quest reaches the HUD after the frame's mod callbacks (docs/spec-notes/quest-messages.md §5)."
+areas = ["codemod", "quest-messages", "hud"]
+paths = ["engine/nvf-codemods/src/codemod_p2c1.rs", "engine/nvf-play/src/quest_messages.rs", "engine/nvf-play/src/script_events.rs", "tools/smoke/fixtures/codemod-quest-notices/**"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--codemod", "{repo}/tools/smoke/fixtures/codemod-quest-notices"]
+run_seconds = 60
+expect = [
+  { text = "quest message on screen: Quest added: SCRAP RUN", count = 1 },
+  { text = "quest message on screen: …[quest FE7F0000, objective 10]", count = 1 },
+  { text = "quest message on screen: Quest completed: SCRAP RUN", count = 1 },
+]
+order = [[
+  "quest message on screen: Quest added: SCRAP RUN",
+  "quest message on screen: COMPLETED: Fit the bolt [quest FE7F0000, objective 10] (",
+  "quest message on screen: Quest completed: SCRAP RUN",
+]]
+forbid = ["quest message on screen: …Find a bolt", "codemod[quest-notices]: init failed", "codemod[quest-notices]: gameplay stopped"]

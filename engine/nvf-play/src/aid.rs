@@ -109,11 +109,11 @@ fn change_text(c: &ValueChange, duration: f64) -> String {
 
 /// The player used the poison `item` (already taken from the inventory by the menu): it
 /// goes on the weapon in hand, or asks first, or there is no weapon for it; a corner
-/// message says which, and the item goes back unless it was put on
-/// (`fnv_game::weapon_poison`). Call with the world swapped in.
+/// message says which, naming both as the menus do (#11019), and the item goes back
+/// unless it was put on (`fnv_game::weapon_poison`). Call with the world swapped in.
 pub fn use_poison(rt: &mut Runtime, item: FormId) {
     use fnv_game::weapon_poison::PoisonUse;
-    let name = |rt: &Runtime, f: FormId| rt.game.data.name(f);
+    let name = |rt: &Runtime, f: FormId| crate::menu::model::display_name(&rt.game.world, f);
     let used = rt.game.use_poison(item);
     let text = match used {
         PoisonUse::Applied { weapon } => trf("{weapon} poisoned with {item}", &[("weapon", &name(rt, weapon)), ("item", &name(rt, item))]),
@@ -127,10 +127,10 @@ pub fn use_poison(rt: &mut Runtime, item: FormId) {
     };
     if !matches!(used, PoisonUse::Applied { .. }) {
         if let Err(e) = rt.game.world.add_item(P, item, 1) {
-            warn!("aid: could not give {} back: {e}", name(rt, item));
+            warn!("aid: could not give {} back: {e}", rt.game.data.name(item));
         }
     }
-    info!("aid: poison {}: {text}", name(rt, item));
+    info!("aid: poison {}: {text}", rt.game.data.name(item));
     rt.game.emit(fnv_game::trace::EventKind::NoteShown { text, icon: None, seconds: 2.0 });
 }
 
@@ -366,6 +366,111 @@ pub fn report(mut exit: MessageReader<AppExit>, mut script: ResMut<ScriptState>,
         if hardcore { " (Hardcore)" } else { "" },
         values.join(", ")
     );
+}
+
+/// The names a poison and its weapon are shown by (#11019). Synthetic plugin, made-up
+/// names; no game data.
+#[cfg(test)]
+mod poison_name_tests {
+    use super::*;
+    use fnv_esm::raw::{write_subrecords, Subrecord};
+    use fnv_game::weapon_poison::WeaponPoison;
+
+    const KNIFE: FormId = FormId(0x901);
+    const VENOM: FormId = FormId(0x902);
+
+    fn sub(sig: &[u8; 4], data: Vec<u8>) -> Subrecord {
+        Subrecord { sig: *sig, data, extended: false }
+    }
+
+    fn z(s: &str) -> Vec<u8> {
+        [s.as_bytes(), &[0]].concat()
+    }
+
+    fn record(sig: &[u8; 4], id: FormId, subs: &[Subrecord]) -> Vec<u8> {
+        let body = write_subrecords(subs);
+        [&sig[..], &(body.len() as u32).to_le_bytes(), &[0; 4], &id.0.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+    }
+
+    fn plugins() -> &'static [fnv_esm::Plugin] {
+        let bytes = [
+            record(b"TES4", FormId(0), &[sub(b"HEDR", vec![0; 12])]),
+            record(b"NPC_", FormId::PLAYER_BASE, &[sub(b"EDID", z("Player")), sub(b"DATA", [&100i32.to_le_bytes()[..], &[5; 7]].concat())]),
+            record(b"WEAP", KNIFE, &[
+                sub(b"EDID", z("TestWeapBlade")),
+                sub(b"FULL", z("Paper Blade")),
+                sub(b"DATA", [&[0; 4], &100i32.to_le_bytes()[..], &[0; 7]].concat()),
+                sub(b"DNAM", vec![0; 204]),
+            ]),
+            record(b"ALCH", VENOM, &[sub(b"EDID", z("TestVenomItem")), sub(b"FULL", z("Ink Venom")), sub(b"DATA", vec![0; 4]), sub(b"ENIT", vec![0; 20])]),
+        ]
+        .concat();
+        Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "PoisonNames.esm".into()).unwrap()]))
+    }
+
+    /// The player with the blade, a Melee Weapons one, in hand.
+    fn armed(plugins: &[fnv_esm::Plugin]) -> ScriptState {
+        let mut script = ScriptState::over_plugins_with(plugins, |d| {
+            d.weapon_skills.insert(KNIFE, i64::from(fnv_game::actor_values::MELEE_WEAPONS));
+        });
+        let world = &mut script.rt.as_mut().unwrap().game.world;
+        world.add_item(P, KNIFE, 1).unwrap();
+        world.equip(P, KNIFE).unwrap();
+        script
+    }
+
+    #[test]
+    fn the_poison_messages_name_the_items_as_the_menus_do() {
+        let mut script = armed(plugins());
+        let rt = script.rt.as_mut().unwrap();
+        let from = rt.game.events.len();
+        use_poison(rt, VENOM);
+        use_poison(rt, VENOM);
+        let shown: Vec<&str> = rt.game.events[from..].iter().filter_map(|e| if let EventKind::NoteShown { text, .. } = &e.kind { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(shown, ["Use Ink Venom again to poison your Paper Blade", "Paper Blade poisoned with Ink Venom"]);
+    }
+
+    /// The Show Weapon Poison Effects tweak's line on the weapon's card.
+    #[test]
+    fn the_weapon_card_names_its_poison_as_the_menus_do() {
+        use crate::menu::model::Row;
+        let plugins = plugins();
+        let mut script = armed(plugins);
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.tweaks.show_poison_effects = true;
+        g.player.weapon_poisons.insert(KNIFE, WeaponPoison { poison: VENOM, hits: 3 });
+        let (forms, refs) = (g.world.forms, g.world.placed);
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let lo: &'static fnv_esm::LoadOrder<'static> = Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).unwrap()));
+        let schema: &'static fnv_esm::Schema = Box::leak(Box::new(fnv_esm::Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+        let mut texts = crate::pipboy::stats::read::Forms::new(lo, schema);
+        let row = Row {
+            item: KNIFE,
+            at: None,
+            name: "Paper Blade".into(),
+            count: 1,
+            weight: None,
+            value: None,
+            kind: Some(fnv_sim::forms::ItemKind::Weapon),
+            equipped: true,
+            quest: false,
+            condition: None,
+            icon: None,
+            price: None,
+            bartered: false,
+            loaded: false,
+            dim: false,
+            mods: 0,
+            mods_value: 0,
+            folder: None,
+            reference: None,
+            live: false,
+            source: None,
+            ysi: None,
+        };
+        let info = crate::pipboy::items::info_of(&row, None, &mut sim, Some(&mut texts), Some(&mut script));
+        assert_eq!(info.effects.as_deref(), Some("Ink Venom (3 hits)"));
+    }
 }
 
 #[cfg(test)]

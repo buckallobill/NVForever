@@ -235,6 +235,7 @@ motion-workers = 1                     # API 0.4 motion instances (code-mods-0.4
 | Script function registration | 64 functions per mod, 16 parameters per function, 64 bytes per function or parameter name | The host checks these limits during init. |
 | Code-mod save section | 256 mod records, 1,024 bytes per version, 4,096 keys per mod, 4,096 bytes per key, 1,000,000 combined key and value bytes per mod | The host bounds deserialization and validates unloaded records before restoring any state. |
 | Visual host-call transfer | 16,384 host-call fuel per canonical lift | Wasmtime charges each encoded string byte before validation or copying. The limit applies during visual init and ticks. |
+| Gameplay WASI output [design] | 64 lines/s, 32 KiB/s, 4 KiB/line | stdout and stderr share the budget per mod. |
 | Visual output | 16 writes and 8,192 payload bytes per visual init or tick | API log messages and WASI stdout and stderr share the quota. Writes beyond it are dropped. |
 
 [design] At the first expired deadline (16 epochs), the visual tick gets 16 more
@@ -367,7 +368,10 @@ returns `error.wrong-stage`.
 random, environment). The host provides them through `wasmtime-wasi` with nothing
 granted: no preopened directories, no sockets, an empty environment, stdout and stderr
 sent to the log with the mod's id, clocks and random as in §6.4. Code mods get no file
-system and no network.
+system and no network. For gameplay mods, stdout and stderr share a per-mod
+budget of 64 lines/s and 32 KiB/s, with a limit of 4 KiB/line [design].
+The host truncates long lines at a UTF-8 boundary and suppresses output
+over budget until the next window.
 
 ## 8. The API, version 0.1 (`nvforever:api@0.1.0`)
 

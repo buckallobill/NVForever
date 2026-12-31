@@ -18,6 +18,14 @@
 //! A mine's blast is shown to the guests as any shot's is (`nvf_play::combat::blast_is_shared`),
 //! and its damage on a guest's stand-in goes to that guest as a hit.
 //!
+//! A guest's items through the traps (#10904, `Trap::Crossed`, optional feature 10904):
+//! the host's world runs the traps, and it never sees the way a guest's item goes. So the
+//! guest watches the traps' volumes for the items it dropped, carries or threw and tells
+//! the host which came into which; the host checks it (`super::checks::crossed`) and lets
+//! the item enter the trap, once. A drop that comes into one goes to the host at once, not
+//! when it lies still, so that the trap goes off as it falls. With a host that has not the
+//! feature nothing is sent and a drop waits as before.
+//!
 //! Solo: nothing here runs without a link, and the mines' co-op flags stay off.
 
 use super::*;
@@ -85,6 +93,7 @@ pub(super) fn traps(
     mut sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut script: Option<ResMut<nvf_play::script::ScriptState>>,
     mut stats: Option<ResMut<nvf_play::combat::CombatStats>>,
+    mut phys: Option<ResMut<nvf_play::phys::PhysState>>,
     (mut told, mut skills, mut looked): (Local<ToldAt>, Local<Skilled>, Local<f32>),
 ) {
     let Some(mut mines) = mines else { return };
@@ -160,6 +169,22 @@ pub(super) fn traps(
                         }
                     }
                 }
+                Trap::Crossed { trap, item } => {
+                    let verdict = match &guest {
+                        Some(g) => checks::crossed(&checks::SimWorld { sim, combat: None, phys: phys.as_deref() }, g, trap, item),
+                        None => Err(checks::why::CROSSING_TARGET),
+                    };
+                    match verdict {
+                        Err(why) => refused_by(&mut coop.checks, id, why, now),
+                        Ok(()) => {
+                            // The host's copy came into it here by itself: once is enough.
+                            let seen = script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.triggers.in_lately(FormId(trap), FormId(item)));
+                            if !seen && phys.as_deref_mut().is_some_and(|p| p.world.crossed_elsewhere(trap, item)) {
+                                info!("replication: player {}'s item {item:#010X} came into the trap {trap:#010X}", id + 1);
+                            }
+                        }
+                    }
+                }
                 // The host's own: refused on the way in.
                 Trap::Fuse { .. } | Trap::Disarm { .. } | Trap::Disarmed { .. } => {}
             }
@@ -208,6 +233,17 @@ pub(super) fn traps(
             for mine in std::mem::take(&mut rt.game.coop_disarms) {
                 if link.send_reliable(None, repl::pack_trap(&Trap::Disarm { reference: mine.0, pick_up })) {
                     info!("replication: asked the host to disarm {mine}");
+                }
+            }
+        }
+        let crossed = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| rt.triggers.take_crossed()).unwrap_or_default();
+        if link.supports_peer(0, nvf_coop::net::CROSSINGS_FEATURE) {
+            if let Some(sim) = sim.as_deref() {
+                coop.repl.note_crossed(&sim.world, crossed, now);
+            }
+            for (trap, item) in std::mem::take(&mut coop.repl.crossed_out) {
+                if link.send_reliable(None, repl::pack_trap(&Trap::Crossed { trap, item })) {
+                    info!("replication: this player's item {item:#010X} came into the trap {trap:#010X}: the host is told");
                 }
             }
         }

@@ -70,6 +70,8 @@ pub const OVERHEAD: usize = 4 + 1 + 1 + 4 + 8 + TAG;
 pub const WINDOW: u64 = 2048;
 /// Handshakes the host keeps waiting for message 3; past this the oldest goes.
 const PENDING_MAX: usize = 64;
+/// Active sessions kept at once; past this the least recently heard goes.
+const SESSION_MAX: usize = 64;
 /// A handshake not finished in this long is dropped.
 const PENDING_FOR: Duration = Duration::from_secs(10);
 /// A session that heard nothing for this long is dropped (longer than `net::GRACE`).
@@ -119,6 +121,9 @@ impl Identity {
         let mut parts = text.split_whitespace();
         let private = unhex32(parts.next()?)?;
         let public = unhex32(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
         Some(Self { private, public })
     }
 }
@@ -327,7 +332,7 @@ impl Secure {
     /// A guest: message 1 to `target` (the one already started there, sent again as it is).
     pub fn initiate(&mut self, target: SocketAddr, now: Instant) -> Vec<u8> {
         if let Some(p) = self.initiating_to.get(&target).and_then(|i| self.initiating.get(i)) {
-            if now.duration_since(p.started) < PENDING_FOR {
+            if now.saturating_duration_since(p.started) < PENDING_FOR {
                 return p.msg1.clone();
             }
         }
@@ -342,6 +347,15 @@ impl Secure {
         let mut msg1 = header(KIND_HS1);
         msg1.extend_from_slice(&index.to_le_bytes());
         msg1.extend_from_slice(&buf[..n]);
+        if self.initiating.len() >= PENDING_MAX {
+            if let Some(oldest) = self.initiating.iter().min_by_key(|(_, p)| p.started).map(|(i, _)| *i) {
+                if let Some(evicted) = self.initiating.remove(&oldest) {
+                    if self.initiating_to.get(&evicted.target) == Some(&oldest) {
+                        self.initiating_to.remove(&evicted.target);
+                    }
+                }
+            }
+        }
         self.initiating.insert(index, Initiating { hs, msg1: msg1.clone(), target, started: now });
         self.initiating_to.insert(target, index);
         msg1
@@ -353,13 +367,14 @@ impl Secure {
         let index = *self.by_addr.get(&addr)?;
         let s = self.sessions.get_mut(&index)?;
         let nonce = s.send_nonce;
-        s.send_nonce += 1;
+        let next_nonce = nonce.checked_add(1)?;
         let mut out = header(KIND_DATA);
         out.extend_from_slice(&s.remote_index.to_le_bytes());
         out.extend_from_slice(&nonce.to_le_bytes());
         let start = out.len();
         out.resize(start + plain.len() + TAG, 0);
         let n = s.transport.write_message(nonce, plain, &mut out[start..]).ok()?;
+        s.send_nonce = next_nonce;
         out.truncate(start + n);
         let mut packets = Vec::with_capacity(2);
         if let Some(m3) = &s.unconfirmed {
@@ -499,27 +514,37 @@ impl Secure {
         Opened::Handshake { send: Vec::new(), made: Some(from) }
     }
 
+    fn remove_session(&mut self, index: u32) {
+        if let Some(s) = self.sessions.remove(&index) {
+            if self.by_addr.get(&s.addr) == Some(&index) {
+                self.by_addr.remove(&s.addr);
+            }
+        }
+    }
+
     /// A new session at its address, in place of any older one there.
     fn install(&mut self, index: u32, s: Session) {
-        if let Some(old) = self.by_addr.insert(s.addr, index) {
-            self.sessions.remove(&old);
+        if let Some(old) = self.by_addr.get(&s.addr).copied() {
+            self.remove_session(old);
         }
+        if self.sessions.len() >= SESSION_MAX {
+            if let Some(oldest) = self.sessions.iter().min_by_key(|(_, s)| s.last_heard).map(|(i, _)| *i) {
+                self.remove_session(oldest);
+            }
+        }
+        self.by_addr.insert(s.addr, index);
         self.sessions.insert(index, s);
     }
 
     /// Drop handshakes not finished and sessions not heard from in a long while.
     pub fn prune(&mut self, now: Instant) {
-        self.initiating.retain(|_, p| now.duration_since(p.started) < PENDING_FOR);
+        self.initiating.retain(|_, p| now.saturating_duration_since(p.started) < PENDING_FOR);
         let live: Vec<u32> = self.initiating.keys().copied().collect();
         self.initiating_to.retain(|_, i| live.contains(i));
-        self.responding.retain(|_, r| now.duration_since(r.started) < PENDING_FOR);
-        let stale: Vec<u32> = self.sessions.iter().filter(|(_, s)| now.duration_since(s.last_heard) >= IDLE_FOR).map(|(i, _)| *i).collect();
+        self.responding.retain(|_, r| now.saturating_duration_since(r.started) < PENDING_FOR);
+        let stale: Vec<u32> = self.sessions.iter().filter(|(_, s)| now.saturating_duration_since(s.last_heard) >= IDLE_FOR).map(|(i, _)| *i).collect();
         for i in stale {
-            if let Some(s) = self.sessions.remove(&i) {
-                if self.by_addr.get(&s.addr) == Some(&i) {
-                    self.by_addr.remove(&s.addr);
-                }
-            }
+            self.remove_session(i);
         }
     }
 }
@@ -699,5 +724,155 @@ mod tests {
         let later = Instant::now() + IDLE_FOR + Duration::from_secs(1);
         h.prune(later);
         assert!(!h.has_session(g_at));
+    }
+
+    #[test]
+    fn identity_rejects_extra_tokens_and_accepts_surrounding_whitespace() {
+        let id = Identity::generate();
+        let text = id.to_text();
+        let padded = format!("  \n{text}\r\n\t ");
+        assert_eq!(Identity::from_text(&padded), Some(id.clone()));
+        assert_eq!(Identity::from_text(&format!("{text} extra")), None);
+        assert_eq!(Identity::from_text(&format!("{text} {}", "00".repeat(32))), None);
+    }
+
+    #[test]
+    fn initiating_is_bounded_and_retry_at_capacity_preserves_entries() {
+        let t0 = Instant::now();
+        let mut g = Secure::new(Identity::generate());
+        let mut first_msg1 = None;
+        for i in 0..PENDING_MAX {
+            let m = g.initiate(addr(1000 + i as u16), t0 + Duration::from_millis(i as u64));
+            if i == 0 {
+                first_msg1 = Some(m);
+            }
+        }
+        assert_eq!(g.initiating.len(), PENDING_MAX);
+        assert_eq!(g.initiating_to.len(), PENDING_MAX);
+
+        // Retrying an existing target at capacity returns the same message 1 and preserves all entries.
+        let retry = g.initiate(addr(1000), t0 + Duration::from_millis(PENDING_MAX as u64));
+        assert_eq!(Some(retry), first_msg1);
+        assert_eq!(g.initiating.len(), PENDING_MAX);
+        assert_eq!(g.initiating_to.len(), PENDING_MAX);
+        assert!(g.initiating_to.contains_key(&addr(1000)));
+
+        // Adding a new target past capacity evicts the oldest entry from both maps.
+        let newest = addr(2000);
+        g.initiate(newest, t0 + Duration::from_millis(PENDING_MAX as u64 + 1));
+        assert_eq!(g.initiating.len(), PENDING_MAX);
+        assert_eq!(g.initiating_to.len(), PENDING_MAX);
+        assert!(!g.initiating_to.contains_key(&addr(1000)));
+        assert!(g.initiating_to.contains_key(&newest));
+        for (target, idx) in &g.initiating_to {
+            assert_eq!(g.initiating.get(idx).map(|p| p.target), Some(*target));
+        }
+    }
+
+    #[test]
+    fn sessions_are_bounded_and_replacement_at_capacity_preserves_other_sessions() {
+        let t0 = Instant::now();
+        let h_at = addr(47960);
+        let mut h = Secure::new(Identity::generate());
+
+        let connect = |h: &mut Secure, peer: SocketAddr, at: Instant| {
+            let mut g = Secure::new(Identity::generate());
+            let m1 = g.initiate(h_at, at);
+            let Opened::Handshake { send, .. } = h.open(&m1, peer, at) else { panic!("message 2") };
+            let Opened::Handshake { send: s3, .. } = g.open(&send[0].1, h_at, at) else { panic!("message 3") };
+            let Opened::Handshake { made: Some(made), .. } = h.open(&s3[0].1, peer, at) else { panic!("host session") };
+            assert_eq!(made, peer);
+            g.identity().public()
+        };
+
+        for i in 0..SESSION_MAX {
+            connect(&mut h, addr(10_000 + i as u16), t0 + Duration::from_millis(i as u64));
+        }
+        assert_eq!(h.sessions.len(), SESSION_MAX);
+        assert_eq!(h.by_addr.len(), SESSION_MAX);
+
+        // Same-address replacement at capacity replaces only that peer and does not evict the oldest.
+        let replaced_addr = addr(10_001);
+        let new_key = connect(&mut h, replaced_addr, t0 + Duration::from_millis(SESSION_MAX as u64));
+        assert_eq!(h.sessions.len(), SESSION_MAX);
+        assert_eq!(h.by_addr.len(), SESSION_MAX);
+        assert!(h.has_session(addr(10_000)), "oldest peer must remain after same-address replacement");
+        assert_eq!(h.remote_key(replaced_addr), Some(new_key));
+
+        // Adding a new peer at capacity evicts the oldest last_heard session and cleans its reverse index.
+        let extra_addr = addr(20_000);
+        let extra_key = connect(&mut h, extra_addr, t0 + Duration::from_millis(SESSION_MAX as u64 + 1));
+        assert_eq!(h.sessions.len(), SESSION_MAX);
+        assert_eq!(h.by_addr.len(), SESSION_MAX);
+        assert!(!h.has_session(addr(10_000)), "oldest peer must be evicted");
+        assert_eq!(h.remote_key(extra_addr), Some(extra_key));
+        for (a, idx) in &h.by_addr {
+            assert_eq!(h.sessions.get(idx).map(|s| s.addr), Some(*a));
+        }
+    }
+
+    #[test]
+    fn send_nonce_exhaustion_fails_without_wrapping_and_failed_write_does_not_advance_nonce() {
+        let (mut g, _h, h_at, _) = pair();
+        let idx = *g.by_addr.get(&h_at).unwrap();
+
+        // A failed transport write (payload exceeds Noise max message length) must not advance send_nonce.
+        let before = g.sessions.get(&idx).unwrap().send_nonce;
+        assert!(g.seal(h_at, &vec![0u8; 70_000]).is_none());
+        assert_eq!(g.sessions.get(&idx).unwrap().send_nonce, before);
+
+        // At u64::MAX (reserved by Noise), seal fails cleanly without wrapping or writing.
+        g.sessions.get_mut(&idx).unwrap().send_nonce = u64::MAX;
+        assert!(g.seal(h_at, b"too late").is_none());
+        assert_eq!(g.sessions.get(&idx).unwrap().send_nonce, u64::MAX);
+    }
+
+    #[test]
+    fn initiate_and_prune_handle_earlier_now() {
+        let earlier = Instant::now();
+        let started = earlier + Duration::from_secs(60);
+        let target = addr(47960);
+        let peer = addr(50000);
+        let mut g = Secure::new(Identity::generate());
+        let mut h = Secure::new(Identity::generate());
+
+        let m1 = g.initiate(target, started);
+        // Non-monotonic now reuses the pending handshake and does not panic.
+        assert_eq!(g.initiate(target, earlier), m1);
+        g.prune(earlier);
+        assert_eq!(g.initiating.len(), 1);
+        assert_eq!(g.initiating_to.len(), 1);
+
+        let Opened::Handshake { send, .. } = h.open(&m1, peer, started) else { panic!("message 2") };
+        h.prune(earlier);
+        assert_eq!(h.responding.len(), 1);
+
+        let Opened::Handshake { send: s3, .. } = g.open(&send[0].1, target, started) else { panic!("message 3") };
+        h.open(&s3[0].1, peer, started);
+
+        // Prune with an earlier instant keeps active sessions intact.
+        h.prune(earlier);
+        assert!(h.has_session(peer));
+
+        // Exact boundary expiration at PENDING_FOR (initiating and responding).
+        let mut g2 = Secure::new(Identity::generate());
+        let m1_b = g2.initiate(target, started);
+        let mut h2 = Secure::new(Identity::generate());
+        assert!(matches!(h2.open(&m1_b, peer, started), Opened::Handshake { .. }));
+        g2.prune(started + PENDING_FOR - Duration::from_nanos(1));
+        h2.prune(started + PENDING_FOR - Duration::from_nanos(1));
+        assert_eq!(g2.initiating.len(), 1);
+        assert_eq!(h2.responding.len(), 1);
+        g2.prune(started + PENDING_FOR);
+        h2.prune(started + PENDING_FOR);
+        assert!(g2.initiating.is_empty());
+        assert!(g2.initiating_to.is_empty());
+        assert!(h2.responding.is_empty());
+
+        // Exact boundary expiration at IDLE_FOR.
+        h.prune(started + IDLE_FOR - Duration::from_nanos(1));
+        assert!(h.has_session(peer));
+        h.prune(started + IDLE_FOR);
+        assert!(!h.has_session(peer));
     }
 }

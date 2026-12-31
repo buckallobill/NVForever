@@ -163,7 +163,9 @@ permission failures, and fuel exhaustion.
 
 ### Luau reference access
 
-[design] The WIT `refs` interface is available to Wasm components. Luau has
-no `refs.position` or `refs.place_at` binding. For Luau spawning, see
-`content.spawn_world_ref`. API 0.4 tables such as `nvf.events_v04` and
+[design] Luau exposes `refs.position` (`game.read`) and `refs.place_at`
+(`game.write`). After placement, `refs.position` accepts the `ref_id` from
+`content.spawn_world_ref`. The owner can also [queue equipment changes before
+placement](api-0.3.md#equipping-a-spawned-actor).
+API 0.4 tables such as `nvf.events_v04` and
 `nvf.world_builder_v04` are fields of `nvf`.

@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 use wasmtime::{component::Component, Engine};
 
-const WASMTIME_VERSION: &str = "51.0.1";
+const WASMTIME_VERSION: &str = "51.0.2";
 const CACHE_FORMAT: &[u8] = b"nvforever-codemod-cache-v4";
 const TAG_BYTES: usize = 32;
 pub const MAX_CACHE_BYTES: usize = 128 * 1024 * 1024;
@@ -80,7 +80,14 @@ impl<'a> CacheTrust<'a> {
         let mut key = [0; 32];
         getrandom::fill(&mut key).map_err(anyhow::Error::msg)?;
         directory
-            .publish(name, |file| file.write_all(&key))
+            .publish(name, |file| {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+                }
+                file.write_all(&key)
+            })
             .context("write the code-mod cache key")?;
         // Two starts may make a key at once; the one left on disk is the one to use.
         let key = read(&directory).context("read the new code-mod cache key")?;

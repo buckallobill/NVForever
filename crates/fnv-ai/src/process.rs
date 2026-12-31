@@ -224,8 +224,13 @@ impl Ai {
     /// p114b and p115a; docs/spec-notes/packages.md §8.1]. Not while nothing was said to be
     /// loaded (headless runs, tests) [design].
     pub(crate) fn door_unseen(&self, game: &Game, door: FormId) -> bool {
-        let Some(loaded) = self.loaded.as_ref() else { return false };
-        in_place_at(game, door).is_some_and(|(space, pos)| !std::iter::once(loaded).chain(&self.also_loaded).any(|l| l.holds(space, pos)))
+        self.loaded.is_some() && in_place_at(game, door).is_some_and(|(space, pos)| self.out_of_sight(space, pos))
+    }
+
+    /// Whether a place is in neither the loaded area nor the other places of
+    /// [`Ai::set_also_loaded`]; false while nothing was said to be loaded.
+    pub(crate) fn out_of_sight(&self, space: Space, pos: [f32; 3]) -> bool {
+        self.loaded.as_ref().is_some_and(|loaded| !std::iter::once(loaded).chain(&self.also_loaded).any(|l| l.holds(space, pos)))
     }
 
     /// Every place somebody may be looking at: the loaded area, then those of

@@ -78,7 +78,7 @@
 //! draw distances are sliders) and the test aids.
 
 use bevy::prelude::*;
-use fnv_install::{guard_write, ini_get, ini_set, ini_set_all, EngineHome, HOME_ENV};
+use fnv_install::{ini_get, ini_set, ini_set_all, EngineHome, HOME_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1472,7 +1472,7 @@ fn store_now(world: &World) {
     // command line's state, as the INI had it (KeptRows).
     let pending = world.get_resource::<PendingKeep>();
     let kept = world.get_resource::<KeptRows>().map_or(&[][..], |k| &k.0[..]);
-    let states: Vec<(&str, String)> = settings
+    let states: Vec<(&'static str, String)> = settings
         .list()
         .iter()
         .enumerate()
@@ -1486,24 +1486,15 @@ fn store_now(world: &World) {
     if let Some(attempts) = world.get_resource::<StoreAttempts>() {
         attempts.0.fetch_add(1, Relaxed);
     }
-    match write(&path, &states) {
-        Ok(()) => debug!("settings: {} switch(es) written to {}", states.len(), path.display()),
+    let n = states.len();
+    match write(&path, states) {
+        Ok(()) => debug!("settings: {n} switch(es) written to {}", path.display()),
         Err(e) => warn!("settings: not saved: {e}"),
     }
 }
 
-fn write(path: &Path, states: &[(&str, String)]) -> Result<(), String> {
-    let _inside = crate::waits::SETTINGS_FILE.enter();
-    guard_write(path, None).map_err(|e| e.to_string())?;
-    let old = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, with_switches(&old, states)).map_err(|e| format!("{}: {e}", path.display()))
+fn write(path: &Path, states: Vec<(&'static str, String)>) -> Result<(), String> {
+    crate::ini_file::edit(path, "settings", move |old| with_switches(old, &states))
 }
 
 #[cfg(test)]
