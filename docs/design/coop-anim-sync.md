@@ -67,7 +67,7 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   in the air plays the jump clips (`nav::Who::air`), with the take-off and landing sounds.
 - The copy is drawn a little behind the newest pose, so it takes the change at the moment it
   is drawn at: it leaves the ground as its pose does.
-- An NPC near a guest and not drawn on the host is told as walking.
+- An NPC near a guest and not drawn on the host is told as walking (its limp is told, below).
 - The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
   `flag::AIR`).
 
@@ -87,7 +87,12 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
   game's own limb conditions for those actors; one nothing was told of is left to them, as
   before the lane.
-- A copy is not slowed by its leg here: it moves as fast as its pose does.
+- [design] The host tells it by the game's rule (`limping::limps`: alive, a crippled leg, no
+  Ignore Crippled Limbs) and not by what its drawn copy plays, so an NPC near a guest and not
+  drawn on the host limps there too, and the limp does not change as the host starts or stops
+  drawing it. The legs are read five times a second.
+- A copy is not slowed by its leg here: it moves as fast as its pose does. The host slows the
+  NPC itself, drawn or not [design].
 
 ## A killed NPC (#6406)
 
