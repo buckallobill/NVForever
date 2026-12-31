@@ -405,7 +405,11 @@ expression parser), `vm.rs` (`xeval`).
 - **Precedence** is the page's table (header of `compile/gen/x.rs`). `:=` groups right to
   left [documented; observed: the GECK with xNVSE compiles `a := b := 2` with both
   assignments last, docs/spec-notes/ext-bytecode.md] and `&&` binds tighter than `||`
-  [observed: `iA || iB && iC` compiles with `&&` first, ext-bytecode.md]. The other binary
+  [observed: `iA || iB && iC` compiles with `&&` first, ext-bytecode.md]. A plain `if`,
+  `elseif` or `set` read with this grammar only because it calls an extender function keeps
+  the original's order, `||` before `&&` (§2) [observed: mods' compiled bytes of such lines,
+  2026-12-31: Brahmin Bess.esm SCPT 0x010010AF, a line with both operators]; its
+  functions' arguments are inline expressions and keep this table's. The other binary
   operators group left to right and the compound assignments right to left [hypothesis;
   probes in extender-core-tasks.md G3].
 - **Functions in an expression.** A function takes up to as many arguments as it has

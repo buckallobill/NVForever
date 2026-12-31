@@ -279,7 +279,15 @@ impl Gen<'_> {
             if t.sign && self.in_args {
                 break;
             }
-            let Some((lb, rb, op)) = infix(t) else { break };
+            let Some((mut lb, mut rb, op)) = infix(t) else { break };
+            // A vanilla line groups `||` before `&&`: the two change places.
+            if self.or_first {
+                (lb, rb) = match op {
+                    Infix::Bin(XOp::Or) => (5, 6),
+                    Infix::Bin(XOp::And) => (3, 4),
+                    _ => (lb, rb),
+                };
+            }
             if lb < min {
                 break;
             }
@@ -782,7 +790,9 @@ impl Gen<'_> {
                     let was_any = std::mem::replace(&mut self.in_arg_any, true);
                     let was_paren = std::mem::replace(&mut self.in_paren, true);
                     let surplus = std::mem::replace(&mut p.inline_surplus, false);
+                    let or_first = std::mem::replace(&mut self.or_first, false);
                     let e = self.xexpr(p, 0);
+                    self.or_first = or_first;
                     p.inline_surplus = surplus;
                     self.in_args = was;
                     self.in_arg_any = was_any;
@@ -962,6 +972,7 @@ impl Gen<'_> {
             let was = std::mem::replace(&mut self.in_args, true);
             let was_any = std::mem::replace(&mut self.in_arg_any, true);
             let surplus = std::mem::replace(&mut p.inline_surplus, false);
+            let or_first = std::mem::replace(&mut self.or_first, false);
             let mut a = self.xarg(p, &enc, min);
             while nested_aware && a.is_some() {
                 let op = match p.peek() {
@@ -979,6 +990,7 @@ impl Gen<'_> {
             self.in_args = was;
             self.in_arg_any = was_any;
             p.inline_surplus = surplus;
+            self.or_first = or_first;
             let a = a?;
             if self.runtime {
                 self.runtime_refusal(f, args.len(), &a);

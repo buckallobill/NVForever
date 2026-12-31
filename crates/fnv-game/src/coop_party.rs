@@ -589,7 +589,8 @@ pub struct PartyState {
     pub menu: crate::coop_party_menu::MenuState,
     /// A guest: what else the engine says on screen about a request ([`Notice`]).
     pub notice: Option<Notice>,
-    /// A guest: real seconds, set by the engine each frame; the waits ([`WAIT`],
+    /// Real seconds, set by the engine each frame. The host times guests' quest weapon
+    /// blasts on this clock. A guest's waits ([`WAIT`],
     /// [`GOODBYE_WAIT`], [`MIN_GAP`]) count on it, so a world paused for every player's menu
     /// does not hold a request forever.
     pub clock: f64,

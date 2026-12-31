@@ -261,16 +261,21 @@ impl Game<'_> {
     /// shown in the Pip-Boy or not [hypothesis: the original's Save 3, in Doc Mitchell's
     /// house before VCG01 can finish, already reads 1].
     pub(crate) fn quest_completed(&mut self, quest: FormId) {
-        self.count_stat(QUESTS_COMPLETED, 1.0);
+        let temporary = self.scripted_teardown(quest);
+        if !temporary {
+            self.count_stat(QUESTS_COMPLETED, 1.0);
+        }
         self.cover_completed(quest);
         let silent = self.ui.suppress_quest_messages;
         self.emit(crate::trace::EventKind::QuestCompleted { quest, silent });
         // Keep the host's quest log in sync, but a replay must not collect nearby
         // live gains into a new reward for an already paid quest (#8804).
         if self.coop_replaying {
-            if self.coop_rewards.on {
+            if self.coop_rewards.on && !temporary {
                 self.coop_rewards.ended.push((quest, false));
             }
+        } else if temporary {
+            self.coop_rewards.completion_gains(self.frame, quest);
         } else {
             self.coop_rewards.completed(self.frame, quest);
         }

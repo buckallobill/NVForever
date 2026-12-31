@@ -20,6 +20,10 @@
 //! stood upright). Presence comes from the simulation, so a save with the parent already
 //! enabled is drawn here, posed, too.
 //!
+//! A placed reference that a script moved into a loaded cell from one that is not loaded is
+//! drawn here too ([`moved_into`], #10949): render streaming draws a reference with the cell
+//! the plugins put it in. When that cell loads, render streaming's own takes over.
+//!
 //! Not drawn here: actors (ACHR/ACRE; `actors.rs` builds them), SpeedTrees, markers, and
 //! lights' light sources (only a light's model). The enabled-at-start rule is a copy of
 //! world.rs's (`WorldData::enabled`) [coordination: one shared function would keep the
@@ -176,6 +180,10 @@ pub(crate) fn falls_loose(sig: &[u8; 4], model: &PreparedModel) -> bool {
 pub struct ScriptDrawn {
     /// Dormant references per render cell, read when the cell first loads.
     cells: HashMap<RenderCell, Vec<Dormant>>,
+    /// Placed references lying in a loaded cell that came from a cell which is not loaded
+    /// ([`moved_into`]), and the loaded cells they were looked for with.
+    moved_in: HashMap<RenderCell, Vec<Dormant>>,
+    looked_in: Option<Vec<(RenderCell, Entity)>>,
     /// Drawn: reference → (root, the cell entity it hangs under).
     pub drawn: BTreeMap<u32, (Entity, Entity)>,
     /// References whose stored pose was logged (once per reference, however often its
@@ -294,20 +302,53 @@ fn dormant_in(play: &PlayWorld, sim: &SimState, cell: RenderCell) -> Vec<Dormant
             .cloned()
             .unwrap_or_default(),
     };
+    ids.into_iter().filter_map(|r| drawable(play, r).filter(|d| !enabled_at_start(play, &d.placement, 0))).collect()
+}
+
+/// Placed reference `r` as this module draws it; `None` for one that has nothing to draw
+/// here (an actor, a marker, a SpeedTree).
+fn drawable(play: &PlayWorld, r: FormId) -> Option<Dormant> {
+    let p = play.index.placement(play.lo, play.schema, r.0)?;
+    // A primitive enabled by a script still shows nothing (level-design.md §4.1).
+    if &p.sig != b"REFR" || p.deleted() || !p.draws_base_model() {
+        return None;
+    }
+    let b = base_object(play.lo, play.schema, p.base?)?;
+    if !drawn_type(&b) {
+        return None;
+    }
+    let path = b.world_model_path().filter(|m| !is_marker(m) && !m.ends_with(".spt"))?;
+    Some(Dormant { placement: p, path, sig: b.sig })
+}
+
+/// The placed references lying in loaded cell `cell` that a script brought there from a
+/// cell which is not loaded (#10949).
+fn moved_into(play: &PlayWorld, sim: &SimState, cell: RenderCell, loaded: impl Fn(RenderCell) -> bool) -> Vec<Dormant> {
+    let form = match cell {
+        RenderCell::Interior(id) => Some(FormId(id)),
+        RenderCell::Exterior { world, x, y } => sim.refs.world_grid.get(&FormId(world)).and_then(|g| g.get(&(x, y))).copied(),
+    };
+    let Some(form) = form else { return Vec::new() };
+    let mut ids = Vec::new();
+    sim.world.changed_in_cell(form, &mut ids);
+    ids.sort_unstable();
     ids.into_iter()
-        .filter_map(|r| {
-            let p = play.index.placement(play.lo, play.schema, r.0)?;
-            // A primitive enabled by a script still shows nothing (level-design.md §4.1).
-            if &p.sig != b"REFR" || p.deleted() || !p.draws_base_model() || enabled_at_start(play, &p, 0) {
-                return None;
+        .filter(|&r| {
+            let (Some(p), Some(s)) = (sim.refs.get(r), sim.world.peek(r)) else { return false };
+            if &p.sig != b"REFR" || crate::dropped::render_cell(play.index, s) != Some(cell) {
+                return false;
             }
-            let b = base_object(play.lo, play.schema, p.base?)?;
-            if !drawn_type(&b) {
-                return None;
-            }
-            let path = b.world_model_path().filter(|m| !is_marker(m) && !m.ends_with(".spt"))?;
-            Some(Dormant { placement: p, path, sig: b.sig })
+            // Where the plugins put it: a loaded cell draws its own.
+            let home = p.cell.and_then(|c| play.index.cells.get(&c.0)).map(|c| match c.world {
+                None => RenderCell::Interior(c.form_id),
+                Some(world) => {
+                    let (x, y) = fnv_world::cell_of(p.pos[0], p.pos[1]);
+                    RenderCell::Exterior { world, x, y }
+                }
+            });
+            home.is_some_and(|h| h != cell && !loaded(h))
         })
+        .filter_map(|r| drawable(play, r))
         .collect()
 }
 
@@ -359,6 +400,7 @@ pub(crate) fn sync(
     mut refresh: Option<ResMut<ModelRefresh>>,
     mut models: ModelCtx,
     fades: Option<Res<crate::fade::Fades>>,
+    mut repose: MessageReader<crate::RefRepose>,
 ) {
     if script.rt.is_none() {
         return;
@@ -367,9 +409,26 @@ pub(crate) fn sync(
     let loaded: HashMap<RenderCell, (Entity, Vec3)> = cells.iter().map(|(e, c, t)| (*c, (e, t.translation))).collect();
     // Drawn under a cell entity that went (render streaming, travel): gone with it.
     st.drawn.retain(|_, (root, cell_e)| roots.contains(*root) && loaded.values().any(|(e, _)| e == cell_e));
+    // Placed references moved in from cells that are not loaded: looked for when a cell came
+    // or went and when a script moved something.
+    let mut now_in: Vec<(RenderCell, Entity)> = loaded.iter().map(|(&c, &(e, _))| (c, e)).collect();
+    now_in.sort_unstable_by_key(|(_, e)| *e);
+    if repose.read().count() > 0 || st.looked_in.as_ref() != Some(&now_in) {
+        let was: HashSet<u32> = st.moved_in.values().flatten().map(|d| d.placement.form_id).collect();
+        st.moved_in = now_in.iter().map(|&(c, _)| (c, moved_into(&play, &sim, c, |h| loaded.contains_key(&h)))).filter(|(_, d)| !d.is_empty()).collect();
+        st.looked_in = Some(now_in);
+        let still: HashSet<u32> = st.moved_in.values().flatten().map(|d| d.placement.form_id).collect();
+        for id in was.difference(&still) {
+            if let Some((root, _)) = st.drawn.remove(id) {
+                commands.entity(root).try_despawn();
+                info!("reference 0x{id:08X} no longer drawn where a script moved it (moved on, or its own cell is loaded)");
+            }
+        }
+    }
     for (&cell, &(cell_e, origin)) in &loaded {
         let dormant = st.cells.entry(cell).or_insert_with(|| dormant_in(&play, &sim, cell));
-        for d in dormant.iter() {
+        let moved_in = st.moved_in.get(&cell).into_iter().flatten().map(|d| (d, "moved here from another cell"));
+        for (d, why) in dormant.iter().map(|d| (d, "enabled at run time")).chain(moved_in) {
             let id = d.placement.form_id;
             // One fading out (Disable 1, `crate::fade`) stays until its fade is over
             // [from the branch claude/script-params-engine].
@@ -466,7 +525,7 @@ pub(crate) fn sync(
                             shapes
                         }
                     };
-                    info!("reference 0x{id:08X} drawn (enabled at run time): {}, {shapes} shapes, in {cell:?}", d.path);
+                    info!("reference 0x{id:08X} drawn ({why}): {}, {shapes} shapes, in {cell:?}", d.path);
                     if let Some(&(old, _)) = st.drawn.get(&id) {
                         if shapes == 0 {
                             commands.entity(root).try_despawn();
@@ -664,6 +723,47 @@ pub mod tests {
             let p = placement(play.lo, play.schema, id).unwrap();
             assert_eq!(enabled_at_start(&play, &p, 0), want, "0x{id:X}");
         }
+    }
+
+    /// #10949: a placed item that a script moved into a loaded cell is drawn there as long as
+    /// the cell the plugins put it in is not loaded; one that was not moved, one moved on and
+    /// an actor are not.
+    #[test]
+    fn a_placed_item_moved_in_is_drawn_while_its_own_cell_is_not_loaded() {
+        use fnv_sim::refs::PlacedRef;
+        const SKULL: u32 = 0x100;
+        const HERE: u32 = 0x200;
+        const HOME: u32 = 0x201;
+        const MOVED: u32 = 0x301;
+        const STAYS: u32 = 0x302;
+        const ACTOR: u32 = 0x303;
+        let refr = |sig: &[u8; 4], id: u32| record(sig, 0, id, &[sub(b"NAME", SKULL.to_le_bytes().to_vec()), sub(b"DATA", vec![0; 24])]);
+        let refs = [refr(b"REFR", MOVED), refr(b"REFR", STAYS), refr(b"ACHR", ACTOR)].concat();
+        let label = HOME.to_le_bytes();
+        let children = group(label, 6, &group(label, 9, &refs));
+        let cell = record(b"CELL", 0, HOME, &[sub(b"EDID", b"TestHome\0".to_vec())]);
+        let cells = top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat())));
+        let misc = top(b"MISC", &record(b"MISC", 0, SKULL, &[sub(b"EDID", b"TestSkull\0".to_vec()), sub(b"MODL", b"clutter\\test\\skull.nif\0".to_vec())]));
+        let mut play = play_over(&[misc, cells]);
+        let mut index = WorldIndex::default();
+        for id in [HERE, HOME] {
+            index.cells.insert(id, fnv_world::Cell { form_id: id, ..Default::default() });
+        }
+        play.0.index = Box::leak(Box::new(index));
+        let at_home = |id: u32| PlacedRef { cell: Some(FormId(HOME)), base: FormId(SKULL), ..crate::sim::placed_ref(id) };
+        let mut sim = SimState::over_placed([at_home(MOVED), at_home(STAYS), PlacedRef { sig: *b"ACHR", ..at_home(ACTOR) }]);
+        let (here, home) = (RenderCell::Interior(HERE), RenderCell::Interior(HOME));
+        let drawn = |sim: &SimState, cell: RenderCell, loaded: &[RenderCell]| -> Vec<u32> { moved_into(&play, sim, cell, |c| loaded.contains(&c)).iter().map(|d| d.placement.form_id).collect() };
+        sim.world.get(FormId(STAYS)).unwrap().pos[2] = 5.0;
+        assert!(drawn(&sim, here, &[here]).is_empty());
+        for id in [MOVED, ACTOR] {
+            sim.world.get(FormId(id)).unwrap().cell = Some(FormId(HERE));
+        }
+        assert_eq!(drawn(&sim, here, &[here]), [MOVED]);
+        assert!(drawn(&sim, here, &[here, home]).is_empty(), "its own cell draws it");
+        assert!(drawn(&sim, home, &[home]).is_empty());
+        sim.world.get(FormId(MOVED)).unwrap().cell = Some(FormId(HOME));
+        assert!(drawn(&sim, here, &[here]).is_empty(), "moved on");
     }
 
     /// Issue #2339: a posable MSTT with `XRGD` under an initially disabled enable parent

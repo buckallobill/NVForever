@@ -179,6 +179,7 @@ mod edition;
 mod error_dialog;
 mod games;
 mod loot;
+mod vendors;
 pub(crate) mod net_settings;
 mod test_service;
 mod areas;
@@ -190,6 +191,7 @@ mod codemod_sync;
 mod far_combat;
 mod sneak;
 pub(crate) mod leave;
+mod lies;
 mod opening_kit;
 mod out_cold;
 mod places;
@@ -410,6 +412,8 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
+    /// Changes even when one link replaces another between two script updates.
+    session_number: u64,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The other players' cloaks, waiting for `cloak::cloaks` (#10905).
@@ -518,6 +522,10 @@ pub(crate) struct Coop {
     killed: HashMap<u32, acts::Killed>,
     /// A guest's: the lying bodies this game's own shots shoved, and when (seconds of `Time`).
     shoved: HashMap<u32, f32>,
+    /// A guest's: the falls of the host's knocked-down NPCs here ([`lies`]).
+    falls: HashMap<u32, lies::Fall>,
+    /// A host's: its knocked-down NPCs as the guests were told where they lie ([`lies`]).
+    lying: HashMap<u32, lies::Told>,
     /// A host's: the kills told once, and when, to be told again ([`acts::kills_out`]).
     kills_again: Vec<(nvf_coop::acts::Act, f32)>,
     /// A host's: what its NPCs were asked to play last frame, told this frame ([`acts`]).
@@ -667,6 +675,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
+            session_number: 0,
             uses_heard: Vec::new(),
             cloaks_heard: Vec::new(),
             stealth_heard: None,
@@ -723,6 +732,8 @@ impl Coop {
             reactions: Vec::new(),
             killed: HashMap::new(),
             shoved: HashMap::new(),
+            falls: HashMap::new(),
+            lying: HashMap::new(),
             kills_again: Vec::new(),
             npc_begun: Vec::new(),
             npc_turns: Vec::new(),
@@ -804,6 +815,12 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
+    fn install_link(&mut self, link: Link) {
+        self.link = Some(link);
+        self.session_seen = true;
+        self.session_number = self.session_number.wrapping_add(1);
+    }
+
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
         runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
@@ -926,6 +943,7 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
+            .add_systems(Update, sync_coop_game.after(lobby).before(send).before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
             .add_systems(Update, test_service::find_drop_place.run_if(test_service::drop_wanted))
             // Always: this player's own menus pause the world in single player too
@@ -950,14 +968,17 @@ impl Plugin for CoopPlugin {
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
             .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            .add_systems(Update, vendors::tick.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
+            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves.after(replication::corpses_in)).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws).before(crate::ragdoll::lie_still)).run_if(coop_runs))
+            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws)).run_if(coop_runs))
+            // After what the host told of the fall, its throw and its whole pose.
+            .add_systems(Update, (lies::lies_out.after(share_npcs).before(replication::replicate), lies::lies_in.after(replication::corpses_in).before(crate::ragdoll::lie_still)).run_if(coop_runs))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate).run_if(coop_runs))
             // On the slide marker before the camera is placed, so the frame shows its view.
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
@@ -1419,6 +1440,8 @@ impl Coop {
     /// Discard the old run's positions and action counts. Retire its body too so a
     /// clip already playing cannot continue while we wait for the first new state.
     fn restart_peer(&mut self, id: u8, fighters: &mut Fighters, now: f32) {
+        // A new process reuses order numbers. Only a stream reset can retry an old order.
+        self.repl.vendors.left(id);
         if let Some(p) = self.peers.get_mut(&id) {
             fighters.set_puppet(p.reference(id), None);
             p.undraw();
@@ -1490,8 +1513,7 @@ impl Coop {
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
         match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
             Ok((link, control)) => {
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.port = port;
                 self.listing_sent = None;
                 let online = test_service::service().is_some();
@@ -1560,8 +1582,7 @@ impl Coop {
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
-        self.link = Some(link);
-        self.session_seen = true;
+        self.install_link(link);
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
         Ok((port, secret.value()))
@@ -1673,8 +1694,7 @@ impl Coop {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
                     self.progress.places.reset_guest();
-                    self.link = Some(link);
-                    self.session_seen = true;
+                    self.install_link(link);
                     self.control = None;
                     self.join_lan_port = None;
                     self.joining = Joining::Finding;
@@ -1690,8 +1710,7 @@ impl Coop {
                 self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1710,8 +1729,7 @@ impl Coop {
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1895,6 +1913,10 @@ impl FormCheck for HostForms {
     }
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
+    }
+    fn vendor_item(&self, form: u32) -> bool {
+        self.item(form) || self.caravan_card(form)
+            || (self.sig(form) == Some(*b"LIGH") && self.forms.item(FormId(form)).is_some())
     }
     fn item_data(&self, form: u32, data: &nvf_coop::repl::ItemData) -> bool {
         // A mod only in a slot the weapon has (WMI1 to WMI3, bits 1, 2, 4); an owner the
@@ -3333,6 +3355,16 @@ fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAu
     inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
 }
 
+/// The host can see the same slot reused before the party system runs again.
+fn forget_quest_blast(id: u8, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_party::is_blast, coop_tables::game};
+    let blast = |kind, blob: &[u8]| kind == game::PARTY && is_blast(blob);
+    tables.quest_blasts.remove(&id);
+    tables.actions_in.retain(|a| a.0 != id || !blast(a.2, &a.3));
+    tables.actions_out.retain(|a| a.0 != u32::from(id) || !blast(a.1, &a.2));
+    inbox.retain(|(from, item)| *from != id || !nvf_coop::action::Action::decode(item).is_some_and(|a| blast(a.game, &a.blob)));
+}
+
 fn forget_throw(id: u8, host: bool, social: &mut nvf_play::coop_social::Social, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_play::{coop_social::wire::Msg, coop_tables::game};
     let old = |from, kind, blob: &[u8]| from == id && kind == game::SOCIAL && matches!(Msg::decode(blob), Some(Msg::Thrown { .. }));
@@ -3425,6 +3457,9 @@ fn take_events(
                 *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
             });
             coop.started_over.push(id);
+            if let Some(t) = tables.as_deref_mut() {
+                forget_quest_blast(id, t, &mut coop.actions_in);
+            }
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3603,6 +3638,7 @@ fn take_events(
                 coop.checks.forget(id);
                 coop.repl.loot.stream_restarted(id);
                 coop.repl.loot.forget_answers(id);
+                coop.repl.vendors.left(id);
                 coop.progress.checks.left(id);
                 if id == 0 {
                     coop.host = None;
@@ -3773,7 +3809,7 @@ fn take_events(
                     link.send_revive_answer(by, answer);
                 }
                 if let Some(rt) = rt.as_deref_mut().filter(|rt| rt.game.is_dead(FormId::PLAYER_REF)) {
-                    rt.game.resurrect(FormId::PLAYER_REF, false);
+                    rt.game.resurrect_coop_player();
                     // The reviver's co-op perks are the progress side's (piece 3): none
                     // here yet.
                     let _ = perks;
@@ -5114,7 +5150,7 @@ fn follow_npcs(
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
     mut streamed_since: Local<Option<f32>>,
-    arm: Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>,
+    (arm, mut phys): (Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>, Option<ResMut<nvf_play::phys::PhysState>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -5180,6 +5216,12 @@ fn follow_npcs(
             coop.reactions.clear();
             coop.killed.clear();
             coop.shoved.clear();
+            // One in flight falls on by itself.
+            for (r, _) in coop.falls.drain() {
+                if let Some(p) = phys.as_deref_mut() {
+                    p.world.stop_steering(r);
+                }
+            }
             info!("co-op: this game runs its own NPCs again");
         }
         return;
@@ -5477,7 +5519,12 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
+    follow_falls(g, coop, now);
+}
+
+fn follow_falls(g: &mut fnv_game::Game, coop: &mut Coop, now: f32) {
     for id in coop.host_disabled.end_knockdowns(g) {
+        coop.repl.forget_fall(id.0);
         info!("co-op: the host disabled {} while it lay knocked down: its knockdown ends with no get-up", g.data.name(id));
     }
     let knocked = follow_knockdowns(g, &coop.npcs, &coop.host_disabled.current);
@@ -5486,6 +5533,17 @@ fn follow_npcs(
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
+            // Freeze both answers on the knockout before lies_in can retire this fall.
+            if let (Some(t), Some(k)) = (coop.npcs.get(&id.0), g.extra.get_mut(&id).and_then(|e| e.knocked_out.as_mut())) {
+                t.acts.lies.get_up(k, coop.falls.get(&id.0), g.time, now);
+            }
+            coop.repl.forget_fall(id.0);
+            // A drawn fall keeps its last sample for the get-up log in lies_in.
+            if !coop.falls.contains_key(&id.0) {
+                if let Some(t) = coop.npcs.get_mut(&id.0) {
+                    t.acts.lies.restart(false, now);
+                }
+            }
             info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
         }
     }
@@ -5504,7 +5562,7 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
             None => true,
             // Consume a delayed initial launch already included in the host's
             // pose. A second push goes through the knockout's shove as usual.
-            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains(&r)) => true,
+            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains_key(&r)) => true,
             Some(v) if body.live => phys.as_deref_mut().is_some_and(|p| p.world.launch_ragdoll(r, v)),
             Some(v) => {
                 body.velocity = v;
@@ -5513,6 +5571,21 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
         }
     });
     for (id, v, whole) in thrown {
+        // It falls anew: steered again once the host tells where to ([`lies`]).
+        if let Some(p) = phys.as_deref_mut() {
+            p.world.stop_steering(id.0);
+        }
+        if !whole {
+            if phys.as_deref().is_some_and(|p| p.world.ragdoll_held(id.0)) {
+                // Keep the last host pose to compare with the first one after release.
+                coop.repl.forget_pose(id.0);
+            } else {
+                coop.repl.forget_fall(id.0);
+            }
+            if let Some(fall) = coop.falls.get_mut(&id.0) {
+                fall.pushed();
+            }
+        }
         let how = if whole { "thrown" } else { "pushed again" };
         info!("knockout: {:08X} {how} at ({:.0}, {:.0}, {:.0}) units/s (told after the fall)", id.0, v[0], v[1], v[2]);
     }
@@ -6483,6 +6556,19 @@ fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut wa
     }
 }
 
+/// Whether this is a co-op game (a lobby hosted or joined), told to the scripts' game each
+/// frame: what fnv-game does only in co-op acts only then (`fnv_game::Game::coop_game`). Its
+/// own system, so a lobby that ends is told also while [`downed`] has no world to read.
+fn sync_coop_game(coop: Res<Coop>, mut session: Local<u64>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        if *session != coop.session_number {
+            rt.game.set_coop_game(false);
+            *session = coop.session_number;
+        }
+        rt.game.set_coop_game(coop.link.is_some());
+    }
+}
+
 /// Down, revived and respawned (module notes): this player down, the others' puppets
 /// lying down while they are, and reviving one in reach.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -6523,9 +6609,6 @@ fn downed(
         }
         return;
     };
-    // A co-op game (a lobby hosted or joined): what fnv-game does only in co-op acts
-    // only then (`fnv_game::Game::coop_game`).
-    rt.game.coop_game = in_coop;
     if !in_coop || at_main_menu(main_menu.as_deref()) {
         coop.downed_at = None;
         if screen.0.is_some() {
@@ -6724,7 +6807,7 @@ fn downed_body(
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
         if respawn_taken(just_downed, pressed) {
-            g.resurrect(FormId::PLAYER_REF, false);
+            g.resurrect_coop_player();
             if let Some((name, q)) = target {
                 let (world, interior) = match q.place {
                     Place::Interior(c) => (None, Some(c)),
@@ -6932,6 +7015,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reused_slot_keeps_neither_a_quest_blast_nor_its_cooldown() {
+        use nvf_coop::action::Action;
+        use nvf_play::{coop_party::Msg, coop_tables::game};
+        let mut tables = nvf_play::coop_tables::Tables::default();
+        let mut inbox = Vec::new();
+        let blast = Msg::Blast { explosion: 7, at: [0.0; 3] }.encode();
+        let leave = Msg::Leave { seq: 5 }.encode();
+        for id in [1, 2] {
+            tables.quest_blasts.insert(id, 3.0);
+            tables.actions_out.push((u32::from(id), game::PARTY, blast.clone()));
+            for blob in [blast.clone(), leave.clone()] {
+                tables.actions_in.push((id, 0, game::PARTY, blob.clone()));
+                let a = Action { game: game::PARTY, from: 255, table: 0, blob };
+                inbox.push((id, a.encode().unwrap()));
+            }
+        }
+        forget_quest_blast(1, &mut tables, &mut inbox);
+        assert_eq!(tables.quest_blasts, std::collections::HashMap::from([(2, 3.0)]));
+        assert_eq!(tables.actions_out, vec![(2, game::PARTY, blast.clone())]);
+        assert_eq!(tables.actions_in, vec![(1, 0, game::PARTY, leave.clone()), (2, 0, game::PARTY, blast), (2, 0, game::PARTY, leave.clone())]);
+        assert_eq!(inbox.len(), 3);
+        assert_eq!(Action::decode(&inbox[0].1).unwrap().blob, leave);
+    }
+
+    #[test]
     fn the_first_guest_in_a_new_lobby_replaces_nobody() {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
@@ -6976,6 +7084,21 @@ mod tests {
             assert_eq!(inbox.len(), 1);
             assert!(audio.set_pipboy(1, Some(43)));
         }
+    }
+
+    #[test]
+    fn vendor_answers_survive_stream_resets_but_not_a_new_guest_run() {
+        use nvf_coop::vendor::{Body, Vendor};
+        let mut coop = Coop::new("Host".into());
+        let answer = Vendor { merchant: 42, id: 2, body: Body::Granted(Vec::new()) };
+        for id in [1, 2] {
+            coop.repl.vendors.answered.insert(id, answer.clone());
+        }
+        coop.repl.vendors.restart(1);
+        assert_eq!(coop.repl.vendors.answered.get(&1), Some(&answer));
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
+        assert!(!coop.repl.vendors.answered.contains_key(&1));
+        assert_eq!(coop.repl.vendors.answered.get(&2), Some(&answer));
     }
 
     #[test]
@@ -7390,6 +7513,35 @@ mod tests {
         guest.respawned();
         assert!(guest.downed_at.is_none() && !guest.told_respawn);
         assert!(guest.repl.summon.is_none());
+    }
+
+    #[test]
+    fn a_lobby_replaced_between_updates_releases_the_old_hold() {
+        let mut app = App::new();
+        let mut coop = Coop::new(String::new());
+        coop.host_local(None).unwrap();
+        app.insert_resource(coop)
+            .insert_resource(nvf_play::script::ScriptState::over_plugins(&[]))
+            .add_systems(Update, sync_coop_game.run_if(coop_runs));
+        app.update();
+        {
+            let mut scripts = app.world_mut().resource_mut::<nvf_play::script::ScriptState>();
+            let g = &mut scripts.rt.as_mut().unwrap().game;
+            assert!(g.coop_game);
+            let key = fnv_game::game::InstKey::Ref { reference: FormId::PLAYER_REF };
+            g.scripted_holds.insert(key, (None, 10.0));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.scripted_holds.len(), 1);
+        {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.stop_hosting();
+            coop.host_local(None).unwrap();
+        }
+        app.update();
+        let g = &app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert!(g.coop_game);
+        assert!(g.scripted_holds.is_empty());
     }
 
     #[test]
@@ -9275,6 +9427,41 @@ mod tests {
         t.heard(now, ede_state([0.0, 0.0, 100.0], flags));
         if let Some(count) = count {
             t.acts.told(&nvf_coop::acts::Act { who: nvf_coop::acts::Who::Npc(EDE), count, what: nvf_coop::acts::thrown(THROW) }, now);
+        }
+    }
+
+    #[test]
+    fn the_host_picks_the_getup_side_once_per_npc_fall() {
+        use nvf_coop::acts::Lie;
+        use nvf_coop::repl::PoseBone;
+        let mut g = bare_game();
+        g.coop_guest = true;
+        let mut coop = Coop::new(String::new());
+        let id = FormId(EDE);
+        let lie = |up| Lie { pelvis: PoseBone::new([0.0; 3], Quat::IDENTITY.to_array()), chest: None, at_rest: true, face_up: Some(up), left_up: Some(!up) };
+        // Opposite sides both ways, then no lie, a late one and another fall.
+        for (i, host) in [Some(true), Some(false), None, None, None].into_iter().enumerate() {
+            let now = i as f32;
+            g.time = f64::from(now);
+            hear(&mut coop.npcs, now, npc_flag::KNOCKED, None);
+            follow_falls(&mut g, &mut coop, now);
+            let local = !host.unwrap_or(true);
+            g.set_knocked_side(id, local);
+            g.set_knocked_left_up(id, !local);
+            if let Some(up) = host {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(up), i as u16, now + 0.1);
+            }
+            hear(&mut coop.npcs, now + 0.2, 0, None);
+            follow_falls(&mut g, &mut coop, now + 0.2);
+            if i == 3 {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(true), 3, now + 0.3);
+                follow_falls(&mut g, &mut coop, now + 0.3);
+            }
+            let k = g.knockout(id).unwrap();
+            let up = host.unwrap_or(local);
+            assert_eq!((k.facing_up, k.left_up), (Some(up), Some(!up)));
+            assert_eq!(crate::knockouts::getup_sides(&g, id, Some(local), Some(!local)), (Some(up), Some(!up)));
+            g.finish_getting_up(id);
         }
     }
 

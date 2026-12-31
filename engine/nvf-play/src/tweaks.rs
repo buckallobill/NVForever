@@ -740,6 +740,15 @@ const SKILL_POINTS_START: (i32, f64) = (10, 0.5);
 const SKILL_BASES: usize = 31;
 
 impl TweakSettings {
+    /// The Barter Prices by Kind tweak's multipliers, while it is on.
+    pub(crate) fn barter_kind_mults(&self) -> Option<crate::menu::model::BarterKindMults> {
+        self.barter_by_kind.then_some(crate::menu::model::BarterKindMults {
+            sell: [self.barter_sell_armor, self.barter_sell_weapon, self.barter_sell_aid, self.barter_sell_ammo, self.barter_sell_misc, self.barter_sell_weapon_mod],
+            buy: [self.barter_buy_armor, self.barter_buy_weapon, self.barter_buy_aid, self.barter_buy_ammo, self.barter_buy_misc, self.barter_buy_weapon_mod],
+            water_unscaled: self.barter_water_unscaled,
+        })
+    }
+
     /// Hand the skill-point numbers to the rule while it is on.
     fn apply_skill_points(&mut self) {
         if self.game.skill_points.is_some() {
@@ -3582,11 +3591,7 @@ pub(crate) fn sync(
         if m.free_item_price != tweaks.free_item_price {
             m.free_item_price = tweaks.free_item_price;
         }
-        let kind_mults = tweaks.barter_by_kind.then_some(crate::menu::model::BarterKindMults {
-            sell: [tweaks.barter_sell_armor, tweaks.barter_sell_weapon, tweaks.barter_sell_aid, tweaks.barter_sell_ammo, tweaks.barter_sell_misc, tweaks.barter_sell_weapon_mod],
-            buy: [tweaks.barter_buy_armor, tweaks.barter_buy_weapon, tweaks.barter_buy_aid, tweaks.barter_buy_ammo, tweaks.barter_buy_misc, tweaks.barter_buy_weapon_mod],
-            water_unscaled: tweaks.barter_water_unscaled,
-        });
+        let kind_mults = tweaks.barter_kind_mults();
         if m.barter_kind_mults != kind_mults {
             m.barter_kind_mults = kind_mults;
         }

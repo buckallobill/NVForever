@@ -869,7 +869,7 @@ impl LaunchHooks for LaunchHooksImpl {
     ) -> Option<Box<dyn CodemodSession>> {
         let guard = self.launch.read().unwrap();
         if let Some(b2c) = guard.as_ref().and_then(|l| l.phase2c_bridge()) {
-            b2c.reset_for_new_session(game.world.instance_id());
+            b2c.reset_for_new_session(game.world.instance_id(), game.world.legacy_spawn_ids());
         }
         Session::start(guard.as_ref(), saved, game).map(|s| s as Box<dyn CodemodSession>)
     }

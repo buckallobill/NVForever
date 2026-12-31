@@ -22,6 +22,11 @@ use crate::convert::{arr3, vec3};
 use crate::world::PhysWorld;
 use rapier3d::prelude::*;
 
+/// The velocity a step after `now` on the way to `want`, changed by at most `max_dv`.
+pub(crate) fn towards(now: Vector, want: Vector, max_dv: f32) -> Vector {
+    now + (want - now).clamp_length_max(max_dv)
+}
+
 /// What a grip holds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -150,6 +155,10 @@ impl PhysWorld {
         // A query before the next step must not lose the wake-up (`update_queries`).
         self.struck.push(b);
         self.grip = Some(Grip { on, body: i, local: arr3(local), mass: m, target: at, params });
+        if let GripOn::Ragdoll(id) = on {
+            // The old target must not pull it back when the player lets go.
+            self.stop_steering(id);
+        }
         Some(m)
     }
 
@@ -228,7 +237,7 @@ impl PhysWorld {
         let want = (gap * p.stiffness).clamp_length_max(p.max_speed * k);
         let now = body.linvel();
         let max_dv = p.max_force / g.mass.max(1e-3) * dt * k;
-        let v = now + (want - now).clamp_length_max(max_dv) + up;
+        let v = towards(now, want, max_dv) + up;
         body.set_linvel(v, true);
         let spin = body.angvel() * p.spin_kept.clamp(0.0, 1.0).powf(dt);
         body.set_angvel(spin, true);
