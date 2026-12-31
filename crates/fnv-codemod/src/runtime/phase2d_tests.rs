@@ -747,7 +747,7 @@ fn a_failed_function_drops_its_dust_pivots_and_holds_whatever_the_failure() {
     let ctx = Ctx {
         unit: "pivot parity".into(),
         opcode: 0,
-        on: Some(FormId(0x14)),
+        on: Some(fnv_sim::FormId(0x14)),
         self_ref: None,
         action_ref: None,
         quest: None,
