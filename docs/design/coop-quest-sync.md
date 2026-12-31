@@ -394,7 +394,8 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
   `T_TERMINAL = 9`), which checks the reach, that the terminal has that menu and that it lists the
   item; the guest's screen shows the item's text, note and sub menu.
 
-Off, both are as they were: a guest's use changes only its own game.
+Off, an object is as it was: a guest's use changes only its own game. A terminal's item, and with
+Party mode on every item the host does not run in the guest's place, is §9's.
 
 Before, the panel ran in the guest's game on the guest's quests: it said that the console is
 unresponsive while the host's satellites were configured [observed: two games on one build].
@@ -485,3 +486,97 @@ Skill, S.P.E.C.I.A.L., karma, perk and fame and infamy conditions in a guest's t
 So is the guest's body (#10055): Health and its share of the base, the limbs' conditions, the radiation level and whether it has an addiction (`coop_party::body_codes`). Only conditions read it (`GetHealthPercentage`, `GetActorValue`, and `GetQuestVariable` on a variable a doctor quest's cure stage clears): a doctor offers the guest a heal, a limb repair, rad removal or a cure by the guest's own state, and the heal at the price for the guest's own health [observed: FalloutNV.esm, the doctors' lines ask these of their target, the addiction of the quest Generic's variable]. A result script's own call still reads the host's body, which is the one it would change. A guest of an older game says nothing of its body, and the host's is read as before; an older host leaves the new numbers out. Test: `coop_guest_services.rs`.
 
 The guest's perks stand for the player's only as conditions read them: while a guest's line runs (`party_swap`, and a companion leader's turn, `coop_with_leader`) the player's perk abilities and perk weights are not brought up to date (`Game::guest_acting`), so the host's own trait abilities stay on and no guest trait's ability is cast on the host's player (#8166). [documented: #6142] Old World Blues' Skilled's ability runs `player.ModActorValue` +5 on every skill in its ScriptEffectStart and never takes it back, so before this each guest open or pick that swapped left the host another +5 on every skill [observed: report R-ZTLSEJES, `perks: 0x00000014: NVDLC03TraitSkilled's ability NVDLC03TraitSkilledAE on` around a guest's `party mode: … asks to talk`]. Tests: `coop_party_perk_tests.rs`.
+
+## 9. A guest's choice in a terminal
+
+A terminal's menu item runs a result script, and most of these change the world: they unlock a
+linked door or safe, switch turrets off, enable or disable references, move a quest [observed:
+FalloutNV.esm and the add-on masters, TERM result scripts, read with `fnvtool script decode`:
+384 items in 236 terminals; 64 call Unlock, e.g. DefaultUnlockTerm's TERM 0x00064B85, 44 SetUnconscious, 28
+SetStage]. A guest's game ran the script in its own copy of the world only, so the host's door
+stayed locked and the host's state then locked the guest's again.
+
+[design] With or without Party mode, for each item the guest's own game runs. One that the host runs
+in the guest's place (§8, "Quest panels and terminals": Party mode on, a script that changes a story
+quest) is not told a second time:
+
+1. **The guest runs the item as before** (its items, notes, messages, the menu) and tells the host
+   its choice (`Msg::TerminalChoice`, `T_TERMINAL_CHOICE = 14`, action game 41): the terminal, the menu (its own
+   form or a sub menu), the original TERM slot and whether it holds the terminal's password note.
+   The host looks up that slot in its current menu and refuses a removed slot.
+   The guest sends its character and items as they were before the script ran first
+   (`Msg::Stats`, `Msg::Items`). A slot outside the byte range or more than 800 item kinds
+   leaves the choice local. The choice carries no XP amount and has no separate reply.
+2. **The host runs that item's script in its own world** (`Game::coop_terminal_choose`,
+   `crates/fnv-game/src/coop_terminal.rs`) when the reference is a terminal that is there and within
+   400 units of the guest, is open (unlocked, hacked, or the guest says it holds its password note and
+   the terminal has one), leads to that menu, and lists that item now with the guest in the player's
+   place. A condition on the player's notes (GetHasNote) is the guest's word: the host does not know
+   its notes. The message names an item, never a script, so a guest runs only what the terminal offers.
+3. **What the script does to its user is the guest's alone**: the script's own calls for a note,
+   experience, a perk, reputation, a map marker, a message, a sound, a menu or the player's controls do
+   nothing on the host (`Game::terminal_users_own`), and item changes are made on the guest's items and
+   dropped. A script it sets off (a stage's, an activated object's) runs whole. A stage it sets runs
+   with the host's own perks, karma and reputation (`Game::terminal_stage`; VES34Vault's stage 30 changes a
+   reputation [observed: FalloutNV.esm, QUST stage scripts, read with `fnvtool script decode`]); the items such a
+   stage gives go to the guests as hand-outs, and the host's own items never change.
+4. **Once** [design]. Check the sequence per guest, require a fresh character report and consume
+   only the matching item list. Run ready choices in Party stream order. While loading or
+   waiting for the reward seed, keep at most four per guest and drain them before new requests.
+   Drop them on departure, restart or loss of a usable pose. Check reach again at execution. A hidden
+   link does not grant entry just because it has a script. A script that spends the key can
+   still open its child for the same guest at that terminal. A refused pick or another action
+   there without a new link keeps the entry. Leaving reach, a reset or a lost link clears it.
+5. **Stage rewards, sync on or off** [design]. On a shared choice only the host
+   awards positive script XP from nested runs. The guest still runs the item,
+   including its own XP, challenge rewards and any losses. The host's actual
+   gains go into the usual loose or completion award for everyone eligible.
+   Even if two guests choose the same one-time stage, only one host gain pays.
+   A refusal, a dropped request or an already finished stage earns no new
+   shared XP. Silence cannot distinguish refusal from a late award.
+   Only the host pays caps granted directly to the player by a stage on a shared
+   choice. The guest takes them with the early or full award, even if it picks
+   the item after payment. Caps without a host completion stay unpaid. The
+   item's own calls, transfers and quest notices keep their existing rules.
+   [design] A container return cannot offset a stage's cap grant. For an ordinary
+   item from a stage first run through a shared choice, match actual units in
+   either order. A failed local condition pays zero. Claiming the stage keeps
+   the local grant in the save. For repeatable stages, pair successive runs
+   with successive gift batches for that stage. Earlier saves keep their
+   protection against hand-outs for stages already done.
+   Replay skips karma the stage gave locally. The host's code mods see no
+   player item events from the temporary inventory. A drop before dispatch
+   preserves addressed offers, gifts and endings in the bounded catch-up.
+   During catch-up a joining slot's gifts and endings wait for its character
+   ID so a return can receive the stage first. A full reliable stream leaves
+   the unsent part of a deferred or returning character's queue in order for retry.
+
+[design] Optional feature 9684 revision 4 uses the original slot in the existing
+item byte. Missing or unmatched revisions leave choices local in either direction.
+Queue the snapshot and choice together only on the established stream that
+agreed to them. A replacement stream cannot inherit them. With 8652, live
+and catch-up copies have the same award number and amount. The saved receipt
+deducts only what arrived early. Without 8652 the usual unnumbered reward
+rules apply, including no replay protection for loose XP. A guest who leaves
+before delivery needs the same host run and its retained catch-up. Loading
+the host starts a fresh ledger.
+
+**Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
+host's player; an item listed by the guest's own quest variables but not by the host's is refused
+(logged as `co-op terminal: ...`); an item a stage gives reaches the guests but not the host's player
+(no stage a terminal sets in the masters gives one [observed: the same read]).
+
+Tests: `crates/fnv-game/tests/coop_terminal.rs`, `engine/nvf-play/src/coop_party.rs`,
+`engine/nvforever/src/coop/social.rs`, `engine/nvf-coop/src/net/tests/negotiation.rs`.
+
+[observed: three two-player runs, 2026-12-30, two copies of the game on one PC, a build of this
+change joined with others, quest sync off]
+
+- With the host about 810 units from the guest, the guest's choice at a wall terminal (0x000E85F7)
+  unlocked its door (0x000E5F55) in both games, and the host opened it.
+- The guest's choice at the Vault 34 terminal (0x0013E318) completed VES34Vault in both games, and
+  each player got its XP once. A second pick of the same item was refused by the host.
+- A door the guest unlocked stayed unlocked for the host after the guest had left.
+
+Not tried in a game yet: a hacked or password terminal, sub menus, caps and items from a stage,
+quest sync or Shared faction standing on, and a second guest.
