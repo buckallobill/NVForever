@@ -666,13 +666,15 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         held.blasts.remove(&id);
         held.items.remove(&id);
         g.party_leave(id);
+        // Its unanswered questions and pending companion pick go too, not to the new run.
+        g.party.retain_talks(|guest| *guest != id);
         g.party_menu_forget(id);
         g.party.traits.remove(&id);
         g.party.echo.remove(&id);
     }
     // A departed guest is already absent from names. Let party_leave finish
     // the speaker's Dialogue package before pruning any remaining talks.
-    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    g.party.retain_talks(|id| tables.names.contains_key(id));
     held.mechanisms.retain(|id, _| tables.mechanism_peers.contains(id));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
     g.party.echo.retain(|id, _| tables.names.contains_key(id));
@@ -790,7 +792,7 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             Msg::Listeners { seq, refresh: true, .. } => {
                 let items: std::collections::BTreeMap<FormId, i32> = held.items[&from].1.iter().copied().collect();
                 let r = g.party_refresh(from, at, &items);
-                info!("party mode: {} asks for its choices again (its listeners changed): {}", tables.name(from), outcome(&r));
+                info!("party mode: {} asks for its choices again: {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
             Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } => {}
@@ -856,6 +858,8 @@ fn guest_talks(
         info!("party mode: {} for this game", if on { "on" } else { "off" });
         g.party.remote = on;
     }
+    // Only a host with Listen to Conversation answers a refresh ([`Msg::Listeners`]).
+    g.party.asks_first = tables.listen;
     if !on {
         g.party_menu_clear();
         held.menu_pending = None;
@@ -1823,6 +1827,7 @@ mod tests {
         set_listening(&mut guest, true, &[]);
         let asked = open_talk(&mut guest, &mut host);
         assert!(!asked.iter().any(|m| matches!(m, Msg::Listeners { .. })), "nobody listens: {asked:?}");
+        assert!(play(&mut guest, |g| g.party.asks_first), "and this host is asked before a trade");
         assert!(listened_to(&mut guest), "the choices are on screen");
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);
@@ -1868,6 +1873,7 @@ mod tests {
         listened_to(&mut guest);
         guest.update();
         assert!(guest.world().resource::<Tables>().actions_out.is_empty(), "no refresh goes out");
+        assert!(!play(&mut guest, |g| g.party.asks_first), "a trade is said at once");
         play(&mut guest, |g| g.choose(0)).unwrap();
         guest.update();
         let asked = deliver_messages(&mut guest, 1, &mut host);
