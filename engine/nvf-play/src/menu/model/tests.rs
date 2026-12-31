@@ -277,6 +277,25 @@ fn take_and_store_through_the_sim() {
 }
 
 #[test]
+fn a_pickup_callback_can_refill_between_take_all_rows() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let id = FormId(BOX_REF);
+    let mut m = MenuModel::open_container(&mut w, id).unwrap();
+    w.guest_refills(true);
+    let a = m.apply_with_pickup_guard(&mut w, Command::TakeAll, &mut |world, item, _| {
+        if item == FormId(RIFLE) {
+            assert!(world.reset_inventory(id).unwrap());
+        }
+        Some(true)
+    });
+    assert_eq!(a.taken[0], (FormId(CAPS), 200));
+    assert_eq!(a.taken.len(), 4);
+    assert_eq!(w.guest_refills(true)[&id].taken, a.taken[1..]);
+    assert_eq!(count(&mut w, BOX_REF, CAPS), 200);
+}
+
+#[test]
 fn take_all_and_encumbrance() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());

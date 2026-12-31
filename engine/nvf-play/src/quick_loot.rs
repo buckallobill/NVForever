@@ -856,6 +856,10 @@ fn open(t: &crate::activate::Targeted, kind: Kind, sim: &mut SimState, rt: &mut 
 /// one search with E runs the block once however many items are then taken; a block that
 /// counts or shows a message would do so for every item otherwise].
 fn take_allowed(kind: Kind, target: u32, block: bool, sim: &mut SimState, rt: Option<&mut crate::script::Runtime>) -> bool {
+    // Do not spend the list's one OnActivate before private stock is ready.
+    if kind == Kind::Container && sim.world.guest_loot_pending(FormId(target)) {
+        return false;
+    }
     match rt {
         Some(rt) if kind != Kind::Pocket && block => crate::script::with_world(rt, sim, |rt| rt.quick_loot_block(FormId(target))),
         Some(rt) if kind != Kind::Pocket => crate::script::with_world(rt, sim, |rt| rt.game.quick_loot_activation(FormId(target))),
@@ -1792,6 +1796,9 @@ End");
         // The handlers a loot-animation mod would register (its idle stood in by a record).
         query(rt, &mut sim, "SetEventHandler \"OnActivate\" (Begin Function {ref object, ref actor}\nSetModLocalData \"loot.object\" object\nSetModLocalData \"loot.actor\" actor\nSetModLocalData \"loot.heard\" ((GetModLocalData \"loot.heard\") + 1)\nEnd)\nSetEventHandlerAlt \"ShowOff:OnPreActivate\" (Begin Function {ref actor, int allowed}\nSetModLocalData \"loot.pre\" 1\nSetFunctionValue 0\nEnd)");
         let read = |rt: &mut crate::script::Runtime, sim: &mut SimState, key: &str| query(rt, sim, &format!("SetFunctionValue (GetModLocalData \"{key}\")"));
+        sim.world.defer_guest_loot([FormId(trunk)]);
+        assert!(!take_allowed(Kind::Container, trunk, false, &mut sim, Some(&mut *rt)));
+        sim.world.defer_guest_loot([]);
         assert!(take_allowed(Kind::Container, trunk, false, &mut sim, Some(&mut *rt)));
         assert_eq!(read(rt, &mut sim, "loot.object"), XVal::Ref(trunk));
         assert_eq!(read(rt, &mut sim, "loot.actor"), XVal::Ref(FormId::PLAYER_REF.0));
