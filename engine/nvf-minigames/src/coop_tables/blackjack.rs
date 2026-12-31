@@ -417,9 +417,13 @@ pub struct BlackjackNet {
     pub at: Option<u32>,
     /// The table as the host last told it.
     pub view: Option<View>,
+    /// The roster answers Arrive, but this seat's entire log was applied on the last visit.
+    pub(crate) already_applied: bool,
     /// The tells not yet followed, in order: two in one frame (the end of a hand and the
     /// next deal) are both played, so no step of this seat's round is skipped.
     pub queue: Vec<View>,
+    /// The closed menu may have paid a hand that the host is still showing.
+    closed: std::collections::VecDeque<(u32, View)>,
     /// Told this game's player was turned away.
     pub refused: Option<Why>,
     /// Asked of the host, to be sent: table, what.
@@ -431,6 +435,7 @@ impl BlackjackNet {
     pub fn arrive(&mut self, table: u32, casino: u32, min: u32, max: u32, chips: u32) {
         self.at = Some(table);
         self.view = None;
+        self.already_applied = false;
         self.queue.clear();
         self.refused = None;
         self.out.push((table, Intent::Arrive { casino, min, max, chips }));
@@ -463,24 +468,60 @@ impl BlackjackNet {
 
     /// Stop following a table whose host has already been told we left.
     pub fn detach(&mut self) {
-        self.at = None;
-        self.view = None;
+        if let (Some(t), Some(v)) = (self.at.take(), self.view.take()) {
+            if v.phase == Phase::Over {
+                self.closed.retain(|(table, _)| *table != t);
+                self.closed.push_front((t, v));
+                self.closed.truncate(MAX_TABLES);
+            }
+        }
+        self.already_applied = false;
         self.queue.clear();
         self.refused = None;
     }
 
     fn hear(&mut self, table: u32, tell: Tell, me: u8) {
+        // Ordered tells can confirm our departure while the menu is closed.
+        // A recreated table can repeat both the round number and the deal.
+        if matches!(&tell, Tell::State(v) if v.seat(me).is_none()) {
+            self.closed.retain(|(t, _)| *t != table);
+        }
         if self.at != Some(table) {
             return;
         }
         match tell {
             Tell::State(v) => {
+                if self.view.is_none() || self.already_applied {
+                    // The last visit must not set the round floor for a recreated table.
+                    self.view = None;
+                    self.already_applied = false;
+                    let Some(seat) = v.seat(me) else { return };
+                    if let Some(deal) = seat.steps.first() {
+                        if self.closed.iter().any(|(t, old)| {
+                            *t == table && old.round == v.round && old.seat(me).and_then(|s| s.steps.first()) == Some(deal)
+                        }) {
+                            // An older host can keep the settled log on Arrive. Show
+                            // every roster update without queuing the hand again.
+                            if v.phase == Phase::Over {
+                                self.already_applied = true;
+                                self.view = Some(v);
+                            }
+                            return;
+                        }
+                    }
+                    self.closed.retain(|(t, _)| *t != table);
+                }
                 if self.view.as_ref().is_none_or(|held| not_older(held, &v)) {
-                    // A full log supersedes earlier updates of this round. Preserve
-                    // the settlement just before a departing seat leaves the roster.
-                    if self.queue.last().is_some_and(|old| {
-                        old.round == v.round && old.seat(me).is_none_or(|seat| v.seat(me).is_some_and(|new| new.steps.starts_with(&seat.steps)))
-                    }) {
+                    // Keep the latest roster for each local log: a log that continues the
+                    // one before replaces it. After removal even later rounds have no steps
+                    // for us. Keep the settlement just before our seat leaves the roster.
+                    let replace = self.queue.last().is_some_and(|old| match (old.seat(me), v.seat(me)) {
+                        (None, None) => true,
+                        (None, Some(_)) => old.round == v.round,
+                        (Some(a), Some(b)) => old.round == v.round && b.steps.starts_with(&a.steps),
+                        (Some(_), None) => false,
+                    });
+                    if replace {
                         self.queue.pop();
                     } else if self.queue.len() >= QUEUE_MAX {
                         self.queue.remove(0);
@@ -505,7 +546,7 @@ fn casino_of(script: Option<&ScriptState>, id: u32) -> Option<CasinoDef> {
 pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResMut<BlackjackNet>, script: Option<Res<ScriptState>>) {
     let Some(mut tables) = tables else { return };
     if !tables.on {
-        if net.at.is_some() || net.view.is_some() || !net.host.is_empty() || !net.out.is_empty() {
+        if net.at.is_some() || net.view.is_some() || !net.closed.is_empty() || !net.host.is_empty() || !net.out.is_empty() {
             // The menu still owes any settlements received before the link went.
             let mut queue = std::mem::take(&mut net.queue);
             queue.retain(|v| v.phase == Phase::Over);
@@ -924,6 +965,105 @@ mod tests {
         host.hear(9, vec![(T, Intent::Deal { chips: 50 }.encode())]);
         host.frame();
         assert_eq!(host.net().host.table(T).unwrap().round, 0, "no hand was started by a stranger");
+    }
+
+    #[test]
+    fn a_returning_menu_cannot_charge_a_settled_hand_twice() {
+        let mut h = TableHost::default();
+        let mut n = BlackjackNet::default();
+        n.arrive(T, 7, 5, 100, 200);
+        n.out.clear();
+        for id in [0, 1] {
+            h.handle(0.0, id, T, &arrive(200), &lookup);
+        }
+        h.stack(T, &cards(DEAL));
+        h.handle(0.0, 0, T, &Intent::Deal { chips: 200 }, &lookup);
+        for id in [0, 1] {
+            h.handle(1.0, id, T, &Intent::Act { action: Action::Stay, chips: 195 }, &lookup);
+        }
+        n.hear(T, Tell::State(h.table(T).unwrap().view()), 1);
+        assert_eq!(n.view.as_ref().unwrap().seat(1).unwrap().chips, 195);
+        n.queue.clear();
+        n.leave();
+        // A roster change repeats the loss before the host receives Leave.
+        h.handle(2.0, 0, T, &Intent::Leave, &lookup);
+        let late = h.table(T).unwrap().view();
+        n.arrive(T, 7, 5, 100, 195);
+        n.hear(T, Tell::State(late.clone()), 1);
+        assert_eq!(n.view.as_ref(), Some(&late));
+        assert!(n.already_applied);
+        assert!(n.queue.is_empty());
+        h.handle(3.0, 1, T, &Intent::Leave, &lookup);
+        h.handle(3.0, 1, T, &arrive(195), &lookup);
+        n.hear(T, Tell::State(h.table(T).unwrap().view()), 1);
+        assert!(!n.already_applied);
+        assert_eq!(n.queue.len(), 1);
+        assert!(n.queue[0].seat(1).unwrap().steps.is_empty());
+    }
+
+    #[test]
+    fn repeated_rosters_keep_the_last_bet_and_each_rounds_settlement() {
+        let (mut host, mut guest) = (Game::new(true, 0), Game::new(false, 1));
+        guest.net().arrive(T, 7, 5, 100, 200);
+        link(&mut host, &mut [(1, &mut guest)]);
+        guest.net().queue.clear();
+        for chips in [200, 208] {
+            host.net().host.stack(T, &cards("Ah 9c Kd 7s"));
+            guest.net().ask(Intent::Deal { chips });
+            link(&mut host, &mut [(1, &mut guest)]);
+        }
+        for bet in 6..6 + QUEUE_MAX as u32 {
+            guest.net().ask(Intent::Seat { bet, chips: 216 });
+            link(&mut host, &mut [(1, &mut guest)]);
+        }
+        let net = guest.net();
+        assert_eq!(net.queue.len(), 2);
+        assert_eq!((net.queue[0].round, net.queue[1].round), (1, 2));
+        assert_eq!(net.queue[1].seat(1).unwrap().bet, 5 + QUEUE_MAX as u32);
+        assert_eq!(net.queue.last(), net.view.as_ref());
+    }
+
+    #[test]
+    fn a_return_after_a_dropped_leave_gets_an_answer_without_the_paid_log() {
+        let (mut host, mut guest) = (Game::new(true, 0), Game::new(false, 1));
+        guest.net().arrive(T, 7, 5, 100, 200);
+        link(&mut host, &mut [(1, &mut guest)]);
+        host.net().host.stack(T, &cards("Ah 9c Kd 7s"));
+        guest.net().ask(Intent::Seat { bet: 10, chips: 200 });
+        guest.net().ask(Intent::Deal { chips: 200 });
+        link(&mut host, &mut [(1, &mut guest)]);
+        assert_eq!(guest.view().unwrap().seat(1).unwrap().chips, 215);
+        guest.net().leave();
+        guest.net().out.clear(); // The host never received Leave.
+        guest.net().arrive(T, 7, 5, 100, 100);
+        link(&mut host, &mut [(1, &mut guest)]);
+        let view = guest.view().unwrap();
+        let seat = view.seat(1).unwrap();
+        assert_eq!((seat.mode, seat.bet, seat.chips), (Mode::Watching, 5, 100));
+        assert!(seat.steps.is_empty());
+    }
+
+    #[test]
+    fn an_emptied_table_can_deal_the_same_first_hand_again() {
+        let (mut host, mut guest) = (Game::new(true, 0), Game::new(false, 1));
+        for chips in [200, 195] {
+            host.net().arrive(T, 7, 5, 100, chips);
+            link(&mut host, &mut [(1, &mut guest)]);
+            // The guest arrives in the same pump as the host's deal.
+            guest.net().arrive(T, 7, 5, 100, chips);
+            host.net().host.stack(T, &cards(DEAL));
+            host.net().ask(Intent::Deal { chips });
+            link(&mut host, &mut [(1, &mut guest)]);
+            assert_eq!(guest.view().unwrap().phase, Phase::Playing);
+            guest.net().ask(Intent::Act { action: Action::Stay, chips: chips - 5 });
+            host.net().ask(Intent::Act { action: Action::Stay, chips: chips - 5 });
+            link(&mut host, &mut [(1, &mut guest)]);
+            assert_eq!(guest.view().unwrap().seat(1).unwrap().chips, chips - 5);
+            guest.net().leave();
+            host.net().leave();
+            link(&mut host, &mut [(1, &mut guest)]);
+            assert!(host.net().host.is_empty());
+        }
     }
 
     #[test]
