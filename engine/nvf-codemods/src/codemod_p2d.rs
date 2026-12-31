@@ -10,9 +10,10 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b::EventV02;
 use fnv_codemod::phase2d::{
-    AiDriveSpec, DriveKind, Phase2dAction, Phase2dCommand, Phase2dHost, VehicleControls,
-    VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, WheelState,
-    CODEMOD_VEHICLE_TRUNK_FORM_BASE, CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
+    AiDriveSpec, DriveKind, ModelTransform, Phase2dAction, Phase2dCommand, Phase2dHost,
+    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec,
+    VehicleState, VehicleUsePrompt, WheelState, CODEMOD_VEHICLE_TRUNK_FORM_BASE,
+    CODEMOD_VEHICLE_TRUNK_FORM_END, MAX_VEHICLE_DEFS_PER_MOD,
 };
 use fnv_codemod::ScopeEvent;
 use fnv_phys::{
@@ -42,6 +43,7 @@ pub struct PartTransform {
 }
 
 pub(crate) struct VehicleSeatSnapshot {
+    pub use_prompt: VehicleUsePrompt,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -65,6 +67,7 @@ pub struct VehicleRenderItem {
     pub asset: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
+    pub model: Option<ModelTransform>,
     pub part_transforms: BTreeMap<String, PartTransform>,
 }
 
@@ -82,6 +85,11 @@ struct LiveVehicle {
     trunk_initialized: bool,
     restored_trunk_items: Vec<SavedVehicleTrunkItem>,
     controls: VehicleControls,
+    model: Option<ModelTransform>,
+    use_prompt: VehicleUsePrompt,
+    power_limit: f32,
+    power_dirty: bool,
+    pass_through: Option<Vec<u32>>,
     ai_drive: Option<AiDriveSpec>,
     ai_drive_dirty: bool,
     pending_forces: Vec<([f32; 3], [f32; 3])>,
@@ -111,6 +119,7 @@ struct PendingDismount {
 #[derive(Default)]
 struct Phase2dState {
     defs: BTreeMap<(String, String), VehicleSpec>,
+    model_transforms: BTreeMap<(String, String), ModelTransform>,
     vehicles: BTreeMap<HandleToken, LiveVehicle>,
     joints: BTreeMap<HandleToken, LiveVehicleJoint>,
     phys_to_token: BTreeMap<u32, HandleToken>,
@@ -228,6 +237,31 @@ impl Phase2dState {
                     self.defs.insert(key, spec);
                 }
             }
+            Phase2dCommand::SetModelTransform {
+                vehicle_key,
+                transform,
+            } => {
+                let key = (owner.mod_id.to_string(), vehicle_key);
+                if self.defs.contains_key(&key) {
+                    self.model_transforms.insert(key, transform);
+                }
+            }
+            Phase2dCommand::SetUsePrompt { token, prompt } => {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.use_prompt = prompt;
+                }
+            }
+            Phase2dCommand::SetPowerLimit { token, limit } => {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.power_limit = limit;
+                    v.power_dirty = true;
+                }
+            }
+            Phase2dCommand::SetPassThrough { token, refs } => {
+                if let Some(v) = self.vehicles.get_mut(&token).filter(|v| v.owner == owner) {
+                    v.pass_through = Some(refs);
+                }
+            }
             Phase2dCommand::SpawnVehicle {
                 token,
                 vehicle_key,
@@ -256,6 +290,10 @@ impl Phase2dState {
                 }
                 let phys_id = self.alloc_phys_id();
                 let trunk_base = spec.trunk_capacity.map(|_| self.alloc_trunk_id());
+                let model = self
+                    .model_transforms
+                    .get(&(mod_id, vehicle_key.clone()))
+                    .copied();
                 let seat_count = spec.seats.len();
                 let wheel_count = spec.wheels.len();
                 self.phys_to_token.insert(phys_id, token);
@@ -273,6 +311,11 @@ impl Phase2dState {
                         spawned_in_phys: false,
                         trunk_initialized: false,
                         restored_trunk_items,
+                        model,
+                        use_prompt: VehicleUsePrompt::Default,
+                        power_limit: 1.0,
+                        power_dirty: false,
+                        pass_through: None,
                         controls: VehicleControls::default(),
                         ai_drive: None,
                         ai_drive_dirty: false,
@@ -422,7 +465,10 @@ impl Phase2dState {
                 for tok in to_retire {
                     self.retire_vehicle(tok);
                 }
-                self.defs.retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.model_transforms
+                    .retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
+                self.defs
+                    .retain(|(m, _), _| m.as_str() != owner.mod_id.as_ref());
                 self.pending_mount.retain(|(o, _, _, _)| o != &owner);
                 self.pending_dismount.retain(|(o, _, _)| o != &owner);
                 self.pending_trunk_open.retain(|(o, _)| o != &owner);
@@ -439,18 +485,29 @@ pub struct Phase2dBridge {
 
 impl Phase2dBridge {
     pub(crate) fn vehicles_snapshot(&self) -> Vec<VehicleSeatSnapshot> {
-        self.lock().vehicles.values().map(|v| VehicleSeatSnapshot {
-            name: v.spec.name.clone(),
-            pos: v.last_state.pos,
-            rot: v.last_state.rot,
-            half_extents: v.spec.half_extents,
-            has_trunk: v.spec.trunk_capacity.is_some(),
-            seats: v.spec.seats.iter().zip(&v.seats).map(|(seat, &occupant)| SeatSnapshot {
-                role: seat.role,
-                local_pos: seat.local_pos,
-                occupant,
-            }).collect(),
-        }).collect()
+        self.lock()
+            .vehicles
+            .values()
+            .map(|v| VehicleSeatSnapshot {
+                use_prompt: v.use_prompt.clone(),
+                name: v.spec.name.clone(),
+                pos: v.last_state.pos,
+                rot: v.last_state.rot,
+                half_extents: v.spec.half_extents,
+                has_trunk: v.spec.trunk_capacity.is_some(),
+                seats: v
+                    .spec
+                    .seats
+                    .iter()
+                    .zip(&v.seats)
+                    .map(|(seat, &occupant)| SeatSnapshot {
+                        role: seat.role,
+                        local_pos: seat.local_pos,
+                        occupant,
+                    })
+                    .collect(),
+            })
+            .collect()
     }
 
     #[cfg(test)]
@@ -482,6 +539,7 @@ impl Phase2dBridge {
                 token: v.token,
                 phys_id: v.phys_id,
                 mod_id: v.owner.mod_id.to_string(),
+                model: v.model,
                 asset: v.spec.asset.clone(),
                 pos: v.last_state.pos,
                 rot: v.last_state.rot,
@@ -615,6 +673,7 @@ impl Phase2dBridge {
         for tok in active {
             st.retire_vehicle(tok);
         }
+        st.model_transforms.clear();
         st.defs.clear();
         st.pending_mount.clear();
         st.pending_dismount.clear();
@@ -652,6 +711,29 @@ impl Phase2dHost for Phase2dBridge {
             .filter(|v| &v.owner == owner)
             .ok_or_else(|| format!("vehicle handle {} not found", token.get()))?;
         Ok(v.last_state.clone())
+    }
+
+    fn power_limit(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        self.lock()
+            .vehicles
+            .get(&token)
+            .filter(|v| &v.owner == owner)
+            .map(|v| v.power_limit)
+            .ok_or_else(|| "unknown vehicle".into())
+    }
+
+    fn steering(&self, owner: &OwnerScope, token: HandleToken) -> Result<f32, String> {
+        let st = self.lock();
+        let v = st
+            .vehicles
+            .get(&token)
+            .filter(|v| &v.owner == owner)
+            .ok_or_else(|| "unknown vehicle".to_owned())?;
+        let local = v.ai_drive.is_none()
+            && v.spec.seats.iter().zip(&v.seats).any(|(seat, actor)| {
+                seat.role == fnv_codemod::phase2d::SeatRole::Driver && *actor == Some(PLAYER_REF)
+            });
+        Ok(if local { v.controls.steer } else { 0.0 })
     }
 
     fn validate_mount(
@@ -851,6 +933,17 @@ pub(crate) fn pre_physics_vehicles(
                     continue;
                 }
             }
+        }
+        let exclusions = match p2c.as_deref() {
+            Some(bridge) => bridge.take_vehicle_exclusions(&mut v.pass_through),
+            None => v.pass_through.take(),
+        };
+        if let Some(refs) = exclusions {
+            phys.world.set_vehicle_pass_through(v.phys_id, refs);
+        }
+        if v.power_dirty {
+            phys.world.set_vehicle_power_limit(v.phys_id, v.power_limit);
+            v.power_dirty = false;
         }
         if just_spawned || v.ai_drive_dirty {
             v.ai_drive_dirty = false;
@@ -1090,6 +1183,10 @@ pub(crate) fn pre_physics_vehicles(
     }
 }
 
+/// `Fallout3HavokMaterial` 2, dirt [documented: nif.xml]. The default landscape texture
+/// counts as dirt, as it does for footsteps [design].
+const DIRT: u32 = 2;
+
 /// Post-physics sync: pull committed vehicle telemetry from `PhysWorld`, update mounted
 /// actor poses, dispatch `events-v02::vehicle-impact`, and service trunk open/cleanup.
 #[allow(clippy::too_many_arguments)]
@@ -1106,8 +1203,12 @@ pub(crate) fn post_physics_vehicles(
     mut active_menu: Option<ResMut<nvf_play::menu::ActiveMenu>>,
     state: Res<State<nvf_play::PlayState>>,
     mut next_state: ResMut<NextState<nvf_play::PlayState>>,
+    ground: (Option<Res<nvf_play::PlayWorld>>, Option<Res<nvf_play::Location>>),
+    mut land_materials: Local<nvf_play::land_material::LandMaterials>,
 ) {
     let Some(bridge) = bridge else { return };
+    // The plugins and the worldspace, for what the land under a wheel is made of.
+    let ground = ground.0.as_deref().zip(ground.1.as_deref());
     let mut impacts_to_dispatch: Vec<EventV02> = Vec::new();
     let mut seated_player_tick: Option<([f32; 3], [f32; 3], bool)> = None;
     let mut trunks_to_open: Vec<(OwnerScope, HandleToken)> = Vec::new();
@@ -1138,6 +1239,14 @@ pub(crate) fn post_physics_vehicles(
                             .into_iter()
                             .map(|w| WheelState {
                                 grounded: w.grounded,
+                                material: match w.land {
+                                    Some(cell) => Some(
+                                        ground
+                                            .and_then(|(d, l)| land_materials.at(d, l.world, cell, w.contact_pos))
+                                            .unwrap_or(DIRT),
+                                    ),
+                                    None => w.material,
+                                },
                                 slip: w.slip,
                                 travel: w.travel,
                                 contact_pos: w.contact_pos,
@@ -1424,6 +1533,231 @@ mod tests {
             trunk_capacity: with_trunk.then_some(250.0),
             tuning: None,
         }
+    }
+
+    /// The plugins' side of a game whose one exterior cell, (0, 0) of worldspace 0x3C, has
+    /// a landscape texture of its own in each quadrant but the default one in the north-west.
+    fn painted_land() -> nvf_play::PlayWorld {
+        use fnv_esm::raw::{write_subrecords, Subrecord};
+        let sub = |sig: &[u8; 4], data: Vec<u8>| Subrecord { sig: *sig, data, extended: false };
+        let record = |sig: &[u8; 4], flags: u32, id: u32, subs: &[Subrecord]| {
+            let body = write_subrecords(subs);
+            [&sig[..], &(body.len() as u32).to_le_bytes(), &flags.to_le_bytes(), &id.to_le_bytes(), &[0; 4], &15u16.to_le_bytes(), &[0; 2], &body].concat()
+        };
+        let group = |sig: &[u8; 4], body: &[u8]| [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), sig, &0i32.to_le_bytes(), &[0; 8], body].concat();
+        const LAND: u32 = 0x900;
+        let [dirt, sand, stone, heavy] = [0x801u32, 0x802, 0x803, 0x804];
+        let textures = [(dirt, 2u8), (sand, 18), (stone, 0), (heavy, 10)]
+            .map(|(id, material)| record(b"LTEX", 0, id, &[sub(b"HNAM", vec![material, 30, 30])]))
+            .concat();
+        let layer = |sig: &[u8; 4], texture: u32, quadrant: u8, layer: i16| sub(sig, [&texture.to_le_bytes()[..], &[quadrant, 0], &layer.to_le_bytes()].concat());
+        let opaque = (0u16..289).flat_map(|p| [&p.to_le_bytes()[..], &[0; 2], &1.0f32.to_le_bytes()].concat()).collect();
+        let land = record(b"LAND", 0, LAND, &[
+            // South-west: sand painted over dirt. South-east: stone. North-east: heavy stone.
+            layer(b"BTXT", dirt, 0, -1),
+            layer(b"ATXT", sand, 0, 0),
+            sub(b"VTXT", opaque),
+            layer(b"BTXT", stone, 1, -1),
+            layer(b"BTXT", heavy, 3, -1),
+        ]);
+        let hedr = [&1.34f32.to_le_bytes()[..], &0i32.to_le_bytes(), &0x1000u32.to_le_bytes()].concat();
+        let bytes = [record(b"TES4", 1, 0, &[sub(b"HEDR", hedr)]), group(b"LTEX", &textures), group(b"LAND", &land)].concat();
+        let plugins: &'static [fnv_esm::Plugin] = Box::leak(Box::new([fnv_esm::Plugin::parse(&bytes, "Test.esm".into()).unwrap()]));
+        let lo = Box::leak(Box::new(fnv_esm::LoadOrder::new(plugins).unwrap()));
+        let schema = Box::leak(Box::new(fnv_esm::Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap()));
+        let mut index = fnv_world::WorldIndex::default();
+        let space = fnv_world::Worldspace { grid: [((0, 0), 0x910)].into(), ..Default::default() };
+        index.worldspaces.insert(0x3C, space);
+        index.cells.insert(0x910, fnv_world::Cell { land: Some(LAND), ..Default::default() });
+        nvf_play::PlayWorld(nvf_play::PlayData {
+            lo, schema, index: Box::leak(Box::new(index)),
+            world: 0x3C, interior: None, eye: [0.0; 3], heading_deg: 0.0, pitch_deg: 0.0,
+            auto_walk: 0.0, start_at_cell_spot: false, packages: false,
+        })
+    }
+
+    #[test]
+    fn wheels_on_open_ground_read_the_landscape_texture_under_them() {
+        use fnv_codemod::phase2d::WheelSpec;
+        use nvf_play::phys::PhysState;
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.init_resource::<Messages<nvf_play::OpenContainer>>();
+        world.init_resource::<NextState<nvf_play::PlayState>>();
+        world.insert_resource(State::new(nvf_play::PlayState::Playing));
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3],
+            body_eye: None, body_view: None, placed: None,
+        });
+        world.insert_resource(painted_land());
+        world.insert_resource(nvf_play::Location { world: 0x3C, interior: None });
+        let vehicles = Phase2dBridge::new();
+        world.insert_resource(vehicles.clone());
+
+        // A wheel in each quadrant, round the middle of the cell.
+        let middle = fnv_world::CELL_SIZE / 2.0;
+        let mut spec = sample_spec(false);
+        for (x, y) in [(-60.0, -60.0), (60.0, -60.0), (-60.0, 60.0), (60.0, 60.0)] {
+            spec.wheels.push(WheelSpec {
+                mount: [x, y, 0.0], radius: 20.0, travel: 40.0, stiffness: 1000.0,
+                damping: 0.0, steerable: false, driven: false, max_steer_rad: 0.0, grip: 1.0,
+            });
+        }
+        let own = owner("driver");
+        let token = HandleToken::new(1).unwrap();
+        let apply = |command| vehicles.lock().apply_command(own.clone(), command);
+        apply(Phase2dCommand::DefineVehicle { spec });
+        apply(Phase2dCommand::SpawnVehicle {
+            token, vehicle_key: "buggy".into(), pos: [middle, middle, 40.0], rot: [0.0, 0.0, 0.0, 1.0],
+        });
+        {
+            let mut phys = world.resource_mut::<PhysState>();
+            phys.world.add_terrain((0, 0), &[0.0; fnv_world::land::SIDE * fnv_world::land::SIDE]);
+            phys.world.update_queries();
+        }
+        world.run_system_once(pre_physics_vehicles).unwrap();
+        world.resource_mut::<PhysState>().world.step();
+        world.run_system_once(post_physics_vehicles).unwrap();
+        let state = vehicles.get_vehicle_state(&own, token).unwrap();
+        assert!(state.wheels.iter().all(|w| w.grounded));
+        assert_eq!(state.surfaces().1, ["sand", "road", "dirt", "rock"]);
+    }
+
+    #[test]
+    fn vehicle_exclusions_follow_spawns_through_world_sync() {
+        use crate::codemod_p2c::{sync_phase2c_world, Phase2cBridge};
+        use fnv_codemod::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, SpawnRefSpec};
+        use fnv_codemod::phase2d::WheelSpec;
+        use nvf_play::phys::PhysState;
+        use nvf_play::sim::test_world::{item_base, sim};
+
+        let mut world = World::new();
+        world.init_resource::<Time>();
+        world.init_resource::<PhysState>();
+        world.init_resource::<nvf_play::furniture::PlayerSeat>();
+        world.insert_resource(nvf_play::player::Player {
+            heading: 0.0, pitch: 0.0, eye_height: 0.0, feet: [0.0; 3],
+            body_eye: None, body_view: None, placed: None,
+        });
+        world.insert_resource(nvf_play::script::ScriptState::over_no_plugins());
+        world.insert_resource(sim(vec![item_base(123)], vec![]));
+        let content = Phase2cBridge::default();
+        let vehicles = Phase2dBridge::new();
+        world.insert_resource(content.clone());
+        world.insert_resource(vehicles.clone());
+        let own = owner("driver");
+        let alias = content.allocate_world_ref(123).unwrap();
+        content.apply_actions(&[Phase2cAction::Command(Phase2cCommand::SpawnWorldRef {
+            owner: own.clone(),
+            token: HandleToken::new(1).unwrap(),
+            ref_id: alias,
+            spec: SpawnRefSpec {
+                base: 123, cell: None, position: [30.0, 0.0, -5.0], rotation: [0.0; 3], scale: 1.0,
+            },
+        })]);
+
+        let token = HandleToken::new(2).unwrap();
+        let apply = |command| vehicles.lock().apply_command(own.clone(), command);
+        let mut spec = sample_spec(false);
+        for x in [-30.0, 30.0] {
+            spec.wheels.push(WheelSpec {
+                mount: [x, 0.0, 0.0], radius: 20.0, travel: 40.0, stiffness: 1000.0,
+                damping: 0.0, steerable: false, driven: false, max_steer_rad: 0.0, grip: 1.0,
+            });
+        }
+        apply(Phase2dCommand::DefineVehicle { spec });
+        apply(Phase2dCommand::SpawnVehicle {
+            token, vehicle_key: "buggy".into(), pos: [0.0, 0.0, 40.0], rot: [0.0, 0.0, 0.0, 1.0],
+        });
+        apply(Phase2dCommand::SetPassThrough { token, refs: vec![42, alias] });
+        let car = vehicles.render_snapshot()[0].phys_id;
+        let pad = |world: &mut World, id, x| {
+            let mut phys = world.resource_mut::<PhysState>();
+            assert!(phys.world.add_static_box(id, [x, 0.0, -5.0], [10.0, 10.0, 5.0]));
+            phys.world.update_queries();
+        };
+        let grounded = |world: &mut World| {
+            world.run_system_once(pre_physics_vehicles).unwrap();
+            let mut phys = world.resource_mut::<PhysState>();
+            phys.world.step();
+            let wheels = phys.world.vehicle_state(car).unwrap().wheels;
+            [wheels[0].grounded, wheels[1].grounded]
+        };
+        pad(&mut world, 42, -30.0);
+        assert_eq!(grounded(&mut world), [false, false]);
+        world.run_system_once(sync_phase2c_world).unwrap();
+        let live = content.resolve_world_ref(alias);
+        assert_ne!(live, alias);
+        pad(&mut world, live, 30.0);
+        assert_eq!(grounded(&mut world), [false, false]);
+        assert!(vehicles.lock().vehicles[&token].pass_through.is_none());
+        apply(Phase2dCommand::SetPassThrough { token, refs: vec![] });
+        assert_eq!(grounded(&mut world), [true, true]);
+    }
+
+    #[test]
+    fn vehicle_settings_are_local_and_unoccupied_steering_is_neutral() {
+        use nvf_play::codemod_hooks::{VehicleHooks, VehicleUsePromptView};
+
+        let bridge = Phase2dBridge::new();
+        let own = owner("test");
+        let token = HandleToken::new(1).unwrap();
+        let apply = |command| bridge.lock().apply_command(own.clone(), command);
+        apply(Phase2dCommand::DefineVehicle {
+            spec: sample_spec(true),
+        });
+        apply(Phase2dCommand::SpawnVehicle {
+            token,
+            vehicle_key: "buggy".into(),
+            pos: [0.0; 3],
+            rot: [0.0, 0.0, 0.0, 1.0],
+        });
+        assert_eq!(bridge.power_limit(&own, token), Ok(1.0));
+        assert_eq!(bridge.render_snapshot()[0].model, None);
+        assert_eq!(
+            bridge.vehicles_snapshot()[0].use_prompt,
+            VehicleUsePrompt::Default
+        );
+        for (prompt, expected) in [
+            (VehicleUsePrompt::Label("Board".into()), VehicleUsePromptView::Label("Board".into())),
+            (VehicleUsePrompt::None, VehicleUsePromptView::None),
+            (VehicleUsePrompt::Default, VehicleUsePromptView::Default),
+        ] {
+            apply(Phase2dCommand::SetUsePrompt { token, prompt });
+            assert_eq!(bridge.seat_snapshots()[0].use_prompt, expected);
+        }
+        apply(Phase2dCommand::SetControls {
+            token,
+            controls: VehicleControls {
+                steer: -0.5,
+                ..Default::default()
+            },
+        });
+        assert_eq!(bridge.steering(&own, token), Ok(0.0));
+        bridge.lock().vehicles.get_mut(&token).unwrap().seats[0] = Some(PLAYER_REF);
+        assert_eq!(bridge.steering(&own, token), Ok(-0.5));
+        apply(Phase2dCommand::AiDriveTo {
+            token,
+            spec: AiDriveSpec {
+                waypoints: vec![[1.0; 3]],
+                max_speed: 20.0,
+                loop_route: false,
+                arrival_radius: 1.0,
+                cruise_altitude: None,
+            },
+        });
+        assert_eq!(bridge.steering(&own, token), Ok(0.0));
+        apply(Phase2dCommand::ClearAiDrive { token });
+        bridge.lock().vehicles.get_mut(&token).unwrap().seats[0] = Some(42);
+        assert_eq!(bridge.steering(&own, token), Ok(0.0));
+        apply(Phase2dCommand::SetPowerLimit { token, limit: 0.25 });
+        assert_eq!(bridge.power_limit(&own, token), Ok(0.25));
+        assert!(bridge.power_limit(&owner("other"), token).is_err());
+        apply(Phase2dCommand::SetPowerLimit { token, limit: 1.0 });
+        assert_eq!(bridge.power_limit(&own, token), Ok(1.0));
     }
 
     #[test]

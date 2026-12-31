@@ -163,7 +163,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols", "ai-pursuit"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02(
+        "vehicles.control",
+        "Spawn and drive vehicles",
+        &["vehicles", "vehicle-motion"],
+    ),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -426,6 +430,7 @@ const V04_GATED: &[&str] = &[
     "physical-rig",
     "motion-debug",
     "radio-audio",
+    "vehicle-motion",
     "combat-vats",
     "camera-cinematic",
     "world-destruct",
@@ -624,6 +629,7 @@ pub(crate) fn import_any_permissions(
         "physical-rig" => &["physics.rig"],
         "motion-debug" => &["debug.draw"],
         "radio-audio" => &["audio.radio"],
+        "vehicle-motion" => &["vehicles.control"],
         "combat-vats" => &["combat.vats"],
         "camera-cinematic" => &["camera.cinematic"],
         "world-destruct" => &["world.destruct"],

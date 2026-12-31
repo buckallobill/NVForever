@@ -928,6 +928,33 @@ fn gore_pieces_float() {
     assert!((z - 400.0).abs() < 5.0, "the piece floats: z {z}");
 }
 
+#[test]
+fn vehicle_pass_through_covers_object_ragdoll_anchors() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let anchor = body("gate", Shape::Box { half_extents: [80.0, 40.0, 5.0] }, 0.0, [0.0; 3]);
+    let rag = Arc::new(Ragdoll { bodies: vec![anchor], joints: vec![], problems: vec![] });
+    assert_eq!(w.add_object_ragdoll(&start(42, &rag, &[Iso::IDENTITY])).bodies, 1);
+    let car = VEHICLE_PHYS_ID_BASE;
+    for (id, x) in [(car, -30.0), (car + 1, 30.0)] {
+        w.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [10.0; 3],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            tuning: VehicleTuning::default(),
+            position: [x, 0.0, 14.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+    }
+    assert!(w.set_vehicle_pass_through(car, [42]));
+    w.step();
+    assert_eq!(w.ragdoll_contacts(42, None).refs, [car + 1]);
+    assert!(w.set_vehicle_pass_through(car, []));
+    w.step();
+    assert!(w.ragdoll_contacts(42, None).refs.contains(&car));
+}
+
 /// A placed object's jointed bodies (a swinging trap, `add_object_ragdoll`): its
 /// keyframed anchor stays fixed in the air while its dynamic arm, held out level, swings
 /// down on the joint.

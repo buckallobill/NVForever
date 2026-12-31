@@ -4,7 +4,9 @@
 //!
 //! Host errors return `nil, { code = "...", message = "..." }` with the WIT
 //! error-code spelling. Wrong Luau argument types raise a Luau error.
-use mlua::{AnyUserData, Error, Lua, LuaString, MultiValue, Result, Table, UserData, Value};
+use mlua::{
+    AnyUserData, Error, IntoLua, Lua, LuaString, MultiValue, Result, Table, UserData, Value,
+};
 use nvforever_codemod::types::{Error as HostError, ErrorCode, Quat, Transform, Vec3};
 use nvforever_codemod::v02::{
     ai_patrols, animations, audio_3d, combat_pipeline, content, dialogue_audio, events_v02,
@@ -119,7 +121,9 @@ fn req_u32(t: &Table, key: &str) -> Result<u32> {
 pub(crate) fn opt_i32(t: &Table, key: &str) -> Result<Option<i32>> {
     match t.get::<Value>(key)? {
         Value::Nil => Ok(None),
-        Value::Integer(n) => Ok(Some(n)),
+        Value::Integer(n) => crate::lua_integer_to_i32(n)
+            .map(Some)
+            .map_err(|_| Error::runtime(format!("expected integer for {key}"))),
         Value::Number(n)
             if n.is_finite()
                 && n.fract() == 0.0
@@ -1130,7 +1134,7 @@ fn install_physics(lua: &Lua) -> Result<()> {
                     upward_lift.unwrap_or(0.0),
                     affect_actors.unwrap_or(false),
                 ) {
-                    Ok(count) => Ok(MultiValue::from_iter([Value::Integer(count as i32)])),
+                    Ok(count) => Ok(MultiValue::from_iter([count.into_lua(lua)?])),
                     Err(error) => multi_err(lua, error),
                 }
             },
@@ -1422,9 +1426,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "subscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::subscribe(kind) {
+            let result = if k == "explosion" {
+                events_v02::subscribe_explosion(true)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::subscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1434,9 +1443,14 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
         "unsubscribe",
         lua.create_function(|lua, kind_s: LuaString| {
             let k = text(&kind_s)?;
-            let kind = EventKindV02::from_name(&k)
-                .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
-            match events_v02::unsubscribe(kind) {
+            let result = if k == "explosion" {
+                events_v02::subscribe_explosion(false)
+            } else {
+                let kind = EventKindV02::from_name(&k)
+                    .ok_or_else(|| Error::runtime(format!("unknown events_v02 kind {k:?}")))?;
+                events_v02::unsubscribe(kind)
+            };
+            match result {
                 Ok(()) => multi_ok_unit(),
                 Err(error) => multi_err(lua, error),
             }
@@ -1444,6 +1458,23 @@ fn install_events_v02(lua: &Lua) -> Result<()> {
     )?;
     lua.globals().set("events_v02", lib)?;
     Ok(())
+}
+
+pub fn explosion_args(lua: &Lua, i: events_v02::ExplosionInfo) -> Result<MultiValue> {
+    let data = lua.create_table()?;
+    data.set("point", vec3_table(lua, i.point)?)?;
+    data.set("radius", i.radius)?;
+    data.set("damage", i.damage)?;
+    data.set("force", i.force)?;
+    data.set("weapon", i.weapon)?;
+    data.set("explosion", i.explosion)?;
+    data.set("shooter", i.shooter)?;
+    // An id above 2^31 is lost as a table key; its string form is not.
+    data.set("shooter_key", i.shooter.to_string())?;
+    Ok(MultiValue::from_iter([
+        Value::String(lua.create_string("explosion")?),
+        Value::Table(data),
+    ]))
 }
 
 pub fn event_v02_args(lua: &Lua, event: EventV02) -> Result<MultiValue> {
@@ -2052,6 +2083,18 @@ pub fn invoke_pre_damage(lua: &Lua, event: PreDamageEvent) -> std::result::Resul
         .map_err(|e| e.to_string())?;
     ev.set("is_headshot", event.is_headshot)
         .map_err(|e| e.to_string())?;
+    if let Some(origins) = combat_pipeline::get_damage_origins() {
+        for (name, pos) in [
+            ("blast_center", origins.blast_center),
+            ("source_pos", origins.source_pos),
+            ("victim_pos", origins.victim_pos),
+        ] {
+            if let Some(p) = pos {
+                ev.set(name, vec3_table(lua, p).map_err(|e| e.to_string())?)
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+    }
     if let Some(p) = event.hit_pos {
         ev.set("hit_pos", vec3_table(lua, p).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
@@ -3309,8 +3352,98 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
         })?,
     )?;
     lib.set(
+        "set_model_transform",
+        lua.create_function(|lua, (key, t): (LuaString, Table)| {
+            let model_forward = match opt_str(&t, "forward")?.as_deref() {
+                None => None,
+                Some("+x") => Some(vehicles::ModelForward::PosX),
+                Some("-x") => Some(vehicles::ModelForward::NegX),
+                Some("+z") => Some(vehicles::ModelForward::PosZ),
+                Some("-z") => Some(vehicles::ModelForward::NegZ),
+                Some(other) => {
+                    return Err(Error::runtime(format!(
+                        "forward must be \"+x\", \"-x\", \"+z\" or \"-z\", got \"{other}\""
+                    )))
+                }
+            };
+            let transform = vehicles::ModelTransform {
+                model_scale: opt_f32(&t, "scale")?,
+                model_forward,
+            };
+            match vehicles::set_model_transform(&text(&key)?, transform) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_use_prompt",
+        lua.create_function(|lua, (hval, p): (Value, Value)| {
+            let prompt = match &p {
+                Value::String(s) => match text(s)?.as_str() {
+                    "default" => vehicles::UsePrompt::Default,
+                    "none" => vehicles::UsePrompt::None,
+                    other => {
+                        return Err(Error::runtime(format!(
+                            "prompt must be \"default\", \"none\" or {{ label = text }}, got \"{other}\""
+                        )))
+                    }
+                },
+                Value::Table(t) => vehicles::UsePrompt::Label(req_str(t, "label")?),
+                _ => return Err(Error::runtime("prompt must be \"default\", \"none\" or { label = text }")),
+            };
+            match vehicles::set_use_prompt(handle(&hval)?, &prompt) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_pass_through",
+        lua.create_function(|lua, (v, refs): (Value, Table)| {
+            let refs = refs
+                .sequence_values::<u32>()
+                .take(65)
+                .collect::<Result<Vec<_>>>()?;
+            match vehicles::set_pass_through(handle(&v)?, &refs) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "set_power_limit",
+        lua.create_function(|lua, (v, limit): (Value, f32)| {
+            match vehicles::set_power_limit(handle(&v)?, limit) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lib.set(
+        "get_power_limit",
+        lua.create_function(
+            |lua, v: Value| match vehicles::get_power_limit(handle(&v)?) {
+                Ok(limit) => Ok(MultiValue::from_iter([Value::Number(limit as f64)])),
+                Err(e) => multi_err(lua, e),
+            },
+        )?,
+    )?;
+    if crate::is_v04() {
+        use nvforever_codemod::v04::vehicle_motion;
+        lib.set(
+            "get_steering",
+            lua.create_function(
+                |lua, v: Value| match vehicle_motion::get_steering(handle(&v)?) {
+                    Ok(steer) => Ok(MultiValue::from_iter([Value::Number(f64::from(steer))])),
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+    }
+    lib.set(
         "get_vehicle_state",
-        lua.create_function(|lua, hval: Value| {
+        lua.create_function(|lua, (hval, surfaces): (Value, Value)| {
             let h = handle(&hval)?;
             match vehicles::get_vehicle_state(h) {
                 Ok(st) => {
@@ -3323,11 +3456,24 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
                     out.set("rpm", st.rpm)?;
                     out.set("altitude", st.altitude)?;
                     out.set("submerged", st.submerged)?;
+                    let wheel_surfaces = if matches!(surfaces, Value::Boolean(true)) {
+                        let (surface, wheels) = match vehicles::get_vehicle_surfaces(h) {
+                            Ok(pair) => pair,
+                            Err(e) => return multi_err(lua, e),
+                        };
+                        out.set("surface", surface)?;
+                        Some(wheels)
+                    } else {
+                        None
+                    };
                     let wt = lua.create_table()?;
                     for (idx, w) in st.wheels.into_iter().enumerate() {
                         let row = lua.create_table()?;
                         row.set("grounded", w.grounded)?;
                         row.set("slip", w.slip)?;
+                        if let Some(surface) = wheel_surfaces.as_ref().and_then(|s| s.get(idx)) {
+                            row.set("surface", surface.as_str())?;
+                        }
                         row.set("travel", w.travel)?;
                         row.set("contact_pos", vec3_table(lua, w.contact_pos)?)?;
                         row.set("spin_rad", w.spin_rad)?;
