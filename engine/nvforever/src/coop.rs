@@ -888,6 +888,7 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::crime::ItemsTaken>()
             .add_message::<nvf_play::terminal::TerminalLockedOut>()
             .add_message::<nvf_play::coop_voice::VoiceOut>()
             .add_message::<nvf_play::coop_voice::VoiceIn>()
@@ -1001,7 +1002,7 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
             .add_systems(Update, scene::end_own_held_idle.run_if(coop_runs))
             // `tell_ended` always: the main menu's run after a lobby ended has no lobby.
-            .add_systems(Update, (leave::guest_leaves.after(take_events).before(crate::handoff::leave::<crate::coop::HoldLeave>).run_if(coop_runs), leave::tell_ended))
+            .add_systems(Update, (leave::guest_leaves.after(loot::tick).before(crate::handoff::leave::<crate::coop::HoldLeave>).run_if(coop_runs), leave::tell_ended))
             // Skipped before a lobby, their readers may see the last frame's main menu or quit
             // request on the frame one opens: the game is leaving then anyway.
             .add_systems(Last, (leave::host_ends, leave::guest_exit_hold).run_if(coop_runs))
@@ -3506,6 +3507,7 @@ fn take_events(
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
             coop.repl.forget_checkpoint_guest(id);
+            coop.repl.restart_loot(id);
             // Only actions after this event belong to the new occupant of the slot.
             coop.actions_in.retain(|(from, item)| {
                 *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
@@ -3579,6 +3581,7 @@ fn take_events(
             Event::HostNewRun => {
                 info!("co-op: the host's game started again");
                 coop.restart_peer(0, &mut fighters, now);
+                coop.repl.forget_unsent_pickups();
                 coop.new_runs.push(0);
             }
             Event::Joined { id, name } => {
@@ -3691,6 +3694,7 @@ fn take_events(
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
                 coop.repl.loot.stream_restarted(id);
+                coop.repl.loot.forget_answers(id);
                 coop.repl.vendors.left(id);
                 coop.progress.checks.left(id);
                 if id == 0 {

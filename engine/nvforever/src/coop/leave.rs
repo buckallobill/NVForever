@@ -201,6 +201,7 @@ pub(super) fn guest_exit_hold(
 pub(super) fn guest_leaves(
     mut commands: Commands,
     real: Res<Time<Real>>,
+    sim: Option<ResMut<nvf_play::sim::SimState>>,
     mut coop: ResMut<Coop>,
     (mut to_menu, mut hold): (MessageReader<nvf_play::pause::MainMenuRequest>, ResMut<HoldLeave>),
     (mut saves, mut done): (MessageWriter<nvf_play::save::SaveRequest>, MessageReader<nvf_play::save::SaveDone>),
@@ -269,6 +270,11 @@ pub(super) fn guest_leaves(
         // The save's own wait starts now.
         *since = now;
         *asked = true;
+        // [design] The save precedes disconnect. Do not carry a local
+        // transfer that never entered the host's stream into the save.
+        if let Some(sim) = sim.as_deref_mut() {
+            loot::before_leave_save(&mut coop.repl, sim);
+        }
         // A real leave from the host's game: the checkpoints give this player its own back
         // first (Dead Money's strip too and the add-on's gear off, unless shared progression carries that quest state), so the save has them
         // (`checkpoint::check_out_on_leave`).

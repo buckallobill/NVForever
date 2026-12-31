@@ -1890,6 +1890,17 @@ pub(crate) fn apply_in_play(
         std::mem::swap(&mut rt.game.world, world);
         allowed
     });
+    if let (Mode::Container(source), None, false) = (model.mode, &model.steal, rt.game.coop_story_counted.is_empty()) {
+        for &(item, _) in &applied.taken {
+            rt.pickup_sources.entry(item).or_default().push(source);
+        }
+        // A loose weapon listed on a body has its own mark.
+        for &reference in &applied.picked {
+            if let Some(s) = sim.world.peek(reference) {
+                rt.pickup_sources.entry(s.base).or_default().push(reference);
+            }
+        }
+    }
     if model.companion_pack {
         rt.game.coop_view.inventory_closing |= applied.close;
         let changes = &mut rt.game.coop_view.inventory_changes;
