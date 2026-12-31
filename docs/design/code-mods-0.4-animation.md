@@ -761,7 +761,15 @@ bodies' poses. [design]
   attack (`npc_combat.rs`). Powering only an arm leaves the actor on its feet. Setting
   the root body kinematic again moves the character under the pelvis (the ground below
   it, checked as `npc_spot` checks a spot; for the player `place_player`); the get-up
-  clip is the mod's to play.
+  clip is the mod's to play. So does letting go of the last rig handle on a living
+  actor; the rig then stays for the 0.2 s its bones ease back. An NPC with no room there
+  (a wall, a table, somebody over the body), or on ground too steep to stand on, stands at
+  the nearest place beside its body that it could walk to: eight ways at 16, 32, 48, 64
+  and 80 units (`PhysState::npc_way_out`). The way starts as slim as a fifth of the
+  character's radius and as low as what is over the body, grows where there is room and
+  never shrinks, so it does not lead through a wall or a railing. With no such place, no
+  ground within 256 units under the body, or the collision there not loaded, it stands up
+  where it fell, and the log says which. [design, #10995]
 - Death and knock-outs: an actor that gets a corpse leaves its rig to the engine's
   ragdoll, built again from the bones' pose then (the bodies' velocity is not carried
   over). After a knock-out the rig is built again while the mod holds it. Nothing of a
