@@ -1,0 +1,60 @@
+{
+  "schema": "nvf.nvse.probe.catalog/1",
+  "catalog_id": "rm_suppress_quest_messages",
+  "description": "Check repeat calls to the no-argument command. Keep quest state and discovery notices independent of quest toast suppression.",
+  "game_version": "Fallout: New Vegas 1.4.0.525 (040020D0)",
+  "xnvse_version": "6.4.9",
+  "official_masters": [
+    "FalloutNV.esm",
+    "DeadMoney.esm",
+    "HonestHearts.esm",
+    "OldWorldBlues.esm",
+    "LonesomeRoad.esm",
+    "GunRunnersArsenal.esm",
+    "CaravanPack.esm",
+    "ClassicPack.esm",
+    "MercenaryPack.esm",
+    "TribalPack.esm"
+  ],
+  "extender_versions": {
+    "JIP LN NVSE": "57.30"
+  },
+  "batches": [
+    {
+      "id": "rm_suppress_quest_messages_batch",
+      "title": "Check repeat calls to the no-argument command. Keep quest state and discovery notices independent of quest toast suppression.",
+      "extender": "JIP LN NVSE 57.30",
+      "required_plugins": [
+        "jip_nvse.dll"
+      ],
+      "probes": [
+        {
+          "id": "rm_suppress_quest_messages",
+          "bucket": "A",
+          "extender": "JIP LN NVSE 57.30",
+          "required_plugins": [
+            "jip_nvse.dll"
+          ],
+          "optional_extender": false,
+          "requires_world": true,
+          "mutates_state": true,
+          "requires_fixture": false,
+          "requires_isolated_staging": true,
+          "spec_file": "docs/spec-notes/suppress-quest-messages.md",
+          "spec_line": 3,
+          "functions_tested": [
+            "SuppressQuestMessages"
+          ],
+          "claim": "Check repeat calls to the no-argument command. Keep quest state and discovery notices independent of quest toast suppression.",
+          "expected": "Record console results and check for script errors.",
+          "script_lines": [
+            "int iOne = SuppressQuestMessages",
+            "int iTwo = SuppressQuestMessages",
+            "int iThree = SuppressQuestMessages",
+            "PrintToConsole \"PROBE|rm_suppress_quest_messages|calls=%.0f,%.0f,%.0f\" iOne iTwo iThree"
+          ]
+        }
+      ]
+    }
+  ]
+}

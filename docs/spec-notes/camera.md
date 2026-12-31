@@ -116,7 +116,8 @@ is not covered: the frames show no weapon.
   for it and only zooms the view [documented: GECK wiki Weapons, "When checked, the player
   will not use the weapon's iron sight animation in 1st person mode"; observed: the owner's
   screenshots, 2026-10-24, Laser Rifle at the hip and aimed, same pose, zoomed; the owner:
-  "base game has no aim animation it literally just zooms the screen in"]. The
+  "base game has no aim animation it literally just zooms the screen in"]. Its fire clip
+  behind a scope is the down-the-sights one all the same (combat-rules.md §3) [observed]. The
   third-person body still plays its `AimIS` clips [observed: the owner, "third person is
   still animated"]; its own flag, "Don't Use 3rd Person IS Animations", is not built.
   [hypothesis] The flag decides, not the model's sighting node (#8381; until then
@@ -147,7 +148,7 @@ is not covered: the frames show no weapon.
   magnified as the world is and the hand and forearm leave the frame [design: the owner,
   2026-11-30, a screenshot of the original's Cowboy Repeater down its sights, the rear
   sight ring about two fifths of the view's height with the front post inside, no hand;
-  this section's "both points of view zoom" hypothesis]. Not with a 3D scope.
+  this section's "both points of view zoom" hypothesis]. Not with a scope a code mod draws.
   Only weapons whose model has the node; the others keep the original aim
   [design: the owner, 2026-10-20, "check its nif for the sight node"]. The crosshair is
   hidden while the sights come up [design: the owner, 2026-10-20]. The switch is on the

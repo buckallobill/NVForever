@@ -54,30 +54,68 @@ fn a_topic_with_no_line_of_its_own_is_offered_by_the_line_it_shares() {
     assert_eq!(pick(&mut g, T_COME_BACK), FormId(YES), "says the line it shares");
 }
 
-/// The player's talk ends while the answer the player chose is still being said (the
-/// walkthrough's end_talk, a script's ForceFlee, a seamless door left behind): the line still
-/// teaches its Add Topics, so the way back is offered in a later talk; its end script does not
-/// run, as before [design, #10550; observer check p213]. A line the player did not choose
-/// (a follow-up, the greeting) teaches nothing when cut.
+/// The player's talk is closed while the answer the player chose is still being said (a script,
+/// the walkthrough's end_talk): the line teaches none of its Add Topics and its end script does
+/// not run, so later talks do not offer the way back [observed: the original, captures p213,
+/// 2026-12-30, closed by CloseAllMenus, 2 of 2; #10550].
 #[test]
-fn a_chosen_line_cut_by_the_talks_end_still_teaches_its_topics() {
+fn a_line_cut_by_a_closed_talk_teaches_nothing() {
     let f = fixture_10550();
-    let mut g = game(&f);
+    let mut g = refusing(&f);
+    assert!(g.end_dialogue(), "closed");
+    assert!(!g.player.topics.contains(&FormId(T_COME_BACK)), "not learned");
+    assert_eq!(out(&g), 0.0, "its end script did not run");
+    assert!(!offered_later(&mut g).contains(&T_COME_BACK), "nor offered in a later talk");
+}
+
+/// The player clicks the same answer away: it is over early, not cut, so it teaches its topics
+/// and runs its end script [observed: the same captures, a click skips the line and the topic is
+/// offered in later talks, 2 of 2].
+#[test]
+fn a_line_the_player_skips_teaches_its_topics() {
+    let f = fixture_10550();
+    let mut g = refusing(&f);
+    while g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+        assert!(g.skip_response());
+    }
+    assert!(g.player.topics.contains(&FormId(T_COME_BACK)));
+    assert!(g.end_dialogue());
+    assert!(offered_later(&mut g).contains(&T_COME_BACK));
+}
+
+/// The world ends the talk during the line where the original's would have gone on (a co-op
+/// player down or on a loading screen, a seamless door that leaves the speaker behind): the
+/// player keeps the way back [design, #10550]. A co-op player who walks off hears the line out
+/// first, so it teaches as usual.
+#[test]
+fn a_talk_the_world_ends_still_teaches_the_lines_topics() {
+    let f = fixture_10550();
+    let mut g = refusing(&f);
+    assert!(g.break_off_dialogue());
+    assert_eq!(out(&g), 0.0, "its end script did not run");
+    assert!(offered_later(&mut g).contains(&T_COME_BACK), "down, a loading screen, a door");
+
+    let mut h = refusing(&f);
+    assert!(!h.break_off_after_line("walked away"), "waits for the line");
+    listen(&mut h);
+    assert!(h.dialogue.is_none(), "closed after it");
+    assert!(offered_later(&mut h).contains(&T_COME_BACK), "walked away");
+}
+
+/// The talk up to the refusal, which is being said.
+fn refusing(f: &Fixture) -> Game<'_> {
+    let mut g = game(f);
     assert_eq!(g.start_dialogue(actor(), Some(FormId(T_ASKS))), Ok(FormId(ASKS)));
     listen(&mut g);
     assert_eq!(pick(&mut g, T_REFUSE), FormId(REFUSED));
     assert!(g.dialogue.as_ref().is_some_and(|c| c.line.is_some()), "the answer is being said");
-    assert!(g.end_dialogue(), "cut off");
-    assert!(g.player.topics.contains(&FormId(T_COME_BACK)), "learned all the same");
-    assert_eq!(out(&g), 0.0, "its end script did not run");
+    g
+}
+
+/// What a later talk offers.
+fn offered_later(g: &mut Game) -> Vec<u32> {
     g.said.insert((actor(), FormId(A_FIRST)));
     assert_eq!(g.start_dialogue(actor(), None), Ok(FormId(A_LATER)));
-    listen(&mut g);
-    assert!(offered(&g).contains(&T_COME_BACK), "in a later talk: {:X?}", offered(&g));
-
-    // The same line said as the conversation's first, not chosen, and cut: nothing learned.
-    let mut h = game(&f);
-    assert_eq!(h.start_dialogue(actor(), Some(FormId(T_REFUSE))), Ok(FormId(REFUSED)));
-    assert!(h.end_dialogue());
-    assert!(!h.player.topics.contains(&FormId(T_COME_BACK)), "not chosen: not learned");
+    listen(g);
+    offered(g)
 }

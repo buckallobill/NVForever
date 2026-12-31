@@ -316,7 +316,6 @@ mod coop_sink_data;
 mod coop_story_gate;
 mod coop_uniques;
 mod stand_in_on_death;
-mod story_guards;
 mod talked_to_pc_param;
 mod menu_world_runs;
 mod menumode_step_budget;

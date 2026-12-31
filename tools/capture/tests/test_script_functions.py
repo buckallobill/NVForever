@@ -108,6 +108,41 @@ class WikiParsing(unittest.TestCase):
     def test_page_without_template_is_skipped(self):
         self.assertIsNone(sf.parse_page("Category:Stuff", "[[Category:Functions]]"))
 
+    def test_parse_wiki_reads_valid_export_and_rejects_dtd_entities(self):
+        body = (
+            PAGE + "\n<!-- <!DOCTYPE comment> <!ENTITY comment> -->"
+        ).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        xml = (
+            '<?xml version="1.0" encoding="UTF-8"?>'
+            '<!-- <!DOCTYPE benign> <!ENTITY benign> -->'
+            '<mediawiki xmlns="http://www.mediawiki.org/xml/export-0.10/">'
+            '<page><title>FrobWidget</title><ns>0</ns><revision><text>'
+            + body
+            + '<![CDATA[<!DOCTYPE literal><!ENTITY literal>]]>'
+            + '</text></revision></page></mediawiki>'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            ok_path = os.path.join(d, "ok.xml")
+            with open(ok_path, "w", encoding="utf-8") as fh:
+                fh.write(xml)
+            recs = sf.parse_wiki(ok_path)
+            self.assertEqual([r["name"] for r in recs], ["FrobWidget"])
+
+            utf16_dtd = (
+                '<?xml version="1.0" encoding="UTF-16"?>'
+                '<!DOCTYPE foo [<!ENTITY x "y">]><mediawiki/>'
+            ).encode("utf-16")
+            for label, bad in [
+                ("doctype-utf8.xml", b'<?xml version="1.0"?><!DOCTYPE foo><mediawiki/>'),
+                ("entity-utf8.xml", b'<?xml version="1.0"?><!DOCTYPE foo [<!ENTITY x "y">]><mediawiki/>'),
+                ("doctype-utf16.xml", utf16_dtd),
+            ]:
+                bad_path = os.path.join(d, label)
+                with open(bad_path, "wb") as fh:
+                    fh.write(bad)
+                with self.assertRaises(ValueError):
+                    sf.parse_wiki(bad_path)
+
     def test_arg_kinds(self):
         for raw, kind in [("float", "float"), ("0/1", "int"), ("x/y/z", "axis"),
                           ("StatName", "actor_value"), ("baseform", "form"),

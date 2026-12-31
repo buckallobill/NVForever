@@ -1,0 +1,11 @@
+== blows.log
+gun|view|aimed|shots|pitch moved|heading moved|1 degree is|nod up|nod down|nod aside|reload up|reload down|shooter moved, units
+Brass Knuckles|1|0|0|0.00000|0.00000|0.01518|0.43|0.10|0.57|-|-|0.0
+Combat Knife|1|0|0|0.00000|0.00000|0.01517|0.74|0.12|0.40|-|-|0.0
+Baseball Bat|1|0|0|0.00000|0.00000|0.01518|1.08|1.39|0.00|-|-|0.0
+Super Sledge|1|0|0|0.00000|0.00000|0.01507|1.09|1.10|0.00|-|-|0.0
+Brass Knuckles|1|0|0|0.00000|0.00000|0.01528|2.31|1.08|1.38|-|-|0.0
+Combat Knife|1|0|0|0.00000|0.00000|0.01517|0.16|1.75|1.64|-|-|26.3
+Baseball Bat|1|0|0|0.00000|0.00000|0.01517|2.97|0.02|0.00|-|-|9.2
+Super Sledge|1|0|0|0.00000|0.00000|0.01517|2.97|0.02|0.00|-|-|9.3
+shots: 0

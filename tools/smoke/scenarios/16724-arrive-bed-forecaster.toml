@@ -1,11 +1,11 @@
 [[scenario]]
 name = "arrive-bed-forecaster"
 source = "#10014 (player report): the Forecaster not to be seen on his bedding at the 188 Trading Post. The same fault as #9238, fixed by #9834 (docs/spec-notes/furniture.md §7)"
-note = "Fast travel from Goodsprings at 15:00 lands at about 01:29, inside his sleep package (20-4). One read thread and no read-ahead, as arrive-bed-little-buster. On 0.10.2 he was drawn at (29041, 31759), 220 units from the bedding 0x00172FFE, which was empty (2026-12-26). The seat is at (29042, 31979, 5007.9); he is a child, so his root lies 11 higher, about 5019.0 (measured in the original for a boy of his height, #10014)"
+note = "Fast travel from Goodsprings at 19:00 lands two hours later (#10673), at about 21:00: his sleep package (20-4) begins during the trip. One read thread and no read-ahead, as arrive-bed-little-buster. On 0.10.2 he was drawn at (29041, 31759), 220 units from the bedding 0x00172FFE, which was empty (2026-12-26). The seat is at (29042, 31979, 5007.9); he is a child, so his root lies 11 higher, about 5019.0 (measured in the original for a boy of his height, #10014)"
 areas = ["furniture", "residents", "loading"]
 paths = ["engine/nvforever/src/furniture.rs", "engine/nvforever/src/residents.rs"]
 env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_READ_THREADS = "1", NVF_PLAY_TEST_NO_READ_AHEAD = "1", NVF_PLAY_TEST_SCRIPT = "6:call:-:ShowMap:0x000E7795:1", NVF_PLAY_TEST_PIPBOY = "10:open,12:page=data,13:tab=1,14:travel=000E7795,15:key=use", NVF_PLAY_TEST_GOTO = "40:28930:31900:5012", NVF_PLAY_TEST_LOOK = "41:53:-43", NVF_PLAY_TEST_SHOTS = "42:arrive_bed_forecaster.png", NVF_TEST_ACTOR_FEET = "44:400" }
-args = ["--cell", "Goodsprings", "--play", "--npc-packages", "all", "--hour", "15", "--no-voice", "--no-messages"]
+args = ["--cell", "Goodsprings", "--play", "--npc-packages", "all", "--hour", "19", "--no-voice", "--no-messages"]
 run_seconds = 60
 order = [[
   { re = "ForecasterRef: put at its package.s place on arrival .*, seated on 0x00172FFE", label = "put on his bedding behind the loading screen" },

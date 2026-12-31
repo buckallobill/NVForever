@@ -554,6 +554,30 @@ fn a_blast_knocks_down_only_by_this_games_record_and_a_weapon_that_has_it() {
     assert!(thrown(&mut trap).is_some(), "the host's own blast without a weapon (a trap's)");
 }
 
+/// #10166: a guest's blast this game refuses is no explosion to its scripts either (flag 8,
+/// the hit's own explosion flag); one it takes and the host's own without a weapon are.
+#[test]
+fn a_refused_guest_blast_is_no_explosion_to_the_scripts() {
+    let flag = |a: &mut App| {
+        let body = "ref t\nlet t := StringToRef \"00000B46\"\nSetFunctionValue (t.GetHitExtendedFlag 8)";
+        let XVal::Num(v) = query(a, body) else { panic!("not a number") };
+        v
+    };
+    let told = |from_guest: bool, weapon: Option<FormId>, known: bool| {
+        let mut a = blast_app(&[]);
+        if !known {
+            a.world_mut().resource_mut::<Combat>().forms.explosions.clear();
+        }
+        send_blast(&mut a, from_guest, weapon, None);
+        flag(&mut a)
+    };
+    assert_eq!(told(true, Some(GUN), true), 0.0, "a weapon that cannot set it off");
+    assert_eq!(told(true, None, true), 0.0, "no weapon named");
+    assert_eq!(told(true, Some(GRENADE), false), 0.0, "an explosion this game has no record of");
+    assert_eq!(told(true, Some(GRENADE), true), 1.0, "a guest's blast that is taken");
+    assert_eq!(told(false, None, true), 1.0, "the host's own blast without a weapon");
+}
+
 #[test]
 fn a_guests_blast_hurts_the_legs_and_the_torso() {
     let mut a = blast_app(&[]);

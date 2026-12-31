@@ -1,0 +1,24 @@
+[[scenario]]
+name = "coop-guest-drop-far-trap"
+source = "#10933 (docs/spec-notes/traps.md §1.1): an item a guest drops on a bear trap far from the host, where the host has no collision, sets the trap off, once"
+note = "The host stands in Doc Mitchell's house. The windowless guest stands beside the bear trap 0x0015834D of traps-bear-item and tells of a battery (0x00033BC6) that came to rest on it (NVF_COOP_TEST_GUEST_DROP). The gecko hunters and geckos there are disabled, as in that scene. What a second player sees is a two-game run's. Not in the area coop, whose fallback is full (as coop-story-scene-down-guest)"
+areas = ["quests"]
+paths = ["engine/nvf-play/src/script_trigger.rs", "crates/fnv-phys/src/trap_zones.rs", "engine/nvforever/src/coop/replication.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27963", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_DROP = "15:00033BC6:0015834D:4", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "1:call:0x00165185:Disable,1:call:0x00165186:Disable,1:call:0x00165187:Disable,1:call:0x00157B3D:Disable,1:call:0x00157B3E:Disable" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 60
+order = [[
+  { re = 'co-op test guest: SmokeGuest welcomed as player', label = "the test guest joins" },
+  { re = 'co-op areas: player 2 is away from the host', label = "far from the host" },
+  { re = 'replication: player 2 dropped .* x1 at', label = "its drop reaches the host" },
+  { re = 'script: .* came to rest on trigger .*0015834D\S* far from this game', label = "and lies on the trap" },
+  { re = 'script: .* entered trigger .*0015834D', label = "which it enters" },
+  { text = "playgroup: 0x0015834D plays Forward", label = "and which snaps shut" },
+]]
+expect = [
+  { text = "playgroup: 0x0015834D plays Forward", count = 1, label = "once" },
+]
+forbid = [
+  { re = 'collision of dropped 0x\w+ added', label = "no body of it at the host" },
+  { text = "panicked", label = "no panic" },
+]

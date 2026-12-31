@@ -18,6 +18,13 @@
 //! ([`Game::let_go_talked_package`]) [hypothesis; before, the package was dropped with its
 //! end script never run; observer check 9508-package-talk-outlasts-its-condition].
 //!
+//! A line's end script may instead have the talk again (ResetAI, which forgets the met goal):
+//! the talk that ends with that line then says nothing of the package begun afresh
+//! ([`Game::finish_package_talks`]), which talks once more. Honest Hearts' arrival is told
+//! that way, one Say Once line for each time the package is taken up [observed:
+//! HonestHearts.esm, the end scripts of INFO 0x0101118A and 0x01011187, `fnvtool script
+//! decompile`] (#9673).
+//!
 //! Nobody is held for longer than the lines are said: whether the talk goes on is read
 //! from the lines themselves ([`Game::speech`]), so whatever ends or cuts them (a side
 //! dead or disabled, the player's talk with either) ends the hold too. A side that fights
@@ -84,7 +91,10 @@ impl Game<'_> {
     /// between would leave a package whose condition the talk failed without its end, and
     /// an actor out of the loaded area is not told of at all. One that is dead, gone or
     /// whose AI is off, or that has another package by now, is left as it is; one a co-op
-    /// conversation holds waits for that to close ([`Game::in_player_conversation`]).
+    /// conversation holds waits for that to close ([`Game::in_player_conversation`]). One
+    /// that is to be taken up afresh (ResetAI in the last line's end script,
+    /// `RefExtra::ai_reset`) keeps the goal that forgot: met again here, before the AI had
+    /// begun it, it never talked again, or did, by which of the two came first (#9673).
     pub(crate) fn finish_package_talks(&mut self) {
         if self.package_talks.is_empty() {
             return;
@@ -92,10 +102,19 @@ impl Game<'_> {
         let over: Vec<FormId> = self.package_talks.keys().copied().filter(|a| !self.package_talks_on(*a) && !self.in_player_conversation(*a)).collect();
         for a in over {
             let Some(t) = self.package_talks.remove(&a) else { continue };
-            if self.extra.get(&a).and_then(|e| e.current_package) == Some(t.package) && self.present(a) && !self.is_dead(a) && !self.ai_off(a) {
+            let own = self.extra.get(&a).is_some_and(|e| e.current_package == Some(t.package) && !e.ai_reset);
+            if own && self.present(a) && !self.is_dead(a) && !self.ai_off(a) {
                 self.package_goal_met(a);
                 self.no_hold_after_talk(a);
             }
+        }
+    }
+
+    /// [`Game::finish_package_talks`] when the end script of a talk's last line is what runs
+    /// (EvaluatePackage, ResetAI).
+    pub(crate) fn finish_talks_of_last_line(&mut self) {
+        if self.last_line_ending {
+            self.finish_package_talks();
         }
     }
 

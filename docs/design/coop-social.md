@@ -358,6 +358,8 @@ ends. Issue #7762 (superseding #6567).
   2. **Items on bodies** (NPC and creature corpses): the host's body is the one copy
      (`nvf_coop::loot`, item kind 0x17, `nvforever`'s `coop::loot`).
   3. **Items in containers**: the same, the host's container is the one copy.
+     [design] Stock and changes split large counts into steps of at most 65,535 before
+     paging. Repeated rows for one item add up, even across pages.
 - **Opening a container or a body.** A guest's game opens its menu on its own copy at once and tells
   the host (`Loot::Open`); the host checks it (a loaded container that is not locked, or an actor that
   is dead, in the guest's space within `LOOT_REACH`) and answers with what it holds now (`Loot::Stock`),

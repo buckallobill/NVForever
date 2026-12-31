@@ -56,7 +56,7 @@
 //!   draws, lifetimes and clean-up run every frame for every system as before; only the
 //!   geometry build and the mesh write are left out for a system whose live particles'
 //!   box ([`particle_bounds`]) lies outside every active 3D camera that draws its layers
-//!   (the main camera, the water reflection camera while it is on, a scope's lens camera;
+//!   (the main camera, the water reflection camera while it is on, a code mod's;
 //!   [`FrameViews`]). Its render entity is hidden meanwhile (its emitter is not touched),
 //!   so its old mesh cannot draw. When in doubt it is built and shown: no box (no finite
 //!   particle), an entity without a placement, no active camera, a camera drawing its
@@ -80,8 +80,8 @@
 //!   unchanged [design: Bevy's sorted phases sort by distance only].
 //! - **The world camera** is found by its marker (`FlyCam`, main.rs `setup`), not as the
 //!   only 3D camera other than the reflection's. Before, the draw stopped (every system
-//!   froze where it was, shown or hidden) whenever another 3D camera existed: a 2D scope's,
-//!   a 3D scope's lens camera, a menu view's. Particles now keep animating, and keep being
+//!   froze where it was, shown or hidden) whenever another 3D camera existed: a
+//!   scope's, a menu view's. Particles now keep animating, and keep being
 //!   culled and shown again, while a scope is up [design: an intended change, issue
 //!   #1417 review]. Without the world camera (none spawned) nothing is built, shown or
 //!   hidden.
@@ -1720,8 +1720,8 @@ impl ParticleViews<'_, '_> {
 /// Every active `Camera3d` whose layers meet the particle entity's counts (layer 0 when
 /// it has none, as the particle entities are spawned) [design: main.rs `setup` layers 0,
 /// water, arms, body, decals; reflection.rs `setup_reflection` layers 0, arms, body,
-/// active only while water is reflected; scope_view.rs's lens camera layers 0, water,
-/// decals while a 3D scope is up; the menu views' cameras draw their own layers and are
+/// active only while water is reflected; codemod_render_fx.rs's cameras the world's
+/// layers while a code mod has one on; the menu views' cameras draw their own layers and are
 /// left out by the layer test, which errs toward drawing should one draw layer 0].
 pub struct FrameViews {
     /// The cameras whose frusta are set.
@@ -2735,8 +2735,8 @@ pub(crate) mod tests {
         assert_eq!(s.mesh_positions(), before, "no world camera: not rebuilt");
     }
 
-    /// A scope raised beside the world camera (a 2D scope's camera on its own layer, a 3D
-    /// scope's lens camera on the world's) no longer stops the draw: a system culled when
+    /// A scope raised beside the world camera (the scope's own camera on its own layer, or a
+    /// code mod's on the world's) no longer stops the draw: a system culled when
     /// the scope comes up is rebuilt and shown in the frame the player turns to it.
     #[test]
     fn a_system_culled_when_a_scope_is_raised_comes_back_when_turned_to() {
@@ -2750,8 +2750,8 @@ pub(crate) mod tests {
             s.frame(0.1);
             assert!(!s.shown(), "scope up, still out of view: culled (lens {lens})");
             assert_eq!(s.mesh_positions(), before);
-            // The player turns to the system with the scope up (the lens camera turns with
-            // the world camera it hangs from).
+            // The player turns to the system with the scope up (a mod's camera turned with
+            // the world camera).
             let main = s.main;
             s.turn(main, Quat::IDENTITY);
             if lens {

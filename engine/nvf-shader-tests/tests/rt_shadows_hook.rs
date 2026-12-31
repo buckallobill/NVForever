@@ -322,12 +322,16 @@ fn faithful_keeps_its_composed_text() {
     // and for #5883, whose first-person arms shade light adds the `NvfArmsShade` skip to
     // `pbr_functions.wesl` and its flag (bit 7) to `mesh_view_types.wesl` and `light.rs`, with
     // the four sets of definitions
-    // below. Sorting removes cache traversal order. Every mismatch is said at once, with the
+    // below,
+    // and for #10359, whose only change to the composed text is `nif_material.wesl`'s `glow_map_light`: a lit
+    // shape under an emittance source sums its glow map in display values (`emissive_rule.y` above 0),
+    // held to `GLOW_MAP_MAX` so that it stays under the light glow's bright pass.
+    // Sorting removes cache traversal order. Every mismatch is said at once, with the
     // value the base gives, so a moved base is pinned again in one run.
     let mut wrong = Vec::new();
     for (ao, shadows, baseline) in [
-        (false, false, 0xd02a_5c0d_34fc_31d6u64), (true, false, 0x77d0_9850_9a28_b880),
-        (false, true, 0xf6e2_3b91_891c_936e), (true, true, 0x6b5e_2258_25e6_5ebc),
+        (false, false, 0xe16e_6763_e0a2_3db7u64), (true, false, 0x373b_5db2_d2b4_c381),
+        (false, true, 0x0c8a_fa4d_fc7f_8017), (true, true, 0x3e12_73f2_4210_f3e5),
     ] {
         let mut defs = vec!["NVF_RTGI_VOLUME"];
         if ao { defs.push("NVF_AMBIENT_OCCLUSION"); }

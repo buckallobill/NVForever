@@ -24,7 +24,7 @@ them.
 | `bloom_max`, `bloom_recovery` | 1.0 (about 6° of deviation, 3° of cone), 2.0 /s | bloom cap; how fast it shrinks once settling |
 | `settle_delay` | 0.3 s | rest beyond the weapon's own time between shots before bloom shrinks; closer shots build on each other |
 | `jump_spread` | 0.3 | actor-spread penalty while airborne |
-| `recoil_base_deg`, `recoil_per_damage_deg`, `recoil_auto_mult` | 0.6°, 0.04°/damage, × 0.5 for automatics | view kick up per shot |
+| `recoil_base_deg`, `recoil_per_damage_deg`, `recoil_auto_mult` | 0.6°, 0.04°/damage, × 0.5 for automatics | view kick up per shot, with Camera Recoil on (off by default) |
 | `recoil_jitter`, `recoil_side_share`, `recoil_lean_flip` | ±25 %, up to 0.4 × the kick up, 30 % per shot | the climb's random pattern |
 | `melee_window`, `melee_rays`, `melee_arc_deg` | 0.1 s, 5, 35° | melee swing |
 | `explosion_edge` | 0.25 | blast damage at the edge of the radius |
@@ -164,7 +164,73 @@ each the identity by default. Reading PERK records is a later step.
     fast as the weapon allows keeps widening the cone, whatever its rate, and a short
     pause lets it close again. (A bare 0.35 s delay reset the 10mm Pistol, about 0.5 s
     between shots, after every shot [observed: smoke run 2026-10-24].)
-  - Recoil kicks the view up per shot (more for harder-hitting weapons, ±`recoil_jitter`)
+  - **Firing leaves the aim where it was**, and so does NVForever by default [observed:
+    recoil3b, 2026-12-29, Fallout: New Vegas 1.4.0.525 unmodified + xNVSE 6.4.8 + JIP LN
+    57.30 + JohnnyGuitar 5.28, game window in front, the fire control pressed by
+    `HoldControl 4`, `GetAngle X` and `Z` every frame; scripts and printed figures:
+    `tools/capture/camera_recoil/`, plan and output `recoil3b`]. Over 84 shots both angles
+    stayed at 0.00000: 10mm Pistol, .357 Magnum Revolver, Service Rifle, Hunting Shotgun,
+    Anti-Materiel Rifle, 10mm Submachine Gun and Laser Pistol from the hip, the 10mm
+    Pistol, Service Rifle and Hunting Shotgun aimed, the 10mm Pistol and Service Rifle in
+    third person. `player.FireWeapon` gave the same for 80 shots, 8 of them the Minigun's
+    [observed: `recoil2` in the same folder, same day and versions]; the Minigun did not
+    fire under the short trigger presses of `recoil3b`.
+  - **The picture itself nods for a moment with some guns**, and ends where it was
+    [observed: `recoil3b`, the place on the screen of a point straight ahead of the camera
+    (`WorldToScreen`), scaled by a 1° turn made by script]. It is the fire clip's own turn of
+    the first-person camera node, `Camera1st`: the extremes measured in the running game are
+    the clip's [observed: the `Camera1st` rotation track of `meshes\characters\_1stperson\*.kf`
+    in `Fallout - Meshes.bsa`, 2026-12-29, read with `fnvtool nif decode` and evaluated by
+    `tools/capture/camera_recoil/clip_turn.py`, output `clips`], degrees up / down:
+
+    | Gun | In the game | Clip | In the clip |
+    |---|---|---|---|
+    | 10mm Pistol, .357, Laser Pistol | 0 / 0 | `1hpattackright`, `1hpattack3`, `1hpattack5` | no turn |
+    | 10mm Submachine Gun | 0.59 / 0.05 | `1hpattackloop` | 0.59 / 0.06 |
+    | Service Rifle | 0.01 / 0.59 | `2haattack3` | 0.01 / 0.60 |
+    | Service Rifle, aimed | 0.77 / 0.25 | `2haattack3is` | 0.77 / 0.25 |
+    | Hunting Shotgun | 0.15 / 2.14 | `2hrattack7` | 0.14 / 2.15 |
+    | Hunting Shotgun, aimed | 0.31 / 2.11 | `2hrattack7is` | 0.32 / 2.11 |
+    | Anti-Materiel Rifle | 6.71 / 13.11 | `2hrattack9` | 6.72 / 13.11 |
+
+    Which clip belongs to which gun is read from the match [hypothesis for the pistols, whose
+    clips all leave the node still]. A reload turns the view the same way: the .357's
+    `1hpreloadxstart` 6.5° down, the Anti-Materiel Rifle's `2hrreloada` 15.3° down, seen as
+    6.6° and 15.5° [observed: `recoil2`, where the camera's small move is not taken out]. So
+    the first-person view takes the camera node's turn from whatever clip plays
+    (`player_body::clip_turn`), while the aim stays the heading and pitch's. Melee
+    blows do it too [observed: the plan `blows`, 2026-12-29, same versions, the aim at 0.00000
+    throughout], up / down: Brass Knuckles 0.43 / 0.10 (`h2hattackright_b` 0.42 / 0.10), Combat
+    Knife 0.74 / 0.12 (`1hmattackleft_a` 0.74 / 0.08), Baseball Bat and Super Sledge 1.08 up
+    (`2hmattackright_a` 1.08 / 0.99) and up to 1.4 down as one blow runs into the next; power
+    attacks: Brass Knuckles 2.31 / 1.08 (`h2hattackpower` 2.31 / 1.10), Baseball Bat and Super
+    Sledge 2.97 / 0.02 (`2hmattackpower` 2.97 / 0.02), Combat Knife 0.16 / 1.75 (clip not
+    found). For throws, jams and the perks' special moves this is the same rule, not measured
+    [hypothesis]. The rule reaches many clips: in `Fallout - Meshes.bsa` 88 of 103 attack
+    clips, 54 of 55 reloads and 48 of 49 jams with a readable track turn the node by more than 0.05°, the most a
+    sneaking power attack's 68° [observed: `clip_turn.py --count`, output `count`, which has
+    the add-ons too].
+  - **Aimed through a scope the fire clip is the down-the-sights one**, so the zoomed picture
+    is spared the hip clip's dip [observed: the plan `scopes` of the same folder, 2026-12-29,
+    same versions, 21 shots; a picture of the Sniper Rifle's case shows its scope up], degrees up / down:
+
+    | Gun | From the hip | Clip | Aimed | Clip |
+    |---|---|---|---|---|
+    | Anti-Materiel Rifle | 6.71 / 13.11 (`recoil3b`) | `2hrattack9` | 6.71 / 0.00 | `2hrattack9is` (6.72 / 0.00) |
+    | Sniper Rifle | 0.00 / 0.64 | `2haattackleft` (0.00 / 0.65) | 3.99 / 0.01 | `2haattackleftis` (3.99 / 0.02) |
+    | Hunting Revolver | 3.55 / 1.85 | `1hpattackleft` (3.55 / 1.86) | 5.45 / 0.07 | `1hpattackleftis` (5.45 / 0.07) |
+
+    All three have the flag "Don't Use 1st Person IS Animations" [observed: FalloutNV.esm,
+    WEAP DNAM flags 1 bit 6, `fnvtool esm decode --formid` 0008F21C, 00004353 and 0008F214], so the flag does not decide the fire clip here. NVForever plays
+    the down-the-sights fire clip while the scope's picture covers the view
+    (`Rig::sights_fire`). A flagged gun without a scope, such as the Laser Rifle, keeps the
+    hip one [hypothesis], and so does a gun whose scope a code mod draws, the arms staying in view [design].
+    Through a scope the original's aim sways (0.35° in pitch, 0.59° in heading, about every
+    3.6 s, before the first shot as after it). The shots add nothing to it: the aim is
+    within 0.06° of where it was one sway before [observed: `scopes`].
+  - NVForever's own climb, below, is the option Camera Recoil (Gameplay › Camera), off
+    unless the player turns it on; from 2026-10-24 (#690) until 2026-12-29 it was always on.
+  - Camera Recoil [design] kicks the view up per shot (more for harder-hitting weapons, ±`recoil_jitter`)
     and sideways by up to `recoil_side_share` of that. The sideways part leans to one
     side for a few shots and swaps with `recoil_lean_flip` per shot, so each burst
     climbs in a different pattern. Nothing brings the view back: pulling it down is the
@@ -562,17 +628,18 @@ and target options:
   - Output: `interval`, `actor_spread`, `cone_deg_first_shot`, `shots`, `projectiles`,
     `hits`, `hit_rate`, `criticals`, `reloads`, `damage`, `time_to_kill`.
 
-Examples [observed, seed 1, skill 50, 100 HP target]:
+Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 1, skill 50,
+100 HP target, the aim left where it was (§3)]:
 
 | Weapon | Setup | Hits | Time to kill |
 |---|---|---|---|
-| 9mm pistol | hip fire at 1000 units | 8 of 9 | 2.7 s |
-| 9mm pistol | aimed and crouched | 9 of 9 | 2.7 s |
-| sawed-off shotgun | at 400 units | 17 of 28 pellets | 2.5 s (with a reload) |
-| 10mm SMG | hip fire at 1000 | 19 % | 6.6 s |
-| 10mm SMG | aimed at 600 | 8 of 8 | 0.85 s |
-| laser rifle | aimed, DT 12 | 12 of 12 | 3.7 s |
-| hunting rifle | skill 75, aimed at 3000 units, DT 6 | 3 of 3 | 2.2 s |
+| 9mm pistol (`WeapNV9mmPistol`) | hip fire at 1000 units | 7 of 12 | 3.7 s |
+| 9mm pistol | aimed and crouched | 9 of 14 | 6.4 s (with a reload) |
+| sawed-off shotgun (`0000434C`) | at 400 units | 28 of 28 pellets | 2.5 s (with a reload) |
+| 10mm SMG (`00004321`) | hip fire at 1000 | 7 of 11 | 1.15 s |
+| 10mm SMG | aimed at 600 | 7 of 7 | 0.75 s |
+| laser rifle (`00004336`) | aimed, DT 12 | 11 of 24 | not in 10 s (71.5 damage) |
+| hunting rifle (`00004333`) | skill 75, aimed at 3000 units, DT 6 | 3 of 3 | 2.2 s |
 
 ## 7. Hit volumes (step C3)
 
@@ -664,7 +731,8 @@ Examples [observed, seed 1, skill 50, 100 HP target]:
   - The skill, Strength and Luck are the player's actor values
     (docs/spec-notes/actor-values.md): the skill from its attribute and Luck by the
     documented formula, plus anything a script changed.
-  - Recoil turns the view's pitch.
+  - With Camera Recoil on, recoil turns the view's pitch and heading; off (the default),
+    no shot moves the view (§3).
 - **The world.** Projectiles fly against the physics world (`PhysView`):
   - rays skip the player's capsule and the layers the character passes;
   - actor hit volumes (§7) report the actor;
@@ -1297,6 +1365,126 @@ Goodsprings, read from its log [observed in NVForever, 2026-12-24].
 - **Seen once in NVForever:** one of its three night stalkers ran up and never struck in
   45 s; the log's last distance for it is 144 units. Not looked into.
 - Not measured: a player who moves or fights back, several creatures at once, other levels.
+
+#### Higher DT, DR, difficulty and worn armor (2026-12-29, #10889, #10893, #6157)
+
+[observed: `tools/capture/creature_dt`, 2026-12-29 and 30, Fallout: New Vegas 1.4.0.525 (Steam), no
+mods, xNVSE 6.4.8, JIP LN NVSE 57.30; every `[GamePatches]` entry of JIP at 0 unless a line
+says otherwise] The same runway at 37000, -117160, one creature at a time, a level 1 player
+standing still with nothing worn. NVForever 0.10.2 and a build of main at 5fff421f6 ran the
+same scripts there. Runs, versions, failed tries and printed output: that folder's README.md
+and `counts/`. Every hit of the original's runs with JIP's patches off fits one rule:
+
+```
+loss = difficulty × part × max(D × (1 − DR) − DT, 0.2 × D)
+```
+
+D is the damage before armor, measured as the Health lost at DT 0 and DR 0 on Normal; on a critical
+with the critical's damage added (a creature's own attack: its damage again). What each part of it was seen on:
+
+- **DT, no DR** [observed]: 24 hits each of the giant radscorpion (60 at DT 0), deathclaw (125), cazador
+  (50), gecko (30), green gecko (75) and spore carrier (50) at DT 0, 10, 20, 40, 80 and 200,
+  Normal. No creature's melee hit skips DT. The radscorpion: 60, 50, 40, 20, 12, 12. NVForever,
+  both versions: the same amounts, 144 hits each.
+- **DR 30** [observed: radscorpion]: 42 at DT 0, **22** at DT 20 (a critical on Hard 96), 12 at
+  DT 200. So DR came off before DT, and it did not cut the 20 % minimum. With 40 DR and armor on:
+  31 at DT 5, 21 at DT 15, 12 at DT 25 and 40, the same rule. Both
+  NVForever versions took **28** at DT 20 (Hard 42, critical 105), the rest the same: they follow
+  damage-armour.md §2, whose rows with both do not state JIP's settings. A branch with DR first
+  (a5c59519ec, the same scripts, 2026-12-30) took 22, on Hard 33 and 96, a 10mm Pistol's 6.24 and a
+  Laser Rifle's 5.86. Which order is the target is open in #10893.
+- **With JIP's defaults** (no settings file) the original took 28 at DR 30 and DT 20, on seven of
+  seven hits in two runs: DT first [observed]. Its rows without DR were the same as with the patches off. The defaults
+  switch several patches together. A 10mm Pistol on 40 DR and armor: 6.64 at DT 5 with the
+  defaults (DT first), 4.64 without (DR first), five of five and four of four hits.
+  In the wear runs below, at DR 20 to 70, every hit's Health fits DR first with the patches off and DT
+  first with the defaults. That `bIgnoreDTDRFix` is the one is a [hypothesis].
+- **Guns** [observed: an NCR trooper with a 10mm Pistol and with a Laser Rifle, Normal; body hits]:
+
+  | DR, DT | 10mm, original | 10mm, NVForever | Laser, original | Laser, NVForever |
+  |---|---|---|---|---|
+  | 0, 0 | 16.06 | 16.06 | 12.65 | 12.65 |
+  | 0, 5 | 11.06 | 11.06 | 9.65 | 9.65 |
+  | 30, 0 | 11.24 | 11.24 | 8.86 | 8.86 |
+  | 30, 5 | **6.24** | **7.74** | **5.86** | **6.75** |
+
+  At DT 5 the laser lost 3, not 5: its Microfusion Cell takes DT down (damage-armour.md §5). A head hit was twice the
+  body's, after armor (12.48 and 11.71 at DR 30, DT 5). A second run on the 30th gave the same. A deathclaw's blow that landed
+  on the head was not doubled (three hits in the wear runs below). The original's gun criticals added
+  22 to D. NVForever 5fff421f6 gave the same figures as 0.10.2, but its first case (10mm, DR 0)
+  read 16.10 to 16.14 and 11.06 to 11.17: tiny losses of unknown cause fell in the same frames.
+- **Difficulty** [observed: radscorpion]: × 1.5 on Hard, × 2 on Very Hard, after DT, DR and the
+  minimum: at DT 20 60 and 80, not 70 and 100; at DT 200 on Hard 18. NVForever does the same.
+  Other creatures and the easier difficulties are not measured here.
+- **Worn armor** [observed: Combat Armor and Helmet, Reinforced Mark 2, worn together]: 25 DT at 100
+  and 60 % condition in both games (radscorpion 35; at 100 % deathclaw 100). At 30 % the
+  original gave 20 DT on four of four hits (40), NVForever 21 falling to 20.5 as the armor wore
+  (39.00 to 39.54, a critical 99.36).
+  At 10, 20 and 40 % the original gave 15, 18 and 23, as GetAV read and as the hits showed. The four
+  figures fit the documented formula of §17 without the 0.8, `DT × (1 − (0.5 − condition))`,
+  rounded up, and so do the three Pip-Boy card figures there (10, 8, 6) [hypothesis: the rounding, and
+  whether it is per piece or on the total; both fit here].
+- **Condition lost per hit** [observed]: at DT 25 the deathclaw's 100 took 8.75 off the body
+  armor in both games. The radscorpion's 35 took 8.05 in the original and 8.75 in NVForever; at 30 % condition
+  (DT 20) 7.00 in the original. The helmet lost nothing. The original's radscorpion at other DT, body
+  armor's loss per hit, two or more hits each and always the same [observed]:
+
+  | DT | 15 | 18 | 22 | 23 | 24 | 25 | 30 | 40 |
+  |---|---|---|---|---|---|---|---|---|
+  | DR 0 | 5.25 | 6.30 | 7.70 | 8.05 | 8.40 | 8.05 | 6.30 | 2.80 |
+
+  With DR 40: 10.15 at DT 5, 11.55 at 15, 8.05 at 25, 2.80 at 40.
+- **The rule of the wear** [observed: `original-wear2` and `-wear3`, a 10mm Pistol, deathclaw, giant
+  radscorpion and gecko, DT 0 to 200, DR 0 to 70, criticals, Hard]. With JIP's patches off:
+
+  ```
+  wear = 0.35 × max(0, D − max(L, DT + 0.2 × D))
+  ```
+
+  L is the Health lost before difficulty and body part, `max(D × (1 − DR) − DT, 0.2 × D)`; DT is the
+  total worn; the piece hit loses the condition. With JIP's defaults:
+
+  ```
+  wear = 0.35 × ((1 − DR) × min(DT, max(D − DT, 0.2 × D)) + DR × 0.2 × D)
+  ```
+
+  The first was made from the 57 hits of the `worn` and `wear` runs, the second from the five figures of
+  13 December in §17. Both predictions were fixed before 83 new hits with the patches off and 78 with
+  the defaults, and each run followed its own rule (two hits show extra wear from hits before the
+  log began: README.md). Without DR the second is the rule NVForever has. So §17's 1.75, 1.12, 6.30 and 1.50 are what
+  the original gives with JIP's defaults, measured again; its 2.116 fits too, but the game crashed before that case.
+  With the patches off the same five hits wore 1.75, 0, 4.36, 2.75 and 7.08. Which is the target is open,
+  as in #10893. Not covered: blasts, energy weapons, other armor, NPCs' armor.
+- **GetAV and SetAV DamageThreshold** [observed]: in the original GetAV counts the worn armor (25), in
+  NVForever it read 0. SetAV to 0 before the armor went on left the original's player with no DT
+  from it (60 a hit, no wear); NVForever's kept it (35).
+
+Pace: average seconds by the game's own clock from the start of one attack to the start of the
+next, whether it hit or not. The original's clock ran 1.31 to 1.39 times as fast as real time at 99
+frames a second, NVForever's as fast as real time, so real times do not compare:
+
+| Creature | Original, one figure per run | NVForever 0.10.2 | NVForever 5fff421f6 |
+|---|---|---|---|
+| Gecko | 2.47 (11 gaps), 2.70 (23), 2.64 (23), 2.39 (11) | 1.11 (23) | 1.13 (23) |
+| Giant radscorpion | 2.78 (13), 2.39 (27), 2.52 (27), 2.65 (12) | 1.44 (23) | 1.79 (23) |
+| Deathclaw | 1.76 (24), 1.75 (23) | 1.37 (27) | 1.40 (26) |
+| Spore carrier | 1.41 (23), 1.44 (23), 1.35 (23) | 1.08 (23) | 1.10 (23) |
+| Cazador | 1.80 (23), 1.76 (23) | 0.98 (23) | 1.52 (23) |
+| Green gecko | 1.74 (31), 1.29 (35) | 1.17 (24) | 1.76 (23) |
+
+[observed], one run each for NVForever. The original's first `full` run did not log the clock and is
+left out. The original's green gecko often strikes twice within 0.5 to 0.8 s, and the second blow
+often misses the player its first one pushed away: 8 of 32 and 12 of 36 blows missed, in
+NVForever 1 of 25 and none of 24. So a pace taken only between two blows that both hit drops most of
+those short gaps and reads much too long for it (2.34 and 2.13 s). In armor the original's
+deathclaw averaged 2.10 (7 gaps) and the radscorpion 2.39 (9). 5fff421f6 has the pause after a
+run of blows (#10161); in its armor run the radscorpion averaged 1.81 (9 gaps) against 1.34 (9)
+in 0.10.2's, the deathclaw 1.21 (7) against 1.39 (8). These are few gaps, and the green gecko's two
+runs differ widely, so a first reading (#9452).
+
+Not covered: explosions, fire, plasma and named resistances; targets other than the player; DR
+above 70; NVForever at 10, 20 and 40 % condition or at any DR but 30; creatures' ranged attacks and
+poison; a moving player; third person; co-op.
 
 ## 11. Explosives and destructible objects (step C7)
 
@@ -2262,7 +2450,7 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   - **What is built** is the gunshot rule for armour without DR, as o41 measured it.
     Two cases wear otherwise in the original (batch o44 below) and are **open, not
     built**: ours still takes 0.35 × min(D, DT) for them.
-  - **Open: armour with DR** [observed: batch o44, 2026-12-13, #7739, observer check
+  - **Armour with DR** (the rule was found later: §10.2, 2026-12-29) [observed: batch o44, 2026-12-13, #7739, observer check
     6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
     (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
     Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body
@@ -2341,6 +2529,9 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   - The weapon is the one the renderer put in the hand. The simulation rolls an
     actor's inventory on its own, so when it lacks that weapon one is added first
     [design; the two choices should become one].
+  - A weapon that breaks or is knocked out of the hand has left it at once: the rest of
+    that frame's hits (a shotgun's other pellets) find no weapon and do nothing
+    [design, #10999].
 - **What a worn item is worth** [documented: GECK wiki SetConditionDamagePenalty and
   SetArmorConditionPenalty (JIP), the hard-coded formulas those functions override]:
   - a weapon deals all its damage at and above 75 % condition; below,

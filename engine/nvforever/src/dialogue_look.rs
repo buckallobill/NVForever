@@ -994,8 +994,7 @@ pub(crate) fn turn_speaker(
     // With the turning switched off nothing above says where the face is, and the
     // conversation's zoom (`nvf_play::dialogue_zoom`) still wants its distance.
     if !settings.enabled {
-        let speaker = game.and_then(|g| g.dialogue.as_ref()).filter(|c| c.through.is_none()).map(|c| c.actor.0);
-        said = speaker.and_then(|r| {
+        said = own.or(heard.map(|e| e.actor.0)).and_then(|r| {
             let rig = actors.iter().find(|a| a.1.reference == r && here(a.0))?.1;
             let human = sim.refs.get(FormId(r)).is_some_and(|p| &p.sig == b"ACHR");
             Some((r, drawn_face(rig, human, &globals)?))

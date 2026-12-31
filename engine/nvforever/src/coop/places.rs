@@ -94,6 +94,12 @@ impl Places {
         self.reply.take().filter(|_| use_place)
     }
 
+    /// A guest: the host summoned it. That was its trip into this lobby: the saved place
+    /// is not used any more, whether the answer has come or not (#9673).
+    pub(super) fn summoned(&mut self) {
+        self.finish_trip(false);
+    }
+
     /// The host: guest `id`'s connection started again (a new Hello in its slot: its game
     /// was started again, or it lost what was on the way). Its place is not recorded again
     /// until it stands where it is kept, or its join choice is answered.
@@ -568,6 +574,24 @@ mod tests {
         places.reset_guest();
         assert!(!places.answered);
         assert_eq!(trip(&mut places), (HOUSE, reply.feet, reply.yaw, true));
+    }
+
+    /// #9673: a guest summoned into a scene while it joins stays there; the answer with
+    /// its saved place, before or after the summon, takes it nowhere.
+    #[test]
+    fn a_summon_while_joining_is_the_trip() {
+        let reply = Reply { place: HOUSE, feet: [1.0, 2.0, 3.0], yaw: 0.5 };
+        for before in [true, false] {
+            let mut places = Places { reply: before.then_some(reply), answered: before, ..Default::default() };
+            places.summoned();
+            assert!(!places.first_trip());
+            places.reply.get_or_insert(reply);
+            assert_eq!(places.finish_trip(true), None, "{before}");
+            // The next lobby's first trip uses it again.
+            places.reset_guest();
+            places.reply = Some(reply);
+            assert_eq!(places.finish_trip(true), Some(reply));
+        }
     }
 
     #[test]

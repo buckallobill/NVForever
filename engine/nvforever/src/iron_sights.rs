@@ -53,8 +53,8 @@
 //!   (`player_body.rs`, the lens), so it is magnified as the world is. The hand and
 //!   forearm, below and beside the line of sight, leave the frame, so the hand only needs
 //!   to be 3 units ahead of the eye: the Cowboy Repeater's ring then fills about a third of
-//!   the view's height (smoke `sights-cowboy-repeater`). Not with a 3D scope (its own eye
-//!   point and lens).
+//!   the view's height (smoke `sights-cowboy-repeater`). Not with a scope a code mod draws
+//!   (its own eye point).
 //! - **During a shot** [design: #4960; the owner, 2026-11-29, the plain way, "close to
 //!   original"]: while an attack's, a reload's or a jam's clip is in, the sights line up
 //!   the gun as it was last only held ([`to_line_up`]), not the gun the clip moves. The
@@ -114,10 +114,9 @@ pub(crate) fn alignment(
     true_sights: bool,
     has_node: bool,
     has_lens: bool,
-    native_lens: bool,
     custom_scope: bool,
 ) -> Alignment {
-    if (native_lens || custom_scope) && has_lens {
+    if custom_scope && has_lens {
         Alignment::Lens
     } else if has_node && (true_sights || custom_scope) {
         Alignment::Node
@@ -257,13 +256,12 @@ mod tests {
     #[test]
     fn custom_scope_prefers_measured_glass_then_a_live_node() {
         use Alignment::{Lens, Node, None};
-        assert_eq!(alignment(false, true, false, false, true), Node);
-        assert_eq!(alignment(false, true, true, false, true), Lens);
-        assert_eq!(alignment(false, false, true, false, true), Lens);
-        assert_eq!(alignment(true, false, false, false, true), None);
-        assert_eq!(alignment(false, true, true, true, true), Lens);
-        assert_eq!(alignment(false, true, true, false, false), None);
-        assert_eq!(alignment(true, true, true, false, false), Node);
+        assert_eq!(alignment(false, true, false, true), Node);
+        assert_eq!(alignment(false, true, true, true), Lens);
+        assert_eq!(alignment(false, false, true, true), Lens);
+        assert_eq!(alignment(true, false, false, true), None);
+        assert_eq!(alignment(false, true, true, false), None);
+        assert_eq!(alignment(true, true, true, false), Node);
     }
 
     #[test]

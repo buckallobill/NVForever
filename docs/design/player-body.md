@@ -116,7 +116,13 @@ point].
 
 ### 1.4 Camera
 
-- First person: at the first-person rig's `Camera1st` node, looking along the view.
+- First person: at the first-person rig's `Camera1st` node, looking along the view, turned
+  by what the playing clips turn that node (`clip_turn`: a shot's nod, a reload's; until
+  2026-12-29 only an idle's turn was taken). The aim, and so every shot, stays the heading
+  and pitch's (combat-rules.md §3). The log says each nod once it is over, that is
+  once the view has been level for 0.2 s of game time (`NOD_OVER`), since a clip can pass
+  through level between its rise and its dip: "first person: the clips turned the view …
+  deg up, … deg down, … deg aside, and back".
 - Third person: behind the player at the wheel's distance (60–450, 170 to start), offset
   by `fOverShoulderPosX` (40, right) and `fOverShoulderPosZ` (−10, up) from a pivot above
   the feet at the third-person head's eye height; pulled in front of collision.
@@ -460,7 +466,8 @@ itself turns exactly as the mouse says.
   ending") moving that peak at 1.2 units back, 1.6° up
   and up to 0.5° aside, for strength 0.7 (light) to 1.3 (20 lb and over); rapid fire
   builds to a plateau (shown at most 3 units, 5°); 60 % down the sights. The view's own
-  kick is the game's size, but with soft recoil it comes in over 0.16 s (0.1 s in the
+  kick (only with Camera Recoil on, off by default: combat-rules.md §3) is
+  `CombatTuning`'s size, but with soft recoil it comes in over 0.16 s (0.1 s in the
   eighth build;
   `inertia::KICK_EASE_SECONDS`, `combat::ease_kick`): an exponential,
   most of it the first frames, the rest softly, so the view no longer jumps to each
@@ -470,7 +477,7 @@ itself turns exactly as the mouse says.
   `combat::ease_back`): it starts gently while the kick still rises and ends slowly, so the
   gun rises and comes back down a little (ninth playtest: "make the gun smoothly return
   down a bit so the recoil does not just force the whole camera up"); with movement
-  inertia the climb is 60 % of the original's. The fire clip starts again
+  inertia the climb is 60 % of that kick. The fire clip starts again
   at once at each shot and the arms ease across the step back to its start
   (`Animator::smooth_jump`, the loop seams' inertialization below): its kick shows whole,
   with no snap between shots. At such a jump the offsets take no rate: every node's dies
@@ -636,7 +643,7 @@ settings-page.md) [design]:
 | *(an empty line)* | | | |
 | Gameplay | `movement-inertia` | Movement Inertia | The ground speed's springs (starting, gliding to a stop, braking before turning back; the movement clips following a glide); the first-person stance cross-over (1.0 s / 1.1 s) and crouched jumps staying crouched; the view's take-off and landing dip, deeper for a higher fall (`hard_landing`), the longer landing clip (`land_stretch`) and the speed a hard landing takes (`MovementInertia::land`) (`--no-movement-inertia`) |
 | | `weapon-handling` | Weapon Handling | The slower draw and holster (`draw_weight`: 1.5 to 2.4 times the original's) and aim (0.6 s / 0.55 s for a pistol, `aim_weight`), heavier weapons slower still, Agility and Strength by the weapon's class (`attribute_rate`, `aim_rate`); off, the game's own timing with its Agility rate (`--no-weapon-handling`, `MovementInertia::handles`, `equip_rate`, `aim_seconds`) |
-| | `advanced-recoil` | Advanced Recoil | The view's kick eased in and 40 % settling back (`nvf_play::combat`), the view's nudge back from a shot (head bob's springs, so shown only with Camera Motion on too) |
+| | `advanced-recoil` | Advanced Recoil | With Camera Recoil on (Gameplay › Camera, `camera-recoil`, off by default; this row is greyed without it): the view's kick eased in and 40 % settling back (`nvf_play::combat`), the view's nudge back from a shot (head bob's springs, so shown only with Camera Motion on too) |
 | | `sprint` | Sprint | Off by default (`--sprint`, `MovementInertia::sprint_on`): the Sprint control held runs faster for AP, a stop low on AP leaves the player winded; it has no key until the player binds one (Controls › Movement) and Run keeps Left Shift [design, #3000: the maintainer's decision on #3002]; the shared state and input are `nvf_play::stance`'s (#3000) |
 | *(an empty line)* | | | |
 | Visual Only | `weapon-inertia` | Weapon Inertia | The arms' lag, steps, bob, jump and landing dip, the muzzle tip in the air, the breathing drift, the gun's recoil springs, the weapon's weight in all of it (§1.4a); `--no-weapon-sway`, a saved `weapon-sway` read as it |
@@ -750,8 +757,8 @@ fade (at most about a second) is over [design]:
 | The stance cross-over | `pose_rig` | Movement Inertia |
 
 Not Advanced Movement, each on its own row: the weapon lowered at a wall or a friend
-(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights and a 3D scope
-(`iron_sights.rs`, `scope_view.rs`), the viewmodel field of view. `Layer::aligned` (the
+(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights
+(`iron_sights.rs`), the viewmodel field of view. `Layer::aligned` (the
 blend keeping a rotation on its side of the sphere) is a fix of the shared blend, not an
 effect, and the turn clips (`_1stperson\mtturnleft.kf`, `Blend: 9`) are the original's:
 they key `Bip01 Translate` and `Bip01 Rotate` where the hold clips do (0, 0, −118 and

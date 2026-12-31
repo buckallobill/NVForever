@@ -450,7 +450,8 @@ role; their exact names come from C1.
   - The crosshair shows the current cone.
   - **Bloom**: each shot widens the cone, scaled by the weapon's spread. Continuous fire
     keeps widening it; it closes again once the trigger has rested a moment.
-  - **Recoil**: the view climbs up in a random pattern that leans side to side,
+  - **Recoil**: by default a shot leaves the aim where it was, as in the original (combat-rules.md §3).
+    With the option Camera Recoil on it climbs up in a random pattern that leans side to side,
     stronger for heavier weapons. It stays there: the player pulls it back down.
   - Jumping adds a penalty of its own.
 

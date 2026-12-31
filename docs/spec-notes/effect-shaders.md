@@ -341,7 +341,7 @@ Drawn here [hypothesis or design where marked]:
   otherwise dissolve every shader's target over 10 s].
 - The value: the start value until the start time, linear to the end value by the end
   time, held after [hypothesis].
-- A point of the reference's surface whose holes-texture alpha (0–255) is at or above
+- A point of an actor's surface, or of the membrane over any reference, whose holes-texture alpha (0–255) is at or above
   the value is a hole: not drawn, in any pass (shadows too); at 255 or more there are
   none [hypothesis: the masters' dissolves go from 255 to 0, are played on deaths
   (gooification, disintegration, atomization, "vanish") and end with the body gone:
@@ -351,9 +351,24 @@ Drawn here [hypothesis or design where marked]:
   next) is drawn in the edge colour, unlit [hypothesis: the name "edge width (alpha
   units)" and the glowing colours of the death records]. The membrane's own overlays
   get the same holes.
-- The holes cover the meshes the membrane covers (§4) and last while the play does;
-  when it ends the meshes get their own materials back [hypothesis]. `HaroldLiniment`'s
+- On an actor the holes cover the meshes the membrane covers (§4) and last while the play
+  does; when it ends the meshes get their own materials back [hypothesis]. `HaroldLiniment`'s
   0 to 127 would start with the whole body a hole; no script plays it.
+- **Only an actor's own surface is cut** (`effect_shaders.rs` `cuts_surface`, #9774). On
+  anything else the holes open in the membrane's glow alone, and the object stays whole
+  under it. [observed: the original, 2026-12-30, screenshots]
+  - The shell of the X-13 VR room under `NVDLC03HoloRmShader`, which its script plays without
+    a duration: a bright glow lies over it, breaks up and is gone after 5 to 6.5 s; floor,
+    walls and ceiling are whole then and at 30 s, on the first arrival and after loading a
+    save made in the room (`p216a_x13_vr_room_9774`, `p216b_x13_vr_room_loaded_9774`).
+  - `effectLaserDisintegration` on a rock and on a refrigerator: whole to the end of the
+    look, 10 s, 4 of 4. On a living person: the body goes with the glow by 1.5 s and is
+    still gone at 10 s, 2 of 2 (`p216c_laser_effect_still_and_person_9774`,
+    `p216d_laser_effect_fridge_and_person_9774`).
+  - Not measured: the other records with holes, and dead actors. They follow the same rule
+    [hypothesis]. A reference whose base is not known is cut as an actor is [design].
+  - Not explained and not built: coming back to the X-13 room in the same run, the original
+    showed no glow at all, 2 of 2 arrivals. Ours plays it on every arrival.
 - Not combined: `SetActorAlpha` on a reference while it has holes takes the holed
   material as its own [design: no record does both].
 

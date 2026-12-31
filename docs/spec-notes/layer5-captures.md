@@ -499,7 +499,14 @@ after it (two trials). Between such moments it went on while the player was unde
 4.1 s at a time, with 6 or 7 shots or 2 or 3 blows. (`p210` failed: the player was detected at
 once.)
 
-Not measured: whether one that has never detected the player strikes or fires. God mode hides any
+**`p210c`** (two runs) and **`p210d`** [observed], 2026-12-29 and 2026-12-30, the same set-up:
+with the pistol and the player never detected, no shot in 5 of 5 fights, 5 to 8 s with the weapon
+out, in three of them up to about 800 to 950 units. Once the player was shown, the first shot came
+0.7 to 1.1 s after the detection. After even a short detection the shots went on while the player
+was undetected (two trials, 26 and 50 shots). With the knife they drew, came, and gave up at about
+760 to 910 units, never detecting the player.
+
+Not measured: whether one that has never detected the player strikes a blow. God mode hides any
 health lost to the Vipers. The walks with one player shot: no shot was ever fired.
 
 The jobs of this section are not kept here (2 to 7 MB each).

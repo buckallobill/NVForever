@@ -1882,3 +1882,34 @@ GetUIFloatAlt/SetUIFloatAlt forwarding and actual tile layout with nonempty titl
 and row strings. They cover omitted alpha, explicit zero/expression and later
 foreign hiding, parent opacity/visibility and the missing-path sentinel. They are
 unexecuted at authoring; actual results are qualified by their exact executed head.
+
+## TriggerHUDShudder
+
+[documented] [GECK](https://geckwiki.com/index.php?title=TriggerHUDShudder)
+describes a HUD effect with four optional floats ("for intensity and
+duration"). The catalogue calls them val1 through val4. Neither gives
+defaults or parameter order. The command map lists 4483, but the catalogue
+supplies no native argument encoding. Use named dispatch.
+
+[observed: p145_hud_shudder_values_10321, p147_hud_shudder_with_control_10321]
+In Fallout: New Vegas 1.4.0.525 (first person, outdoors, 1280 x 720),
+`TriggerHUDShudder` produced no visible HUD movement with any tested values
+from scripts or the console (no arguments, `2 2`, `20` for each argument in
+turn with `1` for the others, `100 100 100 100`, `0.5` four times and
+`player.TriggerHUDShudder 5 5 5 5` from scripts, and `1 1 1 1`, `3 5 5 1`,
+zero, and negative values from the console). In the same runs, the control
+`SetCameraShake 2 3` moved the HUD in 40 of 40 frames while
+`SetCameraShakeNoHUDShudder 2 3` left it still. Script calls returned without
+an error and the rest of the script ran. See also
+[ext-jg7.md](ext-jg7.md).
+
+Not checked in those runs: third person, power armor, indoors, other menus,
+zero/negative arguments from scripts, and behavior after JohnnyGuitar's
+`SetHUDShudderPower`.
+
+[design] Per the maintainer decision on PR #10321 (2026-12-29), NVForever
+matches the observed original behavior: scripts and the console accept
+`TriggerHUDShudder` with up to four numeric arguments as a no-op (scripts
+return `0`, console returns no output), no HUD shudder state is stored, and
+nothing moves. Non-numeric arguments and more than four arguments return an
+error; non-finite numbers are rejected in the console.

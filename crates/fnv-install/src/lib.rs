@@ -190,7 +190,7 @@ pub const PROFILER_CACHE: &str = "profiler";
 /// `%LOCALAPPDATA%\NVForever` (the Local AppData known folder), macOS
 /// `~/Library/Application Support/NVForever`, other Unix `$XDG_DATA_HOME/nvforever` or
 /// `~/.local/share/nvforever`. The home of earlier builds on Windows.
-pub(crate) fn local_data_dir() -> Option<PathBuf> {
+pub fn local_data_dir() -> Option<PathBuf> {
     let name = if cfg!(any(windows, target_os = "macos")) { "NVForever" } else { "nvforever" };
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
@@ -746,8 +746,20 @@ pub fn after_first_start(text: &str) -> String {
 /// `text` with `key=value` in `[section]`: the first such line replaced, else the key added
 /// after the section's last line, else the section added at the end. Other lines are kept.
 pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
+    ini_set_all(text, section, &[(key, value)])
+}
+
+/// `text` with every `key=value` of `pairs` in `[section]`: what [`ini_set`] called for one
+/// after the other gives, in one pass over the file. The settings page writes some 860 rows at
+/// a time, and a pass for each copied the whole file as often (#2248). `text` itself when
+/// `pairs` is empty.
+pub fn ini_set_all<K: AsRef<str>, V: std::fmt::Display>(text: &str, section: &str, pairs: &[(K, V)]) -> String {
+    if pairs.is_empty() {
+        return text.to_string();
+    }
     let mut lines: Vec<String> = text.lines().map(String::from).collect();
-    let entry = format!("{key}={value}");
+    // The first line of each key of the section, and the section's last line that is not empty.
+    let mut at: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
     let mut in_section = false;
     let mut last_in_section: Option<usize> = None;
     for (i, line) in lines.iter().enumerate() {
@@ -757,24 +769,42 @@ pub fn ini_set(text: &str, section: &str, key: &str, value: &str) -> String {
                 last_in_section = Some(i);
             }
         } else if in_section {
-            if ini_pair(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
-                lines[i] = entry;
-                return lines.join("\n") + "\n";
+            if let Some((k, _)) = ini_pair(line) {
+                at.entry(k.to_ascii_lowercase()).or_insert(i);
             }
             if !line.trim().is_empty() {
                 last_in_section = Some(i);
             }
         }
     }
-    match last_in_section {
-        Some(i) => lines.insert(i + 1, entry),
-        None => {
-            if lines.last().is_some_and(|l| !l.trim().is_empty()) {
-                lines.push(String::new());
+    // The keys the section lacks, in the order given; they are numbered on from the file's lines.
+    let mut added: Vec<String> = Vec::new();
+    for (key, value) in pairs {
+        let key = key.as_ref();
+        let entry = format!("{key}={value}");
+        match at.entry(key.to_ascii_lowercase()) {
+            std::collections::hash_map::Entry::Occupied(e) => match e.get().checked_sub(lines.len()) {
+                Some(new) => added[new] = entry,
+                None => lines[*e.get()] = entry,
+            },
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert(lines.len() + added.len());
+                added.push(entry);
             }
-            lines.push(format!("[{section}]"));
-            lines.push(entry);
         }
+    }
+    if !added.is_empty() {
+        let to = match last_in_section {
+            Some(i) => i + 1,
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.len()
+            }
+        };
+        lines.splice(to..to, added);
     }
     lines.join("\n") + "\n"
 }
@@ -1250,6 +1280,71 @@ c=2
 ";
         assert_eq!(ini_pairs(t, "Settings"), vec![("a".to_string(), "1".to_string()), ("b".to_string(), "0.50".to_string())]);
         assert!(ini_pairs(t, "None").is_empty());
+    }
+
+    /// One key at a time, a pass over the file for each (as `ini_set` was written before #2248).
+    fn ini_set_one(text: &str, section: &str, key: &str, value: &str) -> String {
+        let mut lines: Vec<String> = text.lines().map(String::from).collect();
+        let entry = format!("{key}={value}");
+        let mut in_section = false;
+        let mut last_in_section: Option<usize> = None;
+        for (i, line) in lines.iter().enumerate() {
+            if let Some(s) = ini_section(line) {
+                in_section = s.eq_ignore_ascii_case(section);
+                if in_section {
+                    last_in_section = Some(i);
+                }
+            } else if in_section {
+                if ini_pair(line).is_some_and(|(k, _)| k.eq_ignore_ascii_case(key)) {
+                    lines[i] = entry;
+                    return lines.join("\n") + "\n";
+                }
+                if !line.trim().is_empty() {
+                    last_in_section = Some(i);
+                }
+            }
+        }
+        match last_in_section {
+            Some(i) => lines.insert(i + 1, entry),
+            None => {
+                if lines.last().is_some_and(|l| !l.trim().is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
+                lines.push(entry);
+            }
+        }
+        lines.join("\n") + "\n"
+    }
+
+    #[test]
+    fn many_keys_in_one_pass_are_the_same_as_one_after_the_other() {
+        let texts = [
+            "",
+            "\n",
+            "a=1",
+            "[Settings]",
+            "[Settings]\nA=1\nb = 2\n\n; a note\nA=again\n\n[Other]\na=other\n",
+            "first=0\r\n[SETTINGS]\r\na=1\r\n\r\n[Game]\r\nPath=x\r\n[Settings]\r\nc=3\r\n\r\n",
+            "[Game]\nPath=F:\\FNV\n\n\n",
+            "[Settings]\n\n\n[Other]\nb=2\nno pair\n",
+        ];
+        let sets: [&[(&str, &str)]; 6] = [
+            &[],
+            &[("a", "5")],
+            &[("new", "1"), ("a", "2"), ("B", "3"), ("other", "4")],
+            &[("new", "1"), ("NEW", "2"), ("a", "3"), ("A", "4")],
+            &[("c", ""), ("d", "x=y"), ("b", " spaced ")],
+            &[("z", "1"), ("y", "2"), ("x", "3")],
+        ];
+        for text in texts {
+            for pairs in sets {
+                for section in ["Settings", "Game", "Absent"] {
+                    let one_by_one = pairs.iter().fold(text.to_string(), |t, (k, v)| ini_set_one(&t, section, k, v));
+                    assert_eq!(ini_set_all(text, section, pairs), one_by_one, "{pairs:?} in [{section}] of {text:?}");
+                }
+            }
+        }
     }
 
     #[test]

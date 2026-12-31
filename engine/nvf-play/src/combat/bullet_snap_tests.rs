@@ -156,6 +156,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         throw_logged: None,
         spread_perks_logged: None,
         flinch_until: 0.0,
+        recoil: None,
         flinch_end: None,
         flinch_rng: SplitMix(3),
         kick_rng: SplitMix(5),

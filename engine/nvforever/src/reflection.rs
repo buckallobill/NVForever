@@ -137,7 +137,7 @@ fn draws_water(layers: Option<&RenderLayers>) -> bool {
 /// The mirror follows the main camera, so its texture holds the main view: a point's
 /// place in it is where the main camera's unjittered clip-from-world puts the point's
 /// mirror image. The main view finds it by its own matrix (w = 0, as before). Another
-/// camera drawing water (the 3D scope's lens, with its narrow square view; a picture in
+/// camera drawing water (a code mod's, with a narrow square view; a picture in
 /// picture) found it by its own projection, so the reflection seen through it was
 /// stretched and shifted from the scenery it mirrors (#5071). While one is on, w = 1 and
 /// every view takes the main view's matrix [design: one uniform, no second mirror; the
@@ -526,7 +526,7 @@ type PlacedWater<'w, 's> = Query<
     (With<MeshMaterial3d<WaterMaterial>>, Without<ReflectionCamera>),
 >;
 
-/// Whether the camera is under water, and the other cameras (a 3D scope's lens, a picture
+/// Whether the camera is under water, and the other cameras (a code mod's, a picture
 /// in picture) with their render layers: whether one draws water.
 type SubmergedViewers<'w, 's> = (
     Option<Res<'w, crate::underwater::CameraSubmerged>>,
@@ -913,7 +913,7 @@ fn update_reflection(
     probe: ResMut<WaterProbe>,
     pixels: ResMut<WaterPixels>,
     gate: ResMut<ReflectionGate>,
-    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    // The other cameras (a code mod's, a picture in picture): whether one draws water.
     submerged_viewers: SubmergedViewers,
 ) {
     update_reflection_with_readback(
@@ -957,7 +957,7 @@ fn update_reflection_with_readback(
     mut probe: ResMut<WaterProbe>,
     mut pixels: ResMut<WaterPixels>,
     mut gate: ResMut<ReflectionGate>,
-    // The other cameras (a 3D scope's lens, a picture in picture): whether one draws water.
+    // The other cameras (a code mod's, a picture in picture): whether one draws water.
     (submerged, viewers): SubmergedViewers,
     readback_written_by_shader: bool,
 ) {
@@ -1460,8 +1460,7 @@ mod tests {
         Projection::Perspective(proj).get_clip_from_view() * (mirror * main).inverse()
     }
 
-    /// A scope lens camera at the main camera's eye and turn: the 3D scope's narrow,
-    /// square view (scope_view.rs `draw_lens`).
+    /// A mod scope's camera at the main camera's eye and turn: a narrow, square view.
     fn lens_view(eye: Vec3, pitch: f32) -> Mat4 {
         let proj = PerspectiveProjection { fov: 0.1, aspect_ratio: 1.0, near: 5.0, ..default() };
         let world_from_view = Transform::from_translation(eye).with_rotation(Quat::from_rotation_x(pitch.to_radians())).to_matrix();
@@ -1479,7 +1478,7 @@ mod tests {
     #[test]
     fn the_scope_lens_finds_the_reflection_where_the_mirror_drew_it() {
         // #5071: a hill top 10,000 units ahead of a camera 200 units above a lake at 0,
-        // looking 3° down, its reflection seen in the water through the 3D scope's lens.
+        // looking 3° down, its reflection seen in the water through a mod's scope lens.
         let (eye, pitch, h) = (Vec3::new(0.0, 200.0, 0.0), -3.0, 0.0);
         let hill = Vec3::new(200.0, 300.0, -10000.0);
         let main = view(eye, pitch);
@@ -1538,7 +1537,7 @@ mod tests {
             let (_, m) = materials.iter().next().unwrap();
             (m.params.reflection_plane, m.params.reflection_clip_from_world)
         };
-        // A scope lens camera under the main camera, drawing water.
+        // A mod scope's camera under the main camera, drawing water.
         let lens = app
             .world_mut()
             .spawn((

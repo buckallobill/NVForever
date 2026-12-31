@@ -16,7 +16,7 @@ use std::collections::{BinaryHeap, HashMap, HashSet};
 /// thousands of triangles, each several times; the keys are our own indices) [design; as
 /// fnv-ui's `IndexHasher`].
 #[derive(Default)]
-struct TriHasher(u64);
+pub(crate) struct TriHasher(u64);
 
 impl std::hash::Hasher for TriHasher {
     #[inline(always)]
@@ -38,7 +38,7 @@ impl std::hash::Hasher for TriHasher {
 }
 
 type TriMap<V> = HashMap<u32, V, std::hash::BuildHasherDefault<TriHasher>>;
-type TriSet = HashSet<u32, std::hash::BuildHasherDefault<TriHasher>>;
+pub(crate) type TriSet = HashSet<u32, std::hash::BuildHasherDefault<TriHasher>>;
 
 /// Path searches ([`NavGraph::find_path`]) since the start and their time, for attributing
 /// their cost (diagnostics and a player report's long frames, #3043: never read by the

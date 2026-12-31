@@ -783,7 +783,10 @@ velocity is not handed over to a corpse; rigs are not replicated in co-op.
   batches, rig layout and body states) and a digest of its checked result (keys and rig
   commands included). Skeletons are sent again when it starts, so the capture holds them.
   At most 20,000 calls are kept. It is written to
-  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard; format version 1).
+  `<cache>\codemods\motion\capture-<unix time>.nvfmotion` (postcard). Version 2 also
+  records acceptance or refusal of each locally valid physical rig command. Replay
+  still reads version 1, which queued all such commands without asking the engine.
+  See [physical rig commands](../spec-notes/code-mod-gameplay.md).
   [design]
 - **Replay.** `fnvtool codemod motion-replay <mod folder> <capture> [--budget-ms N]` loads
   the mod without a game (its settings from the engine home's `codemods.ini`; package

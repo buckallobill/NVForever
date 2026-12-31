@@ -471,6 +471,10 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   indoors its far faces and inner panels painted over its near face from one side [observed: player report on 0.10.0,
   `fnvtool nif decode` and the texture's counts as the issue gives them]. Whether the original shows it solid from
   every side: observer check 8960-mutagen-tank-from-every-side.
+  A shape marked for an environment map in its shader flags has the core of its solid texels alone (alpha 0.98 and above),
+  however few: the virtual reality pod's lid (`furniture\tlpod01.nif`, `PodLid01:1`, flags 4333, no map named, 11.6 % of
+  `MQ04TranquilityPodGlass.dds` solid) drew its far ribs over its near ones [observed: `fnvtool nif decode`, the pods of
+  NellisHangar2 in NVForever, 2026-12-30, #10908] [engineering choice; the original not looked at].
   The same kind of shape with a plain environment map (not a window's) writes its depth in the main pass
   while it blends, as hair does, wherever it is drawn, an actor's hands and first person included, where no core is made
   (`nif_spawn::blend_writes_depth`, #6174): fragments below alpha 0.05 are dropped (`BLEND_DEPTH_CUT`), the rest
@@ -544,6 +548,9 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   the OPEN sign white. The two string-light shapes are the only visible shapes with a
   `_n` texture in slot 2 and a non-black emissive colour; their shader flags equal the
   OPEN sign's (0x82000101), so no flag tells them apart [observed].
+  A lit shape driven by an emittance source is the exception: its glow map is
+  formed in display values
+  ([world](world.md) §8 "External emittance").
   The initial reading left BSShaderNoLightingProperty shapes unlit and ignored the
   emissive colour: 2,663 of them have a black emissive colour (hangar lights, casino
   stairs) yet show in game,
@@ -590,6 +597,20 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   `pbr_input_from_standard_material` fills the emissive light in only for lit materials
   [observed: bevy_pbr 0.19 `pbr_fragment.wgsl`], so an unlit shape's stayed black. The
   shader now reads the material's emissive light for unlit shapes itself.
+- **Two odd-looking Fallout 3 surfaces are the files' own** (2026-12-30, Tale of Two
+  Wastelands) [observed: the original, `p220_ttw_pad_and_vault87_3037_9510`,
+  `p221_ttw_vault87_light_first_9510_3037`, and our pictures from the same places]:
+  - **`PFallsEulogysPad`, #3037.** Pale joints between the floor tiles
+    (`NeoclassicalMainTile01.dds` and its normal map) and broken plaster along the foot of
+    the wall (`neormpittotallwall02.nif` shape `:3`, alpha-tested at 200). At three joints,
+    light on, the brightest point was 2.3 to 4.1 times the tile beside it in the original
+    and 1.9 to 3.7 in ours with a point light. The plaster has the same outline in both.
+  - **`Vault87b`, #9510.** The floor of `vhallsmexsmr01.nif` (0x181B7 of Fallout3.esm)
+    has one corner normal, at world (1536, -2624, 8192), tilted about 44 degrees, so a
+    piece of floor with a straight edge takes no light from the player. It is there in the
+    original too, with the same edge: 8 of 255 inside with the light on, 37 beside it (ours
+    10 and 62). Ours looks more like a wedge because our light also reaches the floor
+    behind it (48, the original 7): the flashlight's reach is ours [design, flashlight.rs].
 - **Missing textures** (2026-12-27, #9218). A mod's model can name a texture that is in no
   archive or folder. [observed: player report R-8XV32ZCA] a mod's `ashpile01.nif` names
   four that did not load (the pile's diffuse, normal and glow map, and the smoke's own
@@ -1186,8 +1207,7 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   grass_fire_fx.rs). Weapons (weapons.rs) also multiply in a root, but they are actor
   parts, whose materials never mark a billboard; the dialogue Pip-Boy clears the soft
   fade; the terminal, roulette and scope overlay cameras have no depth prepass, so no
-  distance fade runs there, only the near fade (the scope's lens camera has one, but
-  draws the world's references). Shapes built outside the model loader (particles, which
+  distance fade runs there, only the near fade. Shapes built outside the model loader (particles, which
   take their distance from the emitter's radius, actor parts, the viewer's spawn) are
   never billboard glow cards and keep the rule and distance they had.
 
@@ -1201,7 +1221,31 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   read from the view's depth prepass. Where the shape lies along that surface (the
   shape's and the surface's facings, both from screen derivatives, within about 25°;
   full fade-out from 18° to 32°) it is not faded, so light spots and haze cards laid on
-  a floor or a wall stay. The rule is by blend and shader only: no model is named. Survey
+  a floor or a wall stay.
+  A volume of light of several panels (light rays, a lamp's beam: an additive shape with the
+  view-angle falloff and without the decal flags whose mesh leaves its own plane by more than 8 units and a twentieth of its
+  largest side) does not lie along a round surface
+  behind it (#8594) [engineering choice; a flat card, such as a pool of light, still lies on
+  a kerb or a table's rounded edge]: the
+  facing is each triangle's own, so where the window rays of the Goodsprings General Store
+  (`IndFXLightRaysLeft01`, 0x0010A4BA and 0x0010A4BB) pass through Chet in his seat, the
+  triangles of his face that happened to face the way the ray does kept all of the light
+  and their neighbours none, in hard grey patches [observed: our pictures with and without
+  `--hide indfxlightrays`, 2026-12-30; the player report's picture shows the same]. The
+  surface counts as round where, 2 or 6 units to both sides of the pixel, left and right or
+  up and down, it leaves the pixel's plane and goes on leaving it further out (full from a
+  sine of 0.12). An edge does so on one side only, and past a raised board the surface lies a
+  step lower and stays there, so both stay flat; past the outline of a head the other side
+  alone tells. There the shape fades by distance alone. The rule reaches 204 shapes in 123
+  models of `Fallout - Meshes.bsa` and `Update.bsa` and leaves 147 flat ones alone
+  [observed 2026-12-30, `crates/fnv-nif/examples/soft_volume_survey.rs`]: explosions, light
+  rays and glows of `effects\ambient` and lamp beams (`scol\freesidelightbeam.nif`).
+  Without the falloff in the rule it took the glowing wall panels of the mothership's rooms
+  too, which lie on curved walls and went dark along their edges [observed: our pictures of
+  DLC05CryoLab01 and DLC05RobotAssembly, 2026-12-30]. How the original draws the rays over a body in that seat was
+  not looked at.
+  The rules go by blend, shader and, for the volumes of light, the mesh's own depth: no
+  model is named. Survey
   of the shapes it covers in the placed models of `FalloutNV.esm` [observed,
   `crates/fnv-nif/examples/fx_audit.rs` over `Fallout - Meshes.bsa` and `Update.bsa`,
   joined with `fnvtool world refs` of every worldspace and interior]: 316 additive
@@ -1575,6 +1619,35 @@ quaternions [documented: nif.xml hkQuaternion vs Quaternion].
   - `nvdlc04lightcracks.nif` in NVDLC04DivideStartBldg (camera -60, 0, 480, heading 0, level,
     12:00): soft shafts that die away, not solid wedges (compared by eye).
   For the other shapes the fade stays a [hypothesis].
+  The **blended light beams** take it too: the additive beams' shape with the blend SRC_ALPHA /
+  INV_SRC_ALPHA in place of SRC_ALPHA / ONE, and a texture (nvf-assets nif_spawn.rs
+  `blended_beam_fade`). The case is the thin beams of the same light cracks:
+  - `nvdlc04lightcracks.nif` holds two beam shapes with the same shader flags (0xA2000140), texture
+    (`fxsoftglowbeammulti.dds`), falloff and vertex alphas (0 to 0.25): `NVDLC04LightCracks:1` has
+    NiAlphaProperty 4109 (additive) and emissive multiplier 3, `NVDLC04LightCracks:2` has 4333
+    (blended) and multiplier 1; `…02.nif` is built the same way [observed 2026-12-30, `fnvtool nif
+    decode`].
+  - With the alpha taken as 1 the four thin beams of NVDLC04DivideStartBldg were bright rods of
+    one strength from end to end; taking it changes those four and no other beam in the picture,
+    so they are `:2`'s. The original draws them faint and fading downwards, and so does
+    NVForever with the alpha taken [observed 2026-12-30, compared by eye: the camera above,
+    12:00, 2560x1440; Steam's unedited game 1.4.0.525 without mods, xNVSE 6.4.8 with a console
+    helper plugin that places the camera, its own screenshot; NVForever 487d1cb5b2 and
+    1d0825dd83 without mods]. The two wide shafts (`:1`) and the wall are still darker there than
+    in the original.
+  - `…02.nif`, in the restroom of NVDLC04RoadHQ: wide pale cones cut off at their end before, faint
+    ones after. The original draws them faint in the same places [observed 2026-12-30, compared
+    by eye from two cameras: 485, -925, 0, pitch 1.4, heading 207.8, and 285, -925, 0, pitch
+    1.4, heading 149.7; 12:00, 2560x1440; the same game, plugins and two commits as above, the
+    actors' AI switched off in both games]. The wall around the cracks is darker there than in
+    the original, before and after alike.
+  - Census of the base game's and the add-ons' mesh archives [observed 2026-12-30, visible
+    shapes, `baked_shadow_survey.rs`]: 3 shapes meet the rule, `:2` of the two light cracks and
+    `sStorm02:0` of `meshes\effects\nv\sanddust\sanddust01.nif`, which has material alpha 0 and no
+    controller on it, so it is not seen either way. 4 more have no texture and are left as they
+    were [design: no frame of the original was compared]: three window panes of Lonesome Road's
+    silos and the roof of `hotelroofelevator01.nif`, a baked shadow that takes its vertex alpha
+    already.
   Left alone: the untextured beam-shaped shapes without a NiAlphaProperty in the same files
   ("Unlit shapes faded by vertex alpha alone" below), which the replacer leaves without the flag
   and which that rule therefore draws opaque.

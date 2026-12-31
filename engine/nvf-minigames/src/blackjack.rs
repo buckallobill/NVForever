@@ -1559,6 +1559,16 @@ mod tests {
             Rig { app, host: TableHost::default(), t: 0.0 }
         }
 
+        /// The menu at a single table: no host, the menu's own table deals.
+        fn alone(chips: i32) -> Rig {
+            let mut r = Rig::new(chips);
+            r.app.world_mut().resource_mut::<BlackjackNet>().detach();
+            let s = r.s();
+            s.coop = None;
+            s.table.hold_dealer = false;
+            r
+        }
+
         /// One frame, `secs` on; then the link: what the menu asked goes to the host, and
         /// the host's table, if it changed, is told to the menu (the next frame follows it).
         fn frame(&mut self, secs: f32) {
@@ -1677,6 +1687,48 @@ mod tests {
         assert_eq!(r.chips(), 510, "a win pays 2 to 1: 10 staked, 20 back");
         let lines = r.s().table_lines();
         assert!(lines.iter().any(|l| l.contains("You win")), "{lines:?}");
+    }
+
+    #[test]
+    fn a_dealers_natural_ends_the_round_at_the_deal_at_a_single_table() {
+        // The player's cards, whether the round is a push, and the chips after it.
+        for (deal, word, chips) in [("10h Ac 9d Ks", "Dealer wins", 490), ("Ah Kc Qd As", "Push", 500)] {
+            let mut r = Rig::alone(500);
+            r.wait(10);
+            r.press(BlackjackInput::SetBet(10));
+            r.s().table.stack(&cards(deal));
+            r.press(BlackjackInput::Deal);
+            assert_eq!((r.s().table.rounds, r.s().table.phase), (1, Phase::Over), "{deal}");
+            assert!(r.s().reveal.is_some(), "the hole card is turned over");
+            assert_eq!(r.chips(), chips, "{deal}: only the plain bet can be lost");
+            // Pressed while the cards still fall and after: nothing to play any more.
+            r.press(BlackjackInput::Play(Action::Double));
+            r.wait(10);
+            r.press(BlackjackInput::Play(Action::Double));
+            assert_eq!((r.chips(), r.s().table.hands[0].cards.len()), (chips, 2), "{deal}");
+            let status = r.s().status.clone().unwrap_or_default();
+            assert!(status.starts_with(word), "{status}");
+            r.press(BlackjackInput::Deal);
+            assert_eq!(r.s().table.rounds, 2, "the next hand can be dealt");
+        }
+    }
+
+    #[test]
+    fn a_dealers_natural_ends_the_hand_for_both_seats_at_the_deal() {
+        let mut r = Rig::new(500);
+        r.host.handle(0.0, 2, T, &Intent::Arrive { casino: 7, min: 5, max: 100, chips: 300 }, &lookup);
+        r.frame(0.1);
+        r.host.stack(T, &cards("10h 9c Kd 7s 8h Ad"));
+        r.wait(10);
+        r.press(BlackjackInput::SetBet(10));
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        assert_eq!(r.s().table.phase, Phase::Over, "the other seat is not waited for");
+        assert_eq!((r.s().table.hands[0].cards.len(), r.s().table.dealer.len()), (2, 2));
+        assert_eq!(r.chips(), 490, "the bet is lost, once");
+        r.wait(10);
+        r.press(BlackjackInput::Deal);
+        assert_eq!(r.s().table.rounds, 2, "the next hand can be dealt");
     }
 
     #[test]

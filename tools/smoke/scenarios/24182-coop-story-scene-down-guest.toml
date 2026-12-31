@@ -1,0 +1,19 @@
+[[scenario]]
+name = "coop-story-scene-down-guest"
+source = "#9673, the review of its pull request (docs/design/coop-shared-progress.md §6): in Zion's arrival a guest who is down can neither come nor be reached, so Jed's greeting waits 15 s for it (DOWN_WAIT) and then goes on; it gives the host's controls back"
+note = "as coop-story-scene-brings-far-guest, with the windowless guest down from just after it is let in to the end of the run. Not in the area coop for the same reason as that one"
+areas = ["quests"]
+paths = ["engine/nvforever/src/coop/replication.rs", "crates/fnv-game/src/coop.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27958", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:4800:8352", NVF_COOP_TEST_GUEST_DOWN = "1:600", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "26:setstage NVDLC02MQ00 100;26.5:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 90
+order = [[
+  { re = 'co-op test guest: SmokeGuest welcomed as player', label = "the test guest joins" },
+  "NVDLC02MQ00 stage 100 set",
+  { re = 'a script moved the host to .*: a story scene holds it: player 2 go with it', label = "the guest is asked along all the same" },
+  { re = 'NVDLC02JedREF says 0x..00A10F', label = "Jed greets without it" },
+  { re = 'NVDLC02JedREF ended line 0x..00F193', label = "and says his next line" },
+]]
+forbid = [
+  { text = "panicked", label = "no panic" },
+]

@@ -99,7 +99,7 @@ the bullet and note the ruling in the spec it links to.
    - Crouch beyond 600 units, rolled every 1.5–4 s at 25–90 % by temperament. Up to
      40 % extra cover chance.
    - Melee block 80 %/40 % with a 0.12–0.35 s reaction. A blocked blow does 60 % less
-     damage and the attacker recoils for 1 s.
+     damage and the attacker recoils: 1.39 s until its next swing [observed: `p214d`, #10777].
    - Dodges about half the time while holding, about 87 units. Combos run 2–3 blows
      (55 % chance to chain).
    - Gunmen stop at 80 % of their reach (400–2,500 units). Flamers stop at 320, shotguns
@@ -172,6 +172,13 @@ the bullet and note the ruling in the spec it links to.
     formula's base force). Our reading of the formula, not measured in the original:
     more, less, only on power attacks, and should a block take the push too?
     ([combat-rules, Knockback](spec-notes/combat-rules.md))
+- **Should a power attack that breaks a block recoil too (#10777)?** Your ordinary blow that
+  is blocked now makes you recoil for 1.24 to 1.36 s, as in the original. A blocked power
+  attack recoils there as well (24 of 24) [observed: captures `p214fists`, `p214knife`,
+  `p214bat`]. Here a power attack breaks the block (your rule of 2026-10-16), so it has no
+  recoil. If you rule otherwise: with a recoil added to the break, you lose the opening you
+  just made; as in the original, power attacks are blocked and recoil, and no longer open a
+  guard. ([combat-ai](design/combat-ai.md))
 46. **NPC automatic fire comes in bursts (#1448).** An NPC's automatic gun (Securitrons'
     and other embedded weapons too) fires a V.A.T.S.-sized burst (0.4 s of its fire rate,
     3 to 8 rounds), then lets go for 0.5–1.5 s (scaled by the combat style's semi-auto
@@ -409,16 +416,17 @@ the bullet and note the ruling in the spec it links to.
 
 ## Tier 3: rules where we chose to differ, or that the original has no answer for
 
-- **Honest Hearts' arrival in co-op ends itself after 30 s if Jed has not greeted
-  (#9673).** [design] A temporary stand-in, in co-op only: the game asks him to choose
-  again after 8 s, and at 30 s sets the stage his greeting sets, which gives the controls
-  back and skips his opening lines. Why he did not greet is not known; the log now names
-  what he does and what could hold him, and the guard goes when that is fixed. One hold is
-  our own rule: a story NPC's greeting waits until every player is near, with no limit,
-  also while a scene has the host's controls. Rule that such a wait ends after a while and
-  a guest far off or still loading misses the lines; rule the guard out and a stall needs
-  the console. ([shared progress §6](design/coop-shared-progress.md),
-  `crates/fnv-game/src/story_guards.rs`)
+- **A scripted move inside a story scene brings every co-op player along (#9673,
+  #7008).** [design] While a story script holds the host's controls, its move of the host
+  takes every guest, wherever they are, also one busy in another part of the world: the
+  greeting that ends such a scene waits for all of them. A guest who joins during the
+  scene is brought too. That wait has no time limit any more (the 30 s stand-in for Zion is
+  gone), but for a guest who is down, who counts for 15 s, and one on their character
+  picker, who does not count after 30 s (#10895). A trigger volume's script counts
+  as a story script; a mod's own control lock (DisablePlayerControlsAlt) does not. Rule that
+  a far guest stays where it is and the greeting has to go on without it, so that player
+  misses the lines.
+  ([shared progress §6](design/coop-shared-progress.md))
 
 - **An NPC's greeting through a wall (#10301): keep your rule of 2026-10-23?** Your rule: an
   NPC does not start a conversation through a wall or a closed door (Davison, Harland). In
@@ -749,19 +757,6 @@ the bullet and note the ruling in the spec it links to.
     critical on an unseen target) show nothing on screen; the game files have only the
     icon setting `sCriticalStrikeIcon`. Show a message or the icon?
     ([combat-rules §4](spec-notes/combat-rules.md))
-33. **3D scopes (test version built, off by default).** The gun stays on screen and the
-    zoomed world shows in its scope's lens: `--scope-3d` on the command line
-    (its settings-page row was removed at the owner's request, #7806). It works for 17 scope models
-    (sniper, hunting, varmint/Ratslayer, 9mm,
-    laser, trail carbine); other scoped guns keep the original overlay. It costs about
-    1.7 ms a frame while aiming (5.7 → 7.4 ms in Goodsprings). Keep it, make it the default, and should the view around
-    the lens zoom a little (now 0.2 of the way) or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
-33. **3D scopes (not built).** You asked about the mod look: the gun stays on screen and
-    the zoomed world shows in the scope's lens. It can be built. Weapons with no lens in
-    their model get a measured disc, and a few scopes keep the original overlay. It
-    costs a second world render while aiming. Planned as a Gameplay switch, off = the
-    original overlay. Should it be on by default, and should the view around the lens
-    zoom a little or not at all? ([scope-3d-lens](design/scope-3d-lens.md))
 34. **MCM and the pause menu (UI tile tree).** Built 2026-11-12 and on by default (#976):
     with MCM installed and an MCM mod loaded, the pause menu's Mods entry opens MCM's own
     window, drawn from MCM's files where the original draws it; look at it beside the

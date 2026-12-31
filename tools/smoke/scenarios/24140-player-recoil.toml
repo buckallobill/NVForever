@@ -1,0 +1,18 @@
+[[scenario]]
+name = "player-recoil"
+source = "#10777 (the owner, 2026-12-29): a blocked light melee attack did not interrupt the player. The player now recoils as an NPC does (docs/design/combat-ai.md §14.3)"
+note = "combat-block-break's fight with taps of Use in place of holds: an NCR trooper with no weapon drawn (--actor-weapons none) set on the player at 4 s in quiet Goodsprings and put 90 units north of it every 3 s from 6 s; 0.8 s later the player, fists drawn, turns to it and taps Use three times in 1 s, the later taps within the recoil when the first blow is blocked. It blocks most of them (80 % under attack), so one of the eight rounds is near certain to show a recoil. Not run by the author (no game data there)"
+areas = ["combat", "melee"]
+paths = ["engine/nvforever/src/npc_combat.rs", "engine/nvforever/src/player_body.rs", "engine/nvf-play/src/combat.rs", "crates/fnv-actor/src/player_clips.rs", "crates/fnv-combat/src/melee.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "4:combat:0x000F36F5:player,6:moveto:0x000F36F5:player:0:90:0,9:moveto:0x000F36F5:player:0:90:0,12:moveto:0x000F36F5:player:0:90:0,15:moveto:0x000F36F5:player:0:90:0,18:moveto:0x000F36F5:player:0:90:0,21:moveto:0x000F36F5:player:0:90:0,24:moveto:0x000F36F5:player:0:90:0,27:moveto:0x000F36F5:player:0:90:0", NVF_PLAY_TEST_CONTROL = "3:weapon,6.8:aimnpc,6.90:fire,7.00:fire,7.50:fire,7.55:fire,7.80:fire,7.85:fire,9.8:aimnpc,9.90:fire,10.00:fire,10.50:fire,10.55:fire,10.80:fire,10.85:fire,12.8:aimnpc,12.90:fire,13.00:fire,13.50:fire,13.55:fire,13.80:fire,13.85:fire,15.8:aimnpc,15.90:fire,16.00:fire,16.50:fire,16.55:fire,16.80:fire,16.85:fire,18.8:aimnpc,18.90:fire,19.00:fire,19.50:fire,19.55:fire,19.80:fire,19.85:fire,21.8:aimnpc,21.90:fire,22.00:fire,22.50:fire,22.55:fire,22.80:fire,22.85:fire,24.8:aimnpc,24.90:fire,25.00:fire,25.50:fire,25.55:fire,25.80:fire,25.85:fire,27.8:aimnpc,27.90:fire,28.00:fire,28.50:fire,28.55:fire,28.80:fire,28.85:fire" }
+args = ["--cell", "Goodsprings", "--pos=-45600,65000,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--actor-weapons", "none"]
+run_seconds = 34
+expect = [
+  { re = "combat: \\S+ blocks the player's blow: [\\d.]+ of [\\d.]+ stopped", label = "precondition: the trooper blocks an ordinary blow" },
+  { re = 'combat: the player recoils: their blow was blocked', label = "the player recoils" },
+  { re = "combat: the player's recoil is over after (?P<n>[\\d.]+) s", range = [1.2, 1.35], all = true, label = "for the clip and a little more (1.24 s with fists)" },
+]
+forbid = [
+  { re = 'combat: \S+ swing \S+', after = 'combat: the player recoils: ', until = "combat: the player's recoil is over", label = "a new swing starts during the first recoil" },
+  { re = "combat: the player's power attack breaks", label = "a tap counts as a power attack" },
+]

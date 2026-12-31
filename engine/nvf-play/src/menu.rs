@@ -848,6 +848,23 @@ pub(crate) fn close_menu(
     }
 }
 
+/// The player's own Activate key as the container and pickpocket menus' close, besides Tab
+/// and E [design, #10963]: with Activate moved off E, a press more on the key that opened
+/// the menu (Quick Loot's next press on an emptied container is one) otherwise left it open.
+/// None while a controller is the input device (its B closes) and for a key the menu has a
+/// use of its own for ([`menu_keys`]), which keeps that use.
+fn activate_closes(b: &crate::bindings::Bindings) -> Option<KeyCode> {
+    use KeyCode::*;
+    if b.device != crate::bindings::InputDevice::KeyboardMouse {
+        return None;
+    }
+    let own = [
+        KeyW, KeyA, KeyS, KeyD, KeyR, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, PageUp, PageDown, BracketLeft, BracketRight,
+        Enter, NumpadEnter, Space, ShiftLeft, ShiftRight, ControlLeft, ControlRight, Escape,
+    ];
+    b.get(crate::bindings::Control::Activate).key.filter(|k| !own.contains(k))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn menu_keys(
     keys: crate::pad::ActionButtons<KeyCode>,
@@ -857,6 +874,7 @@ pub(crate) fn menu_keys(
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
     book: Option<Res<crate::book_menu::BookView>>,
     under: PauseOver,
+    bindings: Option<Res<crate::bindings::Bindings>>,
     mut out: MessageWriter<MenuInput>,
 ) {
     let keys = keys.snapshot();
@@ -883,9 +901,11 @@ pub(crate) fn menu_keys(
     // [design].
     let barter = matches!(m.mode, Mode::Barter(_));
     let close: &[KeyCode] = if barter { &[Tab, KeyX] } else { &[Tab, KeyE] };
+    // The key that opens the container closes it, as E does where E is Activate's (#10963).
+    let activate = bindings.as_deref().filter(|_| !barter).and_then(activate_closes);
     // Esc (a controller's Start) opens the pause menu over the menu ([`esc_pauses`], #8995);
     // a controller's B, which presses Esc in menus, still closes it [design].
-    if keys.any_just_pressed(close.iter().copied()) || (keys.just_pressed(Escape) && under.esc_is_back()) {
+    if keys.any_just_pressed(close.iter().copied().chain(activate)) || (keys.just_pressed(Escape) && under.esc_is_back()) {
         send(Command::Close);
         return;
     }

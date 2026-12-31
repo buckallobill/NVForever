@@ -1,0 +1,19 @@
+[[scenario]]
+name = "quick-loot-rebound-activate"
+source = "#10963, docs/design/quick-loot.md §1: with Activate rebound to F, F takes from the Quick Loot list and opens no menu; on the emptied container F opens the container menu, as E does by default, and F closes it again (engine/nvf-play/src/menu.rs activate_closes)"
+note = "the Refrigerator of quick-loot-container, in a home of its own (the binding and Quick Loot are kept in its INI). Quick Loot is on from the start; Activate is bound to F on the settings page (pause at 10 s, resumed at 12 s). F at 14 s takes a stack, R at 16 s the rest, F at 18 s opens the empty container's menu, F at 20 s closes it."
+areas = ["activate", "menus", "controls"]
+paths = ["engine/nvf-play/src/quick_loot.rs", "engine/nvf-play/src/activate.rs", "engine/nvf-play/src/menu.rs", "engine/nvf-play/src/bindings.rs"]
+env = { NVFOREVER_HOME = "quick-loot-rebound-activate-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658", NVF_PLAY_TEST_START_SETTINGS = "quick-loot", NVF_PLAY_TEST_PAUSE = "10:12", NVF_PLAY_TEST_SETTINGS = "10.5:bind:Activate=F", NVF_PLAY_TEST_KEYS = "14:f,16:r,18:f,20:f" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 23
+order = [[
+  { text = "controls: Activate bound to F", label = "Activate is on F" },
+  { re = 'quick loot: Stack on 0x00105658 "Refrigerator": Took', label = "F takes a stack" },
+  { re = 'quick loot: 0x00105658 "Refrigerator" is now empty: hidden', label = "the list goes when nothing is left" },
+  { re = 'menu: open Container\(0x00105658\)', label = "F on the emptied container opens its menu, 2 s after the last take" },
+  { text = "menu: close", label = "F closes it" },
+]]
+expect = [
+  { re = 'menu: open Container\(0x00105658\)', count = 1, label = "the menu opens once: no take opens it, and the closing F does not open it again" },
+]

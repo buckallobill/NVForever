@@ -186,7 +186,8 @@ class SharedBuild(unittest.TestCase):
         self.assertIn("if: inputs.engine_features != ''", step)
         self.assertIn("shell: bash", step)
         self.assertIn('cargo build --release --locked -p nvf-viewer\n', step)
-        self.assertIn('cargo build --release --locked -p nvforever --features "${{ inputs.engine_features }}"', step)
+        self.assertIn('ENGINE_FEATURES: ${{ inputs.engine_features }}', step)
+        self.assertIn('cargo build --release --locked -p nvforever --features "$ENGINE_FEATURES"', step)
         self.assertEqual(re.findall(r"cargo build .*-p nvforever .*-p nvf-viewer", step), [], "never in one invocation")
         self.assertIn('*tracy*) export TRACY_CLIENT_SYS_CXXFLAGS="-DTRACY_NO_CRASH_HANDLER"', step)
         self.assertEqual(engine.count("TRACY_CLIENT_SYS_CXXFLAGS"), 2, "only in that step (and its comment)")
@@ -200,7 +201,7 @@ class SharedBuild(unittest.TestCase):
         self.assertIn("if: inputs.bundle_tracy\n        shell: bash\n        run: python tools/release/build_tracy_capture.py --out engine/target/release", engine)
         self.assertIn("name: bin-tracy-${{ matrix.target }}\n          path: engine/target/release/tracy-capture${{ matrix.exe }}\n"
                       "          if-no-files-found: error\n          retention-days: 1", engine)
-        self.assertIn('--nvforever-features "${{ inputs.engine_features }}" ${{ inputs.bundle_tracy && \'--bundle-tracy\' || \'\' }}', engine)
+        self.assertIn('ENGINE_FEATURES: ${{ inputs.engine_features }}\n        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt" --nvforever-features "$ENGINE_FEATURES" ${{ inputs.bundle_tracy && \'--bundle-tracy\' || \'\' }}', engine)
         self.assertIn("if: inputs.bundle_tracy\n        with:\n          name: bin-tracy-${{ matrix.target }}\n          path: engine/target/release", package)
         self.assertEqual(package.count("BUNDLE_TRACY: ${{ inputs.bundle_tracy }}"), 3, "glibc floor, signing, package")
         self.assertIn("engine/target/release/tracy-capture\"; fi", package)

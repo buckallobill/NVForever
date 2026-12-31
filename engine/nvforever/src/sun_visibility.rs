@@ -31,7 +31,7 @@
 //!   `medium_air_demand::AirWanted`) asks for this marker alone, to find that light in the
 //!   render world: with the surface switches off it gets the marker and nothing else here
 //!   (no view bindings, no shader defs, no GPU parts);
-//! - the world camera, the water reflection camera and a scope's lens camera get
+//! - the world camera, the water reflection camera and the mods' cameras get
 //!   [`SunVisibilityView`], extracted as bevy_pbr's `NvfSunVisibilityBindings` (a uniform,
 //!   the cloud texture (filterable), the terrain map (unfilterable, read with loads), a
 //!   sampler at view bindings 39-42, and since #3032 stage 2i M2, while the Volumetric clouds row
@@ -73,7 +73,6 @@ use bevy::shader::Shader;
 
 use crate::fly::FlyCam;
 use crate::reflection::ReflectionCamera;
-use crate::scope_view::LensCamera;
 use crate::sky::{SkyState, Sun};
 
 /// sun_visibility.wesl, imported by the patched `apply_pbr_lighting` as
@@ -762,9 +761,9 @@ pub(crate) fn marking_needed(vis: Res<SunVisibility>, air: Option<Res<crate::med
     vis.active() || air.is_some_and(|a| a.0) || !marked.is_empty()
 }
 
-type ViewCandidate = (Entity, Has<SunVisibilityView>, Has<FlyCam>, Has<ReflectionCamera>, Has<LensCamera>, Has<crate::codemod_render_fx::CodemodRttCamera>);
+type ViewCandidate = (Entity, Has<SunVisibilityView>, Has<FlyCam>, Has<ReflectionCamera>, Has<crate::codemod_render_fx::CodemodRttCamera>);
 /// The world cameras and the views still marked.
-type ViewFilter = Or<(With<FlyCam>, With<ReflectionCamera>, With<LensCamera>, With<crate::codemod_render_fx::CodemodRttCamera>, With<SunVisibilityView>)>;
+type ViewFilter = Or<(With<FlyCam>, With<ReflectionCamera>, With<crate::codemod_render_fx::CodemodRttCamera>, With<SunVisibilityView>)>;
 /// The sun light and the lights still marked.
 type LightCandidate = (Entity, Has<Sun>, Has<OutdoorSunLight>);
 type LightFilter = Or<(With<Sun>, With<OutdoorSunLight>)>;
@@ -791,8 +790,8 @@ pub(crate) fn mark_targets(
             commands.entity(e).try_remove::<OutdoorSunLight>();
         }
     }
-    for (e, marked, fly, reflection, lens, rtt) in &views {
-        let want = active && (fly || reflection || lens || rtt);
+    for (e, marked, fly, reflection, rtt) in &views {
+        let want = active && (fly || reflection || rtt);
         if want && !marked {
             commands.entity(e).try_insert(SunVisibilityView);
         } else if !want && marked {
@@ -1521,7 +1520,7 @@ pub(crate) mod tests {
     }
 
     /// Only the sun light outdoors takes the factor: not the arms' shade light or a menu's
-    /// light, not the same light indoors; the world, reflection and scope views take the
+    /// light, not the same light indoors; the world, reflection and mod RTT views take the
     /// bindings, a menu's camera does not; switching off takes every marker off again.
     #[test]
     fn visibility_targets_outdoor_light() {
@@ -1534,14 +1533,13 @@ pub(crate) mod tests {
         let shade = app.world_mut().spawn(DirectionalLight::default()).id();
         let world_cam = app.world_mut().spawn(FlyCam { yaw: 0.0, pitch: 0.0, speed: 0.0 }).id();
         let mirror = app.world_mut().spawn(ReflectionCamera).id();
-        let lens = app.world_mut().spawn(LensCamera).id();
         let rtt = app.world_mut().spawn(crate::codemod_render_fx::CodemodRttCamera).id();
         let menu = app.world_mut().spawn(Name::new("Lockpicking camera")).id();
         app.update();
         let w = app.world();
         assert!(w.get::<OutdoorSunLight>(sun).is_some());
         assert!(w.get::<OutdoorSunLight>(shade).is_none());
-        for cam in [world_cam, mirror, lens, rtt] {
+        for cam in [world_cam, mirror, rtt] {
             assert!(w.get::<SunVisibilityView>(cam).is_some());
         }
         assert!(w.get::<SunVisibilityView>(menu).is_none());
@@ -1562,7 +1560,7 @@ pub(crate) mod tests {
         app.update();
         let w = app.world();
         assert!(w.get::<OutdoorSunLight>(sun).is_none());
-        for cam in [world_cam, mirror, lens, rtt] {
+        for cam in [world_cam, mirror, rtt] {
             assert!(w.get::<SunVisibilityView>(cam).is_none());
         }
     }
@@ -1830,7 +1828,7 @@ pub(crate) mod tests {
         // counted with the others.
         assert!(fullest_view_key().contains(MeshPipelineViewLayoutKey::ENVIRONMENT_MAP) && !fullest_view_key().contains(MeshPipelineViewLayoutKey::TONEMAP_IN_SHADER));
         assert!(include_str!("graphics.rs").contains("if temporal || g.volumetric_clouds"), "the row keeps the main view HDR");
-        for (camera, source) in [("the mirror's", include_str!("reflection.rs")), ("the lens's", include_str!("scope_view.rs"))] {
+        for (camera, source) in [("the mirror's", include_str!("reflection.rs")), ("the code mods'", include_str!("codemod_render_fx.rs"))] {
             assert!(source.contains("Hdr,"), "{camera} camera is HDR");
         }
         assert!(!CloudVolumeRoom::new(u32::MAX - 1, u32::MAX, 1, true).fits, "saturating, no overflow");

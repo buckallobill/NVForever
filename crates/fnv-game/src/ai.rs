@@ -662,9 +662,7 @@ impl<'a> Game<'a> {
     /// Asked for by the end script of the last line of the talk its Dialogue package
     /// carries, that package is done first, its end script run (`crate::package_talk`).
     pub fn evaluate_package(&mut self, actor: FormId) -> Option<FormId> {
-        if self.last_line_ending {
-            self.finish_package_talks();
-        }
+        self.finish_talks_of_last_line();
         let (p, refused) = self.select_package_with_refusals(actor);
         self.note_no_package(actor, p.is_none().then_some(refused));
         self.set_package(actor, p);

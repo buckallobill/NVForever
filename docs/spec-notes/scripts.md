@@ -194,7 +194,14 @@ the unknown opcode 0x127C) decodes with values only [observed]. The functions an
 - **enum, form type**: GetIsObjectType's parameter, stored as an animation group is
   (xEdit's `ptFormType`). 27 Container [observed: Project Nevada - Core.esm 2.5,
   `obj.GetIsObjectType Container` compiled to `B1 11 04 00 01 00 1B 00`; no shipped unit
-  calls the function]. Other type names are not read yet: an error in the editor's
+  calls the function]. The argument is "the full type name (e.g. Activator, Container)"
+  [documented: GetIsObjectType, script-functions-catalogue.md], and the codes are the form
+  type table's [documented: Form Type IDs, ext-forms.md appendix; Container agrees], so
+  Activator is 21; the page names Creature, 43, too [documented: GetIsObjectType, as read
+  in the review of #10927]. The other placeable types whose name there is one word are
+  taken by that word (Weapon 40, Furniture 39, Key 46, …) [hypothesis: the editor spells
+  them so, #2268]. GetIsUsedItemType's parameter is of the same kind, so it takes the same
+  names. A name of several words, or any other, is not read yet: an error in the editor's
   compile, a warning and code 65535 in a mod's source (script-compiler.md §7).
 - **enum, sex**: GetIsSex 6, GetPCIsSex 8, SexChange 12 (0 Male, 1 Female).
 - **enum, misc stat**: ModPCMiscStat 6, GetPCMiscStat 4 (the source writes the stat name
@@ -1459,8 +1466,30 @@ stays open. See [message-menu.md §4](message-menu.md#4-what-nvforever-does).
 `noTargetLookFlag` (4th parameter) is read for who turns to whom (the original turns a
 standing speaker to the target with the flag 1 as with 0 [observed 2026-11-25, observer
 check 218]; ours turns nobody with 1, a difference)
-(docs/design/dialogue-play.md §9); `forceSubtitleFlag` shows the subtitle out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning; observer check 7519-subtitle-defaults]. Since 2026-10-10 the
-choice of the line is shared with conversations (`Game::select_line`,
+(docs/design/dialogue-play.md §9). In single player, `forceSubtitleFlag` shows the subtitle
+out of hearing and with Overheard subtitles off (#7519) [hypothesis: the flag's meaning;
+observer check 7519-subtitle-defaults].
+
+[design] In co-op the host and each guest show spatial subtitles only with a local
+listener in the same worldspace or interior and within subtitle range. Forcing the
+line or the actor's subtitles overrides the Overheard switch. Only a `Say` with no
+target and its own force flag can announce text beyond that range, even across spaces.
+A directed `Say` or `SayTo` stays local when the guest cannot identify its target.
+A 2D line still uses the usual switch anywhere.
+A forced `SayTo` renewing an existing `Say` overrides the switch locally without
+turning that line into an announcement. Result scripts can replace the line
+or renew it with their own flags. With spatial subtitles (docs/design/coop-net-core.md),
+guests hear a line through the host's shared talking activator. Either game's
+actor override can enable the text in reach. Older links lack the extra source
+and local override and fall back to the speaker and the guest's actor setting.
+
+[design] For spatial subtitles, an intercom anywhere in the listener's interior
+or worldspace counts as in range, even beyond a positive Subtitle Distance limit.
+An intercom in another space counts as out of range. The same rule applies in solo
+play and to shared intercoms on co-op guests (`nvf_play::voice::hearing` and
+`subtitle_in_reach`). The exceptions for forced text and 2D lines above still apply.
+
+Since 2026-10-10 the choice of the line is shared with conversations (`Game::select_line`,
 docs/spec-notes/dialogue.md §4: quest priority, then stored order, Random stacks picked
 at random, Say Once a Day), and a response is timed in one place
 (`Game::response_seconds`). As first written:

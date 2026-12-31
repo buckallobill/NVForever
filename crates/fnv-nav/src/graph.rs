@@ -273,8 +273,8 @@ pub struct NavGraph {
     /// The walkable areas joined by every drop and door, built on first use and dropped
     /// whenever the areas are labelled again ([`crate::reach`], #3273).
     pub(crate) drop_door_links_cache: std::sync::OnceLock<crate::reach::DropDoorLinks>,
-    /// The ground each kind of actor can cross, worked out by a long search and dropped
-    /// with the areas ([`crate::ground`], #10300).
+    /// Ground some kind of actor cannot leave, found by a long search and dropped with the
+    /// areas ([`crate::ground`], #10300).
     pub(crate) grounds: crate::ground::Grounds,
     /// [`NavGraph::ways_stamp`].
     pub(crate) ways_stamp: u64,

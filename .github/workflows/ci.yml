@@ -82,6 +82,7 @@ jobs:
           # A pull request checks out its merge commit; its first parent is the base (depth 2).
           # Multi-commit pushes fetch $BEFORE on demand below.
           fetch-depth: 2
+          persist-credentials: false
       - name: Which files changed
         id: changes
         env:
@@ -152,6 +153,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
@@ -234,6 +237,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       # The engine's release target dir is large (it filled the disk with the root's
       # beside it, #1477). Drop preinstalled SDKs we never use, in the background: the
       # deletion took 202 s in the foreground (#1956), and the build only needs the room
@@ -324,6 +329,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Free disk space (in the background)
         run: |
           df -h /
@@ -373,6 +380,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - name: Free disk space (in the background)
         run: |
           df -h /
@@ -421,6 +430,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
@@ -452,6 +463,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
@@ -496,6 +509,8 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: "1.101.0"
@@ -537,6 +552,7 @@ jobs:
           # The merge's first parent is the base: the smoke self-tests count the source files
           # the pull request adds from it (NVF_SMOKE_BASE below, #7978).
           fetch-depth: 2
+          persist-credentials: false
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
@@ -594,6 +610,8 @@ jobs:
       WASI_SDK_SHA256: b761e3a0721dbae9c09a0059e5fdb2bf917d1b4a8a7b430fb3b5aafb0984b2c4
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # pinned action
         with:
           # Not the version of rust-toolchain.toml: the tracked Wasm bytes were built with this

@@ -14,6 +14,7 @@ expect = [
   "settings layout: autosave-travel -> Gameplay > Saving",
   "settings layout: menu-pause -> Gameplay > Dialogue",
   "settings layout: detached-camera -> Gameplay > Camera",
+  "settings layout: camera-recoil -> Gameplay > Camera",
   "settings layout: advanced-movement -> NVF Features > Advanced Movement",
   "settings layout: movement-weight -> NVF Features > Advanced Movement",
   "settings layout: movement-inertia -> NVF Features > Gameplay",

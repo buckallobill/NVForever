@@ -33,6 +33,10 @@ use fnv_sim::FormId;
 /// wakes is not known (od_06 (c): he never lay down).
 pub fn reset_ai(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
+    // Asked for by the end script of the last line of the talk its package carries: the talk
+    // is over, so the package is done first (`crate::package_talk`), then forgotten like any
+    // finished one below.
+    g.finish_talks_of_last_line();
     let e = g.extra.entry(r).or_default();
     // A finished package (its end script ran) that is chosen again begins afresh: its
     // duration, start doors and begin script run again [hypothesis: as a completed re-add,

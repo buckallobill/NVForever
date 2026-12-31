@@ -602,8 +602,9 @@ pub struct Radio {
     pub refused: u32,
     pub conversations: u32,
     pub conversations_ignored: u32,
-    /// The Pip-Boy radio plays a station now ([`pipboy_holds_music`]). The place's music is
-    /// turned down while it does (`crate::music`, #3311).
+    /// The Pip-Boy radio plays a station now, or the Esc menu has paused it
+    /// ([`pipboy_holds_music`]). The place's music and battle music are turned down while
+    /// it does (`crate::music`, #3311).
     pub pipboy_playing: bool,
     /// The station (placed reference) the Pip-Boy last made one of its lines or songs
     /// heard on, and when (the radios' clock); cleared on retuning, switching off and a
@@ -1795,9 +1796,10 @@ fn play(
     });
     // The Pip-Boy plays its station for the music while one of that station's lines or
     // songs is heard (not static alone, not a line without a file, not one at no level),
-    // bridged over the gaps; not while it is held (the Esc menu, a loading screen it does
-    // not go on through), its clock standing still. Read after what no longer sounds was
-    // let go, so a line of the station tuned away from is not credited to the new one.
+    // bridged over the gaps, and the Esc menu, where it is only paused: its clock stands
+    // still, so its line is as recent as when the menu opened. Not behind a loading screen
+    // it does not go on through. Read after what no longer sounds was let go, so a line of
+    // the station tuned away from is not credited to the new one.
     let tuned = pip_station.filter(|_| pip_heard);
     // Muted outright even between lines: no sound, the Radio volume or the conversation
     // tweak at 0, or the station all static.
@@ -1828,7 +1830,8 @@ fn play(
         });
     }
     radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
-    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held && carried.is_none(), radio_volume, radio.pipboy_line_at, now);
+    let covered = *state.get() == PlayState::Loading && carried.is_none();
+    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), covered, radio_volume, radio.pipboy_line_at, now);
     for (e, sink) in &sinks {
         match (held && !(travelling && radio.is_pipboys(e)), sink.is_paused()) {
             (true, false) => sink.pause(),
@@ -2089,13 +2092,14 @@ pub fn pipboy_line_seen(last: Option<(FormId, f64)>, tuned: Option<FormId>, line
 }
 
 /// Whether the Pip-Boy radio counts as playing for the music (#3311): tuned to a station
-/// it plays (`tuned`, as for [`pipboy_line_seen`]), the Pip-Boy not held (`held`: the Esc
-/// menu, a loading screen but a travel's), the player's Radio volume above 0, and a line
-/// or song of that station heard within [`MUSIC_HOLD`] seconds (`line`, on the radios'
-/// clock `now`).
+/// it plays (`tuned`, as for [`pipboy_line_seen`]), not behind a loading screen it does
+/// not go on through (`covered`: any but a travel's), the player's Radio volume above 0,
+/// and a line or song of that station heard within [`MUSIC_HOLD`] seconds (`line`, on the
+/// radios' clock `now`). The Esc menu stops that clock, so a radio paused by it still
+/// counts, and the music does not come up for the time of the menu and a fade after it.
 /// Static alone and a station with nothing to play leave the music alone [design].
-pub fn pipboy_holds_music(tuned: Option<FormId>, held: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
-    !held && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
+pub fn pipboy_holds_music(tuned: Option<FormId>, covered: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
+    !covered && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
 }
 
 fn report(mut exit: MessageReader<AppExit>, radio: Res<Radio>, script: Res<ScriptState>, places: Option<Res<RadioPlaces>>) {
@@ -2734,7 +2738,7 @@ mod tests {
         assert!(!pipboy_holds_music(a, false, 0.0, line, 10.0));
         // Off, out of range, at the poker table: never, whatever played.
         assert!(!pipboy_holds_music(None, false, 0.5, line, 10.0));
-        // The Esc menu holds the radios and their clock: the music is let go meanwhile.
+        // A loading screen the Pip-Boy does not go on through: the music is let go.
         assert!(!pipboy_holds_music(a, true, 0.5, line, 10.0));
         // Retuned to a quiet station: the last station's line does not hold it.
         assert!(!pipboy_holds_music(b, false, 0.5, line, 10.5));

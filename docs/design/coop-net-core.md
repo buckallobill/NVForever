@@ -43,6 +43,15 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   Story wait (6240, revision 1) carries the host's NPC (u32) and one guest ID
   byte per far player, at most five. An empty body clears the offer. Without
   agreement the scene is unchanged and no teleport is offered.
+  Spatial subtitles (10723, revision 1) use one complete host snapshot
+  when agreed and at least one line needs extra data. It has the kind 17
+  sequence (u32), count (u8, at most 24) and 23-byte records, each followed
+  by a u32 activator reference (zero for the speaker, 0xFFFFFFFF for an
+  unshared activator) and a u8 in-range subtitle override (0 or 1). The body
+  is at most 677 bytes. Both encodings share the host-only guard and sequence.
+  Other snapshots, including clears and unnegotiated links, use kind 17.
+  A guest cannot place an unshared activator. It skips spatial sound and
+  spatial text there, retaining announcements and 2D playback.
 * **Required.** Use for any change that must agree across the lobby, including
   authoritative item transfers or incompatible reliable records. Both builds
   must declare the same required ID and revision. This permits independent PRs
@@ -176,6 +185,24 @@ the host's detection (docs/design/detection.md §12).
   silence, any), and the waiting event is replaced by a newer one.
 - Host only: the guard drops a guest's as `HostOnly` and counts it. Sent and taken only
   where both sides selected the lane; a guest of a host without it goes by its own rule.
+
+## The players' cloaks (#10905)
+
+[design] An optional kind-32 lane, feature 10905 revision 1 (`features/player-cloaks.wire`,
+`nvf_coop::cloak`): each player's own Chameleon and Invisibility, which only that player's
+game knows. The host's actors measure a cloaked guest's stand-in as they do the host's own
+cloaked player (`Game::coop_cloaked`), and every game draws the others with it. V.A.T.S.
+and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked enemy
+(`Game::is_cloaked`, #10926); a player who may not be targeted at all stays so.
+
+- Body: the player (u8), a number (u16, wrapping), Chameleon and Invisibility (u8 each, whole
+  points, at most 255).
+- A guest tells the host its own, the host every guest its own and, as it takes one, the other
+  guests' (`Session::send_cloak`). The guard drops a cloak that names another player.
+- Told at once on a change, `COPIES` times, and every second while on. One not told again for
+  3.5 s is over. Nothing is sent while no player is cloaked.
+- Not a bit of the player's state: an older build refuses a whole state with a bit it does not
+  know. Where the lane was not agreed, the player counts as not cloaked, as before.
 
 ## Writes
 

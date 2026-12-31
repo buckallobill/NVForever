@@ -14,8 +14,8 @@
 //!   up and gives their timing back.
 //! - **Shots** leave the eye along the view, inside the spread cone (the documented New
 //!   Vegas spread plus bloom, which builds while shots follow each other and shrinks once
-//!   the weapon rests); recoil climbs the view up in a random pattern and stays there
-//!   for the player to pull down (`fnv_combat::spread::Kick`) [design]. They are
+//!   the weapon rests); with Camera Recoil on (off by default) recoil climbs the view up in
+//!   a random pattern and stays there for the player to pull down (`fnv_combat::spread::Kick`) [design]. They are
 //!   drawn from the muzzle of the held weapon ([`WeaponAnim::muzzle`], the model's
 //!   `ProjectileNode`), closing on the view ray by the point aimed at; in third person a
 //!   shot with something between the muzzle and that point leaves the muzzle instead
@@ -185,6 +185,8 @@ mod session_effects_tests;
 #[cfg(test)]
 mod critical_damage_hit_tests;
 #[cfg(test)]
+mod broken_weapon_tests;
+#[cfg(test)]
 mod world_blood_tests;
 #[cfg(test)]
 mod weapon_sound_bridge_tests;
@@ -293,6 +295,10 @@ pub struct WeaponAnim {
     /// `attackforwardpower`; `fnv_combat::melee`), for the body's clip choice; `None`:
     /// the weapon's attack animation.
     pub swing: Option<String>,
+    /// Counted up when the player's blow was blocked and they recoil (#10777): [`Self::swing`]
+    /// is then the recoil clip's stem (`fnv_actor::player_clips::RECOIL`), played at its own
+    /// speed. Not among [`Self::attacks`]: it is no attack.
+    pub recoils: u32,
     /// Set by the body: the attack stem whose clip [`Self::timing`] was read from.
     pub timed: Option<String>,
     /// Set by combat: an automatic melee weapon's swing is held (`fnv_combat::melee::
@@ -398,6 +404,48 @@ pub struct BlockedBlow {
     /// Damage before and after the block.
     pub damage: f32,
     pub dealt: f32,
+}
+
+/// The player's recoil from a blocked blow (docs/design/combat-ai.md §14.3, #10777): "an actor
+/// is recoiling when their strike is blocked" [documented: GECK wiki Combat Style]. It lasts
+/// its clip and [`RecoilTimes::after`]. Meanwhile no attack starts and no block is held, a press
+/// is dropped, and the player walks as usual; a button held through it makes a power attack
+/// after it [observed: captures `p214fists`, `p214knife`, `p214bat`, 2026-12-30, the
+/// player's own blows]. Changing weapons ends it at once.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct PlayerRecoil {
+    t: f32,
+    /// The clip's length, once the body has read it.
+    len: Option<f32>,
+}
+
+/// How long the player's recoil lasts, seconds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct RecoilTimes {
+    /// The clip's length, where the body has not read it: all six are as long [observed:
+    /// `nif decode`, #10777].
+    clip: f32,
+    /// How long it outlasts the clip of 1.17 s: a blocked blow's recoil took 1.36 s with a
+    /// knife in the mean (1.19 to 1.39), 1.25 s with a bat and 1.22 to 1.25 s with fists
+    /// [observed: captures `p214knife`, `p214bat`, `p214fists`, 2026-12-30].
+    after: f32,
+}
+
+impl RecoilTimes {
+    fn of(w: &WeaponStats) -> RecoilTimes {
+        let one_handed = w.anim_type.as_deref() == Some("Melee (1 Hand)");
+        RecoilTimes { clip: 1.17, after: if one_handed { 0.19 } else { 0.07 } }
+    }
+}
+
+impl PlayerRecoil {
+    /// Run on by `dt`; `clip`: the length of the recoil clip when the body has read it.
+    /// Whether it still goes on.
+    fn step(&mut self, dt: f32, clip: Option<f32>, times: RecoilTimes) -> bool {
+        self.t += dt.max(0.0);
+        self.len = self.len.or(clip.filter(|l| *l > 0.0));
+        self.t < self.len.unwrap_or(times.clip) + times.after
+    }
 }
 
 /// The co-op blocks the host's combat knows of (docs/design/combat-ai.md §14.3): each guest's
@@ -1491,6 +1539,9 @@ pub struct CombatStats {
     /// A co-op guest's: the melee blow about to be relayed is a power attack, which the host
     /// takes with it (set at the blow, taken by the relay).
     pub relay_power: bool,
+    /// Set by co-op on a guest: the host's NPC blocked this player's own ordinary blow, so
+    /// they recoil ([`PlayerRecoil`]).
+    pub own_blow_blocked: bool,
     /// A co-op game's: the centre of the blast about to hit and the way it pushes its target,
     /// which a hit sent to another game takes with it ([`HitMore::hit_pos`]; set and cleared
     /// round the blast's hit, whose own [`HitInfo`] names no place).
@@ -1968,6 +2019,8 @@ pub struct Combat {
     throw_logged: Option<(FormId, u32)>,
     /// The spread perks last logged, with their weapon ([`spread_perks`]).
     spread_perks_logged: Option<(FormId, SpreadPerks)>,
+    /// The player's blow was blocked and they recoil ([`PlayerRecoil`]).
+    recoil: Option<PlayerRecoil>,
     /// The player's flinch (crippled-limbs.md §3): until when no attack starts, when the
     /// last one ended, and its own rolls (the view's kick).
     flinch_until: f32,
@@ -2114,6 +2167,7 @@ impl Combat {
             throw_logged: None,
             spread_perks_logged: None,
             flinch_until: 0.0,
+            recoil: None,
             flinch_end: None,
             flinch_rng: SplitMix(3),
             kick_rng: SplitMix(5),
@@ -2132,6 +2186,29 @@ impl Combat {
     /// player does not walk meanwhile (`crate::player::flinch_holds_walk`).
     pub fn player_flinching(&self) -> bool {
         self.time < self.flinch_until
+    }
+
+    /// Whether the player recoils from a blocked blow ([`PlayerRecoil`]): no attack starts
+    /// meanwhile, and VATS mode's next blow waits.
+    pub fn player_recoiling(&self) -> bool {
+        self.recoil.is_some()
+    }
+
+    /// For tests: the player recoils, or no longer.
+    #[cfg(test)]
+    pub(crate) fn set_test_recoil(&mut self, on: bool) {
+        self.recoil = on.then(PlayerRecoil::default);
+    }
+
+    /// The player's blow was blocked: the swing under way ends and the recoil begins.
+    fn start_recoil(&mut self, anim: &mut WeaponAnim) {
+        // The button counts as let go, so one still held is a new press once it is over.
+        self.swings = Melee::default();
+        self.special_swing = None;
+        self.recoil = Some(PlayerRecoil::default());
+        anim.swing = Some(fnv_actor::player_clips::RECOIL.to_string());
+        anim.recoils = anim.recoils.wrapping_add(1);
+        info!("combat: the player recoils: their blow was blocked");
     }
 
     /// Whether the player's weapon is reloading (a reload, a jam's clearing): it ends a sprint
@@ -2867,7 +2944,8 @@ impl Combat {
     /// (`fnv_game::anim_state`): drawing (0) and putting away (1) as the body says, a
     /// gun's shot by its firing cycle (2 from the pull to the shot and while an automatic
     /// fires on with the trigger held, 3 the frame after, 4 until the cycle is ready
-    /// again), a reload 9, a melee swing 2 until it strikes and 4 after, blocking 7. A
+    /// again), a reload 9, a melee swing 2 until it strikes and 4 after, a blocked blow's
+    /// recoil 8, blocking 7. A
     /// weapon that spends itself (grenades, thrown weapons, mines) reads 5 until it leaves
     /// the hand, 6 the frame after and 4 while the next is drawn (`anim_state::
     /// throw_action`). A round-by-round reload reads 17 while it opens the weapon, 9 for
@@ -2904,6 +2982,9 @@ impl Combat {
             return None;
         }
         if self.melee {
+            if self.recoil.is_some() {
+                return Some(AnimAction::Stagger);
+            }
             if let Some(s) = &self.swings.swing {
                 return swing_action(s.t, s.timing.hit, s.timing.len);
             }
@@ -2936,9 +3017,10 @@ impl Combat {
     }
 
     /// Whether the player holds a block: Block held, fists or a melee weapon ready
-    /// (combat.md §5.4). Co-op sends it as the player's blocking state.
+    /// (combat.md §5.4), and no recoil going on ([`Combat::player_recoiling`]): the stance
+    /// comes when that ends. Co-op sends it as the player's blocking state.
     pub fn player_blocks(&self, aiming: bool, ready: bool) -> bool {
-        self.melee && aiming && ready
+        self.melee && aiming && ready && !self.player_recoiling()
     }
 
     /// The player's melee swing is playing (VATS mode waits for it, vats-mode.md §16.2).
@@ -3649,7 +3731,7 @@ fn disarm(
     mut feedback: ResMut<HitFeedback>,
     mut sim: ResMut<SimState>,
     mut stats: ResMut<CombatStats>,
-    parts: Res<ActorParts>,
+    mut parts: ResMut<ActorParts>,
     (c, mut script): (Res<Combat>, Option<ResMut<ScriptState>>),
     mut hud: Option<ResMut<HudMessage>>,
     mut broken: MessageWriter<WeaponBroken>,
@@ -3683,6 +3765,8 @@ fn disarm(
         match dropped {
             Ok(refs) => {
                 stats.disarmed += 1;
+                // Both arms crippled in one frame disarm once (#10999).
+                parts.weapon_left(actor);
                 let dropped = refs.first().copied();
                 if actor == FormId::PLAYER_REF {
                     if let Some(h) = hud.as_deref_mut() {
@@ -4307,6 +4391,7 @@ fn sync_equipment(c: &mut Combat, sim: &mut SimState, anim: &mut WeaponAnim, kee
     c.ammo = None;
     c.melee = false;
     c.swings.reset();
+    c.recoil = None;
     anim.swing = None;
     let Some(id) = weapon else {
         anim.attack = None;
@@ -5237,15 +5322,18 @@ pub(crate) fn fire(
     c.time += dt;
     // The view's kick of the last shots, with soft recoil, comes in over a moment.
     let soft = inertia.as_deref().is_some_and(|i| i.soft_recoil());
+    // Off by default: firing never moves the aim in the original.
+    let climbs = inertia.as_deref().is_some_and(|i| i.camera_recoil);
     let kick_seconds = soft.then_some(crate::inertia::KICK_EASE_SECONDS);
-    let pending = std::mem::take(&mut c.kick_left);
+    // Switched off mid-kick, the rest of it is dropped.
+    let pending = if climbs { std::mem::take(&mut c.kick_left) } else { [0.0; 2] };
     let turned;
     (c.kick_left, turned) = ease_kick(&mut player, pending, kick_seconds, dt);
     kick_back(&mut c.kick_back_goal, turned, soft);
     let back_seconds = soft.then_some(crate::inertia::KICK_BACK_SECONDS);
     ease_back(&mut player, &mut c.kick_back_goal, &mut c.kick_back, back_seconds, dt);
-    // Where the gun points: the view, turned by a 3D scope's sway (the view itself sways
-    // otherwise).
+    // Where the gun points: the view, turned by the sway of a scope a code mod draws (the
+    // view itself sways otherwise).
     let gun_dir = lens_sway.as_deref().map_or_else(|| player.look_dir(), |s| s.look_dir(player.heading, player.pitch));
     // The attack clip passed its `Eject` key since the last frame (the casing is thrown
     // below, with the weapon's effects at hand).
@@ -5279,7 +5367,7 @@ pub(crate) fn fire(
         }
     }
     // Bloom shrinks whatever happens, once the weapon has rested for the settle delay.
-    // The recoil's climb stays: pulling the view back down is the player's (owner,
+    // The recoil's climb, where Camera Recoil is on, stays: pulling the view back down is the player's (owner,
     // 2026-10-24).
     let was_settled = c.kick.settled();
     c.kick.recover(&c.tuning, dt);
@@ -5318,7 +5406,7 @@ pub(crate) fn fire(
     if itr_reload {
         c.itr_reload_pending = true;
     }
-    // kNVSE `AllowAttack`: clear the player's current attack/cooldown/flinch lock so
+    // kNVSE `AllowAttack`: clear the player's current attack/cooldown/flinch/recoil lock so
     // the next attack may start at once [documented: GECK wiki AllowAttack; design].
     if allow_attack.contains(&FormId::PLAYER_REF) {
         if let Some(cycle) = c.cycle.as_mut() {
@@ -5327,6 +5415,7 @@ pub(crate) fn fire(
         c.swings.reset();
         anim.swing = None;
         c.flinch_until = 0.0;
+        c.recoil = None;
     }
     if c.melee {
         c.vats_cone = None;
@@ -5874,9 +5963,9 @@ pub(crate) fn fire(
                 // throw (a grenade has no recoil).
                 if vats_shot.is_none() && !c.no_spread && !c.self_ammo {
                     let rng = &mut c.kick_rng;
-                    let kick = c.kick.shot(&c.tuning, &w, cycle.timing.interval, &mut || rng.next_f32());
+                    let kick = c.kick.shot(&c.tuning, &w, cycle.timing.interval, climbs, &mut || rng.next_f32());
                     // With soft recoil its first share shows this frame, the rest over the
-                    // next ones; otherwise all at once, as the original.
+                    // next ones; otherwise all at once.
                     let left = c.kick_left;
                     let (rest, turned) = ease_kick(&mut player, [kick.pitch_deg.to_radians(), kick.yaw_deg.to_radians()], kick_seconds, dt);
                     c.kick_left = [rest[0] + left[0], rest[1] + left[1]];
@@ -6460,11 +6549,15 @@ fn wear_actor_weapon(
     item: FormId,
     points: f32,
     at: V3,
+    parts: Option<&mut ActorParts>,
 ) {
     if actor == FormId::PLAYER_REF || points <= 0.0 || !npc_weapon_wears(forms, item) {
         return;
     }
     let Some(w) = wear_weapon(forms, sim, stats, None, Some(broken), script, actor, item, points, Some(at)) else { return };
+    if let Some(parts) = parts.filter(|_| w.broke) {
+        parts.weapon_left(actor);
+    }
     let e = stats.npc_weapon_wear.entry((actor.0, item.0)).or_insert(NpcWeaponWear { first: w.before, ..NpcWeaponWear::default() });
     e.attacks += 1;
     e.points += (w.before - w.after) * forms.item_health(item) as f32;
@@ -6485,7 +6578,9 @@ fn player_equips(sim: &SimState, item: FormId) -> bool {
 /// A hit landed on the weapon `target` holds (§17): the hit's damage comes off the
 /// weapon's condition; the actor is not hurt [design: the owner's rule, 2026-10-11].
 /// The weapon is the one the renderer put in the hand (`PosedParts::weapon`); when the
-/// simulation's inventory, rolled on its own, lacks it, one is added first [design].
+/// simulation's inventory, rolled on its own, lacks it, one is added first [design]. One
+/// that breaks has left the hand, so the rest of the frame's hits find none
+/// ([`ActorParts::weapon_left`], #10999).
 #[allow(clippy::too_many_arguments)]
 fn strike_weapon(
     forms: &CombatForms,
@@ -6494,7 +6589,7 @@ fn strike_weapon(
     hud: Option<&mut HudMessage>,
     broken: &mut MessageWriter<WeaponBroken>,
     script: Option<&mut ScriptState>,
-    parts: &ActorParts,
+    parts: &mut ActorParts,
     target: FormId,
     points: f32,
     at: V3,
@@ -6509,7 +6604,12 @@ fn strike_weapon(
     }
     stats.weapon_hits += 1;
     match wear_weapon(forms, sim, stats, hud, Some(broken), script, target, item, points, Some(at)) {
-        Some(w) => info!("combat: hit {target}'s {} for {points:.1}: condition {:.1}% -> {:.1}%", item_name(sim, item), w.before * 100.0, w.after * 100.0),
+        Some(w) => {
+            info!("combat: hit {target}'s {} for {points:.1}: condition {:.1}% -> {:.1}%", item_name(sim, item), w.before * 100.0, w.after * 100.0);
+            if w.broke {
+                parts.weapon_left(target);
+            }
+        }
         None => info!("combat: hit {target}'s {} ({item}): it does not wear", item_name(sim, item)),
     }
 }
@@ -6721,14 +6821,15 @@ fn remote_hits(
         if from_guest {
             if let Some(c) = combat.as_deref_mut() {
                 if let Some((left, broken)) = remote_blow_blocked(c, &sim, by, RelayedHit { dealt, ..hit }, &guard) {
-                    if hit.target == FormId::PLAYER_REF {
-                        if broken {
-                            stats.blocks_broken += 1;
-                            info!("combat: {by}'s power attack breaks {}'s block ({dealt:.1}, all dealt)", hit.target);
-                        } else {
-                            stats.blows_blocked += 1;
-                            info!("combat: {} blocks {by}'s blow: {:.1} of {dealt:.1} stopped", hit.target, dealt - left);
-                        }
+                    // The totals are the host player's own guard's; the log has every guest's
+                    // blow that met one, an NPC's too, to set beside the guest's recoils.
+                    let own = u32::from(hit.target == FormId::PLAYER_REF);
+                    if broken {
+                        stats.blocks_broken += own;
+                        info!("combat: {by}'s power attack breaks {}'s block ({dealt:.1}, all dealt)", hit.target);
+                    } else {
+                        stats.blows_blocked += own;
+                        info!("combat: {} blocks {by}'s blow: {:.1} of {dealt:.1} stopped", hit.target, dealt - left);
                     }
                     if dealt > 0.0 {
                         through *= left / dealt;
@@ -6747,9 +6848,11 @@ fn remote_hits(
             _ => Vec::new(),
         };
         // A guest's blast refused above is not named to the game it goes on to, which would
-        // take it as this host's word: only its damage and its weapon go.
+        // take it as this host's word, nor is it a blast to this game's scripts
+        // (`HitInfo::explosion`): only its damage and its weapon go.
         if from_guest && blast.is_none() {
             info.blast = None;
+            info.explosion = false;
         }
         let push = remote_blast_push(&sim, by, &hit);
         // On another player's actor it goes on to that player's game, with its push.
@@ -7694,7 +7797,7 @@ fn melee(
     mut feedback: ResMut<HitFeedback>,
     mut hud: Option<ResMut<HudMessage>>,
     (mut messages, mut pushes, mut broken, mut forced): (MessageWriter<ActorHit>, MessageWriter<ActorPush>, MessageWriter<WeaponBroken>, MessageWriter<ForcedHitReaction>),
-    (parts, limbs): (Res<ActorParts>, Res<PlayerLimbs>),
+    (mut parts, limbs): (ResMut<ActorParts>, Res<PlayerLimbs>),
     (sfx, mut sounds, mut impacts, mut loops): (Option<Res<Sfx>>, MessageWriter<PlaySound>, MessageWriter<ImpactFx>, MessageWriter<LoopSound>),
     (mut vats, mut dm, mut knocks): (Option<ResMut<crate::vats_mode::VatsMode>>, ResMut<crate::dismember::Dismemberment>, MessageWriter<Knockback>),
     (tweaks, mut p2b_hooks): (Option<Res<crate::tweaks::TweakSettings>>, Option<ResMut<crate::codemod_hooks::Phase2bEventQueue>>),
@@ -7705,12 +7808,15 @@ fn melee(
     // VATS mode's swing due now: one tap of Use (vats-mode.md §16.2).
     let vats_tap = vats.as_deref_mut().is_some_and(|v| v.take_swing());
     let was_held = std::mem::take(&mut anim.attack_held);
+    let relayed_blocked = std::mem::take(&mut stats.own_blow_blocked);
     let Some(id) = c.weapon.filter(|_| c.melee) else {
+        c.recoil = None;
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
     };
     if !anim.ready {
         c.swings.reset();
+        c.recoil = None;
         anim.swing = None;
         melee_loop_sound(&mut c.melee_loop, None, &mut loops);
         return;
@@ -7719,6 +7825,20 @@ fn melee(
     let mut w = c.player_stats_session(id, game_ref).expect("weapon present");
     script_weapon_critical_damage(game_ref, id, &mut w);
     script_weapon_on_hit(game_ref, id, &mut w);
+    // A co-op guest's blow, blocked on the host.
+    if relayed_blocked && !w.automatic && c.recoil.is_none() {
+        c.start_recoil(&mut anim);
+    }
+    // A blocked blow's recoil: no attack starts until it is over (#10777).
+    if let Some(r) = c.recoil.as_mut() {
+        let clip = anim.timing.attack_len.filter(|_| anim.timed.as_deref() == Some(fnv_actor::player_clips::RECOIL));
+        if r.step(dt * vats.as_deref().map_or(1.0, |v| v.player_rate()), clip, RecoilTimes::of(&w)) {
+            return;
+        }
+        info!("combat: the player's recoil is over after {:.2} s", r.t);
+        c.recoil = None;
+        anim.swing = None;
+    }
     // The clip the body timed for the swing playing; a new swing runs on the weapon's
     // own timing until the body has read its clip (the next frame).
     // The Modify Attack Speed perks (Slayer, Melee Hacker …) speed the swing as the
@@ -8018,6 +8138,7 @@ fn melee(
                 );
             }
         }
+        let mut recoils = false;
         for (actor, hit) in hits {
             let target = FormId(actor as u32);
             stats.melee_hits += 1;
@@ -8035,7 +8156,7 @@ fn melee(
             let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, FormId::PLAYER_REF, id, Some(target));
             if hit.part == Some(WEAPON_PART) {
                 let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-                strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut broken, script.as_deref_mut(), &parts, target, d.raw, hit.point);
+                strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut broken, script.as_deref_mut(), &mut parts, target, d.raw, hit.point);
                 continue;
             }
             let resist = target_resist(script.as_deref_mut(), &mut sim, target, &w);
@@ -8064,6 +8185,8 @@ fn melee(
                     info!("combat: the player's power attack breaks {target}'s block ({before:.1}, all dealt)");
                 } else {
                     blocked = true;
+                    // Not a blade held in its loop (the Ripper, the Chainsaw): as before.
+                    recoils |= !w.automatic;
                     stats.blows_blocked += 1;
                     info!("combat: {target} blocks the player's blow: {:.1} of {before:.1} stopped", before - d.dealt);
                     c.blocked_blows.push(BlockedBlow { attacker: FormId::PLAYER_REF, blocker: target, damage: before, dealt: d.dealt });
@@ -8171,6 +8294,9 @@ fn melee(
                 ),
                 None => info!("combat: melee hit {target} for {:.1} (no script runtime: not applied)", d.dealt),
             }
+        }
+        if recoils {
+            c.start_recoil(&mut anim);
         }
     }
 }
@@ -8476,7 +8602,7 @@ fn actor_attacks(
     (mut shots, mut blows): (MessageReader<ActorFire>, MessageReader<ActorStrike>),
     (mut fired, mut sounds, mut messages, mut pushes, mut scaled): ActorAttackOut,
     (sfx, second, ws, location): ActorAttackSound,
-    (mut impacts, mut broken, mut knocks): (MessageWriter<ImpactFx>, MessageWriter<WeaponBroken>, MessageWriter<Knockback>),
+    (mut impacts, mut broken, mut knocks, mut parts): (MessageWriter<ImpactFx>, MessageWriter<WeaponBroken>, MessageWriter<Knockback>, Option<ResMut<ActorParts>>),
     (control, anim, player): Guard,
     mut dm: ResMut<crate::dismember::Dismemberment>,
     mut grenade_probe: ResMut<held_grenade_probe::Probe>,
@@ -8601,7 +8727,7 @@ fn actor_attacks(
                 let owned = session_effects::ammo_effects(&c.forms, &chain.ammo_effects, script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game));
                 let effects: Vec<&AmmoEffect> = owned.iter().collect();
                 let points = weapon_wear(&c.rules, script.as_deref(), s.weapon, w, &effects);
-                wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), s.shooter, s.weapon, points, seen_from);
+                wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), s.shooter, s.weapon, points, seen_from, parts.as_deref_mut());
             }
         }
     }
@@ -8754,7 +8880,7 @@ fn actor_attacks(
         // a creature's own attack are no item and do not wear.
         if let (Some(weapon), true) = (b.weapon, b.creature_damage.is_none()) {
             let points = weapon_wear(&c.rules, script.as_deref(), weapon, &w, &[]);
-            wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), b.attacker, weapon, points, b.point);
+            wear_actor_weapon(&c.forms, &mut sim, &mut stats, &mut broken, script.as_deref_mut(), b.attacker, weapon, points, b.point, parts.as_deref_mut());
         }
         let items = hit_items(c, script.as_deref_mut(), &mut sim, &mut stats, b.attacker, b.weapon, b.anim);
         note_hit_point(script.as_deref_mut(), b.target, b.point);
@@ -9019,7 +9145,7 @@ fn fly(
     mut hud: Option<ResMut<HudMessage>>,
     mut messages: MessageWriter<ActorHit>,
     mut pushes: MessageWriter<ActorPush>,
-    (parts, player): (Res<ActorParts>, Option<Res<Player>>),
+    (mut parts, player): (ResMut<ActorParts>, Option<Res<Player>>),
     mut visuals: ResMut<ShotVisuals>,
     anim: Res<WeaponAnim>,
     sfx: Option<Res<Sfx>>,
@@ -10125,7 +10251,7 @@ fn fly(
         let (ap, tp) = hit_perks(script.as_deref_mut(), &mut sim, shooter, id, Some(target));
         if p.part == Some(WEAPON_PART) {
             let d = damage::hit(&c.rules, &c.tuning, &h, &a, &Target::default(), &ap, &NoPerks, roll);
-            strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut effects.3, script.as_deref_mut(), &parts, target, d.raw, p.point);
+            strike_weapon(&c.forms, &mut sim, &mut stats, hud.as_deref_mut(), &mut effects.3, script.as_deref_mut(), &mut parts, target, d.raw, p.point);
             continue;
         }
         // A piece of gore (an exploded part's bits, dismemberment.md §6) is seen hit, no more.
@@ -12049,6 +12175,7 @@ mod tests {
                 throw_logged: None,
                 spread_perks_logged: None,
                 flinch_until: 0.0,
+                recoil: None,
                 flinch_end: None,
                 flinch_rng: SplitMix(3),
                 kick_rng: SplitMix(5),
@@ -12345,6 +12472,7 @@ mod tests {
                 throw_logged: None,
                 spread_perks_logged: None,
                 flinch_until: 0.0,
+                recoil: None,
                 flinch_end: None,
                 flinch_rng: SplitMix(3),
                 kick_rng: SplitMix(5),
@@ -12573,6 +12701,7 @@ mod tests {
             // Put the player in attack cooldown and flinch lock.
             combat.cycle.as_mut().unwrap().phase = Phase::Cooldown { left: 1.2 };
             combat.flinch_until = 5.0;
+            combat.recoil = Some(PlayerRecoil::default());
             anim.swing = Some("attackleft".into());
 
             let mut app = App::new();
@@ -12610,6 +12739,7 @@ mod tests {
             app.update();
             assert_eq!(app.world().resource::<Combat>().cycle.as_ref().unwrap().phase, Phase::Ready);
             assert_eq!(app.world().resource::<Combat>().flinch_until, 0.0);
+            assert!(!app.world().resource::<Combat>().player_recoiling());
             assert_eq!(app.world().resource::<WeaponAnim>().swing, None);
             assert!(app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.take_allow_attack().is_empty());
         }
@@ -12792,6 +12922,7 @@ mod tests {
                 throw_logged: None,
                 spread_perks_logged: None,
                 flinch_until: 0.0,
+                recoil: None,
                 flinch_end: None,
                 flinch_rng: SplitMix(3),
                 kick_rng: SplitMix(5),
@@ -13148,6 +13279,7 @@ mod tests {
                 throw_logged: None,
                 spread_perks_logged: None,
                 flinch_until: 0.0,
+                recoil: None,
                 flinch_end: None,
                 flinch_rng: SplitMix(3),
                 kick_rng: SplitMix(5),
@@ -13350,6 +13482,168 @@ mod tests {
             assert_eq!(total_hits, 1, "post-block swing must land on target");
             assert!(total_sounds >= 1, "post-block hit must play impact sound");
             assert_eq!(attack_lines(&app), 1, "post-block swing must trigger attack line");
+        }
+
+        /// The target holds a guard towards the player.
+        fn guarded_app() -> App {
+            let mut app = make_app(false, false);
+            app.world_mut().resource_mut::<Combat>().guarding.insert(TARGET_REF, [0.0, -1.0]);
+            app
+        }
+
+        fn use_key(app: &mut App, down: bool) {
+            let mut mouse = app.world_mut().resource_mut::<ButtonInput<MouseButton>>();
+            if down {
+                mouse.press(MouseButton::Left);
+            } else {
+                mouse.release(MouseButton::Left);
+            }
+        }
+
+        /// A tap of Use, then on until the player recoils (or not) within a second.
+        fn tap_until_recoil(app: &mut App) -> bool {
+            use_key(app, true);
+            step(app, 0.05);
+            use_key(app, false);
+            (0..20).any(|_| {
+                step(app, 0.05);
+                app.world().resource::<Combat>().player_recoiling()
+            })
+        }
+
+        /// Ends once the body's clip is over: `len` seconds, as the body would report it.
+        fn read_recoil_clip(app: &mut App, len: f32) {
+            let mut anim = app.world_mut().resource_mut::<WeaponAnim>();
+            anim.timed = Some(fnv_actor::player_clips::RECOIL.into());
+            anim.timing.attack_len = Some(len);
+        }
+
+        /// #10777: an ordinary blow on a blocker ends the swing, plays the recoil clip once and
+        /// starts no attack for the clip's length, however often Use is pressed.
+        #[test]
+        fn a_blocked_ordinary_blow_makes_the_player_recoil_for_the_clip() {
+            let mut app = guarded_app();
+            assert!(tap_until_recoil(&mut app));
+            {
+                let (c, anim, stats) = (app.world().resource::<Combat>(), app.world().resource::<WeaponAnim>(), app.world().resource::<CombatStats>());
+                assert_eq!((stats.swings, stats.blows_blocked, stats.blocks_broken), (1, 1, 0));
+                assert_eq!((anim.swing.as_deref(), anim.recoils, anim.attacks), (Some(fnv_actor::player_clips::RECOIL), 1, 1), "a recoil is no attack");
+                assert_eq!(c.player_anim_action(anim, false, false, 0.05), Some(AnimAction::Stagger));
+            }
+            read_recoil_clip(&mut app, 1.5);
+            for i in 0..28 {
+                use_key(&mut app, i % 2 == 0);
+                step(&mut app, 0.05);
+                assert!(app.world().resource::<Combat>().player_recoiling(), "after {i} steps");
+            }
+            use_key(&mut app, false);
+            for _ in 0..3 {
+                step(&mut app, 0.05);
+            }
+            assert!(app.world().resource::<Combat>().player_recoiling(), "a little longer than the clip");
+            step(&mut app, 0.05);
+            let (c, anim) = (app.world().resource::<Combat>(), app.world().resource::<WeaponAnim>());
+            assert!(!c.player_recoiling());
+            assert_eq!((anim.swing.as_deref(), anim.recoils), (None, 1));
+            assert_eq!(app.world().resource::<CombatStats>().swings, 1, "no press of the recoil is kept");
+            assert!(tap_until_recoil(&mut app), "the next blow starts, and is blocked again");
+            assert_eq!(app.world().resource::<WeaponAnim>().recoils, 2);
+        }
+
+        #[test]
+        fn a_one_handed_weapons_recoil_outlasts_its_clip_longer_than_the_others() {
+            let after = |t: &str| RecoilTimes::of(&WeaponStats { anim_type: Some(t.into()), ..Default::default() }).after;
+            assert!(after("Melee (1 Hand)") > after("Melee (2 Hand)"));
+            assert_eq!(after("Melee (2 Hand)"), after("Hand to Hand"));
+            let mut r = PlayerRecoil::default();
+            let times = RecoilTimes { clip: 1.0, after: 0.25 };
+            assert!(r.step(1.2, None, times));
+            assert!(r.step(0.2, Some(2.0), times), "the clip read since is longer");
+            assert!(!r.step(1.0, None, times));
+        }
+
+        /// Without a clip the recoil still ends; Use held through it attacks afterwards.
+        #[test]
+        fn a_recoil_without_a_clip_ends_and_a_held_button_attacks_after_it() {
+            let mut app = guarded_app();
+            assert!(tap_until_recoil(&mut app));
+            use_key(&mut app, true);
+            let mut held = 0;
+            while app.world().resource::<Combat>().player_recoiling() {
+                step(&mut app, 0.05);
+                held += 1;
+                assert!(held < 40, "the recoil never ends");
+            }
+            assert_eq!(app.world().resource::<CombatStats>().swings, 1);
+            for _ in 0..20 {
+                step(&mut app, 0.05);
+            }
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.swings, stats.power_attacks), (2, 1), "held on: a power attack");
+        }
+
+        /// Block held through a recoil: the stance comes when it is over.
+        #[test]
+        fn a_block_begins_only_when_the_recoil_is_over() {
+            let mut app = guarded_app();
+            assert!(app.world().resource::<Combat>().player_blocks(true, true));
+            assert!(tap_until_recoil(&mut app));
+            app.world_mut().resource_mut::<PlayerControl>().aiming = true;
+            let mut held = 0;
+            while app.world().resource::<Combat>().player_recoiling() {
+                assert!(!app.world().resource::<Combat>().player_blocks(true, true));
+                step(&mut app, 0.05);
+                held += 1;
+                assert!(held < 40, "the recoil never ends");
+            }
+            assert!(app.world().resource::<Combat>().player_blocks(true, true));
+        }
+
+        /// A power attack breaks the block, a blow on someone not blocking lands, and one from
+        /// behind the guard passes it: none makes the player recoil.
+        #[test]
+        fn a_power_attack_or_an_unblocked_blow_never_recoils() {
+            let mut app = guarded_app();
+            use_key(&mut app, true);
+            for _ in 0..40 {
+                step(&mut app, 0.05);
+                assert!(!app.world().resource::<Combat>().player_recoiling());
+            }
+            let stats = app.world().resource::<CombatStats>();
+            assert_eq!((stats.power_attacks, stats.blocks_broken, stats.blows_blocked), (1, 1, 0));
+
+            for guard in [None, Some([0.0, 1.0])] {
+                let mut app = make_app(false, false);
+                app.world_mut().resource_mut::<Combat>().guarding.extend(guard.map(|g| (TARGET_REF, g)));
+                assert!(!tap_until_recoil(&mut app), "{guard:?}");
+                assert_eq!(app.world().resource::<CombatStats>().melee_hits, 1);
+                assert_eq!(app.world().resource::<WeaponAnim>().recoils, 0);
+            }
+        }
+
+        /// A blade held in its loop is blocked as before; putting the weapon away ends a recoil.
+        #[test]
+        fn an_automatic_blade_does_not_recoil_and_holstering_ends_a_recoil() {
+            let mut app = guarded_app();
+            app.world_mut().resource_mut::<Combat>().forms.weapons.get_mut(&FISTS).unwrap().automatic = true;
+            assert!(!tap_until_recoil(&mut app));
+            assert!(app.world().resource::<CombatStats>().blows_blocked >= 1);
+
+            let mut app = guarded_app();
+            assert!(tap_until_recoil(&mut app));
+            app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+            step(&mut app, 0.05);
+            assert!(!app.world().resource::<Combat>().player_recoiling());
+        }
+
+        /// Co-op: the host says that its NPC blocked this guest's blow.
+        #[test]
+        fn a_guest_recoils_when_the_host_blocked_its_blow() {
+            let mut app = make_app(false, false);
+            app.world_mut().resource_mut::<CombatStats>().own_blow_blocked = true;
+            step(&mut app, 0.05);
+            assert!(app.world().resource::<Combat>().player_recoiling());
+            assert!(!app.world().resource::<CombatStats>().own_blow_blocked, "taken once");
         }
 
         #[test]

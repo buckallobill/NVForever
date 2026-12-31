@@ -243,8 +243,9 @@ pub enum Opened {
 /// A game's Noise sessions with its peers.
 pub struct Secure {
     me: Identity,
-    /// A host's lobby key (a guest's message 1 for another lobby is ignored); a guest's,
-    /// carried in its message 1.
+    /// A host's lobby key (a guest's message 1 naming a different non-zero lobby is ignored;
+    /// `0` is accepted for direct-IP peers, whose membership is enforced by `Admission` in
+    /// `net.rs`); a guest's, carried in its message 1.
     lobby: Option<u32>,
     sessions: HashMap<u32, Session>,
     by_addr: HashMap<SocketAddr, u32>,
@@ -426,7 +427,8 @@ impl Secure {
         let mut payload = [0u8; 64];
         let Ok(n) = hs.read_message(&body[4..], &mut payload) else { return Opened::Dropped };
         let lobby = if n >= 4 { u32::from_le_bytes(payload[..4].try_into().unwrap()) } else { 0 };
-        // Another lobby's guest asking around its network.
+        // Another lobby's guest asking around its network (`0` means no lobby key / direct-IP,
+        // intentionally accepted here and gated by `Admission` in `net.rs`).
         if lobby != 0 && self.lobby.is_some_and(|k| k != lobby) {
             return Opened::Dropped;
         }

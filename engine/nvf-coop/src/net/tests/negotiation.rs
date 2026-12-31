@@ -9,6 +9,65 @@ fn voice(events: &[Event]) -> bool {
 }
 
 #[test]
+fn line_sources_travel_only_by_agreement() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::LINE_SOURCES);
+    let mut clock = Instant::now();
+    let step = Duration::from_millis(10);
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+    let spoken = LineView { source: LineSource { through: 42, local_subtitles: true }, ..line() };
+    host.set_lines(vec![spoken]);
+    let seen = run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| {
+        seen[1].contains(&Event::Lines(vec![spoken])) && seen[2].contains(&Event::Lines(vec![line()]))
+    });
+    assert!(!seen[1].contains(&Event::Lines(vec![line()])));
+    assert!(!seen[2].contains(&Event::Lines(vec![spoken])));
+    let unagreed = encode(&Msg::Lines { seq: host.world.lines_seq.wrapping_add(1), lines: vec![spoken] });
+    old.handle(&unagreed, addr(1), clock);
+    assert!(!old.take_events().contains(&Event::Lines(vec![spoken])));
+    // A guest cannot send lines to the host, even if it negotiated the feature.
+    let id = new.id().unwrap();
+    let before = host.bad_messages(id);
+    host.handle(&unagreed, addr(2), clock);
+    assert_eq!(host.bad_messages(id), before + 1);
+    assert!(host.guard_stats().dropped.contains(&(Kind::Lines, Reason::HostOnly, 1)));
+    assert!(!host.take_events().contains(&Event::Lines(vec![spoken])));
+    // A late join learns the current source from the next full snapshot.
+    let mut late = guest(&hub, 4);
+    run(&mut [&mut host, &mut new, &mut old, &mut late], &mut clock, step, |seen| {
+        welcomed(&seen[3]) && seen[3].contains(&Event::Lines(vec![spoken]))
+    });
+    let stale = encode(&Msg::Lines { seq: host.world.lines_seq, lines: vec![spoken] });
+    host.set_lines(vec![line()]);
+    clock += step;
+    host.tick(clock);
+    new.tick(clock);
+    assert!(new.take_events().contains(&Event::Lines(vec![line()])));
+    new.handle(&stale, addr(1), clock);
+    assert!(!new.take_events().contains(&Event::Lines(vec![spoken])));
+    host.set_lines(Vec::new());
+    run(&mut [&mut host, &mut new, &mut old, &mut late], &mut clock, step, |seen| {
+        seen[1..].iter().all(|events| events.contains(&Event::Lines(Vec::new())))
+    });
+}
+
+#[test]
+fn a_guest_accepts_plain_lines_from_an_older_host() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    host.offer.without_feature(features::LINE_SOURCES);
+    let mut g = guest(&hub, 2);
+    let mut clock = Instant::now();
+    let step = Duration::from_millis(10);
+    run(&mut [&mut host, &mut g], &mut clock, step, |seen| welcomed(&seen[1]));
+    assert!(!g.supports(addr(1), features::LINE_SOURCES));
+    host.set_lines(vec![LineView { source: LineSource { through: 37, local_subtitles: true }, ..line() }]);
+    run(&mut [&mut host, &mut g], &mut clock, step, |seen| seen[1].contains(&Event::Lines(vec![line()])));
+}
+
+#[test]
 fn radio_actions_follow_each_links_agreement() {
     use crate::action::{Action, ANYONE, AUDIO};
     let radio = |from, blob| Action { game: AUDIO, from, table: 0, blob }.encode().unwrap();
@@ -1552,4 +1611,64 @@ fn an_unagreed_numbered_reward_is_dropped_and_the_stream_goes_on() {
     guest.tick(now);
     let got: Vec<_> = guest.take_events().into_iter().filter_map(|e| if let Event::Reliable { item, .. } = e { Some(item) } else { None }).collect();
     assert_eq!(got, vec![after]);
+}
+
+/// #10905: a guest's cloak reaches the host and the other guests, the host's reaches every
+/// guest, and a build without the lane neither hears nor tells one.
+#[test]
+fn a_cloak_goes_to_every_player_with_the_lane() {
+    let cloaks = |s: &mut Session| s.take_events().into_iter().filter_map(|e| match e {
+        Event::Cloak(c) => Some((c.player, c.chameleon, c.invisibility)),
+        _ => None,
+    }).collect::<Vec<_>>();
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut a, mut b, mut old) = (guest(&hub, 2), guest(&hub, 3), guest(&hub, 4));
+    old.offer.without_feature(features::CLOAK);
+    assert!(!a.send_cloak(75, 0, true), "not let in yet");
+    let now = Instant::now();
+    for g in [&mut a, &mut b, &mut old] {
+        g.tick(now);
+        host.tick(now);
+        g.tick(now);
+    }
+    assert_eq!([a.id(), b.id(), old.id()], [Some(1), Some(2), Some(3)]);
+    let turn = |host: &mut Session, a: &mut Session, b: &mut Session, old: &mut Session| {
+        host.tick(now);
+        for g in [&mut *a, &mut *b, &mut *old] {
+            g.tick(now);
+        }
+        [cloaks(host), cloaks(a), cloaks(b), cloaks(old)]
+    };
+    turn(&mut host, &mut a, &mut b, &mut old);
+    assert!(a.send_cloak(75, 0, true));
+    assert_eq!(turn(&mut host, &mut a, &mut b, &mut old), [vec![(1, 75, 0)], vec![], vec![(1, 75, 0)], vec![]], "once across its copies");
+    assert!(host.send_cloak(0, 1, false));
+    assert_eq!(turn(&mut host, &mut a, &mut b, &mut old), [vec![], vec![(0, 0, 1)], vec![(0, 0, 1)], vec![]]);
+    a.send_cloak(75, 0, true);
+    a.send_cloak(0, 0, true);
+    assert_eq!(turn(&mut host, &mut a, &mut b, &mut old), [vec![(1, 0, 0)], vec![], vec![(1, 0, 0)], vec![]], "the newest only");
+    old.send_cloak(75, 0, true);
+    assert_eq!(turn(&mut host, &mut a, &mut b, &mut old), [vec![], vec![], vec![], vec![]]);
+}
+
+/// A guest tells its own cloak only: one naming another player is dropped.
+#[test]
+fn a_guest_cannot_cloak_another_player() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let mut a = guest(&hub, 2);
+    let now = Instant::now();
+    a.tick(now);
+    host.tick(now);
+    a.tick(now);
+    assert_eq!(a.id(), Some(1));
+    host.take_events();
+    let mut taken = |player| {
+        a.sock_send(&Msg::Cloak(crate::cloak::Cloak { player, seq: 1, chameleon: 75, invisibility: 0 }), addr(1));
+        host.tick(now);
+        host.take_events().iter().any(|e| matches!(e, Event::Cloak(_)))
+    };
+    assert!(!taken(0) && !taken(2));
+    assert!(taken(1), "its own");
 }

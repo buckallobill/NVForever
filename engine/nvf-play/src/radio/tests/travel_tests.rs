@@ -269,7 +269,9 @@ fn a_line_ending_behind_the_screen_waits_for_the_world() {
 }
 
 /// A save loading or the return to the main menu (a cover, a travel's screen turned into
-/// one), and the Esc menu, hold the Pip-Boy as they hold every radio.
+/// one), and the Esc menu, hold the Pip-Boy as they hold every radio. Under the Esc menu,
+/// and as it closes, the place's music stays down; the Radio volume at 0 there lets it
+/// back.
 #[test]
 fn a_cover_and_the_pause_menu_hold_the_pipboy() {
     let (mut app, _files) = app();
@@ -287,8 +289,23 @@ fn a_cover_and_the_pause_menu_hold_the_pipboy() {
     app.insert_resource(Paused(true));
     step(&mut app, 0.1, 1);
     let held_at = clock(&app);
-    step(&mut app, 0.1, 10);
+    for _ in 0..100 {
+        step(&mut app, 0.1, 1);
+        assert!(app.world().resource::<Radio>().pipboy_playing, "the music stays down under the menu");
+    }
     assert_eq!((paused(app.world(), PIPBOY), clock(&app)), (Some(true), held_at));
+    app.insert_resource(Paused(false));
+    for _ in 0..5 {
+        step(&mut app, 0.1, 1);
+        assert!(app.world().resource::<Radio>().pipboy_playing, "and after it");
+    }
+    assert_eq!(paused(app.world(), PIPBOY), Some(false));
+    app.insert_resource(Paused(true));
+    step(&mut app, 0.1, 1);
+    app.init_resource::<crate::audio_out::SoundVolumes>();
+    app.world().resource::<crate::audio_out::SoundVolumes>().set(SoundCategory::Radio, 0.0);
+    step(&mut app, 0.1, 1);
+    assert!(!app.world().resource::<Radio>().pipboy_playing, "the radio turned down to nothing in the menu");
 }
 
 /// Where the station is not received any more it falls silent, behind the screen too.

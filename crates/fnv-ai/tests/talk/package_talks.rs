@@ -547,6 +547,41 @@ fn a_reset_ai_after_a_door_has_the_talk_again() {
     assert!(run_until(&mut s, 10.0, |s| s.talks() == 2), "{:?}", s.events());
 }
 
+/// The end script of the one line of the elder's talk calls ResetAI on her, as each line of
+/// Honest Hearts' arrival does (#9673), and the periodic choice comes before the AI's next
+/// update: the talk that is over does not count as the talk of the package begun afresh, so
+/// she talks again. Before, the choice met the goal the script had just forgotten, and she
+/// said nothing more: the scene stood still, the player's controls held.
+#[test]
+fn a_reset_ai_by_the_talks_line_has_the_talk_again_whenever_the_choice_comes() {
+    let f = fixture();
+    let lines_over = |s: &Sim| s.game.events.iter().any(|e| matches!(e.kind, EventKind::LineEnded { info, .. } if info.0 == I_ELDER[0]));
+    let frame = |s: &mut Sim| {
+        s.game.tick();
+        s.game.update_package(ELDER);
+        s.ai.update(&mut s.game, &s.nav, 0.25);
+    };
+    // The frame the line ends in; the same game again has it in the same one.
+    let mut s = elder_sim(&f);
+    let last = (0..800).find(|_| {
+        frame(&mut s);
+        lines_over(&s)
+    });
+    let last = last.expect("the line ends");
+    let mut s = elder_sim(&f);
+    (0..last).for_each(|_| frame(&mut s));
+    assert!(s.game.in_actor_conversation(ELDER) && !lines_over(&s));
+    // As in the line's end script: the reset, then the talk is over, then the choice, then
+    // the AI.
+    call(&mut s, "ResetAI", ELDER, &[]);
+    frame(&mut s);
+    assert!(lines_over(&s));
+    (0..400).for_each(|_| frame(&mut s));
+    let said_first = said(&s).iter().filter(|l| **l == (ELDER, I_ELDER[0])).count();
+    // Once more, and no more than that.
+    assert_eq!((said_first, s.agent(R_ELDER).talk), (2, Some(Talking::Done)), "{:?} {:?}", said(&s), s.events());
+}
+
 // ---- a talk through a talking activator (#10301) ------------------------------------------
 
 /// The player's conversation with the doctor, held through `through`, is over.

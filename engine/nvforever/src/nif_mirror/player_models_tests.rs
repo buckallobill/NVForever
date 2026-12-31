@@ -41,7 +41,7 @@ fn rig(world: &mut World, root_name: &str, x: f32) -> (Entity, ActorRig) {
     })
 }
 
-fn call(app: &mut App, name: &str, args: &[XVal]) -> XVal {
+pub(super) fn call(app: &mut App, name: &str, args: &[XVal]) -> XVal {
     fnv_extender::nvse::call(&mut app.world_mut().resource_mut::<TestGame>().0,
         &RunCtx::default(), name, Some(FormId::PLAYER_REF), args).unwrap().unwrap()
 }
@@ -137,7 +137,7 @@ fn naming_fixture() -> (App, crate::outfits::tests::TestFiles, NamedRig, NamedRi
     (app, files, third, first)
 }
 
-fn unpublished_fixture() -> (App, crate::outfits::tests::TestFiles, NamedRig, NamedRig) {
+pub(super) fn unpublished_fixture() -> (App, crate::outfits::tests::TestFiles, NamedRig, NamedRig) {
     let (mut app, files) = crate::outfits::tests::asset_fixture();
     let forms = Box::leak(Box::<fnv_sim::FormStore>::default());
     let refs = Box::leak(Box::<fnv_sim::RefTable>::default());

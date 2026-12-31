@@ -1,0 +1,18 @@
+[[scenario]]
+name = "coop-story-scene-brings-far-guest"
+source = "issue #9673 (docs/design/coop-shared-progress.md §6): Zion's arrival (NVDLC02MQ00 stage 100) moves the host and holds its controls until Jed greets it, and his greeting waits for every player; a guest in another worldspace was left where it was, so the scene never went on"
+note = "the host in the Goodsprings store, a guest with no window out in the Mojave (another place). It cannot travel, so Jed's greeting is not expected here: a run with two games showed that part (the pull request of #9673). No story guard sets the stage any more. Not in the area coop: the fallback rule for co-op files no scenario names is full (50, tools/smoke/fallback.toml), and paths names the files this one is for"
+areas = ["quests"]
+paths = ["engine/nvforever/src/coop/replication.rs", "engine/nvforever/src/coop/scene.rs", "crates/fnv-game/src/coop.rs", "crates/fnv-game/src/functions/refs.rs", "crates/fnv-game/src/functions/player.rs"]
+env = { NVF_PLAY_TEST_COOP = "on", NVF_COOP_HOST = "27957", NVF_COOP_SIGNAL = "local", NVF_COOP_TEST_GUEST = "SmokeGuest", NVF_PLAY_TEST_LOBBY = "10:admit,13:admit,16:admit", NVF_COOP_TEST_GUEST_AT = "000DA726:-68375:4800:8352", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "26:setstage NVDLC02MQ00 100;26.5:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 45
+order = [[
+  { re = 'co-op test guest: SmokeGuest welcomed as player', label = "the test guest joins" },
+  "NVDLC02MQ00 stage 100 set",
+  { re = 'a script moved the host to .*: a story scene holds it: player 2 go with it', label = "the guest in the Mojave is brought along" },
+]]
+forbid = [
+  { text = "story guard", label = "no guard sets the stage" },
+  { text = "panicked", label = "no panic" },
+]

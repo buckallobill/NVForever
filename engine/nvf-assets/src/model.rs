@@ -429,6 +429,8 @@ pub struct RigShape {
     pub look: (String, [f32; 3], f32, f32),
     /// Its stored refraction strength (0 unless it refracts).
     pub refraction: f32,
+    /// As [`PreparedShape::external_emittance`].
+    pub external_emittance: bool,
     /// A clip of the rig drives the shape's material.
     pub animated: bool,
     /// [design, #2685] Manager morphs bound by sequence name, sampled per instance.
@@ -744,6 +746,8 @@ fn material_tracks_of_own(file: &NifFile, dec: &Decoded, inactive: bool) -> Vec<
             "NiAlphaController" => MaterialTarget::Alpha,
             // The emissive colour (TC_SELF_ILLUM, 3) [documented: nif.xml MaterialColor];
             // the other colours are not drawn from the material here.
+            // One that only holds a black colour black drives nothing (#3035).
+            "NiMaterialColorController" if crate::nif_spawn::restates_black(file, dec, prop, i as i32) => continue,
             "NiMaterialColorController" if c.int("target_color") == Some(3) => MaterialTarget::SelfIllum,
             "BSMaterialEmittanceMultController" => MaterialTarget::EmissiveMult,
             _ => continue,
@@ -1133,6 +1137,15 @@ pub struct ModelCache {
 }
 
 impl ModelCache {
+    /// Supply the prepared attachment and its Prn links without a game archive.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_idle_model(&mut self, path: &str, idle: u32, model: PreparedModel, parents: HashMap<String, String>) {
+        let path = fnv_vfs::normalize(path);
+        self.map.insert(format!("{path}|actor-idle-{idle:08x}"), Some(Arc::new(model)));
+        self.node_strings.insert((path, "prn".into()), Arc::new(parents));
+    }
+
     pub fn billboard(&self, id: u32) -> Option<Option<MeshAndMaterial>> {
         self.billboards.get(&id).cloned()
     }
@@ -2875,7 +2888,7 @@ fn prepare_unguarded(sink: &mut impl ModelSink, path: &str, asked: Asked<'_>, sh
                 let animated = animated_shapes.contains(&shape_name);
                 let (e, m) = props.emissive_parts();
                 let look = (shape_name.clone(), e, m, props.alpha_part());
-                r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), animated, morph: managed_morph, block: o.block as u32 });
+                r.shapes.push(RigShape { node, mesh, material: material.clone(), skin, look, refraction: props.refraction_part(), external_emittance: props.external_emittance(), animated, morph: managed_morph, block: o.block as u32 });
             }
         }
         // A shape only a visibility track shows is the rig's alone.

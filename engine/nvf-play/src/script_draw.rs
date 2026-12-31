@@ -424,8 +424,11 @@ pub(crate) fn sync(
                                 commands.entity(r).insert(ScriptDrawnLoose { reference: id, path: d.path.clone(), nodes: nodes.clone() });
                             }
                             commands.entity(r).insert(crate::RefNodes { reference: id, nodes });
-                            for e in &drawn {
+                            for (e, s) in drawn.iter().zip(&rig.shapes) {
                                 commands.entity(*e).insert(RefVisual(id));
+                                if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance && !s.animated) {
+                                    commands.entity(*e).insert(WantsEmittance(x));
+                                }
                             }
                             drawn.len()
                         }

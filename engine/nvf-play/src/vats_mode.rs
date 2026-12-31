@@ -221,6 +221,16 @@ pub fn melee_feet(phys: &mut PhysState, mark: [f32; 3], spot: [f32; 3]) -> Optio
     Some([spot[0], spot[1], hit.point[2]])
 }
 
+/// An actor swung at has stepped away when it is this much farther off than when that swing
+/// began, units: more than a body shifts in its idle (§16.2) [design].
+const STEP_AWAY: f32 = 16.0;
+
+/// Whether the actor of the swing before, which stood `stood` units off across the ground as
+/// that swing began, has stepped away: the player is then put beside it again (#10923).
+fn stepped_away(stood: Option<f32>, across: f32) -> bool {
+    stood.is_some_and(|s| across > s + STEP_AWAY)
+}
+
 /// Between two throws, game seconds (§16.3) [design].
 pub const THROW_INTERVAL: f32 = 0.35;
 /// The mode stays, its time slowed, while an explosive it sent is on its way to its mark
@@ -470,6 +480,9 @@ pub struct VatsMode {
     swing_now: bool,
     striking: Option<usize>,
     closing: Option<usize>,
+    /// The swing being made: its actor, how far off across the ground it stood as the swing
+    /// began, and whether that was within reach (§16.2).
+    swung_at: Option<(u32, f32, bool)>,
     /// Real seconds (`Time<Real>`) when marking began, and when the look began to go.
     entered_at: Option<f64>,
     left_at: Option<f64>,
@@ -537,7 +550,7 @@ pub struct VatsMode {
     /// The view before the First Person V.A.T.S. tweak took the firing into first
     /// person, given back when the mode ends.
     pov_before: Option<crate::control::Pov>,
-    /// The hit rolls' generator (seeded, so a run repeats), the crit/dismember pre-roll
+    /// The hit rolls' generator (`crate::roll_seed`), the crit/dismember pre-roll
     /// generator (kept separate so hit-roll sequences are unchanged), and this stay's hits
     /// and misses.
     rng: Option<SplitMix>,
@@ -1453,7 +1466,9 @@ impl VatsMode {
 
     /// The melee mark being swung at: its actor, its point now, how close across the
     /// ground it must be for the blow to land on it (the weapon's reach plus
-    /// [`CLOSE_SLACK`]) (§16.2), and whether the hit roll lets it land (§17.4).
+    /// [`CLOSE_SLACK`]; any distance for a rolled hit whose swing began within that, as the
+    /// mark may walk off while the clip plays) (§16.2), and whether the hit roll lets it land
+    /// (§17.4).
     pub fn melee_mark(&self) -> Option<(u32, [f32; 3], f32, bool)> {
         // Real time: the lit part, when it is within the swing's reach (vats-mode.md §22).
         if let Some(rt) = self.rt.as_ref() {
@@ -1464,7 +1479,10 @@ impl VatsMode {
         }
         let w = self.weapon.as_ref().filter(|w| w.style == AttackStyle::Melee)?;
         let i = self.striking?;
-        Some((self.queue.marks().get(i)?.target.0, self.spots.get(i)?.point, w.melee_reach + CLOSE_SLACK, self.blow_lands))
+        let target = self.queue.marks().get(i)?.target.0;
+        let in_reach = self.blow_lands && self.swung_at.is_some_and(|(at, _, close)| at == target && close);
+        let close = if in_reach { f32::INFINITY } else { w.melee_reach + CLOSE_SLACK };
+        Some((target, self.spots.get(i)?.point, close, self.blow_lands))
     }
 
     /// Take the pre-rolled critical hit roll in `[0, 1)` once for the marked target of the
@@ -1590,7 +1608,7 @@ impl VatsMode {
     /// Draw a hit roll at `chance` percent without recording hit/miss stats yet (used when
     /// Classic VATS pre-rolls a mark before its `Shoot` camera).
     fn peek_roll(&mut self, chance: f32) -> (f32, bool) {
-        let u = self.rng.get_or_insert(SplitMix(0x7A75_4D0D)).next_f32();
+        let u = self.rng.get_or_insert_with(|| crate::roll_seed::generator(0x7A75_4D0D)).next_f32();
         let hit = forced_roll().unwrap_or_else(|| rolled_hit(chance, u));
         (u * 100.0, hit)
     }
@@ -1615,12 +1633,12 @@ impl VatsMode {
 
     /// A number in `[0, 1)` from the separate crit/dismember pre-roll generator.
     fn next_crit_roll(&mut self) -> f32 {
-        self.crit_rng.get_or_insert(SplitMix(0xC817_5475)).next_f32()
+        self.crit_rng.get_or_insert_with(|| crate::roll_seed::generator(0xC817_5475)).next_f32()
     }
 
     /// Two numbers in [0, 1) for where a miss goes.
     fn two(&mut self) -> (f32, f32) {
-        let r = self.rng.get_or_insert(SplitMix(0x7A75_4D0D));
+        let r = self.rng.get_or_insert_with(|| crate::roll_seed::generator(0x7A75_4D0D));
         (r.next_f32(), r.next_f32())
     }
 
@@ -2806,6 +2824,7 @@ fn end(v: &mut VatsMode, why: &str, sounds: &mut Sounds) {
     v.swing_now = false;
     v.striking = None;
     v.closing = None;
+    v.swung_at = None;
     if matches!(was, Phase::Marking | Phase::Firing) {
         // Accepting has played the leaving sound already (§10).
         if was == Phase::Marking {
@@ -3723,7 +3742,7 @@ fn barred_for(melee: bool, mut script: Option<&mut ScriptState>, sim: &mut SimSt
         return Err(Bar::NoTarget("SetVATSTargetable 0"));
     }
     // A cloaked actor (Invisibility or Chameleon at least 1: a Stealth Boy, a Nightkin's
-    // cloak) is not marked unless the player has Enhanced Sensors, whose entry point 69 Has
+    // cloak; another player by their own game's word, #10926) is not marked unless the player has Enhanced Sensors, whose entry point 69 Has
     // Improved Detection gives "VATS targeting of cloaked enemies" [documented: GECK wiki
     // Perk entry points; hypothesis: the actor values are what "cloaked" reads]
     // (perk-entry-points.md §13).
@@ -3731,8 +3750,7 @@ fn barred_for(melee: bool, mut script: Option<&mut ScriptState>, sim: &mut SimSt
     if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
         let (c, sensors, never) = crate::script::with_world(rt, sim, |rt| {
             let g = &mut rt.game;
-            let av = |g: &mut fnv_game::Game, v: u16| fnv_game::functions::actor_value_capped(g, FormId(actor), v);
-            let cloaked = av(g, fnv_game::detection::INVISIBILITY) >= 1.0 || av(g, fnv_game::detection::CHAMELEON) >= 1.0;
+            let cloaked = g.is_cloaked(FormId(actor));
             (cloaked, cloaked && g.player_has_entry(fnv_game::perks::HAS_IMPROVED_DETECTION), g.vats_untargetable(FormId(actor)))
         });
         if let Some(why) = never {
@@ -4920,10 +4938,20 @@ fn start_mark(v: &mut VatsMode, i: usize, script: Option<&mut ScriptState>, sim:
 fn melee_step(v: &mut VatsMode, dt: f32, combat: &Combat, mut script: Option<&mut ScriptState>, sim: &mut SimState, phys: &mut PhysState, player: &mut Player, control: &PlayerControl, sounds: &mut Sounds) {
     let Some(Run::Melee(run)) = v.run.as_mut() else { return };
     let i = run.current.min(run.marks.saturating_sub(1));
+    // Recoiling from a blocked blow, the player cannot swing: the queue waits, or the next
+    // tap of Use would be lost. The recoil ends by itself (`Combat::player_recoiling`, #10777).
+    if combat.player_recoiling() {
+        if let Some(p) = v.spots.get(i).map(|s| s.point).filter(|_| v.striking == Some(i)) {
+            face(player, control, p);
+        }
+        return;
+    }
     let eye = player.eye();
     let across = v.spots.get(i).map_or(f32::INFINITY, |s| ((s.point[0] - eye[0]).powi(2) + (s.point[1] - eye[1]).powi(2)).sqrt());
-    let close = across <= v.weapon.as_ref().map_or(0.0, |w| w.melee_reach) + CLOSE_SLACK;
-    let action = run.step(dt, close, combat.player_swinging());
+    let reached = across <= v.weapon.as_ref().map_or(0.0, |w| w.melee_reach) + CLOSE_SLACK;
+    // The player closes in again on an actor that walked off during the swing before.
+    let stood = v.swung_at.filter(|s| v.closing != Some(i) && v.queue.marks().get(i).is_some_and(|m| m.target.0 == s.0)).map(|s| s.1);
+    let action = run.step(dt, reached && !stepped_away(stood, across), combat.player_swinging());
     match action {
         Some(MeleeAction::Approach(i)) => {
             let Some(s) = v.spots.get(i) else { return };
@@ -4966,6 +4994,7 @@ fn melee_step(v: &mut VatsMode, dt: f32, combat: &Combat, mut script: Option<&mu
                 s.landed = Some(hit);
             }
             v.swing_now = true;
+            v.swung_at = Some((v.queue.marks()[i].target.0, across, reached));
             v.striking = Some(i);
             v.shooting = Some(i);
             v.fired += 1;
@@ -8153,6 +8182,141 @@ End)"#,
             assert!(v.run.as_ref().is_some_and(Run::all_fired), "kill={kill}: melee_step must advance on pace (0.5 * 4.0 = 2.0 >= SWING_LIMIT)");
             assert_eq!(v.phase, Phase::Firing, "kill={kill}: still waiting AFTER_LAST or kill cam");
         }
+    }
+
+    /// A game around `vats` for the firing's own frames.
+    fn melee_app(vats: VatsMode) -> App {
+        use crate::camera_hooks::KillCamState as KillCam;
+
+        let script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let g = &script.rt.as_ref().unwrap().game;
+            (g.world.forms, g.world.placed)
+        };
+        let sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .init_resource::<Time>()
+            .insert_resource(State::new(PlayState::Playing))
+            .insert_resource(VatsStyle::Classic)
+            .init_resource::<VatsSlowdown>()
+            .insert_resource(KillCam::default())
+            .insert_resource(vats)
+            .insert_resource(Combat::from_forms(fnv_combat::CombatForms::default()))
+            .init_resource::<WeaponAnim>()
+            .init_resource::<ActorParts>()
+            .insert_resource(sim)
+            .insert_resource(script)
+            .insert_resource(PhysState::default())
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .insert_resource(PlayerControl { weapon_out: true, ..Default::default() })
+            .init_resource::<ControlLocks>()
+            .init_resource::<HudMessage>()
+            .add_message::<PlaySound>()
+            .add_message::<LoopSound>()
+            .add_message::<ActorFire>()
+            .add_systems(Update, update);
+        app
+    }
+
+    /// A Classic queue of two swings at one actor, 40 units off, the first being made.
+    fn two_swings() -> VatsMode {
+        let mut run = MeleeRun::new(2, MeleeLimits { approach: APPROACH_LIMIT, swing: SWING_LIMIT, after: AFTER_LAST });
+        assert_eq!(run.step(0.0, true, false), Some(MeleeAction::Swing(0)));
+        let mut vats = VatsMode { phase: Phase::Firing, style: VatsStyle::Classic, queue: MarkQueue::new(40.0, 1, 10), weapon: None, run: Some(Run::Melee(run)), started: 1, fired: 1, striking: Some(0), ..Default::default() };
+        for _ in 0..2 {
+            vats.queue.push(FormId(0x550), None, f32::INFINITY).unwrap();
+            vats.spots.push(Spot { point: [40.0, 0.0, 60.0], ..Default::default() });
+        }
+        vats
+    }
+
+    /// One frame of `secs`: the mark the queue is at.
+    fn melee_frame(app: &mut App, secs: f32) -> usize {
+        use std::time::Duration;
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(secs));
+        app.world_mut().resource_mut::<Time>().advance_by(Duration::from_secs_f32(secs));
+        app.update();
+        match &app.world().resource::<VatsMode>().run {
+            Some(Run::Melee(r)) => r.current,
+            _ => panic!("the melee run goes on"),
+        }
+    }
+
+    /// #10777: while the player recoils from a blocked blow the queue waits, however long,
+    /// and goes on to its next mark after it.
+    #[test]
+    fn a_blocked_blow_holds_the_melee_queue_until_the_recoil_is_over() {
+        let mut app = melee_app(two_swings());
+        app.world_mut().resource_mut::<Combat>().set_test_recoil(true);
+        for _ in 0..4 {
+            assert_eq!(melee_frame(&mut app, SWING_LIMIT), 0, "no tap of Use is spent on a recoil");
+        }
+        app.world_mut().resource_mut::<Combat>().set_test_recoil(false);
+        assert_eq!(melee_frame(&mut app, SWING_LIMIT + 0.1), 1, "then the next mark");
+    }
+
+    /// #10923: an actor that walked off during a swing is closed in on again before the
+    /// next, though still within reach; one that stood still is swung at from where the
+    /// player is.
+    #[test]
+    fn the_player_closes_in_again_on_an_actor_that_stepped_away() {
+        assert!(!stepped_away(None, 100.0), "the first swing, or another actor");
+        assert!(!stepped_away(Some(57.0), 57.0 + STEP_AWAY));
+        assert!(stepped_away(Some(57.0), 128.0), "the player's log");
+
+        // No weapon in the test's hand: the reach is `CLOSE_SLACK` alone, and both are in it.
+        for (at, closes) in [(20.0, None), (50.0, Some(1))] {
+            let mut v = two_swings();
+            v.swung_at = Some((0x550, 20.0, true));
+            v.spots[1].point[0] = at;
+            let mut app = melee_app(v);
+            assert_eq!(melee_frame(&mut app, SWING_LIMIT + 0.1), 1, "the first swing is over");
+            for _ in 0..3 {
+                melee_frame(&mut app, 0.01);
+            }
+            let v = app.world().resource::<VatsMode>();
+            assert_eq!(v.closing, closes, "{at} units off");
+            assert_eq!(v.striking, Some(1), "and the second swing is made");
+        }
+    }
+
+    /// #10923: a rolled hit lands though its mark walked past the reach while the clip
+    /// played; a swing begun out of reach, or a roll that missed, has the reach alone.
+    #[test]
+    fn a_rolled_blow_follows_a_mark_that_walks_off_during_the_swing() {
+        let close = |lands, began: Option<(u32, f32, bool)>| {
+            let mut v = two_swings();
+            v.weapon = Some(InHand { id: FormId(1), reach: MELEE_MARK_REACH, style: AttackStyle::Melee, melee_reach: 75.0, sight_fov: 0.0, skill: 50.0, hit: HitTuning::default(), special: None });
+            v.blow_lands = lands;
+            v.swung_at = began;
+            v.melee_mark().unwrap().2
+        };
+        let reach = 75.0 + CLOSE_SLACK;
+        assert_eq!(close(true, Some((0x550, 100.0, true))), f32::INFINITY);
+        assert_eq!(close(true, Some((0x550, 300.0, false))), reach);
+        assert_eq!(close(false, Some((0x550, 100.0, true))), reach);
+        assert_eq!(close(true, Some((0x551, 100.0, true))), reach, "another actor's swing");
+    }
+
+    /// #10926: another player cloaked in their own game is no target, as a cloaked enemy
+    /// is none, until the cloak ends.
+    #[test]
+    fn a_cloaked_player_is_not_marked() {
+        const OTHER: u32 = 0x550;
+        let mut script = ScriptState::over_no_plugins();
+        let (forms, refs) = {
+            let g = &script.rt.as_ref().unwrap().game;
+            (g.world.forms, g.world.placed)
+        };
+        let mut sim = SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        assert_eq!(barred_for(false, Some(&mut script), &mut sim, OTHER), Ok(false));
+        script.rt.as_mut().unwrap().game.coop_cloaked.insert(FormId(OTHER));
+        assert_eq!(barred_for(false, Some(&mut script), &mut sim, OTHER), Err(Bar::Cloaked));
+        assert_eq!(barred_for(false, Some(&mut script), &mut sim, OTHER + 1), Ok(false), "the others are");
+        script.rt.as_mut().unwrap().game.coop_cloaked.clear();
+        assert_eq!(barred_for(false, Some(&mut script), &mut sim, OTHER), Ok(false));
     }
 
     #[test]

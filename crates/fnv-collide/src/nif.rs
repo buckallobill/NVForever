@@ -182,8 +182,9 @@ fn material(s: &Struct) -> u32 {
 /// A stored 4×4 matrix as rigid placement plus uniform scale: translation from elements
 /// 12–14, the upper 3×3 stored column by column [observed: vertex-level fits,
 /// collision.md §3]. Some matrices carry a uniform scale in the 3×3 part (1/7, all over
-/// MOPP trees [observed]); it is factored out so that the `Iso` stays a rotation, and the
-/// caller applies it to the child shape. `None` for a non-uniform or degenerate 3×3.
+/// MOPP trees [observed]); it is not a scale of the child shape, and the rotation is the
+/// one [`rotation_of_scaled`] reads (collision.md §3, #9489). Returns the placement and
+/// the scale found. `None` for a non-uniform or degenerate 3×3.
 pub fn iso_from_mat44(m: &[f32; 16]) -> Option<(Iso, f32)> {
     let r = [m[0], m[4], m[8], m[1], m[5], m[9], m[2], m[6], m[10]];
     let col = |j: usize| (r[j] * r[j] + r[3 + j] * r[3 + j] + r[6 + j] * r[6 + j]).sqrt();
@@ -203,7 +204,38 @@ pub fn iso_from_mat44(m: &[f32; 16]) -> Option<(Iso, f32)> {
     if det <= 0.0 {
         return None;
     }
-    Some((Iso { translation: [m[12], m[13], m[14]], rotation: r.map(|v| v / a) }, a))
+    let rotation = if (a - 1.0).abs() > 1e-3 { rotation_of_scaled(&r) } else { r.map(|v| v / a) };
+    Some((Iso { translation: [m[12], m[13], m[14]], rotation }, a))
+}
+
+/// The rotation the original gives a 3×3 (row by row) that carries a scale: the 3×3 turned
+/// into a quaternion as if it were a plain rotation, the scale still in it, and that
+/// normalised. A matrix without a turn stays without one; one with a turn comes out at
+/// another angle than the stored one [observed: where the player is held at the fences of
+/// Higgs Village, collision.md §3, #9489; that a quaternion is the reason is a hypothesis].
+fn rotation_of_scaled(r: &[f32; 9]) -> [f32; 9] {
+    let at = |row: usize, col: usize| r[3 * row + col];
+    let trace = at(0, 0) + at(1, 1) + at(2, 2);
+    let mut q = [0.0f32; 4];
+    if trace > 0.0 {
+        let s = (trace + 1.0).sqrt();
+        q[3] = s / 2.0;
+        for (i, v) in q.iter_mut().take(3).enumerate() {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            *v = (at(k, j) - at(j, k)) / (2.0 * s);
+        }
+    } else {
+        // The largest diagonal element leads, so the root is of 1 or more.
+        let i = (0..3).max_by(|&a, &b| at(a, a).total_cmp(&at(b, b))).unwrap_or(0);
+        let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+        let s = (1.0 + at(i, i) - at(j, j) - at(k, k)).sqrt();
+        q[i] = s / 2.0;
+        q[j] = (at(j, i) + at(i, j)) / (2.0 * s);
+        q[k] = (at(k, i) + at(i, k)) / (2.0 * s);
+        q[3] = (at(k, j) - at(j, k)) / (2.0 * s);
+    }
+    let n = q.iter().map(|v| v * v).sum::<f32>().sqrt();
+    quat_to_rot(q.map(|v| v / n))
 }
 
 struct Walk<'a> {
@@ -312,12 +344,15 @@ impl Walk<'_> {
             "bhkTransformShape" | "bhkConvexTransformShape" => {
                 let m: [f32; 16] = s.floats("transform")?.try_into().ok()?;
                 self.mats.push(m);
-                let Some((iso, scale)) = iso_from_mat44(&m) else {
+                let Some((iso, _scale)) = iso_from_mat44(&m) else {
                     self.problems.push(format!("transform matrix in block {i} is not rotation × uniform scale"));
                     return None;
                 };
                 let child = self.shape(s.block_ref("shape")?)?;
-                let child = if (scale - 1.0).abs() > 1e-6 { child.scaled(scale) } else { child };
+                // The child is in Havok units already, as everywhere else: a scale of 1/7 in
+                // the matrix does not shrink it. With it dropped the shape has the size and
+                // place of the visible mesh; applied, a wall was a brick in its middle
+                // [observed: collision.md §3, #9489; in the game, at a fence].
                 Some(Shape::Compound { children: vec![(iso, child)] })
             }
             "bhkMoppBvTreeShape" => self.shape(s.block_ref("shape")?),
@@ -869,6 +904,24 @@ mod tests {
         assert_eq!(vertices, vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 20.0, 0.0]]);
     }
 
+    #[test]
+    fn a_scale_in_a_transform_shapes_matrix_does_not_shrink_its_child() {
+        // No turn, times 1/7, moved by (1, 2, 3): the child keeps its own size.
+        let k = 1.0 / 7.0;
+        let m = vec![k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 0.0, 0.0, 0.0, k, 0.0, 1.0, 2.0, 3.0, 0.0];
+        let (raw, dec) = blocks(vec![
+            ("bhkTransformShape", vec![("transform", Value::Floats(m)), ("shape", Value::Ref(1))]),
+            ("bhkMoppBvTreeShape", vec![("shape", Value::Ref(2))]),
+            ("bhkBoxShape", vec![("dimensions", Value::Floats(vec![14.0, 21.0, 28.0]))]),
+        ]);
+        let mut w = walk(&raw, &dec);
+        let Some(Shape::Compound { children }) = w.shape(0) else { panic!("a placed child") };
+        let [(iso, child)] = &children[..] else { panic!("one child") };
+        assert_eq!(*child, Shape::Box { half_extents: [14.0, 21.0, 28.0] });
+        assert_eq!(*iso, Iso { translation: [1.0, 2.0, 3.0], ..Iso::IDENTITY });
+        assert!(w.problems.is_empty(), "{:?}", w.problems);
+    }
+
     fn sim(t: [f32; 3]) -> Similarity {
         Similarity { iso: Iso { translation: t, rotation: Iso::IDENTITY.rotation }, scale: 1.0 }
     }
@@ -966,14 +1019,6 @@ mod tests {
         let (iso, s) = iso_from_mat44(&m).unwrap();
         assert_eq!((iso.translation, s), ([1.0, 2.0, 3.0], 1.0));
         assert_eq!(iso.apply([1.0, 0.0, 0.0]), [1.0, 3.0, 3.0]);
-        // A uniform scale of 1/7 in the 3×3 part is factored out.
-        let k = 1.0 / 7.0;
-        let mut ms = m;
-        for i in [0, 1, 2, 4, 5, 6, 8, 9, 10] {
-            ms[i] *= k;
-        }
-        let (iso, s) = iso_from_mat44(&ms).unwrap();
-        assert!((s - k).abs() < 1e-7 && (iso.rotation[3] - 1.0).abs() < 1e-6);
         // A non-uniform scale, a shear and a mirror are refused.
         let mut bad = m;
         bad[1] = 2.0;
@@ -984,6 +1029,46 @@ mod tests {
         assert!(iso_from_mat44(&sm).is_none());
         let mirror = [-1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
         assert!(iso_from_mat44(&mirror).is_none());
+    }
+
+    /// #9489: a scale in the matrix changes the angle of a turn, as measured at a fence
+    /// whose matrix holds 190° and 1/7: the player is held as by a box at 183.99°. The
+    /// numbers here are 190° times 1/7 worked out, not the file's.
+    #[test]
+    fn a_scale_in_the_matrix_changes_its_turn() {
+        // `deg` about axis `n`, times `k`, stored column by column.
+        let scaled = |n: usize, deg: f32, k: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            let (a, b) = ((n + 1) % 3, (n + 2) % 3);
+            let mut m = [0.0f32; 16];
+            m[4 * n + n] = k;
+            m[4 * a + a] = k * c;
+            m[4 * b + b] = k * c;
+            m[4 * a + b] = k * s;
+            m[4 * b + a] = -k * s;
+            m
+        };
+        let angle = |n: usize, m: &[f32; 16]| {
+            let (iso, _) = iso_from_mat44(m).unwrap();
+            let r = iso.rotation;
+            let (a, b) = ((n + 1) % 3, (n + 2) % 3);
+            // Still a rotation about that axis, of full length.
+            assert!((r[4 * n] - 1.0).abs() < 1e-5 && (r[3 * a + a].hypot(r[3 * b + a]) - 1.0).abs() < 1e-5, "{r:?}");
+            r[3 * b + a].atan2(r[3 * a + a]).to_degrees().rem_euclid(360.0)
+        };
+        for n in 0..3 {
+            // Trace below 0, the largest diagonal element on each axis in turn.
+            assert!((angle(n, &scaled(n, 190.0, 1.0 / 7.0)) - 183.99).abs() < 0.01, "axis {n}");
+            // Trace above 0: w = S/2 and the axis part (1/7)/S, S² = 8/7, so the half
+            // angle's tangent is 1/4.
+            assert!((angle(n, &scaled(n, 90.0, 1.0 / 7.0)) - 28.072).abs() < 0.01, "axis {n}");
+            // Without a scale the stored turn is kept.
+            for deg in [30.0, 90.0, 190.0, 300.0] {
+                assert!((angle(n, &scaled(n, deg, 1.0)) - deg).abs() < 1e-3);
+            }
+        }
+        // Without a turn there is none, whatever the scale.
+        assert_eq!(iso_from_mat44(&scaled(2, 0.0, 1.0 / 7.0)).unwrap().0, Iso::IDENTITY);
     }
 
     #[test]

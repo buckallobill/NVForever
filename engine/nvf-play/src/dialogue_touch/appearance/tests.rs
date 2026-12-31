@@ -46,6 +46,18 @@ fn field_notes_repaints_without_moving_rows_scroll_selection_or_targets() {
     }
 }
 #[test]
+fn documented_vote_heads_follow_the_native_touch_presenter() {
+    let design = include_str!("../../../../../docs/design/coop-listen-conversation.md");
+    for theme in Theme::ALL {
+        let heads = |ready| {
+            if super::super::native::uses_normal(theme, ready, ready) { "Yes" } else { "No" }
+        };
+        let row = format!("| {} | {} | {} |", theme.name(), heads(true), heads(false));
+        assert!(design.lines().any(|line| line == row), "missing vote coverage row {row}");
+    }
+}
+
+#[test]
 fn normal_and_missing_specialized_providers_publish_only_the_native_choice_targets() {
     use crate::dialogue_menu::TouchNativeRoot;
     let (mut app,window)=layout_scene(true,Vec2::new(792.,363.),1.);

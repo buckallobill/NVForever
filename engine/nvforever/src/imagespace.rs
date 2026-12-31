@@ -174,12 +174,6 @@ impl FullscreenMaterial for ImageSpaceGrade {
     }
 }
 
-/// A camera whose grade holds only the modifiers held in a 3D scope's lens
-/// ([`ScreenModifiers::hold_lens`]), not the image space's or the screen's: its picture is
-/// drawn on the lens and graded with the rest of the screen by the main camera after.
-#[derive(Component, Clone, Copy, Default)]
-pub struct LensGrade;
-
 /// A modifier put on the screen from the command line (`--imod`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Forced {
@@ -197,9 +191,6 @@ pub struct ScreenModifiers {
     /// Modifiers the engine holds on the screen at their first keys while a state lasts:
     /// a night-vision scope's (`scope_view.rs`, docs/spec-notes/weapon-scopes.md §4).
     pub held: Vec<u32>,
-    /// Modifiers held the same way in a 3D scope's lens only ([`LensGrade`]): a
-    /// night-vision scope's while the scope is shown in the lens.
-    pub lens_held: Vec<u32>,
     /// Modifiers the engine plays once (an explosion's, `shot_fx`): the record and when it
     /// started, in `Time::elapsed_secs`.
     played: Vec<(u32, f32)>,
@@ -241,15 +232,6 @@ impl ScreenModifiers {
         self.held.retain(|f| *f != form);
         if on {
             self.held.push(form);
-        }
-    }
-
-    /// Hold modifier `form` in a 3D scope's lens ([`LensGrade`]) at its first keys (`on`),
-    /// or take it off.
-    pub fn hold_lens(&mut self, form: u32, on: bool) {
-        self.lens_held.retain(|f| *f != form);
-        if on {
-            self.lens_held.push(form);
         }
     }
 
@@ -843,7 +825,7 @@ pub(crate) fn update_grade(
         Option<Res<crate::codemod_vfx::CodemodVfxState>>,
     ),
     mut mods: ResMut<ScreenModifiers>,
-    mut grades: Query<(&mut ImageSpaceGrade, Has<LensGrade>)>,
+    mut grades: Query<&mut ImageSpaceGrade>,
     sounds: Option<ResMut<Messages<nvf_play::sfx::PlaySound>>>,
 ) {
     let now = time.elapsed_secs();
@@ -1043,30 +1025,8 @@ pub(crate) fn update_grade(
         })
     };
     mods.hidden = hidden;
-    // A 3D scope's lens: a neutral grade with only the lens's modifiers on it.
-    let lens = match &world {
-        Some(w) if !mods.lens_held.is_empty() => {
-            let effects: Vec<ScreenEffect> = mods.lens_held.clone().into_iter().filter_map(|f| mods.record_for(w, game, f).map(|m| live_modifier_effect(m, f, 0.0, game))).collect();
-            let e = combine(&effects);
-            let c = graded(&fnv_world::imagespace::Cinematic::default(), &e);
-            let r = &e.radial;
-            ImageSpaceGrade {
-                tint: Vec4::new(c.tint[0], c.tint[1], c.tint[2], c.tint_amount),
-                radial: Vec4::new(r.strength, r.ramp_up, r.start, r.ramp_down),
-                radial2: Vec4::new(r.down_start, r.center[0], r.center[1], e.double_vision),
-                saturation: c.saturation,
-                contrast: c.contrast,
-                contrast_avg_lum: c.contrast_avg_lum,
-                brightness: c.brightness,
-                blur: e.blur_radius,
-                time: now,
-                ..ImageSpaceGrade::default()
-            }
-        }
-        _ => ImageSpaceGrade { time: now, ..ImageSpaceGrade::default() },
-    };
-    for (mut grade, in_lens) in &mut grades {
-        *grade = if in_lens { lens } else { g };
+    for mut grade in &mut grades {
+        *grade = g;
     }
 }
 
@@ -1086,13 +1046,12 @@ fn tile_menu_blur_text(now: TileMenuBlur) -> String {
 /// weapon wheel), so closing the menu leaves theirs as they were [design]. After `Update`, so
 /// the drawing's decision of this frame (`nvf_play::tiles::draw`) reaches this frame's picture
 /// whatever the order of `update_grade` and the drawing; `update_grade` writes every grade
-/// afresh each frame, so nothing stays when the menu goes. A 3D scope's lens has its own
-/// grade, which holds only the lens's modifiers, and `sharp`, what the Pip-Boy keeps sharp, is
-/// left alone. With nothing drawn from tiles no grade is touched.
+/// afresh each frame, so nothing stays when the menu goes. `sharp`, what the Pip-Boy keeps
+/// sharp, is left alone. With nothing drawn from tiles no grade is touched.
 fn tile_menu_blur(
     drawing: Option<Res<TileMenuBlur>>,
     mut last: Local<TileMenuBlur>,
-    mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>,
+    mut grades: Query<&mut ImageSpaceGrade>,
     (paused, main_menu, mut was_paused): (Option<Res<nvf_play::pause::Paused>>, Option<Res<nvf_play::main_menu::MainMenu>>, Local<bool>),
 ) {
     // The pause menu over a game blurs the world behind it as a tile menu does, so its text
@@ -1383,7 +1342,7 @@ pub(crate) fn blur_pass(
 mod tests {
     use super::{
         apply_preset_tint, black_over, black_text, bokeh_text, dof_reads_text, hidden_text, dof_text, Extent3d, effective_grade_base, engine_dof, graded, motion_blur, motion_frames, split_tone_uniforms,
-        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, LensGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
+        tile_menu_blur, tile_menu_blur_text, DofSettings, Hdr, ImageSpaceGrade, ScreenEffect, TileMenuBlur, MOTION_EXPOSURE, PIPBOY_BLUR, TALK_DOF_DISTANCE,
         TALK_DOF_RANGE, TALK_DOF_STRENGTH, WAIT_MENU_BLUR,
     };
     use bevy::prelude::*;
@@ -1444,19 +1403,18 @@ mod tests {
     #[derive(Resource, Default)]
     struct Own(f32, f32);
 
-    fn write_own(own: Res<Own>, mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>) {
+    fn write_own(own: Res<Own>, mut grades: Query<&mut ImageSpaceGrade>) {
         for mut grade in &mut grades {
             *grade = ImageSpaceGrade { blur: own.0, sharp: own.1, ..ImageSpaceGrade::default() };
         }
     }
 
-    /// The main camera's grade and a scope lens's, as `update_grade` and the blur run in a frame.
-    fn grades_app() -> (App, Entity, Entity) {
+    /// The main camera's grade, as `update_grade` and the blur run in a frame.
+    fn grades_app() -> (App, Entity) {
         let mut app = App::new();
         app.init_resource::<Own>().init_resource::<TileMenuBlur>().add_systems(Update, write_own).add_systems(PostUpdate, tile_menu_blur);
         let main = app.world_mut().spawn(ImageSpaceGrade::default()).id();
-        let lens = app.world_mut().spawn((ImageSpaceGrade::default(), LensGrade)).id();
-        (app, main, lens)
+        (app, main)
     }
 
     fn frame(app: &mut App, entity: Entity, own: (f32, f32), tutorial: bool) -> (f32, f32) {
@@ -1477,7 +1435,7 @@ mod tests {
             ("death, at once", crate::death_cam::blur_at(0.0), 3.0),
             ("death, at its strongest", crate::death_cam::blur_at(crate::death_cam::BLUR_IN), 4.0),
         ] {
-            let (mut app, main, _) = grades_app();
+            let (mut app, main) = grades_app();
             assert_eq!(frame(&mut app, main, (own, 0.0), false).0, own, "{case}: before the menu");
             assert_eq!(frame(&mut app, main, (own, 0.0), true).0, want, "{case}: the first tiled frame");
             assert_eq!(frame(&mut app, main, (own, 0.0), true).0, want, "{case}: and again, not summed");
@@ -1712,14 +1670,12 @@ mod tests {
         );
     }
 
-    /// The Pip-Boy's near depth stays sharp under the menu's blur, and a scope's lens keeps its
-    /// own grade.
+    /// The Pip-Boy's near depth stays sharp under the menu's blur.
     #[test]
-    fn a_tile_menus_blur_keeps_the_pipboys_sharp_depth_and_leaves_a_scope_lens() {
-        let (mut app, main, lens) = grades_app();
+    fn a_tile_menus_blur_keeps_the_pipboys_sharp_depth() {
+        let (mut app, main) = grades_app();
         assert_eq!(frame(&mut app, main, (PIPBOY_BLUR, 0.25), true), (3.5, 0.25));
         assert_eq!(frame(&mut app, main, (0.0, 0.25), true), (3.0, 0.25));
-        assert_eq!(app.world().get::<ImageSpaceGrade>(lens).unwrap().blur, 0.0);
     }
 
     /// With nothing drawn from tiles, or no tile drawing at all (the resource absent), the

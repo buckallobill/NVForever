@@ -798,7 +798,7 @@ express and a Vulkan presenter; `MTLFXFrameInterpolator` would be the Metal rout
   2026-11-08; read in Bevy 0.20.1's `auto_exposure.wesl` and `compensation_curve.rs`]. Not
   fixed here.
 - **Surfaces whose picture changes by itself** have no mask of their own: animated textures
-  and render-to-texture screens (the Pip-Boy's, terminals, a scope's lens). The masks' light
+  and render-to-texture screens (the Pip-Boy's, terminals, a code mod's). The masks' light
   term catches a change that brightens or darkens most of a 3x3 area, not detail that moves
   across a surface (text scrolling on a screen), which may trail [hypothesis: not measured].
 - **Blended shapes** have no depth or motion of their own: the masks clamp the history where

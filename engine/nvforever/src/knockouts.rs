@@ -294,8 +294,7 @@ fn show_knockouts(
                     if let Some(p) = phys.as_deref_mut() {
                         p.world.remove_ragdoll(r.0);
                     }
-                    ragdolls.rest.remove(&r.0);
-                    ragdolls.from_host.remove(&r.0);
+                    ragdolls.forget(r.0);
                     commands.entity(e).remove::<Corpse>();
                 }
                 let clip = lo.and_then(|lo| lo.set.getup.pick(ko.face_up, ko.left_up)).cloned();

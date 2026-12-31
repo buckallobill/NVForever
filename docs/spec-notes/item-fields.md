@@ -32,7 +32,8 @@ Not built, and why:
   keep the hip clips and the view only zooms (camera.md §4.1) [documented: GECK wiki
   Weapons, "the player will not use the weapon's iron sight animation in 1st person
   mode"; hypothesis: that the flag, not the model's sighting node, is what decides;
-  observer check 8381]. Read as `fnv_actor::records::Weapon::no_first_person_is`.
+  observer check 8381]. The fire clip of a gun aimed through a scope is the
+  down-the-sights one even so (combat-rules.md §3) [observed]. Read as `fnv_actor::records::Weapon::no_first_person_is`.
 - **Don't Use 3rd Person IS Animations** (44 weapons): which clip plays instead is not
   documented; the third-person body always plays the down-the-sights clips (camera.md
   §4.1).

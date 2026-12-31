@@ -490,3 +490,61 @@ fn get_pc_in_faction_reads_the_players_membership() {
     success(&mut g, "player.RemoveFromFaction ExpelledFaction");
     assert_eq!(success(&mut g, "SetFunctionValue (GetPCInFaction ExpelledFaction)"), XVal::Num(0.0));
 }
+
+#[test]
+fn trigger_hud_shudder_is_noop_in_source_and_console() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (_, run) = functions::console::lookup_word(&g.data.table, "triggerhudshudder").unwrap();
+    let ctx = functions::console::ConsoleCtx::default();
+    let before = g.ui.clone();
+
+    // Script calls with 0..=4 numeric args (including 0, negative, and explicit receiver)
+    // succeed as a no-op and let subsequent statements keep running.
+    for body in [
+        "TriggerHUDShudder",
+        "TriggerHUDShudder 1",
+        "TriggerHUDShudder 2 2",
+        "TriggerHUDShudder 1 2 3",
+        "TriggerHUDShudder 1 2 3 4",
+        "TriggerHUDShudder 0 0 0 0",
+        "TriggerHUDShudder -1 2 3 1.5",
+        "player.TriggerHUDShudder 5 5 5 5",
+    ] {
+        assert_eq!(success(&mut g, &format!("{body}\nSetFunctionValue 42")), XVal::Num(42.0), "{body}");
+        assert_eq!(g.ui, before, "script call mutated UI state: {body}");
+    }
+    assert_eq!(success(&mut g, "SetFunctionValue (TriggerHUDShudder 1 2 3 4)"), XVal::Num(0.0));
+    assert_eq!(g.ui, before);
+
+    // Console calls with 0..=4 finite numeric args (including 0, negative, and large values)
+    // succeed with no output and no UI state change.
+    for args in [
+        vec![],
+        vec!["1"],
+        vec!["2", "2"],
+        vec!["1", "2", "3"],
+        vec!["1", "2", "3", "4"],
+        vec!["0", "0", "0", "0"],
+        vec!["3", "5", "5", "-1"],
+        vec!["100", "100", "100", "100"],
+    ] {
+        let words: Vec<_> = args.into_iter().map(String::from).collect();
+        assert_eq!(run(&mut g, &ctx, &words), Ok(Vec::new()), "console args: {words:?}");
+        assert_eq!(g.ui, before, "console call mutated UI state: {words:?}");
+    }
+
+    // Reject more than four arguments and non-numeric / non-finite console inputs.
+    for args in [vec!["bad"], vec!["NaN"], vec!["inf"], vec!["1", "2", "NaN"], vec!["1"; 5]] {
+        let words: Vec<_> = args.into_iter().map(String::from).collect();
+        assert!(run(&mut g, &ctx, &words).is_err(), "expected console error for {words:?}");
+        assert_eq!(g.ui, before, "failing console call mutated UI state: {words:?}");
+    }
+    // Main's source compiler drops surplus call-line arguments with a warning.
+    let compiled = compile_control(&g, "TriggerHUDShudder 1 2 3 4 5");
+    assert!(compiled.errors().next().is_none(), "{:?}", compiled.diags);
+    assert!(compiled.diags.iter().any(|d| !d.error && d.kind == "surplus_arguments" && d.detail == "1 dropped: 5"));
+    assert_eq!(success(&mut g, "TriggerHUDShudder 1 2 3 4 5\nSetFunctionValue 42"), XVal::Num(42.0));
+    assert!(query(&mut g, "TriggerHUDShudder \"bad\"").is_err());
+    assert_eq!(g.ui, before);
+}

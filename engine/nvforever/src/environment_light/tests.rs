@@ -1,9 +1,9 @@
 use super::*;
 
 const LIGHTINGS: [Lighting; 2] = [Lighting::Display, Lighting::Physical];
-const VIEWS: [ViewKind; 7] = [ViewKind::World, ViewKind::Scope, ViewKind::ModRtt, ViewKind::WaterMirror, ViewKind::SceneCapture, ViewKind::RoomProbe, ViewKind::OwnCube];
+const VIEWS: [ViewKind; 6] = [ViewKind::World, ViewKind::ModRtt, ViewKind::WaterMirror, ViewKind::SceneCapture, ViewKind::RoomProbe, ViewKind::OwnCube];
 
-/// Every key: 2 lightings x 7 views x 2^3 rows x 2 (a reflecting set or not).
+/// Every key: 2 lightings x 6 views x 2^3 rows x 2 (a reflecting set or not).
 fn all_keys() -> Vec<Key> {
     let mut keys = Vec::new();
     for lighting in LIGHTINGS {
@@ -32,13 +32,13 @@ fn written_rows() -> [Row; 13] {
         (Some(Display), &[World], |on, _| !on, &[]),
         (Some(Display), &[World], |on, scene| on && !scene, &[(Black, Specular::Analytic)]),
         (Some(Display), &[World], |on, scene| on && scene, &[(Black, Specular::Captured), (Black, Specular::Analytic)]),
-        (Some(Display), &[Scope, ModRtt, WaterMirror, SceneCapture], |_, _| true, &[]),
+        (Some(Display), &[ModRtt, WaterMirror, SceneCapture], |_, _| true, &[]),
         (Some(Display), &[RoomProbe], |on, _| on, &[(Black, Specular::Analytic)]),
         (Some(Display), &[RoomProbe], |on, _| !on, &[]),
         (Some(Physical), &[World], |on, scene| on && !scene, &[(Sky, Specular::Analytic), (Sky, Specular::Sky), (Black, Specular::Analytic)]),
         (Some(Physical), &[World], |on, scene| on && scene, &[(Sky, Specular::Captured), (Sky, Specular::Analytic), (Sky, Specular::Sky), (Black, Specular::Analytic)]),
         (Some(Physical), &[World], |on, _| !on, &[(Sky, Specular::Sky)]),
-        (Some(Physical), &[Scope, ModRtt, WaterMirror], |_, _| true, &[(Sky, Specular::Sky)]),
+        (Some(Physical), &[ModRtt, WaterMirror], |_, _| true, &[(Sky, Specular::Sky)]),
         (Some(Physical), &[SceneCapture], |_, _| true, &[(Sky, Specular::Sky)]),
         (Some(Physical), &[RoomProbe], |_, _| true, &[]),
         (None, &[OwnCube], |_, _| true, &[(Black, Specular::Analytic)]),
@@ -293,14 +293,13 @@ fn publish_sky(app: &mut App, scale: f32) -> (Handle<Image>, Handle<Image>) {
 
 #[test]
 fn views_are_told_apart_world_camera_first() {
-    assert_eq!(classify(true, true, true, true, true, true, false), Some(ViewKind::World));
-    assert_eq!(classify(false, true, true, false, false, true, false), Some(ViewKind::WaterMirror));
-    assert_eq!(classify(false, false, true, false, false, false, false), Some(ViewKind::Scope));
-    assert_eq!(classify(false, false, false, true, false, false, false), Some(ViewKind::SceneCapture));
-    assert_eq!(classify(false, false, false, false, true, false, false), Some(ViewKind::RoomProbe));
-    assert_eq!(classify(false, false, false, false, false, true, false), Some(ViewKind::OwnCube));
-    assert_eq!(classify(false, false, false, false, false, false, true), Some(ViewKind::ModRtt));
-    assert_eq!(classify(false, false, false, false, false, false, false), None, "a minigame's or menu's camera");
+    assert_eq!(classify(true, true, true, true, true, false), Some(ViewKind::World));
+    assert_eq!(classify(false, true, false, false, true, false), Some(ViewKind::WaterMirror));
+    assert_eq!(classify(false, false, true, false, false, false), Some(ViewKind::SceneCapture));
+    assert_eq!(classify(false, false, false, true, false, false), Some(ViewKind::RoomProbe));
+    assert_eq!(classify(false, false, false, false, true, false), Some(ViewKind::OwnCube));
+    assert_eq!(classify(false, false, false, false, false, true), Some(ViewKind::ModRtt));
+    assert_eq!(classify(false, false, false, false, false, false), None, "a minigame's or menu's camera");
 }
 
 #[test]
@@ -506,7 +505,7 @@ fn physical_pairs_the_cube_once_on_the_gpu_and_keeps_it() {
 /// Review of #6124 (from physical_ibl.rs): under a dimming preset (scale 0.6) and a brightening
 /// one (2) the paired view holds `light_unit()` frame after frame, and a view without a cube
 /// takes the dimming scale and is held at the unit under the brightening one: no step in
-/// intensity when the cube pairs there. The water mirror and a scope's lens take the sky's pair
+/// intensity when the cube pairs there. The water mirror and a mod RTT camera take the sky's pair
 /// and never a cube's, even one put on them.
 #[test]
 fn physical_presets_scale_only_unpaired_views() {
@@ -521,16 +520,15 @@ fn physical_presets_scale_only_unpaired_views() {
         app.world_mut().entity_mut(paired).insert(cube);
         let water = app.world_mut().spawn((Camera3d::default(), ReflectionCamera)).id();
         let rtt = app.world_mut().spawn((Camera3d::default(), CodemodRttCamera)).id();
-        let lens = app.world_mut().spawn((Camera3d::default(), LensCamera)).id();
         let cube = filled_cube(&mut app);
-        app.world_mut().entity_mut(lens).insert(cube);
+        app.world_mut().entity_mut(rtt).insert(cube);
         app.update();
-        for e in [paired, water, lens, rtt] {
+        for e in [paired, water, rtt] {
             assert!(near(light(&app, e).unwrap().intensity), "held={held} {e}");
         }
         let before = light(&app, paired).unwrap().intensity;
         upload(&app, paired);
-        upload(&app, lens);
+        upload(&app, rtt);
         for frame in 0..3 {
             app.update();
             let env = light(&app, paired).unwrap();
@@ -538,7 +536,7 @@ fn physical_presets_scale_only_unpaired_views() {
             if held {
                 assert_eq!(env.intensity, before, "no step when the cube pairs");
             }
-            for e in [water, lens, rtt] {
+            for e in [water, rtt] {
                 let env = light(&app, e).unwrap();
                 assert_eq!(env.specular_map, sky_s, "held={held} frame {frame}: never a cube's");
                 assert!(near(env.intensity), "held={held} frame {frame}: {}", env.intensity);

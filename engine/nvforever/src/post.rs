@@ -694,6 +694,24 @@ mod tests {
         assert_eq!(bright_pass(1000.0), BRIGHT_PASS_MAX);
     }
 
+    /// A lit shape's glow map under an emittance source stays under the bright pass's
+    /// threshold, where the pass takes nothing (world.md §8 "External emittance"): the hold in
+    /// nif_material.wesl is the threshold less its knee, and white as a hot source has it
+    /// would be far over.
+    #[test]
+    fn a_driven_glow_map_stays_under_the_bright_pass() {
+        let shader = include_str!("../../nvf-assets/src/nif_material.wesl");
+        let number = |name: &str| -> f32 {
+            let (_, rest) = shader.split_once(&format!("const {name}: f32 = ")).unwrap_or_else(|| panic!("no {name}"));
+            rest.split_once(';').unwrap().0.parse().unwrap()
+        };
+        assert_eq!(number("GLOW_MAP_MAX"), BRIGHT_PASS_THRESHOLD - BRIGHT_PASS_KNEE);
+        assert!(nvf_assets::tone_input::tony_inverse(number("HOT_MAX")) > 2.0 * BRIGHT_PASS_THRESHOLD);
+        // The hold costs little of what is shown: a channel at white stays within 0.03.
+        let shown = |x: f32| nvf_assets::tone_input::tony_forward(x).powf(1.0 / 2.2);
+        assert!(number("HOT_MAX").powf(1.0 / 2.2) - shown(number("GLOW_MAP_MAX")) < 0.03);
+    }
+
     #[test]
     fn a_lower_bright_clamp_feeds_the_bright_pass_not_the_whole_picture() {
         // The birth scene: the room's Bright Scale 1.6, CG00BirthBaseISFX ×2 and clamp ×0.2.

@@ -166,6 +166,41 @@ fn esc_in_a_barter_over_a_conversation_pauses_and_continue_goes_back_to_both() {
     pause_over_a_talk(barter(), OverMenu::BarterTalk, KeyCode::KeyX);
 }
 
+/// What `key` does in `mode` with Activate on `activate` (E's own when None), on `device`.
+fn with_activate_on(mode: Mode, activate: Option<KeyCode>, device: crate::bindings::InputDevice, key: KeyCode) -> Vec<Command> {
+    let mut app = menu_app(left(mode), PlayState::Menu);
+    let mut b = crate::bindings::Bindings::default();
+    if let Some(k) = activate {
+        b.rebind(crate::bindings::Control::Activate, crate::bindings::Input::Key(k));
+    }
+    b.device = device;
+    app.insert_resource(b);
+    press(&mut app, key);
+    app.update();
+    commands(&mut app)
+}
+
+/// #10963: with Activate moved off E, the key that opened the container closes it, as E
+/// does by default; E and Tab still do, and a key the menu uses keeps its use.
+#[test]
+fn the_players_activate_key_closes_the_container_menu() {
+    use crate::bindings::InputDevice::{Controller, KeyboardMouse};
+    let on = |activate, key| with_activate_on(container(), activate, KeyboardMouse, key);
+    for key in [KeyCode::KeyF, KeyCode::KeyE, KeyCode::Tab] {
+        assert_eq!(on(Some(KeyCode::KeyF), key), [Command::Close], "{key:?} with Activate on F");
+    }
+    assert_eq!(on(None, KeyCode::KeyF), [], "F is nothing to the menu with Activate on E");
+    // The menu's own keys first.
+    assert_eq!(on(Some(KeyCode::KeyR), KeyCode::KeyR), [Command::TakeAll]);
+    assert_eq!(on(Some(KeyCode::KeyS), KeyCode::KeyS), [Command::Down]);
+    assert_eq!(on(Some(KeyCode::Space), KeyCode::Space), [Command::One]);
+    // A trader's menu is opened by no key: its X stays the only letter that leaves it.
+    assert_eq!(with_activate_on(barter(), Some(KeyCode::KeyF), KeyboardMouse, KeyCode::KeyF), []);
+    assert_eq!(with_activate_on(barter(), Some(KeyCode::KeyF), KeyboardMouse, KeyCode::KeyX), [Command::Close]);
+    // On a controller B closes; the keyboard's binding is not in use.
+    assert_eq!(with_activate_on(container(), Some(KeyCode::KeyF), Controller, KeyCode::KeyF), []);
+}
+
 /// A companion's inventory over the conversation (#10060): as the barter.
 #[test]
 fn esc_in_a_container_over_a_conversation_pauses_and_continue_goes_back_to_both() {

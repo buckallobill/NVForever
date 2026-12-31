@@ -167,6 +167,7 @@ pub fn registry() -> &'static [(&'static str, ConsoleImpl)] {
         ("DuplicateAllItems", duplicate_all_items),
         ("SetDefaultOpen", set_default_open),
         ("ModScale", mod_scale),
+        ("TriggerHUDShudder", trigger_hud_shudder),
         ("SetRigidBodyMass", set_rigid_body_mass),
         ("SkipAnim", skip_anim),
         ("DuplicateNPCStats", duplicate_npc_stats),
@@ -1075,6 +1076,22 @@ pub fn set_default_open(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<
     Ok(vec![format!("SetDefaultOpen >> {r} default_open = {}", usize::from(open))])
 }
 
+/// `TriggerHUDShudder [val1 val2 val3 val4]`: accepted as a no-op matching original FNV 1.4.0.525,
+/// where no tested values moved the HUD
+/// [observed: p145_hud_shudder_values_10321, p147_hud_shudder_with_control_10321].
+fn trigger_hud_shudder(_g: &mut Game, _ctx: &ConsoleCtx, args: &[String]) -> Result<Vec<String>, String> {
+    if args.len() > 4 {
+        return Err("TriggerHUDShudder expects up to four numeric arguments".into());
+    }
+    for s in args {
+        let n = s.parse::<f64>().map_err(|_| format!("TriggerHUDShudder: {s:?} is not a number"))?;
+        if !n.is_finite() {
+            return Err(format!("TriggerHUDShudder: {s:?} is not a finite number"));
+        }
+    }
+    Ok(Vec::new())
+}
+
 fn set_rigid_body_mass(g: &mut Game, ctx: &ConsoleCtx, a: &[String]) -> Result<Vec<String>, String> {
     let r = ctx.on.ok_or("SetRigidBodyMass requires a calling reference")?;
     let [arg] = a else { return Err("SetRigidBodyMass expects one mass".into()) };
@@ -1223,6 +1240,7 @@ unhandled other vanilla functions: {other:?}");
             "SameRaceAsPC",
             "DuplicateNPCStats",
             "GetPCIsClass",
+            "TriggerHUDShudder",
             "SetRigidBodyMass",
             "LoopGroup",
         ]

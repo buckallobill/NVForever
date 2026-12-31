@@ -8,7 +8,7 @@ player is unchanged: nothing here runs without a co-op lobby (`Game::coop_game`,
 
 Code: `fnv_game::coop` (the host's story as a guest reads it, story gate, checkpoints),
 `coop_joint` (stage claims), `coop_prereqs`, `coop_rewards`, `coop_uniques`, `coop_kills`,
-`coop_perks`, `coop_story`, `coop_services`, `story_guards`; the engine side is
+`coop_perks`, `coop_story`, `coop_services`; the engine side is
 `nvf_play::coop_progress`, `nvf_coop::story` and nvforever `coop/story.rs`.
 
 ## 1. Terms
@@ -245,7 +245,7 @@ cell, the feet and the heading, by the character's ID (§3.2).
 
 Single player is unchanged.
 
-## 6. Story guards and the story gate
+## 6. The story gate and scripted moves
 
 - **Story gate.** A host's talk with a story NPC waits until every other player is near it
   (`Game::story_gate`, `STORY_NEAR`); a script's own StartConversation is not held.
@@ -260,11 +260,42 @@ Single player is unchanged.
   move the host to the penthouse behind locked doors). A guest in the host's cell far from
   the host is still pulled. A guest summoned within the last 15 s counts as at the summon's
   place while it loads. Single player has no guests and is unchanged.
-- **Story guards.** NVForever's fallbacks for scenes seen to stall with several players
-  (`crate::story_guards`); they run only in a co-op game. At each step the log says
-  what the scene's actors do and what could hold their greeting (`Game::greeting_state`,
-  #9673): the story gate above holds one with no limit, also while the scene has the host's
-  controls.
+- **A move within a story scene takes everyone (`[design]`, #9673, #7008).** When a story
+  script holds the host's movement at the move (`Game::story_script_holds`), every guest is
+  summoned, one in another worldspace too (`replication::goes_along`): what ends such a
+  hold is often an NPC's own greeting, and the story gate keeps that waiting for every
+  player, with no limit, while the host cannot move. Three scenes of Honest Hearts are
+  built so [observed: fnvtool script decompile, ai show]: the arrival (NVDLC02MQ00 stage
+  100 moves the player into Zion and takes the controls; Jed's greeting leads to
+  NVDLC02MQ01 stage 5, which gives them back) and Daniel's two choices (a timer of a few seconds moves
+  the player to NVDLC02MQ05PlayerMarkerREF; Joshua's greeting gives the controls back). A
+  move with the controls free (the Lucky 38 elevators) keeps the rule above.
+  - What counts as holding: DisablePlayerControls from a story script, which is a quest's
+    script or stage, a dialogue result or a trigger volume's script. A plugin's own Alt
+    lock (a mod's menu or its travel home) does not, though it holds the guests beside the
+    host like any story lock. Only a script's or the console's MoveTo is such a move; JIP's
+    own move functions (`put_ref`), doors and fast travel bring nobody.
+  - **A guest the move missed is summoned too (`replication::scene_summons`).** One that
+    joins during the scene, was out of touch at the move or was brought away since would
+    hold the greeting, and the host cannot go for it. While the script holds the host and
+    a greeting waits, each such guest is summoned to the host once, and again only when it
+    has not arrived after 30 s (`SUMMON_AGAIN`). Its game keeps the summon until it is up,
+    loaded and in its own game; one that was down and respawns, beside a player, drops it
+    (`Coop::respawned`): the scene went on without it. A guest whose game started again is asked anew at once, and a
+    summon while a guest joins is its joining trip: it does not go to its saved place (§5.1).
+  - **A guest that is down counts for 15 s (`DOWN_WAIT`)**, then the greeting goes on
+    without it: it can neither come nor be reached. One that is loading is waited for, one
+    out of touch until it is back or dropped from the lobby (`net::GRACE`, 120 s).
+  - **A guest on its character picker does not count (#10895).** Its game is in touch but
+    tells no place, and it cannot come until it has picked. It counts as such once it has
+    told none for 30 s (`coop::AWAY_AFTER`, `Game::coop_away`): a guest that loads a save
+    starts its game again too, and is waited for that long. While the host is free to move
+    the talk waits for it as for any far player. Once it is in the world it is waited for
+    again, and summoned if a greeting still waits. A game on its main menu no longer sends
+    its last place on (`Session::clear_state`).
+  - Otherwise the wait has no limit.
+- A soft-lock finding on a held host names the NPC whose talk waits for other players
+  (`fnv_game::softlock`).
 
 ## The world's pause (`[design]`)
 - The shared world pauses only when every player in play is in a menu at once; one player in a menu never stops it for the others. Single player is unchanged.

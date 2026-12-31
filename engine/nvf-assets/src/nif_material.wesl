@@ -112,6 +112,7 @@ import bevy_pbr::{
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY) import nvf_assets::surface_buffer::{nvf_surface_bounce, nvf_surface_fog_share, MARK_VIEW_CUBE, MARK_PROBES};
 @if(NVF_SURFACE_BUFFER && !PREPASS_PIPELINE && !FIRST_PERSON_DEPTH && NVF_PBR_REFLECT && ENVIRONMENT_MAP && !NVF_SKIN_SSS && !NVF_EYE && !NVF_HAIR && !STANDARD_MATERIAL_CLEARCOAT && !STANDARD_MATERIAL_ANISOTROPY && NVF_AMBIENT_OCCLUSION) import nvforever::ssao_lighting::nvf_cube_spec_ao;
 @if(!PREPASS_PIPELINE && DEPTH_PREPASS) import bevy_pbr::prepass::utils as prepass_utils;
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) import bevy_pbr::render::view_transformations::position_ndc_to_view;
 @if(!PREPASS_PIPELINE) import bevy_pbr::render::mesh_functions::get_world_from_local;
 @if(!PREPASS_PIPELINE) import nvf_assets::first_person_depth;
 @if(!PREPASS_PIPELINE) import nvf_assets::tone_input::tony_inverse_each;
@@ -512,6 +513,31 @@ fn hot_light(lit: vec3<f32>, e: vec3<f32>) -> vec3<f32> {
     return out;
 }
 
+// `lit` plus the light `e` of a glow map under an emittance source (emissive_rule.y): the
+// two are summed as display values and clipped, as the original writes them [hypothesis,
+// world.md §8 "External emittance"], then passed through the tonemapper's inverse as a hot source is.
+// Where the map is black, or its source is (by day), the lit colour is unchanged.
+//
+// The result is held to GLOW_MAP_MAX. White on the screen is about 18 at the tonemapper's
+// input, so without the hold a pane that only reaches white counts, for the light glow's
+// bright pass (nvforever post.rs `BrightPass`), as a tube far over it, and throws a tube's
+// halo. Like the cut-out signs it stays under that pass's threshold [engineering choice].
+// The number is the threshold less its knee; a test in post.rs keeps the two together. A
+// channel at white shows about 0.955 instead of 0.977 in display values.
+const GLOW_MAP_MAX: f32 = 6.75;
+
+fn glow_map_light(lit: vec3<f32>, e: vec3<f32>) -> vec3<f32> {
+    let share = smoothstep(0.0, 0.05, max(e.r, max(e.g, e.b)));
+    var out = lit;
+    if share > 0.0 {
+        let shown = pow(max(lit, vec3(0.0)), vec3(1.0 / 2.2)) + pow(max(e, vec3(0.0)), vec3(1.0 / 2.2));
+        let sum = pow(shown, vec3(2.2));
+        out = mix(lit + e, min(tony_inverse_each(min(sum, vec3(HOT_MAX))), vec3(GLOW_MAP_MAX)), share);
+        @if(NVF_HDR) out = min(out, vec3(1.0)) + max(min(sum, vec3(GLOW_MAP_MAX)) - vec3(1.0), vec3(0.0));
+    }
+    return out;
+}
+
 // The linear light an additive shape (blend factors SRC_ALPHA or ONE, and ONE) of linear
 // colour `colour` and alpha `a` adds over the opaque frame `behind` (linear; CPU mirror
 // and the reasons: nif_material.rs `add_display`). The game adds colour × alpha to the
@@ -669,6 +695,53 @@ const SOFT_SCALE_UNIFORM: f32 = 0.01;
     return select(soft.x, placed, soft.x > 0.0 && soft.y > 0.0 && soft.z > 0.0 && uniform && abs(ratio - 1.0) > SOFT_SCALE_SAME);
 }
 
+// How round the surface behind a soft shape is at this fragment (nif_material.rs module
+// notes, "Soft intersections", #8594): 0 on a flat wall or floor, 1 on a head or a limb.
+// From this pixel's facing (`n`, in view space), how far the surface leaves the plane some
+// units to either side, as the sine of the angle; the smaller of two opposite sides, so the
+// edge of a wall or an object in front of it (one side only) is not round, and the rounder of
+// the two screen directions. Measured close by (BEND_NEAR: a head is some 8 units wide) and
+// further out (BEND_FAR: a body, whose triangles are larger). A side counts only if the
+// surface goes on leaving the plane further out, as a curve does: past the edge of a raised
+// board it lies a step lower and stays there. Where one side finds something BEND_AWAY times
+// further off than the units asked for (past the outline of a head, in the gap beside a
+// plank), the other side alone tells; where both do, neither. Nothing is measured where the units are too few pixels. No screen derivatives: `n` brings the only ones. The numbers are [engineering choices].
+const BEND_NEAR: f32 = 2.0;
+const BEND_FAR: f32 = 6.0;
+const BEND_FLAT: f32 = 0.04;
+const BEND_ROUND: f32 = 0.12;
+const BEND_AWAY: f32 = 3.0;
+const BEND_ON: f32 = 1.5;
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) fn behind_in_view(xy: vec2<f32>) -> vec3<f32> {
+    let depth = first_person_depth::unsqueeze(prepass_utils::prepass_depth(vec4(xy, 0.0, 1.0), 0u));
+    return position_ndc_to_view(frag_coord_to_ndc(vec4(xy, max(depth, 1e-7), 1.0)));
+}
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) fn leaves_plane(units: f32, at: vec3<f32>, n: vec3<f32>, xy: vec2<f32>, side: vec2<f32>) -> vec2<f32> {
+    let to = behind_in_view(xy + side) - at;
+    let on = behind_in_view(xy + round(side * BEND_ON)) - at;
+    let off = abs(dot(n, to));
+    let bend = off / max(length(to), 1e-6);
+    let goes_on = smoothstep(1.01, 1.08, abs(dot(n, on)) / max(off, 1e-6));
+    return vec2(bend * goes_on, step(BEND_AWAY * units, length(to)));
+}
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) fn both_sides(units: f32, at: vec3<f32>, n: vec3<f32>, xy: vec2<f32>, side: vec2<f32>) -> f32 {
+    let a = leaves_plane(units, at, n, xy, side);
+    let b = leaves_plane(units, at, n, xy, -side);
+    return min(mix(a.x, b.x, a.y), mix(b.x, a.x, b.y)) * (1.0 - a.y * b.y);
+}
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) fn bend_within(units: f32, at: vec3<f32>, n: vec3<f32>, xy: vec2<f32>) -> f32 {
+    let pixel = 2.0 * abs(at.z) / (view.clip_from_view[1][1] * view.main_pass_viewport.w);
+    let reach = units / max(pixel, 1e-6);
+    if reach < 2.0 { return 0.0; }
+    let across = vec2(round(min(reach, 256.0)), 0.0);
+    let bend = max(both_sides(units, at, n, xy, across), both_sides(units, at, n, xy, across.yx));
+    return bend * smoothstep(2.0, 4.0, reach);
+}
+@if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) fn roundness_behind(xy: vec2<f32>, n: vec3<f32>) -> f32 {
+    let at = behind_in_view(xy);
+    return smoothstep(BEND_FLAT, BEND_ROUND, max(bend_within(BEND_NEAR, at, n, xy), bend_within(BEND_FAR, at, n, xy)));
+}
+
 @if(!PREPASS_PIPELINE) fn soft_fade(frag_coord: vec4<f32>, world_pos: vec3<f32>, soft: vec4<f32>, ii: u32) -> f32 {
     // The distance as drawn (`placed_soft_distance`).
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE) let distance = placed_soft_distance(soft, ii);
@@ -693,7 +766,12 @@ const SOFT_SCALE_UNIFORM: f32 = 0.01;
     // Near the eye too (#5500): a beam the camera runs through fades out before the near
     // plane cuts it, gone within NEAR_FADE_GONE and whole from NEAR_FADE_FULL.
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE) let near = smoothstep(NEAR_FADE_GONE, NEAR_FADE_FULL, length(world_pos - view.world_position));
-    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let fade = mix(saturate(gap / max(distance, 1e-3)), 1.0, smoothstep(0.85, 0.95, along));
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) var flat_on = smoothstep(0.85, 0.95, along);
+    // A volume of several panels (soft.y below 0: light rays, a lamp's beam) does not lie on
+    // a round surface (a head): its triangles face every way, and each would be faded or not
+    // by itself (#8594).
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) if soft.y < 0.0 && flat_on > 0.0 { flat_on *= 1.0 - roundness_behind(frag_coord.xy, normalize((view.view_from_world * vec4(scene_n, 0.0)).xyz)); }
+    @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) let fade = mix(saturate(gap / max(distance, 1e-3)), 1.0, flat_on);
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && DEPTH_PREPASS) return select(select(fade * near, near, depth <= 0.0), 1.0, distance <= 0.0);
     @if(!PREPASS_PIPELINE && NVF_SOFT_FADE && !DEPTH_PREPASS) return select(near, 1.0, distance <= 0.0);
     // A shape without a soft distance (NifSurfaceKey::soft, #2868): the fade above is 1.
@@ -1787,8 +1865,12 @@ fn nif_fragment(
     // display values, blew out white (nif.md §6 "Additive blend", 2026-10-25).
     // Unlit shapes without External Emittance and authored cut-out signs also bypass the scale [hypothesis, fitted
     // to the 2026-11-06 frames; nif.md §6 "Unlit shapes that are pictures, and cut-out signs"].
+    // A lit shape's glow map under an emittance source takes the multiplier and this scale in
+    // display values (emissive_rule.y, `glow_map_light`; world.md §8 "External emittance").
+    let glow_driven = surface.emissive_rule.y > 0.0 && (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_UNLIT_BIT) == 0u;
+    let glow_scale = surface.emissive_rule.y * pow(view_emissive_scale(), 2.2);
     let emissive_scale = select(view_emissive_scale(), 1.0, surface.emissive_rule.x > 0.5 || (pbr_input.material.flags & STANDARD_MATERIAL_FLAGS_ALPHA_MODE_RESERVED_BITS) == STANDARD_MATERIAL_FLAGS_ALPHA_MODE_ADD);
-    let e = vec4(pbr_input.material.emissive.rgb * emissive_scale, pbr_input.material.emissive.a);
+    let e = vec4(pbr_input.material.emissive.rgb * select(emissive_scale, glow_scale, glow_driven), pbr_input.material.emissive.a);
     pbr_input.material.emissive = vec4(e.rgb * pbr_input.material.base_color.rgb, e.a);
     // [design] Metal base colour (#2981; docs/spec-notes/pbr-materials.md "Metal base colour"):
     // in a view with a cube an authored material's base colour for both lighting calls is
@@ -1897,8 +1979,8 @@ fn nif_fragment(
         // The lit colour without the hot light, for the environment map's received-light
         // debug switch below.
         @if(!NIF_SURFACE_BLEND) let lit_rgb = out.color.rgb;
-        @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY && !NVF_PHYSICAL_PBR) out.color = vec4(hot_light(out.color.rgb, hot_e), out.color.a);
-        @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) out.color = vec4(out.color.rgb + hot_e, out.color.a);
+        @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY && !NVF_PHYSICAL_PBR) if glow_driven { out.color = vec4(glow_map_light(out.color.rgb, hot_e), out.color.a); } else { out.color = vec4(hot_light(out.color.rgb, hot_e), out.color.a); }
+        @if(!PREPASS_PIPELINE && !TONEMAP_IN_SHADER && !BLEND_MULTIPLY && NVF_PHYSICAL_PBR) out.color = vec4(out.color.rgb + select(hot_e, min(hot_e, vec3(GLOW_MAP_MAX)), glow_driven), out.color.a);
         // Environment map (nif_material.rs NifSurface::env, env_how; docs/spec-notes/nif.md
         // §6 "Window glass and environment maps", "Environment maps on other shapes"): the
         // cube read in the view direction reflected about the normal (`env_lookup`), × the scale × the

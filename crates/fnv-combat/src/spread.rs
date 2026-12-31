@@ -145,7 +145,8 @@ pub fn spread_dir(forward: [f32; 3], cone_deg: f32, u1: f32, u2: f32) -> [f32; 3
 ///   [`CombatTuning::bloom_max`]. It starts to shrink only once no shot has left for the
 ///   weapon's own time between shots plus [`CombatTuning::settle_delay`], so a weapon
 ///   fired as fast as it can always builds, however slow its cycle.
-/// - Recoil: every shot kicks the view up, with a random share sideways that leans one
+/// - Recoil, only where the player asked for it (the Camera Recoil setting; in the original
+///   firing leaves the aim where it was): every shot kicks the view up, with a random share sideways that leans one
 ///   way for a few shots and then the other, so a burst climbs in a different pattern
 ///   each time. Nothing brings the view back: pulling it down is the wielder's to do
 ///   (owner, 2026-10-24).
@@ -178,8 +179,8 @@ pub struct ViewKick {
 impl Kick {
     /// After a shot of weapon `w`, which fires every `interval` seconds at its fastest;
     /// `rnd` gives uniform numbers in [0, 1). Returns the view kick for this shot (added
-    /// to the view).
-    pub fn shot(&mut self, t: &CombatTuning, w: &WeaponStats, interval: f32, rnd: &mut impl FnMut() -> f32) -> ViewKick {
+    /// to the view), none unless `climbs`; the bloom and the rolls are the same either way.
+    pub fn shot(&mut self, t: &CombatTuning, w: &WeaponStats, interval: f32, climbs: bool, rnd: &mut impl FnMut() -> f32) -> ViewKick {
         let auto = |m: f32| if w.automatic { m } else { 1.0 };
         if self.since_shot >= self.settle_after {
             self.burst = 0;
@@ -199,6 +200,7 @@ impl Kick {
         let up = (t.recoil_base_deg + t.recoil_per_damage_deg * w.base_damage.max(0) as f32) * auto(t.recoil_auto_mult);
         let pitch = up * (1.0 + t.recoil_jitter * (2.0 * rnd() - 1.0));
         let yaw = up * t.recoil_side_share * (0.6 * self.lean + 0.4 * (2.0 * rnd() - 1.0));
+        let (pitch, yaw) = if climbs { (pitch, yaw) } else { (0.0, 0.0) };
         self.climb_deg += pitch;
         self.climb_yaw_deg += yaw;
         self.since_shot = 0.0;

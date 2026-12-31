@@ -168,6 +168,18 @@ no pixel was above paper white. The game's light is authored in display values, 
 plain daylight view only the sun, fire, emitters and stacked effects pass white. With the
 expansion at 50 % the brightest clouds rose 25 to 50 % into the room.
 
+## Bloom with HDR output
+
+- [design, #9409] Each `bright` pass sample in `engine/nvforever/src/post.wesl` is scaled by
+  `min(1.0, 1.0 / max(max(s.r, max(s.g, s.b)), 1e-4))`: a no-op for SDR samples `<= 1.0`,
+  holding HDR output values above `1.0` (`GAME_HDR` fp16 values past tonemapping) to white.
+- [design, #9409] `blur` tap spacing is tightened from `2.0` to `1.5` quarter-size texels so
+  the bilinear taps leave no grid gaps.
+- [observed: Forever-Sunset, 2026-12-02] With HDR output enabled, Megaton's string lights
+  bloomed far too strongly and showed the blur taps as a grid. Ported from
+  [Forever-Sunset `a0100c603`](https://github.com/FadedLight/Forever-Sunset/commit/a0100c60377a660ba4add812b8da68283a0690bc)
+  (DCO certified by FadedLight in #9368).
+
 ## Frame generation and the HUD
 
 - DLSS-G reads a HUD-less copy of each frame (`frame_gen.rs` `capture_hudless`) and marks as

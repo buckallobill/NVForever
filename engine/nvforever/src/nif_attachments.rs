@@ -7,7 +7,7 @@ use bevy::prelude::*;
 use fnv_game::nif_blocks::{AttachmentChange, ModelView, SceneTarget};
 use nvf_assets::{
     model::{ModelCtx, ModelObject, PreparedModel},
-    NifHidden,
+    NifHidden, NifMaterial,
 };
 use nvf_play::script::ScriptState;
 use std::{
@@ -382,6 +382,14 @@ pub(crate) fn produce_game(
     produce_game_with_cache(game, state, commands, models, rigs, visuals, None, nodes, parents, layers, owned);
 }
 
+fn attached_arms_material(materials: &mut Assets<NifMaterial>, source: &Handle<NifMaterial>) -> Handle<NifMaterial> {
+    let handle = crate::player_body::arms_material(materials, source);
+    if let Some(mut copy) = materials.get_mut(&handle) {
+        nvf_assets::nif_material::keep_display_glow(&mut copy);
+    }
+    handle
+}
+
 #[allow(clippy::too_many_arguments)]
 fn produce_game_with_cache(
     game: Option<&mut fnv_game::Game<'_>>,
@@ -631,14 +639,14 @@ fn produce_game_with_cache(
             if let Some(rig) = &model.rig {
                 for s in &rig.shapes {
                     if let Some((idx, _)) = model.objects.iter().enumerate().find(|(_, o)| o.rig_node == Some(s.node)) {
-                        let mat = crate::player_body::arms_material(&mut models.materials, &s.material);
+                        let mat = attached_arms_material(&mut models.materials, &s.material);
                         commands.entity(entities[idx]).insert(MeshMaterial3d(mat));
                     }
                 }
             } else {
                 for (object, &entity) in model.objects.iter().zip(&entities) {
                     if let Some(s) = object.shape.map(|s| &model.shapes[s]) {
-                        let mat = crate::player_body::arms_material(&mut models.materials, &s.material);
+                        let mat = attached_arms_material(&mut models.materials, &s.material);
                         commands.entity(entity).insert(MeshMaterial3d(mat));
                     }
                 }
@@ -680,4 +688,22 @@ fn produce_game_with_cache(
         );
     }
     state.removed.clear();
+}
+
+#[cfg(test)]
+#[test]
+fn attached_glow_skips_soft_fade_only_on_the_arms_copy() {
+    let mut materials = Assets::<NifMaterial>::default();
+    let mut card = NifMaterial::default();
+    card.base.alpha_mode = AlphaMode::Add;
+    card.extension.soft = Vec4::X;
+    let world = materials.add(card);
+    let arms = attached_arms_material(&mut materials, &world);
+
+    let copy = materials.get(&arms).unwrap();
+    assert!(copy.extension.first_person && copy.extension.shade_light);
+    assert_eq!(copy.extension.soft, Vec4::ZERO);
+    let source = materials.get(&world).unwrap();
+    assert!(!source.extension.first_person);
+    assert_eq!(source.extension.soft, Vec4::X);
 }

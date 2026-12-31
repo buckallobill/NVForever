@@ -250,7 +250,8 @@ refuses a move while the game, a benchmark or a mod install runs, and under
 
 **Copy, not move** [design]. The player chooses between copying the current home into the
 new folder and starting empty there. The copy takes every file and folder of the home
-except `cache` (it is made again and can be gigabytes) and `home-location.txt`; a file
+except `cache` (it is made again and can be gigabytes), top-level `nightly` (the AppImage's
+nightly install when it sits in the default local data folder, #9871), and `home-location.txt`; a file
 already in the new folder is kept, not replaced; folder links are not followed; every
 write passes `guard_write`. The old home is never changed or deleted, so a copy cut short
 (the launcher closed, a full disk) loses nothing: the location file is written **only

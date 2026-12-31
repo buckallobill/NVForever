@@ -139,7 +139,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
                 s.failed = true;
                 s.completed = true;
                 if first {
-                    g.emit(fnv_game::trace::EventKind::QuestFailed { quest: q });
+                    let silent = g.ui.suppress_quest_messages;
+                    g.emit(fnv_game::trace::EventKind::QuestFailed { quest: q, silent });
                 }
             }
             zero

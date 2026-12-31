@@ -414,6 +414,12 @@ fn describe(g: &Game, kind: Kind) -> String {
                 out += &format!(" on {}", g.data.name(r));
             }
         }
+        // A co-op host's story NPC that waits for the other players to greet it: what
+        // held Honest Hearts' arrival (#9673). As it was last asked: the watchdog's caller
+        // has no world in place to measure in.
+        if let Some(w) = g.coop_story_wait.as_ref().filter(|w| g.time - w.at <= crate::coop::STORY_WAIT_LIVE) {
+            out += &format!("; {}'s talk waits for {} other player(s)", g.data.name(w.actor), w.far.len());
+        }
         let waiting = waiting_actors(g);
         if !waiting.is_empty() {
             out += &format!("; script packages: {}", waiting.join(", "));

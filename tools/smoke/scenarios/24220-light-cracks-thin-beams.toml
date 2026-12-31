@@ -1,0 +1,13 @@
+[[scenario]]
+name = "light-cracks-thin-beams"
+source = "docs/spec-notes/nif.md section 6 \"Vertex colours\", the blended light beams: the thin beams of Lonesome Road's light cracks (nvdlc04lightcracks.nif, NVDLC04LightCracks:2: unlit, textured, a view-angle falloff, blended SRC_ALPHA / INV_SRC_ALPHA, no Vertex_Alpha, vertex alpha 0 to 0.25) were drawn as bright rods of one strength from end to end"
+note = "Needs LonesomeRoad.esm. The free camera stands where the original's picture was taken."
+areas = ["renderer", "effects", "lonesome-road"]
+paths = ["engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/nif_material*"]
+env = { NVF_PLAY_TEST_CONSOLE = "5:tcl;5.2:tfc;5.4:tm;5.6:set timescale to 1;5.8:tcai;6:settfcpos x -60;6.1:settfcpos y 0;6.2:settfcpos z 480;6.3:settfcangle x 0;6.4:settfcangle z 0;7:close", NVF_PLAY_TEST_SHOTS = "10:light_cracks.png" }
+args = ["--cell", "NVDLC04DivideStartBldg", "--play", "--hour", "12", "--no-voice", "--no-messages", "--size", "1920x1080"]
+run_seconds = 12
+manual = "light_cracks.png: under the beam at the top, two soft shafts of light; the four thin beams beside them are faint and fade downwards, not bright rods of one strength from end to end"
+expect = [
+  { re = 'test aid: screenshot .*light_cracks\.png', label = "the frame is saved" },
+]

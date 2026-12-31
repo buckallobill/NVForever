@@ -1,0 +1,14 @@
+[[scenario]]
+name = "first-person-fire-nod"
+source = "#10862: each shot of some guns nods the first-person view by its fire clip's own turn of the camera node and brings it back, as the original does (docs/spec-notes/combat-rules.md §3: the figures measured there, degrees up / down: Hunting Shotgun 0.15 / 2.14, Anti-Materiel Rifle 6.71 / 13.11); the aim is never moved (combat-aim-keeps-still)"
+note = "one shot each from the hip: the Hunting Shotgun (0008ED0B) at 8 s, the Anti-Materiel Rifle (0008F21C) at 18 s; the equip clips nod the view too, so each figure is looked for among the lines"
+areas = ["combat", "player-body"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvf-play/src/combat.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONTROL = "3:equip=0008ED0B,3.5:weapon,8:fire,8.1:fire,11.6:weapon,13:equip=0008F21C,13.5:weapon,18:fire,18.1:fire" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-69850,5700,8650", "--hour", "12", "--size", "1280x720"]
+run_seconds = 23
+expect = [
+  { re = 'first person: the clips turned the view 0\.[01]\d deg up, 2\.(?P<n>\d+) deg down', range = [0, 30], label = "the shotgun's shot nods the view about 2.1 degrees down and back" },
+  { re = 'first person: the clips turned the view 6\.\d+ deg up, (?P<n>[0-9.]+) deg down', range = [12.8, 13.3], label = "the anti-materiel rifle's shot nods it 6.7 degrees up and 13.1 down, and back" },
+  { re = 'combat: kick: .*view up (?P<n>[0-9.]+) deg', range = [0.0, 0.0], all = true, label = "no shot moves the aim" },
+]

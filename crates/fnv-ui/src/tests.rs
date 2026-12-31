@@ -2976,3 +2976,29 @@ fn a_feed_rows_trait_inside_a_tile_level_add_is_kept_on_the_row() {
     assert!(!ui.warnings.iter().any(|w| w.contains("is no operator")), "{:?}", ui.warnings);
     assert!(ui.warnings.iter().any(|w| w.contains("<_KF_Attacker> inside <add>")), "{:?}", ui.warnings);
 }
+
+#[test]
+fn alpha_and_brightness_operators_without_a_copy_start_from_the_default() {
+    let src = MemSource::default().with(
+        "start.xml",
+        r#"<menu name="M">
+  <text name="Dim"><brightness><mul>0.8</mul></brightness><alpha><mul>0.5</mul></alpha></text>
+  <image name="Pic"><Brightness><sub>55</sub></Brightness></image>
+  <text name="Copied"><brightness><copy>100</copy><mul>0.5</mul></brightness></text>
+  <text name="Nested"><brightness><copy>10</copy><add><add>5</add></add></brightness></text>
+  <rect name="Box"><alpha><add>40</add></alpha></rect>
+  <text name="Placed"><x><add>15</add></x><_brightness><mul>2</mul></_brightness></text>
+</menu>"#,
+    );
+    let mut ui = Ui::new();
+    ui.load_menu(&src, "start.xml").unwrap();
+    ui.update();
+    let f = |path: &str| ui.get_float(&format!("M/{path}")).unwrap();
+    assert_eq!((f("Dim/brightness"), f("Dim/alpha")), (204.0, 127.5));
+    assert_eq!(f("Pic/brightness"), 200.0);
+    // A `<copy>` first, a nested list, a kind without the default and other traits: as before.
+    assert_eq!(f("Copied/brightness"), 50.0);
+    assert_eq!(f("Nested/brightness"), 15.0);
+    assert_eq!(f("Box/alpha"), 40.0);
+    assert_eq!((f("Placed/x"), f("Placed/_brightness")), (15.0, 0.0));
+}

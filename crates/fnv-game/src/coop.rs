@@ -1132,6 +1132,8 @@ impl crate::game::GameSnapshot {
             }
             self.sim.refs.insert(p, actor);
         }
+        // A dose used since joining may have replaced a coating or run out.
+        self.player.weapon_poisons.clone_from(&now.player.weapon_poisons);
         match now.extra.get(&p) {
             Some(e) => {
                 self.extra.insert(p, e.clone());
@@ -1968,6 +1970,32 @@ impl Game<'_> {
         (!far.is_empty()).then_some((w.actor, far))
     }
 
+    /// Whether a story script's DisablePlayerControls holds the host's movement: the host
+    /// can go neither to the far players nor away from the talk that waits for them. A
+    /// plugin's own Alt lock (a mod's menu or travel) is not counted [design, #9673].
+    pub fn story_script_holds(&self) -> bool {
+        self.player.controls_disabled[0] && self.story_locked[0]
+    }
+
+    /// Of the `far` players, those a held talk waits for: all of them, but while a story
+    /// script holds the host ([`Game::story_script_holds`]) one that is down
+    /// counts for [`DOWN_WAIT`] seconds only. It cannot come, and the host can neither
+    /// revive it nor leave [design, #9673]. How long is counted over the asks; a break of
+    /// [`STORY_WAIT_LIVE`] in them starts it anew. One whose game is not in this world
+    /// ([`Game::coop_away`], on its character picker) does not count while the host is held:
+    /// it cannot come until it has picked, which has no limit [design, #10895]. One behind a
+    /// loading screen is on its way, and one out of touch is back or out of the lobby within
+    /// `nvf_coop::net::GRACE`: both are waited for.
+    fn waited_for(&mut self, far: Vec<FormId>) -> Vec<FormId> {
+        let (now, held) = (self.time, self.story_script_holds());
+        let down: BTreeSet<FormId> = far.iter().copied().filter(|&p| held && self.is_dead(p)).collect();
+        self.coop_story_down.retain(|p, (_, last)| down.contains(p) && (0.0..=STORY_WAIT_LIVE).contains(&(now - *last)));
+        for &p in &down {
+            self.coop_story_down.entry(p).or_insert((now, now)).1 = now;
+        }
+        far.into_iter().filter(|p| !(held && self.coop_away.contains(p))).filter(|p| self.coop_story_down.get(p).is_none_or(|(since, _)| now - since < DOWN_WAIT)).collect()
+    }
+
     fn story_hold(&mut self, actor: FormId, by_npc: bool) -> bool {
         if self.coop_guest || self.coop_actors.is_empty() {
             self.coop_story_wait = None;
@@ -1975,6 +2003,7 @@ impl Game<'_> {
         }
         let (actor, _) = self.talker(actor);
         let far = self.players_far_from(actor);
+        let far = self.waited_for(far);
         // Party mode: every quest is the party's, so an NPC's own greet of the host (a
         // scripted scene: Vulpes's at Nipton, Ramos's in Hidden Valley) waits for every
         // player too, not only a main quest NPC's [design, 2026-12-11: with Party
@@ -2018,6 +2047,11 @@ pub struct StoryWait {
 /// guests a teleport [design: a host that walked away from the NPC stops the offer; an
 /// NPC's greet asks again every update, so it lasts while it does].
 pub const STORY_WAIT_LIVE: f64 = 20.0;
+
+/// How long (game seconds) a talk in a story scene that holds the host waits for a far
+/// player that is down [design, #9673: time for one that is just getting up; a respawn
+/// takes 60 s by default].
+pub const DOWN_WAIT: f64 = 15.0;
 
 /// How long (game seconds) a hold an NPC's greet asked for shows on the screens
 /// ([`Game::story_gate_npc`]) [design: long enough to read the banner once].

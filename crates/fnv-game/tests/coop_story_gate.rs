@@ -497,10 +497,11 @@ fn a_greet_held_past_the_banner_time_still_offers_the_teleport() {
     assert_eq!(g.story_wait_live(), None);
 }
 
-/// What the story guard logs of an actor that has not greeted (#9673) names the wait for
-/// a far player, and reading it neither starts nor ends a wait.
+/// #9673: a soft-lock finding on a co-op host whose controls a scene holds names the story
+/// NPC whose greeting waits for the other players, and only while it does.
 #[test]
-fn the_greeting_state_names_the_wait_for_a_far_player() {
+fn a_held_host_is_told_who_waits_for_the_other_players() {
+    use fnv_game::softlock::{Limits, Outside, Watchdog};
     let f = fixture_of(plugin_bytes_starting(false, "QCashier", Some("NVDLC02MQ01")));
     let mut g = game(&f, false);
     let cashier = FormId(CASHIER_REF);
@@ -508,16 +509,75 @@ fn the_greeting_state_names_the_wait_for_a_far_player() {
     g.world.get(cashier).unwrap().cell = cell;
     let other = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
     g.coop_actors.insert(other, "P2".into());
-    let said = g.greeting_state(cashier);
-    assert!(said.contains("1 of 1 other players not near it") && !said.contains("its greeting waits"), "{said}");
-    assert!(g.coop_story_wait.is_none(), "reading it asks no gate");
+    g.player.controls_disabled[0] = true;
+    let found = |g: &fnv_game::Game| {
+        let mut dog = Watchdog::new(Limits { controls: 1.0, ..Limits::default() });
+        (0..30).find_map(|_| dog.step(g, 0.1, Outside::default())).expect("held").text
+    };
+    assert!(!found(&g).contains("talk waits for"), "nobody asked yet");
     assert!(g.story_gate_npc(cashier));
-    let said = g.greeting_state(cashier);
-    assert!(said.contains("its greeting waits for 1 of the other players"), "{said}");
+    let said = found(&g);
+    assert!(said.contains("'s talk waits for 1 other player(s)"), "{said}");
     g.world.get(other).unwrap().pos = [100.0, 0.0, 0.0];
     assert!(!g.story_gate_npc(cashier));
-    let said = g.greeting_state(cashier);
-    assert!(said.contains("0 of 1 other players not near it") && !said.contains("its greeting waits"), "{said}");
+    assert!(!found(&g).contains("talk waits for"), "everyone is near");
+}
+
+/// #9673: in a story scene that holds the host, a far player that is down is waited
+/// for a while only: it cannot come, and the host cannot go to it. One that is up is waited
+/// for however long, one behind a loading screen (its stand-in out of the world) too, and so is one that is down while the host is free.
+#[test]
+fn a_held_host_does_not_wait_for_good_for_a_player_that_cannot_come() {
+    let f = fixture_of(plugin_bytes_starting(false, "QCashier", Some("NVDLC02MQ01")));
+    let mut g = game(&f, false);
+    let cashier = FormId(CASHIER_REF);
+    let cell = Some(FormId(CELL));
+    g.world.get(cashier).unwrap().cell = cell;
+    let other = g.world.place(FormId::PLAYER_BASE, cell, [3000.0, 0.0, 0.0], [0.0; 3], 1).unwrap();
+    g.coop_actors.insert(other, "P2".into());
+    // Asked twice a second, as a package does: how long until the talk may start.
+    fn waits(g: &mut fnv_game::Game, npc: FormId, most: f64) -> Option<f64> {
+        let from = g.time;
+        while g.time - from < most {
+            if !g.story_gate_npc(npc) {
+                return Some(g.time - from);
+            }
+            g.time += 0.5;
+        }
+        None
+    }
+    let hold = |g: &mut fnv_game::Game, on: bool| {
+        g.player.controls_disabled[0] = on;
+        g.story_locked[0] = on;
+    };
+    hold(&mut g, true);
+    assert_eq!(waits(&mut g, cashier, 120.0), None, "up: waited for");
+    g.extra.entry(other).or_default().dead = true;
+    let down = waits(&mut g, cashier, 120.0).expect("the talk goes on");
+    assert!((10.0..=20.0).contains(&down), "{down}");
+    assert!(!g.story_gate_npc(cashier), "and stays free to begin");
+    // Up again: waited for again.
+    g.extra.entry(other).or_default().dead = false;
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    // On its way, behind a loading screen: its stand-in is out of the world.
+    g.world.set_enabled(other, false).unwrap();
+    assert_eq!(waits(&mut g, cashier, 120.0), None, "loading: waited for");
+    g.world.set_enabled(other, true).unwrap();
+    // On its character picker (#10895): it cannot come, so the held host does not wait, at
+    // once; it is waited for again when it is in the world, and while the host is free.
+    g.coop_away.insert(other);
+    assert_eq!(waits(&mut g, cashier, 1.0), Some(0.0));
+    assert!(g.coop_story_wait.is_none(), "nothing left to show or to summon it for");
+    hold(&mut g, false);
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    hold(&mut g, true);
+    g.coop_away.clear();
+    assert_eq!(waits(&mut g, cashier, 30.0), None);
+    assert_eq!(g.story_wait_live(), Some((cashier, vec![other])), "summoned as any late player");
+    // Down, but the host is free to go to it: as before.
+    g.extra.entry(other).or_default().dead = true;
+    hold(&mut g, false);
+    assert_eq!(waits(&mut g, cashier, 120.0), None);
 }
 
 /// Party mode: an ordinary NPC's own greet of the host (a Dialogue package's force greet

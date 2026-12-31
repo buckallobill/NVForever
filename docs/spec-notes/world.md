@@ -2516,7 +2516,73 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   colour times its fade (the GECK tutorials: emittance takes the light's colour and
   brightness, level-design.md section 2) and scales by its sunlight colour at the current
   hour (that colour times fade for a LIGH): the surface colour of unlit shapes with bit 29, the emitted light of lit ones,
-  and the colour of LIGH references [hypothesis]. Shapes on references without XEMI are
+  and the colour of LIGH references [hypothesis]. A lit shape with bit 29 and a glow
+  map whose own emissive colour is black takes the source's colour in its place, at its own multiplier
+  and through its glow map [hypothesis: scaled, black stays black, and lit windows and neon
+  on the Strip that store it stayed dark at night; whether the original replaces every
+  emissive colour, and so also a coloured one, is not checked]. One without a glow map would
+  light up whole; it stays dark until the original is compared [design]. In the base game and
+  its DLC that keeps out two window models, `nv_genstorewindow.nif` (133 references) and
+  `nvwestsideliquorstoreintwindow.nif` (20), against 25 models with a glow map (482
+  references) [observed, `black_emittance_survey`: black, lit, bit 29, multiplier above 0, no
+  emissive controller, on references with XEMI]. A driven lit shape with a
+  glow map adds diffuse × glow map × colour × multiplier × image-space emissive scale to the
+  lit surface, all in display values, and clips [hypothesis, from screenshots of the
+  unmodded original at night, 2026-12-28; Gomorrah's courtyard has a weather of its own,
+  NVUrbanClear, whose night leaves the emissive scale at 1.5, where the Strip's sets 4]. It is
+  not the whole rule. How the pictures were taken and measured, and the count above, are in
+  [tools/capture/driven_glow](../../tools/capture/driven_glow/README.md). Mean colour on the
+  same pixels, from the same place at the same hour, unmodded [observed]:
+
+  | On the lamps | original | this rule |
+  |---|---|---|
+  | Vault 21 gift shop's neon (`nv_giftshoplights.nif`, black × 2), 21:00 | (255, 175, 223) | (248, 155, 208) |
+  | The Tops' panes (white × 0.7), 21:00 | (246, 235, 209) | (192, 171, 138) |
+  | Gomorrah's courtyard panes (`gamorrahwindows.nif`, black × 2), 21:00 | (232, 201, 154) | (173, 169, 156) |
+  | A Hoover Dam ceiling lamp (black × 1) | (242, 183, 86) | (186, 136, 65) |
+
+  Gomorrah's panes and the ceiling lamp are too dark; why is not known. The Tops' panes sit a
+  few pixels off between the two games, which lowers their mean here; in the middle of a pane
+  both show white.
+
+  What such a shape hands to the light glow is held just under the bright pass's threshold
+  (6.75 against 7, `GLOW_MAP_MAX` in nif_material.wesl), as cut-out signs stay under it
+  [design]. White on the screen is about 18 at the tonemapper's input, so before the hold a
+  pane that only reached white threw the halo of a tube far over it. Around the gift shop's
+  neon, main without the rule, before the hold, with it, and the original: 1-3 pixels out
+  (51, 37, 43), (214, 101, 136), (161, 83, 111) and (103, 68, 72); 4-8 pixels out
+  (56, 43, 48), (121, 59, 73), (79, 49, 58) and (83, 51, 56) [observed: pixels of a
+  1080-line picture]. The first ring is still too bright; why is not known. The bars between the Tops' upper panes show again.
+
+  The display sum and the hold also reach driven shapes with a glow map and a colour of their
+  own: 34 models, 952 references in the base game and its DLC [observed, `black_emittance_survey`],
+  mostly vault lamps and Old World Blues crystals. Of these only the Tops' panes were compared
+  with the original [hypothesis for the rest].
+
+  A controller that only holds a stored black emissive colour black counts as none (#3035,
+  2026-12-30) [hypothesis]. Germantown's office ceiling lamp (`offrmlight02b.nif`, reference
+  0x9E702 of Fallout3.esm, source `OfficeLightKeyCool` 0x0003C2DB) has bit 29, a glow map and
+  a black emissive colour on its shape `:0`, with a `NiMaterialColorController` whose four
+  keys are all 0 [observed: `fnvtool nif decode`]. In the original its tubes glow pale and
+  steady, the same 1 to 20 s after arriving [observed: capture
+  `p217_ttw_three_surfaces_3035_3037_9510`, Tale of Two Wastelands]. The tubes' brightest
+  pixels from the same place: (255, 255, 255) there, (230, 255, 248) here, (98, 111, 101)
+  before the rule. The original has no cover between the lamp's ribs either, so none is
+  missing here [observed: the same capture]. One whose keys leave
+  black, such as the 2.3 s flicker of the lamp's shape `:2`, plays its keys and takes no
+  source; whether `:2` flickers in the original was not seen, and the pictures may have
+  missed it. The rule reaches this one model: 112 references that name a light in the
+  Fallout 3 files, none in the base game and its DLC [observed, `black_emittance_survey`].
+
+  Other lit shapes, and a driven one without a
+  glow map, keep the linear rule (nif.md §6 "Emissive light"). The driven material is
+  also given to the shapes of animated models, except those whose material a clip drives
+  (nvforever `emittance.rs` `rig_materials`): models with a controller manager also have shapes with
+  bit 29, among them the Silver Rush's windows and the cave fungus [observed]. So Gomorrah's roof
+  lights (`gomorrahlights.nif`, reference 0x0013BA74, naming InvertedDaylightRegion) are lit at
+  night only: all its unlit shapes set bit 29, while the light shape of its sibling
+  `gomorrahlightsalwayson.nif` clears it, and in screenshots of the original they are dark at
+  noon and lit at night [observed, 2026-12-28]. Shapes on references without XEMI are
   unchanged. Before this the beam drew at full strength day and night and the rays were
   white. References that scripts enable at run time (`nvf_play::script_draw`) take the
   same driven material (2026-10-23): the Strip's 32 street lamp beams
@@ -2817,7 +2883,7 @@ claimed by authored CPU fixtures.
 
 [design: engine render scheduling] The water fog override is composed after the current
 camera transform propagates, before auxiliary world cameras copy that fog (the reflection
-camera in `reflection.rs`, the 3D scope lens fog sync in `scope_view.rs`, and JIP extra
+camera in `reflection.rs` and JIP extra
 cameras in `extra_camera.rs`). Active `RemapWaterType` remaps (`WaterRemaps`) apply to
 underwater fog in both classic and enhanced water modes, matching `water::water_material`.
 The weather/interior composition is shared with the ordinary sky updater. Leaving water

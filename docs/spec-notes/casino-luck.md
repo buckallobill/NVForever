@@ -200,12 +200,12 @@ the wins among 6,000 more; they hold the game's art and are not in the repositor
 - At Luck 10 about 2 pictures in 100 show one reel on another place than the prize says, nine
   lost spins with a cherry on the line among them. Why is not known.
 
-NVForever's reels show two of each symbol and no blanks, and count cherries from the left: the
+NVForever's reels show two of each symbol and no blanks: the
 kind of line is drawn by the rule, then one of the stops that show such a line, each as likely
 [design]. A casino record with other reel stops than the shipped two of each symbol moves the
 shares by as much as its reels make the kind likelier or rarer [design]. A shared (co-op)
-machine still spins plain reels and says nothing of Luck: its host does not know the guest's
-[design].
+machine spins at the plain odds of point 1 and says nothing of Luck: its host does not know the
+guest's [design]. What the lines pay: [slots.md](slots.md) §3.
 
 ## 6. Blackjack
 

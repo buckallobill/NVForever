@@ -78,8 +78,52 @@ times its size and walled off Megaton's deck beside it.
   `clutter\questitems\mq03postalbox.nif`), and no worse in the other 8; the transposed
   reading is never better]. The 3×3 part is a rotation times a **uniform scale**: 26
   bhkTransformShape matrices, all over MOPP trees, carry a scale of 1/7 [observed by the
-  independent reader]; the scale is applied to the child shape's lengths and the
-  rotation kept separate.
+  independent reader]. Such a matrix is read so (#9489):
+  - **The scale is not applied to the child**, which is in Havok units already, like every
+    other shape, **nor to the translation**. The second box of the fence
+    `tlfencebackyard` holds the player where it stands unscaled: 99.5 units from the
+    fence's line at the middle of xx00C9BB in Old World Blues' Higgs Village (5 walks of
+    5) and about 99 at xx00C9BC (3 of 3), and not at all with the fences disabled; with the
+    scale applied the box would be 3,100 units away [observed: xNVSE capture 2026-12-30,
+    jobs p215_higgs_fences_9489 and p215c_higgs_fences_map_9489, walks every 100 units
+    along both fences].
+  - **The turn is not the stored one.** This matrix holds 190° about z times 1/7. The
+    player is held as by a box at 183.99°: over 80 stops the mean miss is 0.09 units and
+    the worst 0.41, against 18.9 and 92.6 at 190° [observed: the same captures]. About 45
+    of the 80 are at a thin unseen wall behind the fence and show only that no box is
+    there; the box's height was not measured. 183.99°
+    is what comes out when the 3×3, the scale still in it, is turned into a quaternion as
+    if it were a plain rotation and that is normalised: with the trace not above 0 and m22
+    the largest diagonal element, S = √(1 + m22 − m00 − m11), z = S/2,
+    w = (m10 − m01)/(2S). That the original does this, and that it does so for other
+    matrices (above all with a trace above 0, where w leads), is [hypothesis]: one matrix
+    was measured. A matrix without a turn, or without a scale, reads as stored.
+
+  15 model files have a scaled matrix [observed: the matrices and bounds of every `.nif`
+  in the archives of the base game, the add-ons and Tale of Two Wastelands, 2026-12-29]:
+  - nine without a turn, or with one of 180° that comes out the same, are read as stored
+    but for the scale. In four the child then has the size and place of the visible mesh
+    or of a part of it (`nv_stripwall-l02back` in Tale of Two Wastelands' copy,
+    `nvdlc02c4alpha`, ED-E's console, clean and dirty); with the scale applied it was a
+    seventh of that. The two `…catstairshalfmid` and `dlc04minewoodwallsshaft01` lie off
+    their mesh with either reading; for `dlc05mzrmlowwallcustom01` and
+    `mq04tranquilitypod01` the bounds do not decide;
+  - six have a turn that changes: `tlfencebackyard` (190° to 184°);
+    `nv_blackjacktablegambler` (four nearly round stools, by 25° to 74°: their bounds move by
+    2 units at most); `mettundoorway01` (off its mesh by over 5,000 units either way);
+    and in Dead Money `…smrestaurant_galwall03`, one shape of `…smstairssingle01` and one
+    of `…stairshalfturn01` (90° to 28°).
+
+  **Two of the last three speak against the quaternion**, or against it with a trace above
+  0: at the stored 90° the wall and the single stairs' turned shape lie on their visible
+  mesh, at 28° they do not. No plugin of the game, its add-ons or Tale of Two Wastelands
+  places any of the three, so nothing in play depends on it, and the original can only be
+  asked with a test plugin that places one (observer check 9489-scaled-transform-shapes,
+  step 4).
+
+  With the scale applied, the boxes of the fences round Tranquility Lane lay in a ring in
+  the middle of the lane, 46 to 73 units above the ground: the player was held there and
+  stepped up onto them.
 - **Packed strips**: no data block uses compressed vertices [observed]. In 20.2.0.7 the
   sub-part list is stored on the data block (the shape's own list exists only up to
   20.0.0.5) [documented: nif.xml; corrected after the independent reader]; the vertex

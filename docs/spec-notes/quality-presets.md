@@ -353,6 +353,17 @@ is one write, not ten [design]. The pipelines a renderer row asks for the house
 behind the menu are left as they are: they are the ones the world needs once the
 menu closes, so deferring them would move the wait to New Game.
 
+**What the write cost: the text, not the disk** [observed: smoke runs of
+`quality-main-menu-measure`, 2026-12-30, Windows, RTX 4070, `cargo quick` builds, on a
+machine shared with other runs]. The page writes every row's state, some 860 by now, and
+each row went through `fnv_install::ini_set`, which copies the whole file; the time grew
+with the square of the rows. `ini_set_all` sets them in one pass, with the same text as a
+result. `setter_ms` went from 34.6-61.1 ms to 1.4-2.1 ms over the thirteen edits, and
+`longest_frame_ms` from 52.6-75.9 to 31.4-36.2 (at about 60 fps, so one frame late). A
+shipped build is optimised further than these and was not measured.
+In both runs no edit asked a pipeline (the Low and `shadow-filter` ones above did, before
+the menu switched the 3D view off, #4918) and no shadow map was made.
+
 **What the code says about the house behind the menu** [design, #2248: code read on
 main 72b385a57, not yet measured]. The held new game in Doc Mitchell's house is built
 once at the start (`nvf-play/src/main_menu.rs` module notes); none of the nine rows'

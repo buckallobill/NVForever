@@ -33,6 +33,15 @@
 //! - `NVF_COOP_TEST_GUEST_DOWN=<from>:<to>`: from `from` to `to` seconds after it is let in,
 //!   the guest says it is down (`flag::DOWN`); after, up again as a revived player is, so the
 //!   host's run can check the downed stand-in stays in its world and is drawn (#6095).
+//! - `NVF_COOP_TEST_GUEST_CLOAK=<from>:<to>`: from `from` to `to` seconds after it is let in,
+//!   the guest tells a Stealth Boy's cloak (Chameleon 75), again every second (#10905).
+//! - `NVF_COOP_TEST_GUEST_DROP=<after s>:<item hex>:<reference hex>:<up>`: the test guest
+//!   stands beside that placed reference, wherever it is, and that long after it is let in
+//!   tells of an item it dropped that came to rest `up` units above the reference's origin,
+//!   as a guest's game does (`Loose::Dropped`, #10933). Once.
+//! - `NVF_COOP_TEST_GUEST_PICK=<from>:<to>`: from `from` to `to` seconds after it is let in,
+//!   the guest stays in touch but tells no place, as a game on its character picker does
+//!   (#10895). Not with `_WALK`, `_EMOTE` or `_CHARACTER`, which keep telling one.
 //! - `NVF_COOP_TEST_GUEST_RELOAD=<seconds>`: that long after it was let in, the test guest
 //!   restarts with the same key (a guest's load restarts its game) and goes straight back
 //!   to the host's address, as the game does: it is in again with no second ask.
@@ -74,6 +83,44 @@ fn guest_state(spec: &str) -> Option<nvf_coop::net::PlayerState> {
     let feet = [n()?, n()?, n()?];
     let yaw = n().unwrap_or(0.0).to_radians();
     Some(nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(world), feet, yaw))
+}
+
+/// `NVF_COOP_TEST_GUEST_DROP`: what the test guest drops, on what and when.
+const DROP_ENV: &str = "NVF_COOP_TEST_GUEST_DROP";
+/// How far from the reference the guest that drops stands, along x, game units.
+const DROP_FROM: f32 = 150.0;
+
+/// `NVF_COOP_TEST_GUEST_DROP` read: the seconds to wait, the item, the reference and how far
+/// above it the item lies (None: unset or not `<after>:<item hex>:<reference hex>:<up>`).
+fn parse_drop(text: &str) -> Option<(f32, u32, u32, f32)> {
+    let f: Vec<&str> = text.split(':').map(str::trim).collect();
+    let [after, item, reference, up] = f[..] else { return None };
+    let hex = |t: &str| u32::from_str_radix(t.trim_start_matches("0x"), 16).ok();
+    let num = |t: &str| t.parse::<f32>().ok().filter(|n| n.is_finite());
+    Some((num(after).filter(|a| *a >= 0.0)?, hex(item)?, hex(reference)?, num(up)?))
+}
+
+fn drop_env() -> &'static Option<(f32, u32, u32, f32)> {
+    static DROP: OnceLock<Option<(f32, u32, u32, f32)>> = OnceLock::new();
+    DROP.get_or_init(|| std::env::var(DROP_ENV).ok().and_then(|t| parse_drop(&t)))
+}
+
+/// Where the reference of `NVF_COOP_TEST_GUEST_DROP` stands: the place, its cell, its position.
+static DROP_ON: OnceLock<(Place, u32, [f32; 3])> = OnceLock::new();
+
+/// Whether the reference's place is asked for and not found yet (its system runs only then).
+pub(super) fn drop_wanted() -> bool {
+    drop_env().is_some() && DROP_ON.get().is_none()
+}
+
+/// `NVF_COOP_TEST_GUEST_DROP`: look the reference up in this game's data, for the guest's
+/// thread, which has none.
+pub(super) fn find_drop_place(sim: Res<nvf_play::sim::SimState>) {
+    let Some((_, _, reference, _)) = *drop_env() else { return };
+    let Some(placed) = sim.world.placed.get(fnv_sim::FormId(reference)) else { return };
+    let Some(cell) = placed.cell else { return };
+    let place = sim.world.placed.world_of(cell).map_or(Place::Interior(cell.0), |w| Place::Exterior(w.0));
+    let _ = DROP_ON.set((place, cell.0, placed.pos));
 }
 
 /// `NVF_COOP_TEST_PICKUP`: which reference this game's player picks up, and when.
@@ -249,15 +296,19 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
             let mut welcomed: Option<Instant> = None;
             let menu_window = std::env::var("NVF_COOP_TEST_GUEST_MENU").ok().and_then(|v| window(&v));
             let down_window = std::env::var("NVF_COOP_TEST_GUEST_DOWN").ok().and_then(|v| window(&v));
+            let pick_window = std::env::var("NVF_COOP_TEST_GUEST_PICK").ok().and_then(|v| window(&v));
             let walk: Option<[f32; 5]> = std::env::var("NVF_COOP_TEST_GUEST_WALK").ok().and_then(|v| {
                 let n: Vec<f32> = v.split(':').filter_map(|p| p.trim().parse().ok()).collect();
                 <[f32; 5]>::try_from(n).ok().filter(|w| w[4] > 0.0)
             });
+            let cloak_window = std::env::var("NVF_COOP_TEST_GUEST_CLOAK").ok().and_then(|v| window(&v));
+            let mut cloak_told: Option<(bool, Instant)> = None;
+            let mut dropped = false;
             let mut last_walk = Instant::now();
-            let mut sent: Option<(bool, bool)> = None;
+            let mut sent: Option<(bool, bool, bool)> = None;
             let mut host_at: Option<nvf_coop::net::PlayerState> = None;
             let mut chosen = false;
-            let initial_state = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
+            let mut initial_state = std::env::var(AT_ENV).ok().and_then(|v| guest_state(&v));
             // Seed the position once. Reapplying it every tick would clear the menu
             // and down flags between window transitions.
             if let Some(state) = initial_state {
@@ -302,9 +353,30 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                 // in, the guest says it is in a menu; before and after, in play.
                 if let Some(at) = welcomed {
                     let secs = (now - at).as_secs_f32();
+                    if let (Some((after, item, _, up)), Some(&(place, cell, on)), false) = (*drop_env(), DROP_ON.get(), dropped) {
+                        if initial_state.is_none() {
+                            initial_state = Some(PlayerState::at(place, [on[0] + DROP_FROM, on[1], on[2]], 0.0));
+                            sent = None;
+                        }
+                        let pos = [on[0], on[1], on[2] + up];
+                        let drop = nvf_coop::repl::Loose::Dropped { local: 0xFF00_0001, base: item, count: 1, cell, pos, rot: [0.0; 3], data: Default::default() };
+                        if secs >= after && guest.send_reliable(None, nvf_coop::repl::pack_loose(&drop)) {
+                            dropped = true;
+                            info!("co-op test guest: {name} dropped {item:#010X} at {pos:?} in cell {cell:#010X}");
+                        }
+                    }
                     let in_menu = menu_window.is_some_and(|(from, to)| secs >= from && secs < to);
                     let down = down_window.is_some_and(|(from, to)| secs >= from && secs < to);
-                    if sent != Some((in_menu, down)) {
+                    let cloaked = cloak_window.is_some_and(|(from, to)| secs >= from && secs < to);
+                    let changed = cloaked != cloak_told.is_some_and(|(c, _)| c);
+                    if (changed || cloaked && cloak_told.is_some_and(|(_, t)| now - t >= Duration::from_secs(1))) && guest.send_cloak(if cloaked { 75 } else { 0 }, 0, changed) {
+                        cloak_told = Some((cloaked, now));
+                        if changed {
+                            info!("co-op test guest: {name} is {}", if cloaked { "cloaked" } else { "no longer cloaked" });
+                        }
+                    }
+                    let picks = pick_window.is_some_and(|(from, to)| secs >= from && secs < to);
+                    if sent != Some((in_menu, down, picks)) {
                         let mut state = initial_state.unwrap_or_else(|| nvf_coop::net::PlayerState::at(nvf_coop::net::Place::Exterior(0x000D_A726), [0.0, 0.0, 100.0], 0.0));
                         if in_menu {
                             state.more |= nvf_coop::net::more_flag::IN_MENU;
@@ -312,14 +384,21 @@ pub(super) fn join_as_test_guest(code: &str, password: &str, load_order: &str) {
                         if down {
                             state.flags |= nvf_coop::net::flag::DOWN;
                         }
-                        guest.set_state(state);
-                        if sent.is_none_or(|(m, _)| m != in_menu) {
+                        if picks {
+                            guest.clear_state();
+                        } else {
+                            guest.set_state(state);
+                        }
+                        if sent.is_none_or(|(m, _, _)| m != in_menu) {
                             info!("co-op test guest: {name} is {} a menu", if in_menu { "in" } else { "not in" });
                         }
-                        if down_window.is_some() && sent.is_none_or(|(_, d)| d != down) {
+                        if down_window.is_some() && sent.is_none_or(|(_, d, _)| d != down) {
                             info!("co-op test guest: {name} is {}", if down { "down" } else { "up" });
                         }
-                        sent = Some((in_menu, down));
+                        if pick_window.is_some() && sent.is_none_or(|(_, _, p)| p != picks) {
+                            info!("co-op test guest: {name} {}", if picks { "picks a character: it tells no place" } else { "is in the world" });
+                        }
+                        sent = Some((in_menu, down, picks));
                     }
                 }
                 if let (Some(at), Some([cx, cy, cz, r, lap])) = (welcomed, walk) {
@@ -375,6 +454,14 @@ fn window(v: &str) -> Option<(f32, f32)> {
 #[cfg(test)]
 mod at_tests {
     use super::*;
+
+    #[test]
+    fn the_test_guests_drop_is_an_item_over_a_reference() {
+        assert_eq!(parse_drop("12:00033BC6:0x0015834D:4"), Some((12.0, 0x33BC6, 0x15834D, 4.0)));
+        for bad in ["", "12:00033BC6:0015834D", "-1:1:2:3", "12:zz:2:3", "1:1:2:nan", "1:1:2:3:4"] {
+            assert!(parse_drop(bad).is_none(), "{bad}");
+        }
+    }
 
     #[test]
     fn the_test_guests_place_is_a_worldspace_and_a_spot() {

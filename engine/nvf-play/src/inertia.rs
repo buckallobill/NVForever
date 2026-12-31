@@ -21,7 +21,8 @@
 //!   which act by their own switches alone (owner, 2026-12-23, #9744); under Gameplay, Movement Inertia (the
 //!   ground inertia here, the eased crouch, the take-off and landing dip and a hard
 //!   landing's weight), Weapon Handling (the slower draw, put-away and aim, the weapon's
-//!   weight in them), Advanced Recoil, Sprint (its shared state and contract:
+//!   weight in them), Advanced Recoil (how the kick of Gameplay › Camera's Camera Recoil
+//!   moves the view), Sprint (its shared state and contract:
 //!   `crate::stance`); under Visual Only, Animation Smoothing here and
 //!   nvforever's Weapon Inertia and Camera Motion (`PlayerBody`) [design: the owner,
 //!   2026-11-15, "simplify the Advanced Movement menu ... add 2 categories"].
@@ -274,7 +275,10 @@ pub struct MovementInertia {
     /// Animation Smoothing ([`Self::smooth_hands`]): the first-person clips along the settling
     /// curve, the aim's and the zoom's way along it, at Weapon Handling's pace or the game's.
     pub smooth: bool,
-    /// Advanced Recoil ([`Self::soft_recoil`]): the view's kick eased in and partly settling
+    /// Camera Recoil: a shot kicks the view up and aside. Off, a shot leaves the aim where it was, as in
+    /// the original.
+    pub camera_recoil: bool,
+    /// Advanced Recoil ([`Self::soft_recoil`]): that kick eased in and partly settling
     /// back, the view's nudge back.
     pub recoil: bool,
     /// Weapon Handling ([`Self::handles`]): the draw, put-away and aim by the weapon's weight
@@ -318,7 +322,7 @@ impl Default for MovementInertia {
     /// What a new game gets: the Global Toggle and Advanced Recoil on, the rest off, so an app
     /// that only adds the resource (a test app, `crate::player::PlayerPlugin`) plays as shipped.
     fn default() -> Self {
-        MovementInertia { advanced: true, on: false, smooth: false, recoil: true, weapon_handling: false, sprint: false, handling: 1.0, weight: 1.0, weapon_weight: None, agility: 5.0, equip_agility: 5.0, strength: 5.0, axes: [Spring::REST; 2], last_key: [0.0; 2], starting: None, gliding: None, reports: Vec::new(), ran: true, grounded: true, last_feet: None, last_placed: None }
+        MovementInertia { advanced: true, on: false, smooth: false, camera_recoil: false, recoil: true, weapon_handling: false, sprint: false, handling: 1.0, weight: 1.0, weapon_weight: None, agility: 5.0, equip_agility: 5.0, strength: 5.0, axes: [Spring::REST; 2], last_key: [0.0; 2], starting: None, gliding: None, reports: Vec::new(), ran: true, grounded: true, last_feet: None, last_placed: None }
     }
 }
 
@@ -336,7 +340,7 @@ impl MovementInertia {
 
     /// At rest with every part on (the tests of the parts).
     pub fn all_on() -> MovementInertia {
-        MovementInertia { on: true, smooth: true, weapon_handling: true, ..default() }
+        MovementInertia { on: true, smooth: true, camera_recoil: true, weapon_handling: true, ..default() }
     }
 
     /// The ground speed rides its springs (Movement Inertia under the Global Toggle).
@@ -367,10 +371,10 @@ impl MovementInertia {
         self.advanced && self.weapon_handling
     }
 
-    /// The view's kick eases in and partly settles back (Advanced Recoil, by its own switch
-    /// alone: the Global Toggle does not reach it [owner 2026-12-23, #9744]).
+    /// The view's kick eases in and partly settles back (Advanced Recoil under Camera Recoil:
+    /// the Global Toggle does not reach it [owner 2026-12-23, #9744]).
     pub fn soft_recoil(&self) -> bool {
-        self.recoil
+        self.camera_recoil && self.recoil
     }
 
     /// The Sprint control acts: its key (the player's; none by default) runs faster for AP
@@ -618,19 +622,20 @@ impl MovementInertia {
 
 /// Log Advanced Movement's switches kept here at the start and whenever one changes (a smoke
 /// check of the defaults: the owner, 2026-11-16, every part off but Advanced Recoil).
-pub fn log_switches(inertia: Res<MovementInertia>, mut last: Local<Option<[bool; 6]>>) {
-    let now = [inertia.advanced, inertia.on, inertia.weapon_handling, inertia.recoil, inertia.smooth, inertia.sprint];
+pub fn log_switches(inertia: Res<MovementInertia>, mut last: Local<Option<[bool; 7]>>) {
+    let now = [inertia.advanced, inertia.on, inertia.weapon_handling, inertia.recoil, inertia.smooth, inertia.sprint, inertia.camera_recoil];
     if *last != Some(now) {
         *last = Some(now);
         let s = |b: bool| if b { "on" } else { "off" };
         info!(
-            "advanced movement: Global Toggle {}, Movement Inertia {}, Weapon Handling {}, Advanced Recoil {}, Animation Smoothing {}, Sprint {}",
+            "advanced movement: Global Toggle {}, Movement Inertia {}, Weapon Handling {}, Advanced Recoil {}, Animation Smoothing {}, Sprint {}, Camera Recoil {}",
             s(now[0]),
             s(now[1]),
             s(now[2]),
             s(now[3]),
             s(now[4]),
-            s(now[5])
+            s(now[5]),
+            s(now[6])
         );
     }
 }
@@ -731,6 +736,8 @@ mod tests {
         assert!(!off.ground() && !off.eased_crouch() && !off.smooth_hands() && !off.handles() && !off.landing_weight());
         assert!(off.soft_recoil(), "Advanced Recoil acts by its own switch alone (#9744)");
         assert!(!MovementInertia { recoil: false, ..MovementInertia::all_on() }.soft_recoil());
+        assert!(!MovementInertia { camera_recoil: false, ..MovementInertia::all_on() }.soft_recoil(), "no kick to ease");
+        assert!(!MovementInertia::default().camera_recoil, "firing leaves the aim alone by default, as in the original");
         assert!(off.on && off.smooth && off.recoil && off.weapon_handling, "each keeps its own choice under it");
         // Movement Inertia carries the crouch and the landings with it.
         let still = MovementInertia { on: false, ..MovementInertia::all_on() };

@@ -1084,6 +1084,30 @@ fn a_guests_save_keeps_its_own_place_and_world_with_the_character_now() {
     assert_eq!(h.player.xp, 750.0);
 }
 
+#[test]
+fn a_guest_saves_the_poison_left_on_each_weapon() {
+    use fnv_game::weapon_poison::WeaponPoison;
+    let f = fixture();
+    let mut g = game(&f);
+    g.new_game();
+    let (spent, fresh, partial) = (FormId(0x501), FormId(0x502), FormId(0x503));
+    let poison = FormId(0x504);
+    g.player.weapon_poisons.insert(spent, WeaponPoison { poison, hits: 1 });
+    g.player.weapon_poisons.insert(partial, WeaponPoison { poison, hits: 3 });
+    let solo = g.snapshot();
+    assert_eq!(g.take_poison_hit(spent), Some(poison));
+    assert_eq!(g.take_poison_hit(partial), Some(poison));
+    g.player.weapon_poisons.insert(fresh, WeaponPoison { poison, hits: 4 });
+
+    let saved = solo.with_character_of(&g.snapshot());
+    let saved: fnv_game::game::GameSnapshot = serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+    let loaded = fnv_extender::restore(&f.data, world, g.cfg, &saved).unwrap();
+    assert_eq!(loaded.poison_on(spent), None);
+    assert_eq!(loaded.poison_on(fresh), Some((poison, 4)));
+    assert_eq!(loaded.poison_on(partial), Some((poison, 2)));
+}
+
 /// A change that spoils a snapshot.
 type SnapshotChange<'a> = Box<dyn Fn(&mut fnv_game::game::GameSnapshot) + 'a>;
 

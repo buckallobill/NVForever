@@ -141,12 +141,33 @@ Which exact forms the campaigns spawned is read from the names they logged; the 
 above are the leveled-list ones of those names [hypothesis]. The reach beyond RNAM is not
 one number: 42 (the ghoul) to 124 (the radscorpion, whose tail strikes over its body).
 Ours now takes it from the skeleton (`npc_combat::creature_body_reach`): Gecko 66,
-cazadores 60, night stalker 88, radscorpion 124, ghoul 42, bighorner 86, dog 62; any
+cazadores 60, night stalker 88, radscorpion 124, ghoul 42, bighorner 86, dog 62, and
+since 2026-12-28 (below) deathclaw 92, mole rat 86, giant rat 55; any
 other skeleton keeps 59 (the mantis's own fit) [hypothesis: that this reach belongs to
 the skeleton and grows with the creature's scale, as RNAM's does, so a young and an
-adult of one skeleton share it]. Not refitted: the deathclaw (one start, far nearer than
-its RNAM 192 gives: open, to measure again) and the giant rat (two starts, 84 against
-92).
+adult of one skeleton share it].
+
+**Six creatures measured again (#10552, 2026-12-28).** Campaign creature_blows (one
+creature at a time against a player standing still on the `nvfairport` runway, Health
+50,000, 60 s each, every game loop), three fights each, the mole rat four [observed].
+Distances are centre to centre; "closest" is each swing's nearest point:
+
+| Creature (form) | Swings | Start: 10 % / median / 90 % | Closest: 10 % / median / 90 % | Beyond its Attack Reach, before scale |
+|---|---|---|---|---|
+| Deathclaw (VCrTier4DeathClawMed) | 109 | 214 / 284 / 458 | 214 / 281 / 299 | 92 |
+| Mole rat (VCrTier1MoleRatMed) | 60 | 110 / 112 / 112 | 110 / 111 / 112 | 86 |
+| Giant rat (VCrTier1GiantRatMed) | 62 | 87 / 88 / 89 | 87 / 88 / 89 | 55 |
+| Gecko (VCrTier2GeckoMed) | 68 | 83 / 83 / 84 | 82 / 83 / 83 | 69 |
+| Cazador (VCrTier4CazadorMed) | 101 | 125 / 162 / 200 | 86 / 107 / 154 | 62 |
+| Night stalker (VCrTier4NightStalkerMed) | 70 | 109 / 126 / 133 | 109 / 124 / 133 | 78 |
+
+The first three rows are new in `creature_body_reach`. The gecko and the adult cazador
+agree with the rows fitted before (66 and 60, the latter to a young one, so there the
+reach does grow with the scale); the adult night stalker began a little nearer than its
+young one's 88 gives (136), and its row stays. The deathclaw stood at 284 through one
+fight and at 214 through much of another; the one start at 88 did not come back. The
+cazador moves in as it strikes, to 86 at the nearest tenth, and out again between blows;
+ours does not do that yet.
 
 The people's rows (same rounds: knife 95, sledgehammer 120, super sledge 150, bumper
 sword 175, lead pipe 180, about 45 + 107 × Reach) moved `fCombatDistance` to 107 and
@@ -156,6 +177,23 @@ distance to 6 units inside it
 (`MELEE_STOP_SHORT`, the knife rows' start 96 against closest 92), its walk ending 0.9
 of that in: with the old 0.9 stop Violet's dogs began at 115 (original 133), now 133-134
 [observed: smoke combat-dogs, 2026-11-06].
+
+**Lunges (#10552, 2026-12-28).** A forward power attack carried a creature past that
+distance until the blocks touched, and nothing took it back: against a still god-mode
+player on the airport runway the later blows began at a median 72 units (cazador), 82
+(fire gecko; the original's 200-240), 54 (gecko), 93 (giant radscorpion) and 46 (mole
+rat) [observed in NVForever]. A lunge of a creature
+with a measured skeleton (since the rows of 2026-12-28 also the mole rat and the
+deathclaw) now ends at its stop (`npc_combat::lunge_stop`, actors.md §8.13).
+
+A player not in god mode is pushed back by each hit, and that push read as backing away: the
+creature chased to the player's body after every blow. It no longer does
+(`npc_combat::Push`). Where swings begin against a standing player not in god mode, median
+units, three fights of 65 s each, before both changes / after / the original [observed in
+NVForever, 2026-12-29; campaigns `creature_blows` and `creature_idles`, 2026-12-28]:
+deathclaw 94 / 265 / 284, fire gecko 134 / 234 / 225, cazador 94 / 146 / 162, giant
+radscorpion 160 / 173 / 198, mole rat 74 / 97 / 111, gecko 72 / 73 / 83, giant rat 84 / 80 /
+88, night stalker 123 / 118 / 126. The last three are no nearer to the original than before.
 
 ## 4. Encounters
 

@@ -1,0 +1,26 @@
+archive|kind|clips|with a track read here|turn the camera node|largest turn|clip
+Fallout - Meshes.bsa|attack|108|103|88|68.11|sneakh2hattackcustom3power.kf
+Fallout - Meshes.bsa|equip|22|8|6|13.30|2hlequip.kf
+Fallout - Meshes.bsa|jam|54|49|48|25.68|2hhjamg.kf
+Fallout - Meshes.bsa|other|184|101|21|55.56|h2hstomp.kf
+Fallout - Meshes.bsa|reload|58|55|54|22.34|2hhreloadg.kf
+Update.bsa|attack|4|4|2|0.77|2haattack3is.kf
+Update.bsa|other|5|3|0|0.00|1hpaim.kf
+DeadMoney - Main.bsa|attack|23|23|21|6.49|h2hattack7.kf
+DeadMoney - Main.bsa|jam|1|1|1|13.93|2hrjamy.kf
+DeadMoney - Main.bsa|other|2|1|1|4.05|h2hrecoil.kf
+DeadMoney - Main.bsa|reload|2|2|2|8.24|2hrreloady.kf
+HonestHearts - Main.bsa|attack|3|3|2|2.15|2hrattack7.kf
+HonestHearts - Main.bsa|jam|3|3|3|13.93|2hrjamy.kf
+HonestHearts - Main.bsa|reload|4|4|4|8.24|2hrreloady.kf
+OldWorldBlues - Main.bsa|attack|10|9|8|6.49|h2hattack7.kf
+OldWorldBlues - Main.bsa|jam|1|1|1|13.93|2hrjamy.kf
+OldWorldBlues - Main.bsa|other|1|0|0|0.00|-
+OldWorldBlues - Main.bsa|reload|2|2|2|8.24|2hrreloady.kf
+LonesomeRoad - Main.bsa|attack|4|4|2|0.47|h2hattackspin.kf
+LonesomeRoad - Main.bsa|equip|2|2|2|13.30|2hlequip.kf
+LonesomeRoad - Main.bsa|jam|3|3|3|10.00|2hljamg.kf
+LonesomeRoad - Main.bsa|other|3|2|0|0.00|1hpaimis.kf
+LonesomeRoad - Main.bsa|reload|3|3|3|11.96|2hlreloadf.kf
+GunRunnersArsenal - Main.bsa|attack|2|2|2|0.59|1hpattackloop.kf
+GunRunnersArsenal - Main.bsa|other|2|2|0|0.00|1hpaimis.kf

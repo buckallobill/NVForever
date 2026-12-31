@@ -512,6 +512,13 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
 }
 
 impl ActorParts {
+    /// Supply an authored clip to downstream tests without reading a KF file.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_clip(&mut self, path: &str, clip: Clip) {
+        self.clips.insert(fnv_vfs::normalize(path), Some(Arc::new(clip)));
+    }
+
     /// Take in what worker threads finished: parts prepared (their assets into `models`'
     /// stores, the part into the cache) and skeletons read; drop skeletons nobody took in
     /// time. The number taken in.
@@ -2280,7 +2287,7 @@ mod tests {
         let mut blend = NifMaterial::default();
         blend.base.alpha_mode = AlphaMode::Blend;
         let image = Handle::<Image>::default();
-        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false });
+        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false, shiny: false });
         blend.base.base_color_texture = Some(image);
         let (a, b) = (materials.add(blend.clone()), materials.add(blend));
         let first = shared_core(&mut cores, &mut materials, &a, SolidTexels::Whole).expect("a core");

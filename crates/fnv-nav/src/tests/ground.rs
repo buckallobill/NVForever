@@ -50,6 +50,42 @@ fn a_far_bank_out_of_reach_is_searched_for_once() {
     assert!(spent(&g, to, &dry).1 > 0);
 }
 
+/// Telling two places apart, or that they may be joined, looks at the ground round them, not
+/// at the whole world: labelling all of it took 0.2 s in the Capital Wasteland, also where a
+/// long way round was then found (#10300).
+#[test]
+fn only_the_ground_round_the_two_ends_is_looked_at() {
+    // A bank of 100 squares by 100, a river, and 30 squares by 100 of dry
+    // ground beyond it.
+    let n = 100;
+    let width = n as f32 * 100.0;
+    let mut a = grid(1, [0.0, 0.0], n, n, 100.0, &[], flat);
+    let mut river = grid(2, [width, 0.0], 4, n, 100.0, &[], flat);
+    let mut b = grid(3, [width + 400.0, 0.0], 30, n, 100.0, &[], flat);
+    river.triangles.iter_mut().for_each(|t| t.flags |= tri_flags::WATER);
+    seam(&mut a, &mut river, link_kind::PORTAL);
+    seam(&mut river, &mut b, link_kind::PORTAL);
+    let g = graph(&[(a, W), (river, W), (b, W)]);
+    let tri = |x: f32, y: f32| g.nearest(W, [x, y, 0.0], 100.0).expect("on the mesh").0;
+    let (near, bank, beyond) = (tri(5_030.0, 5_030.0), tri(6_030.0, 5_030.0), tri(width + 1_430.0, 5_030.0));
+    let all = g.tris.len();
+    assert!(all > 26_000);
+    let dry = PathParams { water: false, ..PathParams::default() };
+    // The smaller side has 6,000 triangles: as many are looked at round the other end.
+    let (island, looked) = g.spread(near, beyond, &dry, None);
+    assert_eq!(island.map(|i| i.len()), Some(6_000));
+    assert!(looked <= 13_000, "{looked} of {all}");
+    // On one piece of ground the two meet long before it is all seen.
+    let (island, looked) = g.spread(near, bank, &dry, None);
+    assert!(island.is_none() && looked < 2_000, "{looked} of {all}");
+    // What was found is known afterwards, from any place to any place across.
+    assert!(!g.grounds_apart(near, beyond, W, &dry, false), "not looked at yet");
+    assert!(g.grounds_apart(near, beyond, W, &dry, true));
+    assert!(g.grounds_apart(tri(130.0, 130.0), tri(width + 630.0, 9_030.0), W, &dry, false));
+    assert!(g.grounds_apart(beyond, near, W, &dry, false));
+    assert!(!g.grounds_apart(near, bank, W, &dry, true));
+}
+
 /// What the grounds say against A* itself, on meshes with water, steep ground, ground
 /// closed to large creatures and holes strewn over them: never apart where there is a way,
 /// and apart wherever there is none (no doors and no ledges here).
@@ -102,7 +138,7 @@ fn grounds_are_apart_just_where_no_way_leads() {
     assert!(apart > 200 && joined > 200, "{apart} apart, {joined} joined");
 }
 
-/// What labelling the ground costs, by hand: `cargo test --release -p fnv-nav --lib --
+/// What looking at the ground costs, by hand: `cargo test --release -p fnv-nav --lib --
 /// --ignored --nocapture ground_timings`.
 #[test]
 #[ignore = "prints timings"]
@@ -117,5 +153,5 @@ fn ground_timings() {
     let (start, goal) = (g.nearest(W, from.pos, 100.0).unwrap().0, g.nearest(W, to.pos, 100.0).unwrap().0);
     let t = std::time::Instant::now();
     assert!(g.grounds_apart(start, goal, W, &PathParams { radius: 30.0, ..dry }, true));
-    println!("labels alone: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
+    println!("the ground alone: {:.2} ms", t.elapsed().as_secs_f64() * 1e3);
 }

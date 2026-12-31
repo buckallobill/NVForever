@@ -292,6 +292,7 @@ pub fn material_images(m: &crate::NifMaterial) -> impl Iterator<Item = &Handle<I
     .into_iter()
     .chain(legacy)
     .flatten()
+    .chain(m.extension.outside_glow.iter().map(|g| &g.mask))
 }
 
 /// The GPU bytes of an image with its mip chain, from its descriptor (the pixels may be

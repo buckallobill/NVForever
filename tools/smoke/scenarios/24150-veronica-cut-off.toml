@@ -1,12 +1,12 @@
 [[scenario]]
 name = "veronica-cut-off"
 kind = "tool"
-source = "issue #10550: Add Topics were learned only once the answer's line was heard out, so a talk ended while VDialogueVeronicaVeronicaTopic008's line was said left Topic009 unlearned and later talks offered only Goodbye (the coordinator's run of veronica-come-back on #10805). A line the player chose that the talk's end cuts now teaches its Add Topics [design; observer check p213]"
-note = "The talk is ended (the runner's end_talk) right after the choice, while the line is said. If p213 shows the original learns nothing then, this scenario and Game::end_dialogue_as change together"
+source = "issue #10550: a talk closed while VDialogueVeronicaVeronicaTopic008's line (0x001467AB) is said does not teach its Add Topics, so later talks do not offer Topic009 (0x0014679D) [observed: the original, captures p213, 2026-12-30, closed by CloseAllMenus, 2 of 2]. #10805 had it the other way round as a [design]"
+note = "The talk is closed by the runner's end_talk right after the choice, while the line is said (Game::end_dialogue_as). veronica-come-back is the same talk heard out: there the later talk offers Topic009 beside Goodbye"
 areas = ["dialogue"]
 paths = ["crates/fnv-game/walkthrough/veronica-cut-off.actions.json", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/data.rs"]
 commands = [["script", "run", "{data}", "FalloutNV.esm", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/veronica-cut-off.actions.json"]]
 expect = [
-  { json = "observations.?label=topic 009 in a later talk.info", equals = "0x001467B2", label = "a later talk offers Topic009 although the answer that teaches it was cut" },
-  { json = "observations.?label=veronica hired after asking again.var.bVeronicaHired", equals = 1.0, label = "Veronica is hired after asking again" },
+  { json = "observations.?label=what a later talk offers.state", equals = "choosing", label = "she talks to the player again" },
+  { json = "observations.?label=what a later talk offers.choices", equals = 1, label = "and offers one choice, Goodbye: Topic009 was not learned" },
 ]

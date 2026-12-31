@@ -186,8 +186,8 @@ struct Machine {
     casino: u32,
     min: u32,
     max: u32,
-    /// The stops of a reel of this casino.
-    reel_len: usize,
+    /// A reel of this casino: the symbol at each stop.
+    reel: Vec<u8>,
     player: Option<u8>,
     spins: u32,
     stops: [u16; REELS],
@@ -224,12 +224,12 @@ impl SlotsHost {
         self.machines.get(&id).map(Machine::view)
     }
 
-    /// What `from` asked of `table`, at `now`; `casino` gives the stops of a reel of a
-    /// casino in the host's data (`None`: no such casino). `Some(why)` when the player is
+    /// What `from` asked of `table`, at `now`; `casino` gives a reel of a casino
+    /// in the host's data, the symbol at each stop (`None`: no such casino). `Some(why)` when the player is
     /// to be told it was turned away. A player is at one machine: arriving at another
     /// leaves the first. `force` is the stops of the next spin (the host's own test aid,
     /// never a guest's).
-    pub fn handle(&mut self, now: f32, from: u8, table: u32, intent: &Intent, casino: &dyn Fn(u32) -> Option<usize>, force: Option<[u16; REELS]>) -> Option<Why> {
+    pub fn handle(&mut self, now: f32, from: u8, table: u32, intent: &Intent, casino: &dyn Fn(u32) -> Option<Vec<u8>>, force: Option<[u16; REELS]>) -> Option<Why> {
         if !intent.in_bounds() {
             return None;
         }
@@ -243,10 +243,10 @@ impl SlotsHost {
                     if self.machines.len() >= MAX_MACHINES {
                         return Some(Why::Full);
                     }
-                    let Some(reel_len) = casino(id).filter(|&n| (1..STOPS_MAX as usize).contains(&n)) else { return Some(Why::Closed) };
+                    let Some(reel) = casino(id).filter(|r| (1..STOPS_MAX as usize).contains(&r.len())) else { return Some(Why::Closed) };
                     self.machines.insert(
                         table,
-                        Machine { casino: id, min, max, reel_len, player: None, spins: 0, stops: [0; REELS], bet: 0, rolled: f32::NEG_INFINITY, dirty: false, rng: ChaCha8Rng::seed_from_u64(seed(table)) },
+                        Machine { casino: id, min, max, reel, player: None, spins: 0, stops: [0; REELS], bet: 0, rolled: f32::NEG_INFINITY, dirty: false, rng: ChaCha8Rng::seed_from_u64(seed(table)) },
                     );
                 }
                 let m = self.machines.get_mut(&table)?;
@@ -262,8 +262,9 @@ impl SlotsHost {
             Intent::Spin { bet, chips } => {
                 if let Some(m) = self.machines.get_mut(&table).filter(|m| m.player == Some(from)) {
                     if (m.min..=m.max).contains(&bet) && bet <= chips && now - m.rolled >= SPIN_GAP {
-                        let n = m.reel_len;
-                        let rolled = rules::spin(&mut m.rng, n);
+                        let n = m.reel.len();
+                        // The original's plain odds: the host does not know a guest's Luck.
+                        let rolled = rules::spin(&mut m.rng, &m.reel);
                         m.stops = force.filter(|f| f.iter().all(|&s| (s as usize) < n)).unwrap_or(rolled.map(|s| s as u16));
                         m.spins += 1;
                         m.bet = bet;
@@ -384,10 +385,10 @@ impl SlotsNet {
     }
 }
 
-/// How the host's data gives a casino's reel length.
-fn reel_len_of(script: Option<&ScriptState>, id: u32) -> Option<usize> {
+/// How the host's data gives a casino's reel.
+fn reel_of(script: Option<&ScriptState>, id: u32) -> Option<Vec<u8>> {
     let def = script?.rt.as_ref()?.game.data.casinos.get(&fnv_sim::FormId(id))?;
-    Some(rules::reel(&def.reel_stops).len())
+    Some(rules::reel(&def.reel_stops))
 }
 
 /// Each frame: what the games asked and told, the host's machines, and what is to go out.
@@ -403,7 +404,7 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
-    let lookup = |id: u32| reel_len_of(script.as_deref(), id);
+    let lookup = |id: u32| reel_of(script.as_deref(), id);
     for (from, table, blob) in tables.take_actions(game::SLOTS) {
         if host {
             if from != me && tables.names.contains_key(&from) {
@@ -450,8 +451,8 @@ mod tests {
 
     const T: u32 = 0x2222;
 
-    fn reel(id: u32) -> Option<usize> {
-        (id == 7).then_some(14)
+    fn reel(id: u32) -> Option<Vec<u8>> {
+        (id == 7).then(|| rules::reel(&[2; rules::SYMBOLS]))
     }
 
     fn arrive() -> Intent {
@@ -567,6 +568,23 @@ mod tests {
         }
         assert_eq!(h.view(T).unwrap().spins, 41);
         assert!(h.tells().len() == 1);
+    }
+
+    #[test]
+    fn a_shared_machine_pays_at_the_originals_plain_odds() {
+        // Cherries pay on any reel: with every stop as likely 39% of the spins would win
+        // (slots.md §3, casino-luck.md §5, point 1: 21.6%).
+        let mut h = SlotsHost::default();
+        h.handle(0.0, 1, T, &arrive(), &reel, None);
+        let (r, n, mut won) = (reel(7).unwrap(), 6000, 0);
+        for i in 1..=n {
+            h.handle(i as f32 * SPIN_GAP, 1, T, &Intent::Spin { bet: 1, chips: 50 }, &reel, None);
+            let v = h.view(T).unwrap();
+            assert_eq!(v.spins, i);
+            won += u32::from(rules::multiple(rules::line_at(&r, v.stops.map(usize::from))) > 0);
+        }
+        let share = f64::from(won) / f64::from(n);
+        assert!((share - 0.216).abs() < 0.02, "{share}");
     }
 
     #[test]

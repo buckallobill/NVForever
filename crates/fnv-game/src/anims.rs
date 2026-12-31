@@ -186,7 +186,8 @@ impl ObjectAnims {
 impl Game<'_> {
     /// Queue `r` for the engine and trace it. Fires JIP's `SetOnPlayGroupEventHandler`
     /// (`playgroup`) for real animation group codes unless a flag-0 request repeats the
-    /// group already playing (`ObjectAnims::playing`).
+    /// group already playing (`ObjectAnims::playing`) or this object is handling a
+    /// remote mechanism press without a guest character.
     pub fn ask_anim(&mut self, r: AnimRequest) {
         let (on, group, start) = (r.on, r.group, r.start);
         let already_playing = self.anims.playing(on) == Some(group);
@@ -212,7 +213,8 @@ impl Game<'_> {
             q.remove(0);
         }
         q.push(r);
-        if !(start == Start::Normal && already_playing) {
+        let repeat = start == Start::Normal && already_playing;
+        if self.party.mechanism_run != Some(on) && !repeat {
             self.fire_play_group(on, group);
         }
     }

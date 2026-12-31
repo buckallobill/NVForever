@@ -333,7 +333,7 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
     // whether a quest was listed before is asked without them.
     let shown = |q: FormId| -> Vec<i32> {
         let on = |e: &Event| match e.kind {
-            EventKind::ObjectiveDisplayed { quest, index, on: true } if quest == q => Some(index),
+            EventKind::ObjectiveDisplayed { quest, index, on: true, .. } if quest == q => Some(index),
             _ => None,
         };
         events.iter().filter_map(on).collect()
@@ -473,7 +473,7 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
             // The first objective of a quest to be shown adds the quest [documented: GECK
             // wiki SetObjectiveDisplayed]; an objective without text or a quest without a
             // name is not shown [hypothesis] (quest-messages.md §5).
-            EventKind::ObjectiveDisplayed { quest, index, on: true } => {
+            EventKind::ObjectiveDisplayed { quest, index, on: true, silent: false } => {
                 let Some(text) = ctx.objective_text(*quest, *index).filter(|t| !t.trim().is_empty()) else { continue };
                 let Some(name) = ctx.quest_title(*quest).filter(|n| !n.trim().is_empty()) else { continue };
                 if announced.insert(*quest) && !ctx.quest_listed(*quest, &shown(*quest)) {
@@ -489,8 +489,8 @@ pub fn effects_with_corner_clear(events: &[Event], skip: &BTreeSet<usize>, clear
                     out.push(ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: quest.0, index: *index, text, completed: true }])));
                 }
             }
-            EventKind::QuestCompleted { quest } => out.extend(ctx.quest_title(*quest).map(|n| ScriptEffect::Quest(QuestNotice::Completed(n)))),
-            EventKind::QuestFailed { quest } => out.extend(ctx.quest_title(*quest).map(|n| ScriptEffect::Quest(QuestNotice::Failed(n)))),
+            EventKind::QuestCompleted { quest, silent: false } => out.extend(ctx.quest_title(*quest).map(|n| ScriptEffect::Quest(QuestNotice::Completed(n)))),
+            EventKind::QuestFailed { quest, silent: false } => out.extend(ctx.quest_title(*quest).map(|n| ScriptEffect::Quest(QuestNotice::Failed(n)))),
             // The player's tweak: no line for caps [design: docs/design/tweaks.md]; the
             // sound still plays.
             EventKind::ItemAdded { to, item: CAPS, silent: false, .. } if *to == player && ctx.tweaks().is_some_and(|t| t.no_caps_added_message) => {
@@ -1234,10 +1234,10 @@ mod tests {
             EventKind::MessageShown { message: FormId(0xAA), text: Some("Press Space to hop.".into()), buttons: vec![], hidden: vec![] },
             EventKind::MessageShown { message: FormId(0xBB), text: Some("The Dusty Expansion is ready.".into()), buttons: vec![], hidden: vec![] },
             EventKind::MessageShown { message: FormId(0xCC), text: Some("Hardcore?".into()), buttons: vec!["No".into(), "Yes".into()], hidden: vec![] },
-            EventKind::ObjectiveDisplayed { quest: QUEST, index: 30, on: true },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 30, on: true, silent: false },
             EventKind::ObjectiveCompleted { quest: QUEST, index: 10, on: true, silent: false },
-            EventKind::ObjectiveDisplayed { quest: QUEST, index: 40, on: false },
-            EventKind::QuestCompleted { quest: QUEST },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 40, on: false, silent: false },
+            EventKind::QuestCompleted { quest: QUEST, silent: false },
             EventKind::ItemAdded { to: FormId::PLAYER_REF, item: FormId(0x15169), count: 5, silent: false },
             EventKind::ItemAdded { to: FormId(0x77), item: FormId(0x15169), count: 5, silent: false },
             EventKind::ItemRemoved { from: FormId::PLAYER_REF, item: FormId(0x15169), count: 1, silent: false },
@@ -1275,16 +1275,31 @@ mod tests {
         // two are shown in the same frame. Objectives without text and quests without a
         // name show nothing.
         let e = run(vec![
-            EventKind::ObjectiveDisplayed { quest: QUEST, index: 10, on: true },
-            EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true },
-            EventKind::ObjectiveDisplayed { quest: QUEST, index: 99, on: true },
-            EventKind::ObjectiveDisplayed { quest: FormId(0x77), index: 10, on: true },
-            EventKind::QuestFailed { quest: FormId(0x77) },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 10, on: true, silent: false },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true, silent: false },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 99, on: true, silent: false },
+            EventKind::ObjectiveDisplayed { quest: FormId(0x77), index: 10, on: true, silent: false },
+            EventKind::QuestFailed { quest: FormId(0x77), silent: false },
         ]);
         assert_eq!(e, vec![ScriptEffect::Quest(QuestNotice::Added("Dust on the Boots".into())), objective(10, "Talk to Wanda Briggs.", false), objective(35, "Follow Wanda.", false)]);
         // Shown again later, with 10 listed before: no "Quest added".
-        let e = run(vec![EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true }, EventKind::QuestFailed { quest: QUEST }]);
+        let e = run(vec![EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true, silent: false }, EventKind::QuestFailed { quest: QUEST, silent: false }]);
         assert_eq!(e, vec![objective(35, "Follow Wanda.", false), ScriptEffect::Quest(QuestNotice::Failed("Dust on the Boots".into()))]);
+    }
+
+    #[test]
+    fn silent_quest_events_drop_only_suppressed_notices() {
+        let objective = |index, text: &str, completed| ScriptEffect::Quest(QuestNotice::Objectives(vec![Objective { quest: QUEST.0, index, text: text.into(), completed }]));
+        // An objective shown before SuppressQuestMessages stays visible; suppressed
+        // objective, completed and failed events created after it produce no notices.
+        let e = run(vec![
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 10, on: true, silent: false },
+            EventKind::ObjectiveDisplayed { quest: QUEST, index: 35, on: true, silent: true },
+            EventKind::ObjectiveCompleted { quest: QUEST, index: 10, on: true, silent: true },
+            EventKind::QuestCompleted { quest: QUEST, silent: true },
+            EventKind::QuestFailed { quest: QUEST, silent: true },
+        ]);
+        assert_eq!(e, vec![ScriptEffect::Quest(QuestNotice::Added("Dust on the Boots".into())), objective(10, "Talk to Wanda Briggs.", false)]);
     }
 
     #[test]
@@ -1305,7 +1320,7 @@ mod tests {
             ev(EventKind::NoteShown { text: "alt before clear".into(), icon: None, seconds: 2.0 }),
             ev(EventKind::ItemAdded { to: FormId::PLAYER_REF, item: CAPS, count: 5, silent: false }),
             ev(EventKind::MessageShown { message: FormId(0xBB), text: Some("Box survives".into()), buttons: vec![], hidden: vec![] }),
-            ev(EventKind::QuestCompleted { quest: QUEST }),
+            ev(EventKind::QuestCompleted { quest: QUEST, silent: false }),
             // ClearMessageQueue ran here (index 5).
             ev(EventKind::MessageShown { message: FormId(0), text: Some("after clear".into()), buttons: vec![], hidden: vec![] }),
             ev(EventKind::ItemAdded { to: FormId::PLAYER_REF, item: FormId(0x15169), count: 1, silent: false }),
@@ -1420,12 +1435,12 @@ mod tests {
             }
         }
         let events = [
-            ev(EventKind::ObjectiveDisplayed { quest: QUEST, index: 1, on: true }),
-            ev(EventKind::ObjectiveDisplayed { quest: QUEST, index: 2, on: true }),
+            ev(EventKind::ObjectiveDisplayed { quest: QUEST, index: 1, on: true, silent: false }),
+            ev(EventKind::ObjectiveDisplayed { quest: QUEST, index: 2, on: true, silent: false }),
             ev(EventKind::ObjectiveCompleted { quest: QUEST, index: 2, on: true, silent: false }),
-            ev(EventKind::ObjectiveDisplayed { quest: NAMELESS, index: 1, on: true }),
+            ev(EventKind::ObjectiveDisplayed { quest: NAMELESS, index: 1, on: true, silent: false }),
             ev(EventKind::ObjectiveCompleted { quest: NAMELESS, index: 1, on: true, silent: false }),
-            ev(EventKind::ObjectiveDisplayed { quest: BLANK_TITLE, index: 1, on: true }),
+            ev(EventKind::ObjectiveDisplayed { quest: BLANK_TITLE, index: 1, on: true, silent: false }),
             ev(EventKind::ObjectiveCompleted { quest: BLANK_TITLE, index: 1, on: true, silent: false }),
         ];
         assert!(effects(&events, &BTreeSet::new(), &EmptyCtx).is_empty());

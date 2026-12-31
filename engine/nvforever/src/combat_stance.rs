@@ -66,8 +66,10 @@ pub const BLOCK_AFTER: (f32, f32) = (0.3, 0.6);
 pub const PLAYER_SWING_HIT: f32 = 0.35;
 /// The player counts as in a blow this long after a swing starts, seconds.
 pub const PLAYER_SWING_SECONDS: f32 = 0.6;
-/// A blocked attacker cannot strike for this long, seconds.
-pub const RECOIL_SECONDS: f32 = 1.0;
+/// A blocked attacker cannot strike for this long, seconds: with a knife, a bat and fists an
+/// NPC's next swing began 1.39 to 1.42 s after its recoil did [observed: capture
+/// `p214d_npc_blow_on_blocking_npc_10777`, the original].
+pub const RECOIL_SECONDS: f32 = 1.39;
 
 /// Within this distance of a gunman a melee fighter charges straight in, game units.
 pub const CHARGE_WITHIN: f32 = 1000.0;

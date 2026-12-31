@@ -144,10 +144,13 @@ C:\Games\NVForever\                 ← Stable install (unchanged, updater as to
     update\previous\<last nightly>\ ← at most one earlier nightly, for Roll back
 ```
 
-- **Side by side, not swapped in place.** The nightly lives in `nightly\` inside the stable
-  install. The stable updater already leaves alone any file the archive did not bring
-  (`update::plan`: a file the player put in the folder is in neither list), so a stable
-  update never touches `nightly\`, and nothing in `nightly\` touches the stable files.
+- **Side by side, not swapped in place.** On folder installs, the nightly lives in `nightly\`
+  inside the stable install. The stable updater already leaves alone any file the archive did not
+  bring (`update::plan`: a file the player put in the folder is in neither list), so a stable
+  update never touches `nightly\`, and nothing in `nightly\` touches the stable files. On the
+  Linux AppImage (#9871), whose mount is read-only, the nightly `.tar.gz` is unpacked into the
+  per-user local data folder (`~/.local/share/nvforever/nightly`, or `$XDG_DATA_HOME/nvforever/nightly`)
+  instead, and moving the home (`copy_home`) skips top-level `nightly/`.
   Switching is instant both ways and never needs a download to go back.
 - **Self-overwriting.** Updating the nightly uses the existing updater (`update::prepare`,
   `plan`, `apply`, its journal and crash-safe swap) pointed at `nightly\`. It replaces the
@@ -221,7 +224,12 @@ who finds it can still download a nightly zip by hand and unpack it into its own
   was built with (settings catalogue, command-line options, updater). Switching writes the
   INI and restarts into the other install's launcher (`update::restart` already does this
   for updates). Both launchers read the same `Channel` key, so either one opens the right
-  build next time.
+  build next time. For an AppImage and its nightly (#9871), two notes in `<nightly>/` keep
+  them linked: `stable-appimage.txt` stores the AppImage's path (refreshed on every AppImage
+  start so a moved or renamed file is found again), and `returns-to-appimage.txt` stores the
+  manifest version of the nightly that opened and can return to the AppImage. The AppImage
+  hands over at start only when that version matches the installed nightly. See
+  [linux-appimage.md](linux-appimage.md#nightly-channel-from-the-appimage-9871).
 - **Look.** On Nightly the launcher highlights the "Nightly <date>" version line in the
   theme's accent colour with a hover tooltip explaining what a nightly is (instead of a
   separate "NIGHTLY" badge); the game's pause-menu version line says the same (§3).

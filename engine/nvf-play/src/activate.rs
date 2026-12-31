@@ -821,13 +821,15 @@ impl TargetPicker<'_,'_,'_>{
         let empty = holds_nothing(game, sim, form_id, &action);
         Targeted { form_id, name, action, distance, source, crime, empty, through }
     });
-    // Open water met before anything solid, and nearer than the target picked, is drunk
-    // from (#8372): what floats above the surface or stands in front of it keeps the
-    // crosshair [hypothesis: the original's crosshair can be on cell water, GECK wiki
-    // GetCrosshairRefEx; that something sunk under the surface yields to the water is
-    // ours]. GetCrosshairRef stays the collision hit above.
+    // Open water met before anything solid is drunk from (#8372) when nothing the player
+    // can use is under the crosshair: what floats above the surface or stands in front of
+    // it keeps the crosshair, and so does something usable sunk under it, a bear trap in a
+    // river (#10996) [observed: the original, 2026-12-31, two traps and a bottle 5 to 59 units
+    // under Zion's river, activators.md §9.1; hypothesis: a body or a container too, observer
+    // check 10996-body-and-large-activator-in-water]. A name alone or a hostile actor under the surface
+    // yields to the water. GetCrosshairRef stays the collision hit above.
     let chosen = match (water, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
-        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance) => {
+        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance && matches!(c.action, Action::Name | Action::Hostile)) => {
             water_target(rt, sim, id, distance).or(chosen)
         }
         _ => chosen,

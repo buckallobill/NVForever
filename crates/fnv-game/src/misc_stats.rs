@@ -263,7 +263,8 @@ impl Game<'_> {
     pub(crate) fn quest_completed(&mut self, quest: FormId) {
         self.count_stat(QUESTS_COMPLETED, 1.0);
         self.cover_completed(quest);
-        self.emit(crate::trace::EventKind::QuestCompleted { quest });
+        let silent = self.ui.suppress_quest_messages;
+        self.emit(crate::trace::EventKind::QuestCompleted { quest, silent });
         // Keep the host's quest log in sync, but a replay must not collect nearby
         // live gains into a new reward for an already paid quest (#8804).
         if self.coop_replaying {

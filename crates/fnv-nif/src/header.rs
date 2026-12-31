@@ -154,6 +154,9 @@ impl Header {
             None
         };
         let num_types = c.u16()?;
+        if num_types as usize > c.remaining() / 4 {
+            return Err(NifError::Invalid(format!("{num_types} block types cannot fit in the file")));
+        }
         let mut block_types = Vec::with_capacity(num_types as usize);
         for _ in 0..num_types {
             block_types.push(sized_string(c)?);
@@ -319,5 +322,27 @@ mod tests {
         assert_eq!(parse_version("20.0.0.4"), Some(V20_0_0_4));
         assert_eq!(parse_version("20.2.0"), None);
         assert_eq!(version_string(V20_2_0_7), "20.2.0.7");
+    }
+
+    #[test]
+    fn rejects_block_type_count_exceeding_remaining_bytes() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"Gamebryo File Format, Version 20.2.0.7\n");
+        data.extend_from_slice(&V20_2_0_7.to_le_bytes());
+        data.push(1); // little-endian
+        data.extend_from_slice(&11u32.to_le_bytes()); // user_version
+        data.extend_from_slice(&0u32.to_le_bytes()); // num_blocks
+        data.extend_from_slice(&0u32.to_le_bytes()); // bs_version (user_version == 11)
+        data.push(0); // author
+        data.push(0); // process_script
+        data.push(0); // export_script
+        data.extend_from_slice(&u16::MAX.to_le_bytes()); // num_types far larger than remaining bytes
+
+        let mut c = Cursor::new(&data);
+        let err = Header::parse(&mut c).unwrap_err();
+        assert!(
+            matches!(err, NifError::Invalid(ref msg) if msg.contains("block types cannot fit")),
+            "expected Invalid block-type count error, got {err:?}",
+        );
     }
 }

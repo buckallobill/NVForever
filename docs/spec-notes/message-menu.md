@@ -91,7 +91,8 @@ From these, all [hypothesis] fitted to this one screenshot:
   (the screenshot only shows the full 700).
 - The background is nearly opaque: the room behind the box can hardly be made out.
   NVForever uses the Wait menu's 0.93 (`wait-menu.md` §2).
-- The text is left-aligned, the buttons centred, the title at the left.
+- The text is left-aligned, the buttons centred, the title at the left (a text of one line
+  and its title are centered: §5a, "One line or more").
 - The colour is amber; the brightest letters are near (255, 182, 66).
 
 The small picture agrees where it can be read: no title and a whole top line, the text
@@ -109,6 +110,9 @@ at the left, three buttons one under the other about 50 apart, centred.
 - Draws the box by §2 and §3 with the game's two fonts and three textures, read from
   the owner's archives at run time. Without them (no archives) the same layout is drawn
   with Bevy's font and plain lines.
+- A text of one line is centered, its title too; a longer one starts at the left, the title
+  60 in (§5a, "One line or more"). An icon keeps its room at the left of a centered text
+  [documented: the file's expression; not measured with one].
 - The title is the message's name (MESG `FULL`); a box without buttons gets one "OK"
   button [observed: screenshot]. The label is fixed, not yet the game setting's.
 - The first button is the chosen one when the box opens [hypothesis: the screenshot's
@@ -153,6 +157,14 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
   measured width and height. The file's own expressions place everything else: the box
   centred on the screen, the title, the text under it, the list under the text, the
   bottom line under the list.
+- The title's and the text's `justify`, over whatever the file says: `&center;` for a text
+  of one line, `&left;` for a longer one, in lines by the wrap width or by breaks, with a
+  title or without [observed, "One line or more" below; design: no text counts as one
+  line]. The file places both texts by comparing the trait with `&left;` and with
+  `&center;` [documented: `message_menu.xml`, which marks it "Set in code"]. Vanilla UI Plus
+  leaves the trait out; until this was written a missing trait read 0 and equaled both
+  constants, so both places were added and the text ran past the box's right edge
+  [observed: NVForever 0.10.2 with Vanilla UI Plus, the Hardcore question, 2026-12-27].
 - [hypothesis, fitted to §3's screenshot] The list is as wide as the widest button's text
   and the menu's two `_horbuf` (80): its highlight box, the list less 37 by
   `list_box.xml`, is then 72 outside around "OK" (29 wide), as measured. A row stands at
@@ -162,7 +174,8 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
   window's height (menu-xml.md §4.2) [observed: hud_menus capture 2026-10-31, three
   window sizes; §3 measured 2 pixel rows].
 - [design] The box's width: the widest of the text's place, widest line and `_horbuf`,
-  the title's room (its place, width, the line's gap of 10 and its place again) and the
+  the title's room (its place, width, the line's gap of 10 and its place again; for a
+  centered title its width and 100 [observed: one box, 356 for 256]) and the
   list's width with two `_horbuf`, within the file's 200 and 700. If the shown rows
   are higher than the file's 420, the whole box falls back to §4's hand-built drawing.
 - [design: owner's request, #8267] More than 5 buttons scroll as §4's: the list is as high
@@ -210,11 +223,35 @@ default, §4 stands. The panels of the other script menus (§4's placeholder) st
     line 35 below the last, one line 32 high, so a row is 52 high: the tile renderer's
     per-font lines and pitches (`draw::text_base`, `draw::line_pitch`, `draw::measure`;
     #979 and its follow-up, fonts.md §3.1).
+- **One line or more** [observed: the original, Steam's exe 1.4.0.525, xNVSE 6.4.8 and
+  JIP LN 57.30 (all its patches off), no other plugin, 1280 x 720, 2026-12-30; a new game
+  put in `GSDocMitchellHouse`, boxes opened by `ShowMessage` and `MessageBoxEx`, their
+  traits read by `GetUIFloat` 1.5 s later; script `tools/capture/menu_text_probe.py`, its
+  tables `tools/capture/menu_text/original.txt`]. `justify` reads 1 (left) or 2 (center),
+  the same on the title and the text of a box, a hidden title too:
+
+  | Box | Title | Lines | `justify` | Text | Box's width |
+  |---|---|---|---|---|---|
+  | MESG 0011E661, the Hardcore question | yes | 14, one of them blank | 1 | 618 | 698 |
+  | MESG 0015F238 | yes, 492 wide | 2 | 1 | 568 | 648 |
+  | MESG 000B1608 | yes, 256 wide | 1 | 2 | 188 | 356 |
+  | MESG 0009D95F | no | 3 | 1 | 619 | 699 |
+  | MESG 0015ECC5 | no | 1 | 2 | 190 | 270 |
+  | MESG 00134B66 | no | 1 | 2 | 491 | 571 |
+  | script box, 2 lines by a break | no | 2 | 1 | 140 | 220 |
+  | script box, 3 lines by breaks | no | 3 | 1 | 68 | 213 |
+  | script box, 2 lines by the wrap width | no | 2 | 1 | 582 | 662 |
+  | script box, one wide line | no | 1 | 2 | 557 | 637 |
+  | script boxes, 10 and 23 letters | no | 1 | 2 | 129, 293 | 213, 373 |
+
+  The rule was read from the first six and predicted the six measured after it (0015F238,
+  000B1608 and the four script boxes of our own lines). A copy of the file without the two
+  `justify`s, and Vanilla UI Plus's file, gave the same values, so the game writes them
+  [observed: the Hardcore question and the last two script boxes]. Not measured: a box
+  with an icon (00134B66 names one, but its box showed none), and one with no text.
 - **Still different from the original** (the old drawing stays the default until a
   screenshot comparison): the highlight box's faint fill is not drawn (a hotrect draws
-  nothing; the capture read hudmain at brightness 128, alpha 40); the title and text of
-  a MessageBoxEx box without a title are centred in the original (`justify` 2) and left
-  here; the background's alpha is 193.8 there (237 here); the scroll bar's counts read 1
+  nothing; the capture read hudmain at brightness 128, alpha 40); the background's alpha is 193.8 there (237 here); the scroll bar's counts read 1
   and 1 for one button (2 and 2 here); the corner lines are the shared atlas's pieces.
 
 [design] The answer frame still belongs to the box, including when the scripts

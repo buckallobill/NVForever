@@ -2173,6 +2173,35 @@ pub struct PipBoyRequest {
     pub plugin: String,
 }
 
+/// Presentation data for a co-op guest. Keep the host's activator out of local
+/// script queries, package holds and SayToDone dispatch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RemoteSource {
+    /// None for the speaker. A null reference denotes a host-only activator.
+    pub through: Option<FormId>,
+    pub local_subtitles: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SayFlags {
+    pub force: bool,
+    pub two_d: bool,
+    pub no_target_look: bool,
+}
+
+impl SayFlags {
+    fn apply(self, line: &mut Speech, say_to: bool) {
+        // Repeating a topic keeps the original line and listener. A SayTo
+        // forcing an untargeted Say may override Overheard only within reach.
+        line.local_subtitles = self.force && say_to && !line.say_to;
+        line.force_subtitles = self.force && !line.local_subtitles;
+        line.two_d = self.two_d;
+        if self.no_target_look {
+            line.look = LineLook::Speaker;
+        }
+    }
+}
+
 /// A dialogue line being said outside a conversation (SayTo, Say, a greeting with the
 /// Goodbye flag, `Game::start_dialogue`, or the rest of a Goodbye line the player chose,
 /// `Game::choose`): docs/spec-notes/scripts.md §7.7.
@@ -2229,9 +2258,14 @@ pub struct Speech {
     /// last asked for (`crate::idles`); not part of the saved state.
     #[serde(skip)]
     pub response: usize,
-    /// Say's ForceSubtitles: the subtitle shows whatever the setting and the distance.
+    /// A forced line. Only an untargeted, explicitly forced Say announces in co-op.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub force_subtitles: bool,
+    /// A SayTo forced an existing Say without changing who it addresses.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_subtitles: bool,
+    #[serde(skip)]
+    pub remote_source: Option<RemoteSource>,
     /// Say's is2D: heard as a 2D sound (full volume, not panned, anywhere).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub two_d: bool,
@@ -2300,6 +2334,11 @@ impl Speech {
     /// a hello (`Game::say_by_script`, #2582).
     pub fn said_by_script(&self) -> bool {
         self.conversation.is_none() && !self.greeting && !self.farewell && !self.hello
+    }
+
+    /// The intercom for sound and subtitles, including one reported by the host.
+    pub fn heard_through(&self) -> Option<FormId> {
+        self.remote_source.and_then(|source| source.through).or(self.through)
     }
 
     /// Who says the line in the world: the talking activator it is said through
@@ -2626,7 +2665,7 @@ pub struct Game<'a> {
     next_lambda: u32,
     /// Extender handlers and queued calls whose function cannot run, by (where, error),
     /// reported once each ([`Game::handler_failed`], #2280).
-    unusable_reported: std::collections::HashSet<(String, String)>,
+    pub(crate) unusable_reported: std::collections::HashSet<(String, String)>,
     /// CompileScript's scripts and their exact owned handles; file paths are lower case.
     compiled_files: Vec<&'a Compiled>,
     compiled_slots: std::collections::HashMap<u32, usize>,
@@ -3318,6 +3357,17 @@ pub struct Game<'a> {
     /// ([`Game::story_gate`]); the far players, and when it was last asked (game
     /// seconds). Not saved.
     pub coop_story_wait: Option<crate::coop::StoryWait>,
+    /// The far players such a talk found down while a story scene holds the host: since when and at the last ask (game seconds; [`Game::story_gate`]). Not
+    /// saved.
+    pub(crate) coop_story_down: BTreeMap<FormId, (f64, f64)>,
+    /// On a co-op host, the players' actors whose game is in touch but not in this world:
+    /// on its main menu, picking a character, since it started again (#10895). The engine
+    /// keeps it; a story scene that holds the host does not wait for them. Not saved.
+    pub coop_away: BTreeSet<FormId>,
+    /// The other players' actors, as this game draws them, whose own games have them cloaked (Invisibility or
+    /// Chameleon 1 or more; `nvforever`'s `coop::cloak`): the stand-in holds no effects of its
+    /// own, so detection (#10905) and [`Game::is_cloaked`] (#10926) ask this. Empty in single player.
+    pub coop_cloaked: BTreeSet<FormId>,
     /// Talkers a script activated with the player as the activator (`X.Activate
     /// Player`, not by the player's hand) since the runtime last looked: their
     /// conversation is the script's scene, which the co-op story gate does not hold, as
@@ -3546,8 +3596,6 @@ pub struct Game<'a> {
     /// Cannibal's and Mister Sandman's acts under way (GetCannibal, GetSandman). Not
     /// saved.
     pub perk_acts: Vec<crate::activate_choices::PerkAct>,
-    /// The story guards' steps (`crate::story_guards`). Not saved.
-    pub story_guards: crate::story_guards::StoryGuards,
     /// Challenge rewards and notices waiting for the next frame (`crate::challenges`).
     /// Not saved.
     pub challenge_queue: crate::challenges::Queue,
@@ -3683,10 +3731,6 @@ pub struct Game<'a> {
     /// Actors whose talk with the player the world cut short, and when
     /// ([`Game::offer_cut_talk_again`]). Not saved.
     pub(crate) cut_talks: BTreeMap<FormId, f64>,
-    /// The line the player chose last in this conversation (or the failure line a Fallout 3
-    /// speech challenge said instead), while it is said: cut by the conversation's end, it
-    /// still teaches its Add Topics ([`Game::end_dialogue_as`], #10550). Not saved.
-    pub(crate) chosen_line: Option<FormId>,
     /// The actor that last answered the player's own talk with its Goodbye greeting, and
     /// the package it was in then ([`Game::greeted_in`]). Not saved.
     pub(crate) greeted_in: Option<(FormId, Option<FormId>)>,
@@ -5385,6 +5429,9 @@ impl<'a> Game<'a> {
             coop_perk_triggers: std::sync::OnceLock::new(),
             coop_shared_triggers: std::sync::OnceLock::new(),
             coop_story_wait: None,
+            coop_story_down: BTreeMap::new(),
+            coop_away: BTreeSet::new(),
+            coop_cloaked: BTreeSet::new(),
             script_talks: Vec::new(),
             story_speakers: None,
             coop_checkpoints: Vec::new(),
@@ -5467,7 +5514,6 @@ impl<'a> Game<'a> {
             compiled_profile_keys: std::collections::HashMap::new(),
             activate_menu: None,
             perk_acts: Vec::new(),
-            story_guards: Default::default(),
             challenge_queue: Default::default(),
             note_notices: Vec::new(),
             fighting: BTreeSet::new(),
@@ -5506,7 +5552,6 @@ impl<'a> Game<'a> {
             last_line_said: None,
             break_after_line: None,
             cut_talks: BTreeMap::new(),
-            chosen_line: None,
             greeted_in: None,
             coop_talk_kill: true,
             coop_listen_boost: BTreeMap::new(),
@@ -5626,7 +5671,7 @@ impl<'a> Game<'a> {
             EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. } => self.coop_rewards.took_from_player(),
             EventKind::StageSet { quest, stage, .. } => self.coop_rewards.quest_moved(quest, Some(stage)),
             // A co-op host's failed quest, for its guests.
-            EventKind::QuestFailed { quest } if self.coop_rewards.on => self.coop_rewards.ended.push((quest, true)),
+            EventKind::QuestFailed { quest, .. } if self.coop_rewards.on => self.coop_rewards.ended.push((quest, true)),
             _ => {}
         }
         // Caps for the player: part of a completed quest's reward for co-op guests.
@@ -5961,7 +6006,8 @@ impl<'a> Game<'a> {
                 s.failed = true;
                 s.completed = true;
                 if first {
-                    self.emit(EventKind::QuestFailed { quest: q });
+                    let silent = self.ui.suppress_quest_messages;
+                    self.emit(EventKind::QuestFailed { quest: q, silent });
                 }
             }
         }
@@ -6062,14 +6108,16 @@ impl<'a> Game<'a> {
             self.other.last_current_objective = index;
         }
         if displayed.is_some() && d0 != d1 {
-            self.emit(EventKind::ObjectiveDisplayed { quest: q, index, on: d1 });
+            let silent = self.ui.suppress_quest_messages;
+            self.emit(EventKind::ObjectiveDisplayed { quest: q, index, on: d1, silent });
         }
         if c0 != c1 {
             // The message shows only for an objective on display of a quest not yet
             // completed [documented: GECK wiki SetObjectiveCompleted notes, "If the quest
             // itself is not complete, AND the objective is currently being displayed";
-            // "If the quest itself is already complete, no message will be displayed"].
-            let silent = !d1 || self.quest(q).completed;
+            // "If the quest itself is already complete, no message will be displayed"],
+            // and not suppressed by JIP's SuppressQuestMessages in this frame.
+            let silent = !d1 || self.quest(q).completed || self.ui.suppress_quest_messages;
             self.emit(EventKind::ObjectiveCompleted { quest: q, index, on: c1, silent });
         }
         // With no quest active by choice, the quest that shows an objective becomes the
@@ -8796,6 +8844,7 @@ impl<'a> Game<'a> {
         if self.loading {
             self.side_blocks(menus::LOADING);
             self.run_code_mod_stage(None);
+            self.ui.suppress_quest_messages = false;
             return;
         }
         let dt = self.cfg.frame_seconds;
@@ -8866,11 +8915,6 @@ impl<'a> Game<'a> {
             // Fighting NPCs take up the weapon their combat style allows (`crate::style_weapon`).
             self.arm_by_style();
         }
-        // NVForever's fallbacks for scenes seen to stall (`crate::story_guards`), in a
-        // co-op game only.
-        if !in_menu && self.coop_game {
-            self.story_guards_tick(dt);
-        }
         // The GameMode pass: the world's scripts. In a co-op game where this player's menu
         // does not stop the world ([`Game::world_runs_in_menu`]) the menu's own MenuMode pass
         // runs as well, as it does under a menu in a single-player game.
@@ -8921,6 +8965,8 @@ impl<'a> Game<'a> {
             self.update_image_modifiers(dt);
         }
         self.run_code_mod_stage(Some(dt as f32));
+        // JIP's SuppressQuestMessages lasts only for the remainder of this frame's script pass.
+        self.ui.suppress_quest_messages = false;
     }
 
     /// One frame's per-frame script blocks of the running quests, the references in loaded
@@ -10122,7 +10168,7 @@ impl<'a> Game<'a> {
     /// docs/handoff/mq-walkthrough-2026-10-27.md]. Repeats for the same speaker and topic
     /// are paced (`Game::run_unsaid_ends`).
     pub fn say(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, say_to: bool) -> Option<FormId> {
-        self.say_with(speaker, self.talker(speaker), target, topic, say_to, false)
+        self.say_with(speaker, self.talker(speaker), target, topic, say_to, None)
     }
 
     /// [`Game::say`] for the script functions Say and SayTo: when no line of the topic
@@ -10169,6 +10215,11 @@ impl<'a> Game<'a> {
     /// changes nothing. When the named actor has no line of the topic the speaker's own
     /// are tried as without the argument [design].
     pub fn say_by_script_as(&mut self, speaker: FormId, named: Option<FormId>, target: Option<FormId>, topic: FormId, say_to: bool) -> Option<FormId> {
+        self.say_by_script_with(speaker, named, target, topic, say_to, None)
+    }
+
+    /// The script opcodes supply flags. Other callers leave a repeat unchanged.
+    pub(crate) fn say_by_script_with(&mut self, speaker: FormId, named: Option<FormId>, target: Option<FormId>, topic: FormId, say_to: bool, flags: Option<SayFlags>) -> Option<FormId> {
         // [hypothesis, #4976, docs/spec-notes/dialogue.md §5.1] The conversation
         // already plays the line that its result script asks the same actor to say. The
         // SayTo still ends: its SayToDone blocks run in the next frame, as for a SayTo that
@@ -10194,7 +10245,10 @@ impl<'a> Game<'a> {
             return None;
         }
         // A line said through a talking activator is the activator's here ([`Game::say`]).
-        if let Some(s) = self.speech.iter().find(|s| s.place() == speaker && s.topic == topic && s.said_by_script()) {
+        if let Some(s) = self.speech.iter_mut().find(|s| s.place() == speaker && s.topic == topic && s.said_by_script()) {
+            if let Some(flags) = flags.filter(|_| !s.remote) {
+                flags.apply(s, say_to);
+            }
             return Some(s.info);
         }
         let own = crate::functions::base_of(self, speaker);
@@ -10203,11 +10257,11 @@ impl<'a> Game<'a> {
             let listener = target.or(Some(FormId::PLAYER_REF));
             if let Some(info) = self.with_voice_of(speaker, Some(base), |g| g.choose_said_line(speaker, listener, topic, true)) {
                 let kind = if say_to { LineKind::SayTo } else { LineKind::Say };
-                self.say_line_as(speaker, target, topic, info, kind, None, Some(base));
+                self.say_line_as(speaker, target, topic, info, kind, None, Some(base), flags.unwrap_or_default());
                 return Some(info);
             }
         }
-        self.say_with(speaker, talker, target, topic, say_to, true)
+        self.say_with(speaker, talker, target, topic, say_to, Some(flags.unwrap_or_default()))
     }
 
     /// The line of [`Game::say`] and [`Game::say_by_script`]; `talker` is [`Game::talker`]
@@ -10227,7 +10281,9 @@ impl<'a> Game<'a> {
     /// dialogue of a given actor"]. When the actor has no line of the topic the activator's
     /// own lines are tried as before [design, #2768: every line said before is said
     /// still]. Without a talking actor nothing changes.
-    fn say_with(&mut self, speaker: FormId, talker: (FormId, Option<FormId>), target: Option<FormId>, topic: FormId, say_to: bool, in_stead: bool) -> Option<FormId> {
+    fn say_with(&mut self, speaker: FormId, talker: (FormId, Option<FormId>), target: Option<FormId>, topic: FormId, say_to: bool, script: Option<SayFlags>) -> Option<FormId> {
+        let in_stead = script.is_some();
+        let flags = script.unwrap_or_default();
         let listener = target.or(Some(FormId::PLAYER_REF));
         let through = match talker {
             (actor, Some(t)) if actor != speaker => {
@@ -10240,7 +10296,7 @@ impl<'a> Game<'a> {
         };
         let kind = if say_to { LineKind::SayTo } else { LineKind::Say };
         if let Some((actor, t, info)) = through {
-            self.say_line_through(actor, target, topic, info, kind, Some(t));
+            self.say_line_as(actor, target, topic, info, kind, Some(t), None, flags);
             return Some(info);
         }
         let Some(info) = self.choose_said_line(speaker, listener, topic, in_stead) else {
@@ -10250,7 +10306,7 @@ impl<'a> Game<'a> {
             }
             return None;
         };
-        self.say_line(speaker, target, topic, info, kind);
+        self.say_line_as(speaker, target, topic, info, kind, None, None, flags);
         Some(info)
     }
 
@@ -10271,6 +10327,7 @@ impl<'a> Game<'a> {
     pub fn set_line_flags(&mut self, speaker: FormId, force_subtitles: bool, two_d: bool) {
         if let Some(s) = self.speech.iter_mut().find(|s| s.speaker == speaker || s.through == Some(speaker)) {
             s.force_subtitles = force_subtitles;
+            s.local_subtitles = false;
             s.two_d = two_d;
         }
     }
@@ -10331,13 +10388,13 @@ impl<'a> Game<'a> {
     /// [`Game::say_line`] for a line `speaker` says through the talking activator
     /// `through` ([`Speech::through`], [`Game::say`]), marked before its begin script runs.
     pub(crate) fn say_line_through(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind, through: Option<FormId>) {
-        self.say_line_as(speaker, target, topic, info, kind, through, None)
+        self.say_line_as(speaker, target, topic, info, kind, through, None, SayFlags::default())
     }
 
     /// [`Game::say_line_through`] for a line in the voice of the actor base `speaks_as`
     /// ([`Speech::speaks_as`]).
     #[allow(clippy::too_many_arguments)]
-    fn say_line_as(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind, through: Option<FormId>, speaks_as: Option<FormId>) {
+    fn say_line_as(&mut self, speaker: FormId, target: Option<FormId>, topic: FormId, info: FormId, kind: LineKind, through: Option<FormId>, speaks_as: Option<FormId>, flags: SayFlags) {
         let dv = self.dialogue_view();
         let Some(def) = dv.info(&info) else { return };
         self.cut_line(speaker);
@@ -10378,7 +10435,10 @@ impl<'a> Game<'a> {
         // line of a conversation between actors keeps its end for when it is over
         // ([`end_waits_for_line`], dialogue.md section 3.6 [hypothesis], #3407).
         let immediate = def.has(crate::data::info_flag::RUN_IMMEDIATELY) && !end_waits_for_line(def, conversation.is_some());
-        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to, greeting, farewell: false, conversation, earlier_topics: Vec::new(), hello, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: immediate, remote: false, leads_on: false, through, speaks_as });
+        let mut line = Speech { speaker, target, topic, info, remaining: seconds, say_to, greeting, farewell: false, conversation, earlier_topics: Vec::new(), hello, look: LineLook::Both, response: 0, force_subtitles: false, local_subtitles: false, remote_source: None, two_d: false, end_ran: immediate, remote: false, leads_on: false, through, speaks_as };
+        // A result script can replace this line or renew it with its own flags.
+        flags.apply(&mut line, say_to);
+        self.speech.push(line);
         if let Some(&first) = def.response_order().first() {
             self.start_spoken_response(speaker, target, Some(topic), info, first);
         }
@@ -10403,7 +10463,7 @@ impl<'a> Game<'a> {
         self.mark_said(speaker, info, false);
         let seconds = self.line_seconds(speaker, info);
         self.emit(EventKind::LineStarted { speaker, target, topic, info, seconds });
-        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to: true, greeting: false, farewell: false, conversation: None, earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0, force_subtitles: false, two_d: false, end_ran: true, remote: false, leads_on: false, through, speaks_as: None });
+        self.speech.push(Speech { speaker, target, topic, info, remaining: seconds, say_to: true, greeting: false, farewell: false, conversation: None, earlier_topics: Vec::new(), hello: false, look: LineLook::Both, response: 0, force_subtitles: false, local_subtitles: false, remote_source: None, two_d: false, end_ran: true, remote: false, leads_on: false, through, speaks_as: None });
     }
 
     /// `f` with the actor base `speaks_as` standing for the base of `speaker`
@@ -11412,10 +11472,13 @@ impl<'a> Game<'a> {
         if npc_door && self.npc_door_activated(actor, target) {
             return Ok(serde_json::json!({"result": "npc door"}));
         }
-        // Party mode: a guest's use of a story object whose box the host's world reads runs
-        // there (`crate::coop_party_menu`).
-        if mode == ActMode::Hand && actor == FormId::PLAYER_REF && self.party_routes_activation(target) {
-            return Ok(self.party_ask_activate(target));
+        if mode == ActMode::Hand && actor == FormId::PLAYER_REF {
+            if self.ask_mechanism(target) {
+                return Ok(serde_json::json!({"result": "mechanism: asked the host"}));
+            }
+            if self.party_routes_activation(target) {
+                return Ok(self.party_ask_activate(target));
+            }
         }
         let has_block = self.ref_script(target).and_then(|s| self.data.enabled_script(s)).is_some_and(|u| u.has_block(event::ON_ACTIVATE));
         match mode {

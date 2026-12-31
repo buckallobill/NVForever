@@ -115,7 +115,8 @@ Tags as in the spec notes: [documented: source], [observed], [hypothesis], and
   reaction time began again, and they never fired back. Of two such foes a fighter keeps
   the one it turned to for `TARGET_COMMIT`, not whichever fired last. Since #10085 one that
   stands there without sneaking, noticed, counts as detected all along, however quiet it is
-  (detection.md §9); beyond that it is lost 10 s after its last shot.
+  (detection.md §9); beyond that it is lost 10 s after its last shot. A gun still waits for the
+  first real detection of a player taken up so (`Awareness::only_notices`, #10426).
 - Both timers count a target as detected while a member of the actor's combat group in
   Combat still detects it (#972, docs/spec-notes/combat-groups.md §3) [hypothesis].
 - **A target no longer measured** counts as hidden [design, #3390: `Game::lose_unmeasured`].

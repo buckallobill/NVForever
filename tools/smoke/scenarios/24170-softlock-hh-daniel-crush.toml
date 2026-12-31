@@ -1,0 +1,15 @@
+[[scenario]]
+name = "softlock-hh-daniel-crush"
+source = "issue #7008 (0.10.2 logs: a controls_held finding held by Daniel's line 0x01010718): the lines 0x01010718 and 0x01010723 take the other branch, Crush the White Legs: their end script holds the controls and runs NVDLC02MQ04Timer; its script (SCPT 0x0100CC57) moves the player to NVDLC02MQ05PlayerMarkerREF and Joshua 674 units from it, and NVDLC02JoshuaMQ04ForceGreet1PACKAGE greets the player; his line 0x0100F2AD's begin script gives the controls back [observed: fnvtool script decompile, ai show, dialogue lines]"
+note = "the console plays the line's end script. The timer's variable is a whole number set to 30, which each run of its 0.1 s quest script lowers by a whole 1, so the wait is about 3 s, not 30 [observed in NVForever: sqv]. This branch works alone in the game; the scenario guards it, as softlock-hh-daniel-side does the other"
+areas = ["quests", "scripts", "dialogue", "ai"]
+paths = ["crates/fnv-game/src/ai.rs", "crates/fnv-game/src/functions/ai_state.rs", "crates/fnv-ai/src/carry.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "3:startquest NVDLC02MQ04Timer;disableplayercontrols;set NVDLC02MQ04Timer.ftimer to 30;set NVDLC02MQ04Timer.bruntimer to 1;startquest NVDLC02MQ04;setstage NVDLC02MQ04 10;3.5:close" }
+args = ["--play", "--world", "NVDLC02ZionCanyon", "--pos=27700,-29000,5100", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 45
+order = [[
+  { text = "player controls: movement, Pip-Boy, fighting disabled by scripts", label = "Daniel's line turns the controls off" },
+  { re = 'NVDLC02JoshuaRef: starts a conversation with 0x00000014 .*\(NVDLC02JoshuaMQ04ForceGreet1PACKAGE\), line 0x..00F2AD', label = "after the timer Joshua greets the player" },
+  { text = "player controls: all enabled", label = "his line gives the controls back" },
+]]
+forbid = [{ re = 'softlock: controls_held', label = "the player is not left held" }]

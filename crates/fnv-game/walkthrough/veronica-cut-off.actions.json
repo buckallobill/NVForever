@@ -1,10 +1,10 @@
 {
   "format": "fnv.script.actions/1",
-  "title": "Headless: Veronica turned down at the 188 (VDialogueVeronicaVeronicaTopic008), the talk ended while her answer is said, then asked again (#10550)",
+  "title": "Headless: Veronica turned down at the 188 (VDialogueVeronicaVeronicaTopic008), the talk closed while her answer is said: the way back is not learned (#10550)",
   "actions": [
     {
       "op": "note",
-      "text": "As veronica-come-back.actions.json, but the talk is ended right after the choice of Topic008, while its line is said: the line is cut, its end script does not run, and its Add Topics (Topic009) are learned all the same [design, #10550; observer check p213]. A later talk offers Topic009 and the hire goes on."
+      "text": "As veronica-come-back.actions.json, but the talk is closed right after the choice of Topic008, while its line is said: the line is cut, its end script does not run, and its Add Topics (Topic009) are not learned, as in the original [observed: captures p213, 2026-12-30, a talk closed by CloseAllMenus, 2 of 2]. The later talk offers Goodbye alone."
     },
     {
       "op": "move_player",
@@ -46,50 +46,11 @@
       "label": "veronica again"
     },
     {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic009",
-      "label": "topic 009 in a later talk"
+      "op": "wait_talk",
+      "label": "what a later talk offers"
     },
     {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic021"
-    },
-    {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic013"
-    },
-    {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic023"
-    },
-    {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic029"
-    },
-    {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic031",
-      "label": "travel together"
-    },
-    {
-      "op": "choose",
-      "topic": "VDialogueVeronicaVeronicaTopic037",
-      "label": "veronica joins"
-    },
-    {
-      "op": "wait_talk"
-    },
-    {
-      "op": "advance_seconds",
-      "seconds": 1
-    },
-    {
-      "op": "get_quest",
-      "quest": "VNPCFollowers",
-      "fields": [
-        "var.bVeronicaHired"
-      ],
-      "label": "veronica hired after asking again"
+      "op": "end_talk"
     }
   ]
 }

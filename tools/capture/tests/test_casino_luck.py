@@ -14,8 +14,10 @@ sys.path.insert(0, str(FOLDER))
 import analyze  # noqa: E402
 import blackjack_rule  # noqa: E402
 import make_scripts  # noqa: E402
+import pack_reels  # noqa: E402
 import plans  # noqa: E402
 import run_repeat  # noqa: E402
+import slots_payouts  # noqa: E402
 import slots_rule  # noqa: E402
 
 
@@ -48,6 +50,38 @@ class SlotsRule(unittest.TestCase):
         # The 5% points of the usual tables.
         for df, x in ((1, 3.841), (2, 5.991), (5, 11.070), (10, 18.307), (29, 42.557)):
             self.assertAlmostEqual(slots_rule.chance(x, df), .05, places=3)
+
+
+class SlotsPayouts(unittest.TestCase):
+    def test_the_prizes_by_the_reels(self):
+        for reels, pays in (("bbb", 10), ("GGG", 60), ("OOO", 100), ("CCC", 10), ("-C7", 2), ("C-C", 5), ("CC-", 5), ("---", 0), ("bB7", 0)):
+            self.assertEqual(slots_payouts.prize(reels), pays, reels)
+
+    def test_a_win_comes_on_top_of_the_bet(self):
+        lines = block(0, 1, 7, [-1, 2, 60])
+        self.assertEqual([x[1:4] for x in slots_payouts.spins(lines)], [(1, -1, -1), (1, 2, 2), (1, 60, 60)])
+
+    def test_what_a_chip_brings_back(self):
+        self.assertAlmostEqual(slots_payouts.back(5), .862, places=3)
+        self.assertAlmostEqual(slots_payouts.back(10), 2.521, places=3)
+
+    def test_the_printed_counts(self):
+        with tempfile.TemporaryDirectory() as d:
+            log, table, out = Path(d) / "a.log", Path(d) / "a.csv", io.StringIO()
+            log.write_text("\n".join(block(0, 1, 7, [-1, 2, 60])), encoding="utf-8")
+            # A loss of a batch whose losses were photographed too late is left out.
+            table.write_text("batch,reels,prize,bet\nw-reels4,GGG,60,1\nw-reels4,-C-,0,1\nw-reels1,CCC,0,1\nw-reels1,OOO,100,1\n")
+            with contextlib.redirect_stdout(out):
+                slots_payouts.main([str(log), "--reels", str(table)])
+        for want in ("3 spins; the chips moved by another number than the line said in 0", "pictures: 3, on 2 the reels", "three grapes: paid 60 1 times", "three oranges: paid 100 1 times", ".C.: paid 0 1 times"):
+            self.assertIn(want, out.getvalue())
+        self.assertNotIn("cherries: paid 0", out.getvalue())
+
+
+class PackReels(unittest.TestCase):
+    def test_the_lost_presses_are_found_by_the_even_delay(self):
+        pressed = [0, 210, 400, 650, 830, 1090]
+        self.assertEqual(pack_reels.best_shift([t + 40 for t in pressed[2:5]], pressed)[1], 2)
 
 
 class BlackjackRule(unittest.TestCase):

@@ -63,11 +63,17 @@ Depends on `fnv-esm` and `fnv-world` only.
    areas join over water, steep triangles, ground closed to large creatures and edges
    narrower than the clearance, so two large banks of a river are one area to an actor with
    no way over, and too large for the backwards searches. A search that has expanded 10,000
-   triangles therefore has the space's triangles labelled by what that kind of actor can
-   cross (one pass; doors that open in place count as open, a drop as a way both ways, so a
-   way there is is never denied) and ends there when the goal's ground is not the start's.
-   The labels are kept for each kind and space until the ground changes, and later searches
-   ask them first and expand nothing.
+   triangles therefore spreads over the ground round its start and round its goal at the
+   same time, by what that kind of actor can cross (doors that open in place count as open,
+   a drop as a way both ways, so a way there is is never denied). Where one side ends
+   before they meet, no way leads across and the search ends; where they meet, or have
+   seen 200,000 triangles together (`SPREAD_CAP`), it goes on. The side that ended is kept
+   as an island for that kind and space until the ground changes, and later searches ask
+   the islands first and expand nothing. The first version labelled the whole space
+   instead: in the Capital Wasteland that took about 0.2 s each time, also for a goal with
+   a long way round (8 to 19 ms before there were labels, 10 to 16 now), and again after
+   every change of a door or an obstacle [observed:
+   `fnvtool nav path`, Tale of Two Wastelands, 2026-12-29].
 3. **Across areas** (other spaces, or islands of the same space): the **door route**
    first, a Dijkstra over doors between walkable areas, costed by straight lines between
    doors plus a door cost (256 units). This is the "can it get there?" answer

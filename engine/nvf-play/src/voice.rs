@@ -562,9 +562,13 @@ struct Said {
 fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
     let hosts: Vec<FormId> = g.speech.iter().filter(|s| s.remote).map(|s| s.speaker).collect();
     let mut out: Vec<Said> =
-        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).map(|s| {
+        g.speech.iter().filter(|s| s.remote || !hosts.contains(&s.speaker)).filter_map(|s| {
+            let via = s.heard_through();
+            if via == Some(FormId(0)) && !s.two_d {
+                return None;
+            }
             let through = said_through_activator(g, s);
-            Said { speaker: s.speaker, place: s.place(), through, intercom: through, via: s.through, speaks_as: s.speaks_as, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d }
+            Some(Said { speaker: s.speaker, place: via.unwrap_or(s.speaker), through, intercom: through, via, speaks_as: s.speaks_as, info: s.info, response: speech_response(g, sim, s), remaining: s.remaining, conversation: false, two_d: s.two_d })
         }).collect();
     if let Some((c, line)) = g.dialogue.as_ref().and_then(|c| Some((c, c.line.as_ref()?))) {
         let order = g.data.infos.get(&line.info).map(|d| d.response_order()).unwrap_or_default();
@@ -581,7 +585,7 @@ fn said_now(g: &Game, sim: &SimState) -> Vec<Said> {
 /// a line has no distance attenuation ([`line_gain`]) and plays through the intercom EQ,
 /// as a line said through one does.
 pub fn said_through_activator(g: &Game, s: &Speech) -> bool {
-    s.through.is_some() || g.is_talking_activator(s.speaker)
+    s.heard_through().is_some() || g.is_talking_activator(s.speaker)
 }
 
 /// What to do about one speaker's sound this frame.
@@ -1359,6 +1363,8 @@ mod tests {
             look: LineLook::Both,
             response: 0,
             force_subtitles: false,
+            local_subtitles: false,
+            remote_source: None,
             two_d: false,
             end_ran: false,
             remote: false,
@@ -1370,5 +1376,17 @@ mod tests {
         assert!(said_through_activator(game, &line(speaker_ref, None)), "the activator speaking itself");
         assert!(said_through_activator(game, &line(actor_ref, Some(speaker_ref))), "an actor through the activator");
         assert!(!said_through_activator(game, &line(actor_ref, None)), "an actor in the room");
+        let sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
+        let mut copy = line(actor_ref, None);
+        copy.remote_source = Some(fnv_game::game::RemoteSource { through: Some(speaker_ref), local_subtitles: false });
+        game.set_remote_speech(vec![copy], |_| false);
+        let heard = said_now(game, &sim);
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].speaker, heard[0].place, heard[0].via), (actor_ref, speaker_ref, Some(speaker_ref)));
+        assert!(heard[0].through && heard[0].intercom);
+        game.speech[0].remote_source.as_mut().unwrap().through = Some(FormId(0));
+        assert!(said_now(game, &sim).is_empty());
+        game.speech[0].two_d = true;
+        assert_eq!(said_now(game, &sim).len(), 1);
     }
 }

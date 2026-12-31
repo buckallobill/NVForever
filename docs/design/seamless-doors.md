@@ -128,8 +128,9 @@ teleport leads to a third door: REPCONMainDoor 0x00087A6B and 0x000CAEB5. [obser
   27/32/33). The exterior is always slot A; interiors take B or C, whichever the other live
   place does not hold. Cameras and lights marked `SlotAware` see their place's slot; what
   hangs under no place's root goes with the current place too: the debug lines (every gizmo
-  group, `follow_gizmos`) and what Code Mods put into the world (`InCurrentPlace`), but for
-  a model in a reference's stead, which stays in that reference's place (`InPlaceOf`); room
+  group, `follow_gizmos`), the picture on a terminal used on its own screen and what Code
+  Mods put into the world (both `InCurrentPlace`), but for a model in a reference's stead,
+  which stays in that reference's place (`InPlaceOf`); room
   culling resets at every crossing. The staged place is never on screen: its residents are
   drawn at their navmesh feet under its root, its particles and add-on sounds stay silent.
   [design, #5771]

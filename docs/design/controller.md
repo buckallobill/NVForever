@@ -210,6 +210,28 @@ and the setter's press cancellation rather than reading hardware independently.
 | `engine/nvf-play/src/pipboy/stats/mod.rs:663` | Pure helper receives a filtered keyboard snapshot. |
 | `engine/nvf-play/src/pause.rs:2054` | `Pressed` helper receives the filtered keyboard snapshot from `choose`. |
 
+### 1b. The window without the focus, a controller that goes (#10909)
+
+[design, #10909] When the last window of the game loses the focus, every controller's
+buttons, triggers and sticks are let go, as Bevy lets go of the keyboard's keys
+(`engine/nvf-play/src/pad/focus.rs`). The backends report changes, and Windows Gaming Input
+has none for a program without the focus [documented: gilrs 0.11 lib.rs], so what was held
+as the player tabbed out could stay held. Each input counts again from its next change. The
+actions waiting for a release (§1's table) are cancelled first, so letting go is no tap; a
+controller unplugged with something held cancels them too, and comes back at rest.
+
+Left alone: a run that test aids drive, split screen's second game (the first lets go of
+the controller it relays, unless player 2's own window took the focus), and a platform with
+a cover of its own (`PlatformInputGate`). On Linux a controller still reports without the
+focus, and what it reports then counts as before.
+
+The log says `window: lost the focus, let go: ...`, `window: has the focus`, and
+`controller: <name> [vendor:product] connected (<entity>), <n> connected` (`disconnected`
+the same way). The count shows a controller that came back as a second one while the first
+never went. gilrs's `No mapping found for UUID 00000000-...` is not by itself a fault: a
+controller Windows knows as a gamepad has no identity there and names its own buttons
+(gilrs-core 0.6 `windows_wgi/gamepad.rs`).
+
 ## 2. Defaults are the game's
 
 Each control's controller input comes from the game's own `[Controls]` byte `JJ`

@@ -99,8 +99,8 @@ interior cell, or the sky has interior lighting; an interior cell without lighti
 leaves the sky's unset and is indoors by the streamer's cell alone. The first-person arms'
 shade light and menu views' lights never carry it.
 
-Which views: the world camera (`FlyCam`), the water reflection camera and a scope's lens
-camera. While Cloud shadows is switched on they keep their bindings, layout key bit and
+Which views: the world camera (`FlyCam`), the water reflection camera and code mods'
+cameras. While Cloud shadows is switched on they keep their bindings, layout key bit and
 shader defs through doors, missing or still-decoding textures and weathers without cover:
 the producer clearing its output (it does indoors, cloud_shadows.rs) only makes the cloud
 neutral, and indoors the light is unmarked, so nothing darkens. Only switching the feature
@@ -232,8 +232,7 @@ pipeline; the cost, on and off.
   its output on world travel; the wind's displacement is accumulated, so a direction
   change turns the drift and never moves the pattern (cloud_shadows.rs module notes).
 - Smoke: `cloud-shadows` (tools/smoke/scenarios/).
-- The label says "(experimental)", after the existing parenthesised suffix of "3D scopes
-  (test)" (settings.rs; translated in each lang file), and the note says the look is still
+- The label says "(experimental)" (settings.rs; translated in each lang file), and the note says the look is still
   being tuned: the relative rule (§7a) and the calibration (§8) are first values.
 
 ## 7a. Relative transmittance: patches, not an overall dim

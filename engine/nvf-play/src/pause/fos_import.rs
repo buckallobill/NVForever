@@ -418,8 +418,8 @@ impl Import {
             return;
         };
         self.start(Status::Picking, move || {
-            // Win32 accepts an owner HWND from another thread. Keep Bevy's window
-            // reference alive until the modal dialog has closed.
+            // SAFETY: Win32 accepts an owner HWND from another thread, and `window` (cloned into
+            // this closure) keeps Bevy's window reference alive until the modal dialog closes.
             let owner = unsafe { window.get_handle() };
             let mut dialog = rfd::FileDialog::new()
                 .set_parent(&owner)

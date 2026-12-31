@@ -1,0 +1,18 @@
+[[scenario]]
+name = "noticed-player-no-shot"
+source = "issue #10426: an NPC with a gun that has only noticed a cloaked player fights them and does not fire until it has detected them once [observed in the original, captures p210c and p210d, 2026-12-29 and 2026-12-30: 5 of 5 fights without a shot]"
+note = "stealth-boy-standing's scene: a LvlFiendGun placed 300 units north of the standing player, who has a Stealth Boy on and runs sideways from 12 to 13.5 s and loses the cloak at 17 s. It may detect them earlier, coming close. Must show: the fight begins, the gun is kept quiet, no shot before it may fire, and shots after that. Not run yet (written on a machine without game data)"
+areas = ["detection", "alert", "combat"]
+paths = ["crates/fnv-game/src/awareness.rs", "engine/nvforever/src/npc_combat.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONSOLE = "1:killall;1.3:close", NVF_PLAY_TEST_GIVE = "00043E94:1", NVF_PLAY_TEST_DROP = "2.5:00043E94:use", NVF_PLAY_TEST_MOVE = "12:0:1,13.5:0:0", NVF_PLAY_TEST_SCRIPT = "4:call:player:PlaceAtMe:LvlFiendGun:1:300:0,5:moveto:0xFF000000:player:0:300:0,5.2:call:0xFF000000:SetAngle:z:180,17:call:player:DispelAllSpells" }
+args = ["--cell", "Goodsprings", "--pos=39511,-116487,6180", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 24
+order = [[
+  { re = 'alert: .*FF000000 \S+ → Combat: detects the player', label = "the Fiend fights the cloaked player" },
+  { re = 'npc combat: .* keeps its gun quiet: it has only noticed the player', label = "its gun waits" },
+  { re = 'npc combat: .* may fire at the player now', label = "it has detected the player" },
+  { re = 'npc combat: .* opens fire on the player', label = "and fires" },
+]]
+forbid = [
+  { re = 'npc combat: .* opens fire on the player', until = 'npc combat: .* may fire at the player now', label = "a shot at a player only noticed" },
+]

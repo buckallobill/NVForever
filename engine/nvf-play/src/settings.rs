@@ -78,7 +78,7 @@
 //! draw distances are sliders) and the test aids.
 
 use bevy::prelude::*;
-use fnv_install::{guard_write, ini_get, ini_set, EngineHome, HOME_ENV};
+use fnv_install::{guard_write, ini_get, ini_set, ini_set_all, EngineHome, HOME_ENV};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -1275,7 +1275,7 @@ pub fn parse_switch(v: &str) -> Option<bool> {
 
 /// `text` (an INI, or empty) with every row's state, as kept there, in `[Settings]`.
 fn with_switches(text: &str, states: &[(&str, String)]) -> String {
-    let text = states.iter().fold(text.to_string(), |t, (key, v)| ini_set(&t, SECTION, key, v));
+    let text = ini_set_all(text, SECTION, states);
     // Every row is written as it is now, so the two freed rows' own values count from here on.
     if states.iter().any(|(key, _)| *key == crate::settings_layout::GLOBAL_TOGGLE_KEY) {
         return ini_set(&text, SECTION, crate::settings_layout::FREED_MARK, "1");

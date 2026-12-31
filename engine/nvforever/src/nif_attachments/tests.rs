@@ -982,6 +982,7 @@ fn indexed_rig_spawn_preserves_group_rig_and_unrelated_prepared_materials() {
                     skin: None,
                     look: (o.name.clone().unwrap_or_default(), [0.; 3], 1., 1.),
                     refraction: 0.,
+                    external_emittance: false,
                     animated: true,
                     morph: None,
                     block: 0,

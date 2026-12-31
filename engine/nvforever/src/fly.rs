@@ -23,7 +23,7 @@ pub struct FlyCam {
 }
 
 /// Query filter for the main world camera (the player's view): the [`FlyCam`] camera, never
-/// the water reflection's, a scope lens's or a menu view's `Camera3d` beside it. The
+/// the water reflection's, a code mod's or a menu view's `Camera3d` beside it. The
 /// `Without<ReflectionCamera>` keeps queries that also write the reflection camera
 /// disjoint from it (`reflection::update_reflection`) [design: issue #1753].
 pub type WorldCamera = (With<Camera3d>, With<FlyCam>, Without<crate::reflection::ReflectionCamera>);

@@ -87,7 +87,7 @@ pub struct Dismemberment {
 
 impl Default for Dismemberment {
     fn default() -> Dismemberment {
-        Dismemberment { checks: Vec::new(), rng: SplitMix(0xD15E), forced: forced_roll(std::env::var("NVF_PLAY_TEST_DISMEMBER_ROLL").ok().as_deref()), settings: None, severed: 0, exploded: 0 }
+        Dismemberment { checks: Vec::new(), rng: crate::roll_seed::generator(0xD15E), forced: forced_roll(std::env::var("NVF_PLAY_TEST_DISMEMBER_ROLL").ok().as_deref()), settings: None, severed: 0, exploded: 0 }
     }
 }
 

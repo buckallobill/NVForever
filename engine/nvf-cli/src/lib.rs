@@ -875,8 +875,16 @@ pub struct Args {
     /// switch of the settings page.
     #[arg(long, requires = "play")]
     pub no_animation_smoothing: bool,
-    /// No Advanced Recoil: the whole kick of a shot stays, as in the original
-    /// (nvf_play::inertia); a switch of the settings page (on by default).
+    /// Camera Recoil: each shot kicks the view up and aside (nvf_play::inertia); off unless
+    /// given; a switch of the settings page.
+    #[arg(long, requires = "play", conflicts_with = "no_camera_recoil")]
+    pub camera_recoil: bool,
+    /// No Camera Recoil: a shot leaves the aim where it was, as in the original
+    /// (nvf_play::inertia), the default; a switch of the settings page.
+    #[arg(long, requires = "play")]
+    pub no_camera_recoil: bool,
+    /// No Advanced Recoil: with Camera Recoil on, the whole kick of a shot comes at once and
+    /// stays (nvf_play::inertia); a switch of the settings page (on by default).
     #[arg(long, requires = "play")]
     pub no_advanced_recoil: bool,
     /// Sprint: the Sprint control (a key the player binds; none by default) runs faster for AP
@@ -895,10 +903,6 @@ pub struct Args {
     /// (iron_sights.rs); a switch of the settings page.
     #[arg(long, requires = "play")]
     pub no_true_iron_sights: bool,
-    /// 3D scopes: a scoped gun shows the zoomed world in its scope's lens instead of the
-    /// full-screen picture (scope_view.rs, a test version); a switch of the settings page.
-    #[arg(long, requires = "play")]
-    pub scope_3d: bool,
     /// Do not turn actors' heads to the player and to NPCs near them (head_look.rs,
     /// docs/spec-notes/actors.md §12).
     #[arg(long)]

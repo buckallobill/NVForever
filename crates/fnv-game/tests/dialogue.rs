@@ -2658,6 +2658,8 @@ fn a_farewell_ending_inside_another_farewells_end_script_keeps_the_outer_hand_of
         look: fnv_game::game::LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         leads_on: false,
@@ -2715,6 +2717,8 @@ fn a_farewell_ending_inside_a_conversation_lines_end_script_leaves_the_conversat
         look: fnv_game::game::LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         leads_on: false,
@@ -3962,6 +3966,90 @@ fn a_hello_to_the_player_is_one_line() {
 }
 
 #[test]
+fn a_forced_say_to_repeating_a_say_only_overrides_overheard() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    let topic = || ArgValue::Value(Value::Ref(T_ASK));
+    let force = || ArgValue::Value(Value::Num(1.0));
+    call(&mut g, 0x1033, NPC1_REF, &[topic()]);
+    assert_eq!(g.speech[0].info, FormId(B_ASK));
+    let old = serde_json::to_value(&g.speech[0]).unwrap();
+    assert!(old.get("local_subtitles").is_none());
+    let legacy: fnv_game::game::Speech = serde_json::from_value(old).unwrap();
+    assert!(!legacy.local_subtitles && legacy.remote_source.is_none());
+    let remaining = g.speech[0].remaining;
+    call(&mut g, 0x1034, NPC1_REF, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), topic(), force()]);
+    assert_eq!(g.speech.len(), 1);
+    let line = &g.speech[0];
+    assert_eq!((line.remaining, line.say_to, line.target), (remaining, false, None));
+    assert!(!line.force_subtitles);
+    assert!(line.local_subtitles);
+    let snap: GameSnapshot = serde_json::from_str(&serde_json::to_string(&g.snapshot()).unwrap()).unwrap();
+    let world = World::restore(&f.forms, &f.refs, &snap.sim).unwrap();
+    let restored = fnv_extender::restore(&f.data, world, g.cfg, &snap).unwrap();
+    assert!(restored.speech[0].local_subtitles && !restored.speech[0].force_subtitles);
+    call(&mut g, 0x1033, NPC1_REF, &[topic(), force()]);
+    assert!(g.speech[0].force_subtitles);
+    assert!(!g.speech[0].local_subtitles);
+}
+
+#[test]
+fn a_replacement_say_does_not_inherit_the_callers_force_flag() {
+    let f = fixture();
+    let mut g = game(&f);
+    g.coop_game = true;
+    // The first line's begin script calls Say on the same speaker, without a force flag.
+    call(&mut g, 0x1034, NPC1_REF, &[ArgValue::Value(Value::Ref(FormId::PLAYER_REF.0)), ArgValue::Value(Value::Ref(T_BEGIN_SAY)), ArgValue::Value(Value::Num(1.0))]);
+    assert_eq!(g.speech.len(), 1);
+    assert_eq!(g.speech[0].info, FormId(B_ASK));
+    assert!(!g.speech[0].force_subtitles);
+    assert!(!g.speech[0].local_subtitles);
+}
+
+#[test]
+fn a_begin_script_renewing_the_same_info_gets_the_last_word_only_in_co_op() {
+    let mut f = fixture();
+    // Have TestBeginSay's unforced Say renew that very line. A lookup by
+    // place, topic and INFO after the callback would still find it.
+    let begin = f.data.infos[&FormId(H_BEGIN_SAY)].begin;
+    assert!(begin.is_some());
+    f.data.infos.get_mut(&FormId(B_ASK)).unwrap().begin = begin;
+    let r = |id| ArgValue::Value(Value::Ref(id));
+    let on = || ArgValue::Value(Value::Num(1.0));
+    for coop in [false, true] {
+        let mut g = game(&f);
+        g.coop_game = coop;
+        call(&mut g, 0x1033, NPC1_REF, &[r(T_ASK), on(), r(0), on()]);
+        assert_eq!(g.speech.len(), 1);
+        let line = &g.speech[0];
+        assert_eq!(line.info, FormId(B_ASK));
+        assert_eq!((line.force_subtitles, line.two_d), (!coop, !coop));
+        assert!(!line.local_subtitles);
+    }
+}
+
+#[test]
+fn only_solo_applies_the_outer_say_to_flags_to_a_replacement() {
+    use fnv_game::game::LineLook;
+    // The first line's begin script replaces it with an ordinary SayTo.
+    let f = closing_say_to_fixture(actor(), T_REPLY, true, false);
+    let r = |id| ArgValue::Value(Value::Ref(id));
+    let on = || ArgValue::Value(Value::Num(1.0));
+    for coop in [false, true] {
+        let mut g = game(&f);
+        g.coop_game = coop;
+        call(&mut g, 0x1034, NPC2_REF, &[r(NPC1_REF), r(T_LAST), on(), on()]);
+        assert_eq!(g.speech.len(), 1);
+        let line = &g.speech[0];
+        assert_eq!((line.topic, line.target), (FormId(T_REPLY), Some(actor())));
+        assert!(line.say_to && !line.local_subtitles);
+        assert_eq!(line.force_subtitles, !coop);
+        assert_eq!(line.look, if coop { LineLook::Both } else { LineLook::Speaker });
+    }
+}
+
+#[test]
 fn say_to_uses_the_same_selection() {
     let f = fixture();
     let mut g = game(&f);
@@ -4469,6 +4557,8 @@ fn the_hosts_lines_are_said_without_their_scripts() {
         look: LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         remote: false,
@@ -4515,6 +4605,8 @@ fn a_hosts_line_come_late_is_not_said_again() {
         look: LineLook::Both,
         response: 0,
         force_subtitles: false,
+        local_subtitles: false,
+        remote_source: None,
         two_d: false,
         end_ran: false,
         remote: false,
@@ -5781,6 +5873,38 @@ fn package_ends_asked_by(line: u32) -> (f32, f32) {
 #[test]
 fn a_choice_asked_for_by_the_talks_last_line_comes_after_the_packages_end() {
     assert_eq!(package_ends_asked_by(K_LAST), (1.0, 1.0));
+}
+
+/// The end script of the talk's last line, a Goodbye line, calls ResetAI on its speaker: the
+/// package is done with the talk, its end script run, and is then to be taken up afresh. Its
+/// goal stays forgotten when the next choice comes, or it would never talk again (#9673).
+#[test]
+fn a_reset_ai_by_the_talks_last_line_leaves_the_package_to_be_begun_afresh() {
+    let mut f = leaving_speaker_fixture();
+    let count = f.data.infos[&FormId(B_BYE)].end;
+    let reset = unit(0, &[le16(0x1C), le16(1), st(0x11FA, &le16(0))].concat(), &[], &[NPC1_REF]);
+    let with_reset = fixture_bytes(&[plugin_bytes(), top(b"DIAL", &topic(0x9B0, "Resets", "", topic_type::TOPIC, 0, 50.0, vec![L { id: 0xFB2, quest: QA, begin_raw: Some(reset), ..L::default() }]))].concat());
+    let unit_of = with_reset.data.infos[&FormId(0xFB2)].begin;
+    assert!(unit_of.is_some() && count.is_some());
+    f.data.units = with_reset.data.units;
+    f.data.infos.get_mut(&FormId(K_LAST)).unwrap().end = unit_of;
+    f.data.packages.insert(FormId(P_STAY), [None, count, None]);
+    let (a, b) = (FormId(NPC1_REF), FormId(NPC2_REF));
+    let mut g = game(&f);
+    g.cfg.package_interval = Some(10_000.0);
+    g.evaluate_package(a);
+    g.start_ai_conversation(a, b, Some(FormId(T_ARGUE))).unwrap();
+    g.begin_package_talk(a, FormId(P_STAY), b, None);
+    for _ in 0..20_000 {
+        if g.speech.is_empty() {
+            break;
+        }
+        g.tick();
+    }
+    g.update_package(a);
+    let e = g.extra.get(&a).unwrap();
+    assert_eq!((e.current_package, e.package_goal_met, e.ai_reset), (Some(FormId(P_STAY)), false, true));
+    assert_eq!(g.world.global(FormId(G_COUNT)).unwrap(), 1.0, "its end script ran once");
 }
 
 /// Asked for by an earlier line, the talk still going on, the choice drops the package at

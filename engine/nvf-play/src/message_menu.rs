@@ -272,25 +272,33 @@ pub fn layout_for(view: &PanelView, body: &Font, title_font: &Font, sharp: bool,
     let title = view.title.as_deref().map(str::trim).filter(|t| !t.is_empty()).map(|t| title_font.lines(t, None).remove(0));
     let widest = |ls: &[Line]| ls.iter().map(|l| l.width).fold(0.0, f32::max);
     let widest_button = buttons.iter().map(|b| widest(b)).fold(0.0, f32::max);
+    // [observed: message-menu.md §5a] A text of one line is centered, its title too; a
+    // longer one starts at the left. No text counts as one line [design].
+    let centered = lines.len() <= 1;
     // The file leaves the width to the game's code: the text's and the buffers, within
     // the file's limits [hypothesis: the screenshot's full-width text gives 700], and
     // never less than the title or a button's frame needs [design].
     let need = [
         widest(&lines) + 2.0 * HOR_BUF + room,
-        title.as_ref().map_or(0.0, |t| TITLE_X + t.width + TITLE_GAP + TITLE_X),
+        title.as_ref().map_or(0.0, |t| t.width + if centered { crate::tiles::menus::CENTERED_TITLE_ROOM as f32 } else { TITLE_X + TITLE_GAP + TITLE_X }),
         widest_button + FRAME_PAD + 2.0 * HOR_BUF,
     ];
     let width = need.into_iter().fold(MIN_WIDTH, f32::max).min(MAX_WIDTH);
 
+    let title = title.map(|line| Set { x: if centered { (width - line.width) / 2.0 } else { TITLE_X }, line, base: TITLE_Y + TITLE_BASE });
     let top = match &title {
-        Some(t) => vec![(0.0, TITLE_X - TITLE_GAP), (TITLE_X + t.width + TITLE_GAP, width - TITLE_X - t.width - TITLE_GAP)],
+        Some(Set { line, x, .. }) => {
+            let right = x + line.width + TITLE_GAP;
+            vec![(0.0, x - TITLE_GAP), (right, width - right)]
+        }
         None => vec![(0.0, width)],
     };
-    let title = title.map(|line| Set { line, x: TITLE_X, base: TITLE_Y + TITLE_BASE });
     // [documented] The text starts under the title's room; the buttons under the text.
     let text_y = TITLE_Y + TITLE_HEIGHT + VER_BUF - 5.0;
     let pitch = body.size + LEADING;
-    let text_sets = lines.iter().enumerate().map(|(i, l)| Set { line: l.clone(), x: HOR_BUF + room, base: text_y + TEXT_BASE + pitch * i as f32 }).collect();
+    // Centered beside the icon's room, as the file places it.
+    let text_x = |l: &Line| if centered { (width + room - l.width) / 2.0 } else { HOR_BUF + room };
+    let text_sets = lines.iter().enumerate().map(|(i, l)| Set { line: l.clone(), x: text_x(l), base: text_y + TEXT_BASE + pitch * i as f32 }).collect();
     let mut y = text_y - 10.0 + if lines.is_empty() { 0.0 } else { text_height(body, lines.len()) + 30.0 };
     // The icon at the text's top, at the free room's end [hypothesis: the file gives
     // its size and the text's shift; the owner's screenshot of a reputation box shows its
@@ -740,6 +748,32 @@ People like you.", &["Ok"]);
         let none = layout(&view(None, "", &["OK"]), &font(31.0), &font(34.0), 0);
         assert_eq!(none.buttons[0].y, 33.0);
         assert!(none.text.is_empty());
+    }
+
+    #[test]
+    fn a_text_of_one_line_is_centered_with_its_title() {
+        let middle = |s: &Set| s.x + s.line.width / 2.0;
+        for title in [None, Some("A title wider than its text")] {
+            let l = layout(&view(title, "A short note!", &["OK"]), &font(31.0), &font(34.0), 0);
+            assert_eq!(middle(&l.text[0]), l.width / 2.0);
+            if let Some(t) = &l.title {
+                assert_eq!((middle(t), l.width), (l.width / 2.0, t.line.width + 100.0));
+                // The top line stops 10 before the title and goes on 10 after it.
+                assert_eq!(l.top, vec![(0.0, 40.0), (l.width - 40.0, 40.0)]);
+            }
+        }
+        // Two lines, by a break or by the wrap width: from the left, the title too.
+        for text in ["A short\nnote!".to_string(), "word ".repeat(20)] {
+            let l = layout(&view(Some("Title"), &text, &["OK"]), &font(31.0), &font(34.0), 0);
+            assert!(l.text.len() > 1);
+            assert!(l.text.iter().all(|s| s.x == 40.0));
+            assert_eq!(l.title.unwrap().x, 60.0);
+        }
+        // A picture keeps its room at the left.
+        let mut v = view(None, "Liked", &["OK"]);
+        v.icon = Some("a.dds".into());
+        let l = layout(&v, &font(31.0), &font(34.0), 0);
+        assert_eq!(middle(&l.text[0]), (l.width + ICON_ROOM) / 2.0);
     }
 
     #[test]

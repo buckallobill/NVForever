@@ -166,7 +166,8 @@ pub(crate) fn read(
 #[cfg(windows)]
 fn alts_down() -> Option<[bool; 2]> {
     use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LMENU, VK_RMENU};
-    // [documented: GetAsyncKeyState, the high bit set while the key is down.]
+    // SAFETY: `GetAsyncKeyState` takes a virtual-key code with no pointer or thread-affinity
+    // preconditions [documented: high bit set while the key is down].
     let down = |vk: u16| unsafe { GetAsyncKeyState(i32::from(vk)) } < 0;
     Some([down(VK_LMENU), down(VK_RMENU)])
 }

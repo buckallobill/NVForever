@@ -152,7 +152,7 @@ pub enum SpinPhase {
     /// The lever is pulled: the reels will stop at `to` (stops), showing `line` (symbols).
     Started { to: [usize; REELS], line: [u8; REELS] },
     /// The last reel stopped: the line paid `multiple` times the bet (`back` chips handed
-    /// back, 0 on a loss); a win is celebrated for `celebrate` seconds
+    /// back, the bet among them, 0 on a loss); a win is celebrated for `celebrate` seconds
     /// (`fnv_game::slots::celebration`).
     Result { multiple: u32, back: u32, celebrate: f32 },
     /// The menu closed.
@@ -995,8 +995,10 @@ fn step(
         Phase::Spinning { since, .. } if now - since >= REEL_CLIP_END => {
             let line = s.line();
             let multiple = rules::multiple(line);
-            let back = s.bet * multiple;
-            let net = back as i64 - s.bet as i64;
+            // The win comes on top of the bet, which was taken as the reels began to turn
+            // (slots.md §3).
+            let (prize, net) = (s.bet * multiple, rules::net(s.bet, multiple));
+            let back = if prize > 0 { s.bet + prize } else { 0 };
             if back > 0 {
                 if let Err(e) = sim.world.add_item(FormId::PLAYER_REF, s.chip, back as i32) {
                     warn!("slots: winnings of {back} chips not given: {e:?}");
@@ -1022,7 +1024,7 @@ fn step(
             info!("slots: the result sound {:08X} plays {:.3}s after the pull", win_sound(multiple).0, now - since);
             let names = line.map(|x| rules::NAMES[x as usize]);
             let won = match rules::win_name(line) {
-                Some(w) => format!("{w} pays {multiple} x {} = {back} chips", s.bet),
+                Some(w) => format!("{w} pays {multiple} x {} = {prize} chips", s.bet),
                 None => "nothing".to_string(),
             };
             info!(
@@ -1041,7 +1043,7 @@ fn step(
                 Some(w) => {
                     // A shared machine's reels don't know the player's Luck (casino-luck.md §5).
                     let feel = (s.lucky && s.coop.is_none()).then_some(casino::Feel::Lucky);
-                    casino::with_feel(feel, trf("{win}: you win {back} chips.", &[("win", &tr(w)), ("back", &back)]))
+                    casino::with_feel(feel, trf("{win}: you win {back} chips.", &[("win", &tr(w)), ("back", &prize)]))
                 }
                 None => trf("You lose {n} chips.", &[("n", &s.bet)]),
             };
@@ -1254,7 +1256,7 @@ mod tests {
 
     #[test]
     fn a_win_holds_the_next_spin_through_its_sequence() {
-        // The zoom out, the celebration (3 s at 160 x, 0.8 s at 2 x) and the way back in.
+        // The zoom out, the celebration (3 s at 100 x, 0.8 s at 2 x) and the way back in.
         assert!((win_hold(3.0) - 5.6).abs() < 1e-5);
         assert!((win_hold(fnv_game::slots::celebration(2)) - 3.4).abs() < 1e-5);
         assert_eq!(win_hold(0.0), WIN_CAMERA_OUT + WIN_CAMERA_BACK);

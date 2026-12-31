@@ -36,8 +36,12 @@ stands idle for 20 s with the target far off, then the target is brought in; fiv
    -5 and 10, nobody else about.
 
 In 1 and 2 part is answered [observed: #10426, `p116a`, `p116b`]: one that only notices the
-player has them as its combat target, draws and closes in. **Open** (probe p210): does it strike
-or fire, and does it run, while `GetDetected player` still reads 0; and how long it keeps coming.
+player has them as its combat target, draws and closes in. A gun is not fired until the player has
+been detected once [observed: `p210c`, `p210d`, 5 of 5 fights]. **Open**: does it strike with a
+melee weapon, and does it run, while `GetDetected player` still reads 0; does it fire once the
+player hits it, or a comrade that detects them calls it, or a comrade detects them while it
+already fights; does a gunman fire at an **NPC** it has only noticed; does a **turret**, which
+cannot come nearer, fire at a cloaked player who stands still in its view and is never detected.
 
 Sample A's `GetDetectionValue`, `GetDetected`, `IsInCombat`, `GetCombatTarget`, `IsWeaponOut` and
 position. Report for each trial the value in the last sample before the fight began, the time it

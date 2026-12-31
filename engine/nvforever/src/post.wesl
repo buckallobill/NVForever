@@ -28,7 +28,11 @@ fn bright(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     var c = vec3(0.0);
     for (var i = 0; i < 4; i++) {
         let o = vec2(f32(i & 1) * 2.0 - 1.0, f32(i >> 1u) * 2.0 - 1.0) * texel;
-        c += textureSampleLevel(source, source_sampler, in.uv + o, 0.0).rgb;
+        let s = textureSampleLevel(source, source_sampler, in.uv + o, 0.0).rgb;
+        // Held to the display's white: with HDR output the picture goes far over 1, and the
+        // lamps then bloomed many times too strongly and showed the blur's taps as a grid
+        // [observed 2026-12-02: Megaton's string lights].
+        c += s * min(1.0, 1.0 / max(max(s.r, max(s.g, s.b)), 1e-4));
     }
     c *= 0.25;
     // A soft knee around the threshold, scaled by how far the brightest channel is over.
@@ -64,10 +68,10 @@ fn bright_hdr(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
 }
 
 // Nine bilinear taps, `step` texels apart: a Gaussian about 17 × `step` quarter-size
-// texels wide (2 for the bloom; under 1, tighter and without gaps between the taps, for
+// texels wide (1.5 for the bloom, so the bilinear taps leave no gaps; under 1, tighter and without gaps between the taps, for
 // the HDR bright pass).
 fn blur(uv: vec2<f32>, dir: vec2<f32>) -> vec4<f32> {
-    return blur_step(uv, dir, 2.0);
+    return blur_step(uv, dir, 1.5);
 }
 
 // The HDR bright pass's blur: its step in `-post.params.w`, negative so that the shared

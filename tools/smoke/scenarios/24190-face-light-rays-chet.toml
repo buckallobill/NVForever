@@ -1,0 +1,13 @@
+[[scenario]]
+name = "face-light-rays-chet"
+source = "issue #8594 (player report R-3JZYW2DH): the general store's window rays (IndFXLightRaysLeft01, 0x0010A4BA and 0x0010A4BB) pass through Chet in his seat, and lay on his face in hard grey patches, whole triangles lit beside dark ones; on a round surface they now fade by distance alone (docs/spec-notes/nif.md §6 'Soft intersections', nif_material.wesl roundness_behind)"
+note = "Chet is held (no AI) in the seat by the window where the report had him, and the camera looks at his face from close by; frame face_light_rays_chet.png in target/smoke: no large hard-edged grey patch on the face. Small faint slivers at his brow, lip, neck and jacket are still there (#8594 is open). Left to his package he stands elsewhere at this hour, out of the rays, so the placement matters. The log cannot judge the picture: the shader's sums are held by nvf-shader-tests' soft_round.rs"
+areas = ["actors", "render"]
+paths = ["engine/nvf-assets/src/nif_spawn.rs", "engine/nvf-assets/src/nif_material.rs", "engine/nvf-assets/src/nif_material.wesl"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_CONSOLE = "3:tcl;3.05:GSChetRef.SetRestrained 1;3.1:GSChetRef.SetActorsAI 0;3.2:GSChetRef.SetPos X -68;3.25:GSChetRef.SetPos Y 385;3.3:GSChetRef.SetPos Z 508;3.35:GSChetRef.SetAngle Z 45;3.5:player.SetPos X -34;3.55:player.SetPos Y 400;3.6:player.SetPos Z 510;3.7:close", NVF_PLAY_TEST_LOOK = "4:246:-4", NVF_PLAY_TEST_SHOTS = "8:face_light_rays_chet.png" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-sound", "--no-music", "--hour", "13.2"]
+run_seconds = 12
+expect = [
+  { re = 'ai \[\d\d:\d\d\] GSChetRef: put at \(-68, 385, 508\) in GSGeneralStore by a script \(MoveTo\)', label = "Chet is where the rays cross him" },
+  "console: > player.SetPos Z 510",
+]

@@ -2265,6 +2265,8 @@ fn open_picker(window: &PickerWindow, start: PathBuf) -> Option<std::thread::Joi
     std::thread::Builder::new()
         .name("nvf-photo-folder".into())
         .spawn(move || {
+            // SAFETY: Win32 accepts an owner HWND from another thread, and `window` (cloned into
+            // this closure) keeps Bevy's window handle alive until the modal dialog returns.
             let owner = unsafe { window.get_handle() };
             rfd::FileDialog::new().set_parent(&owner).set_title(title).set_directory(start).pick_folder()
         })
@@ -3150,7 +3152,6 @@ mod tests {
             .init_resource::<nvf_play::combat::WeaponAnim>()
             .init_resource::<nvf_play::aim_zoom::AimZoom>()
             .init_resource::<nvf_play::aim_zoom::Scope>()
-            .init_resource::<nvf_play::aim_zoom::Scope3d>()
             .init_resource::<nvf_play::dialogue_zoom::DialogueZoom>()
             .init_resource::<PhotoMode>()
             .init_resource::<nvf_play::camera_hooks::PhotoModeState>()

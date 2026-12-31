@@ -489,7 +489,7 @@ fn spread_formula_cone_bloom_recoil() {
     let mut kick = Kick::default();
     let mut rng = fnv_combat::rng::SplitMix(7);
     let mut rnd = || rng.next_f32();
-    let up = kick.shot(&t, &gun(20), 0.5, &mut rnd);
+    let up = kick.shot(&t, &gun(20), 0.5, true, &mut rnd);
     assert!(up.pitch_deg > 0.0 && kick.bloom > 0.0);
     kick.recover(&t, 5.0);
     assert!(kick.settled());
@@ -509,7 +509,7 @@ fn continuous_fire_blooms_and_climbs_then_settles() {
     let (mut climb, mut side) = (0.0f32, 0.0f32);
     let mut blooms = Vec::new();
     for _ in 0..8 {
-        let k = kick.shot(&t, &w, 0.5, &mut rnd);
+        let k = kick.shot(&t, &w, 0.5, true, &mut rnd);
         climb += k.pitch_deg;
         side += k.yaw_deg;
         blooms.push(kick.bloom);
@@ -536,7 +536,7 @@ fn continuous_fire_blooms_and_climbs_then_settles() {
     assert!(kick.settled(), "settled within two seconds: {kick:?}");
     assert!((kick.climb_deg - climb).abs() < 1e-3, "nothing pulls the view back");
     // The next burst starts from nothing.
-    kick.shot(&t, &w, 0.5, &mut rnd);
+    kick.shot(&t, &w, 0.5, true, &mut rnd);
     assert_eq!(kick.burst, 1);
     assert!(kick.climb_deg < climb / 4.0);
 }
@@ -550,16 +550,35 @@ fn recoil_patterns_differ_and_automatics_kick_less() {
         let mut kick = Kick::default();
         let mut rng = fnv_combat::rng::SplitMix(seed);
         let mut rnd = || rng.next_f32();
-        (0..6).map(|_| kick.shot(&t, w, 0.5, &mut rnd).yaw_deg).collect::<Vec<_>>()
+        (0..6).map(|_| kick.shot(&t, w, 0.5, true, &mut rnd).yaw_deg).collect::<Vec<_>>()
     };
     assert_ne!(burst(1, &gun(20)), burst(2, &gun(20)));
     let semi = gun(20);
     let auto = WeaponStats { automatic: true, ..gun(20) };
     let (mut a, mut b) = (Kick::default(), Kick::default());
     let mut rnd = || 0.5;
-    let ka = a.shot(&t, &semi, 0.5, &mut rnd);
-    let kb = b.shot(&t, &auto, 0.1, &mut rnd);
+    let ka = a.shot(&t, &semi, 0.5, true, &mut rnd);
+    let kb = b.shot(&t, &auto, 0.1, true, &mut rnd);
     assert!(kb.pitch_deg < ka.pitch_deg && b.bloom < a.bloom);
+}
+
+/// Without the climb (the default, as the original) a burst blooms as before and the view
+/// never moves.
+#[test]
+fn without_the_climb_shots_bloom_and_leave_the_view_still() {
+    let t = CombatTuning::default();
+    let burst = |climbs: bool| {
+        let mut kick = Kick::default();
+        let mut rng = fnv_combat::rng::SplitMix(3);
+        let mut rnd = || rng.next_f32();
+        let views: Vec<_> = (0..8).map(|_| kick.shot(&t, &gun(20), 0.5, climbs, &mut rnd)).collect();
+        (kick, views)
+    };
+    let ((still, views), (climbing, _)) = (burst(false), burst(true));
+    assert!(views.iter().all(|v| *v == spread::ViewKick::default()), "{views:?}");
+    assert_eq!((still.climb_deg, still.climb_yaw_deg), (0.0, 0.0));
+    assert!(climbing.climb_deg > 8.0);
+    assert_eq!((still.bloom, still.burst), (climbing.bloom, climbing.burst), "the bloom is the same");
 }
 
 fn run(c: &mut Cycle, t: &CombatTuning, ticks: usize, dt: f32, trigger: impl Fn(usize) -> bool, carried: u32) -> Vec<Event> {

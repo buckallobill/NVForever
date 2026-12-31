@@ -120,6 +120,10 @@ pub(super) fn rejoin_host(
     if !ready(coop.is_guest(), solo.is_some(), coop.host_lost, loading.is_some_and(|l| l.active()), since, now) {
         return;
     }
+    // Summoned in this very frame: that trip goes first (`super::leash`).
+    if coop.last_leash == Some(now) {
+        return;
+    }
     let Some(host) = coop.host else { return };
     // A guest that shares quest progress asks the host where its character was: the host's
     // answer comes with the join choice, so it is waited for a moment (`super::places`).

@@ -6,6 +6,7 @@
 
 use super::{safe_component, with_suffix, Ready, APPIMAGE_FILE, NEW_SUFFIX};
 use fnv_install::{guard_write, GameInstall};
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -201,7 +202,7 @@ impl ImageFile {
     /// Start the file as it is now and say why. Not the program in this launcher's own mount:
     /// that one is still the version before.
     pub fn restart(&self, why: &str) -> io::Result<Child> {
-        spawn(command(&self.path).arg(why).current_dir(self.dir()))
+        start(&self.path, [why])
     }
 
     /// The renames reach the disk now, as far as the file system has a word on it.
@@ -331,6 +332,12 @@ fn spawn(c: &mut Command) -> io::Result<Child> {
     c.spawn()
 }
 
+/// Start the launcher `program`, an AppImage or one in a release folder, in its own folder and with
+/// nothing of the AppImage this launcher may run from.
+pub fn start<A: AsRef<OsStr>>(program: &Path, args: impl IntoIterator<Item = A>) -> io::Result<Child> {
+    spawn(command(program).args(args).current_dir(program.parent().unwrap_or(Path::new("/"))))
+}
+
 /// How long the new AppImage may take to say its version: it is read from the disk for the
 /// first time.
 const TRY_OUT: Duration = Duration::from_secs(60);
@@ -396,6 +403,18 @@ pub fn start_of(status: io::Result<Option<ExitStatus>>, since: Duration) -> Star
         Ok(Some(s)) if !s.success() => Start::Failed(s.to_string()),
         Ok(None) if since < STARTED => Start::Waiting,
         _ => Start::Up,
+    }
+}
+
+/// Wait until a launcher just started runs ([`start_of`]), or say why it does not.
+pub fn came_up(mut child: Child) -> Result<(), String> {
+    let at = Instant::now();
+    loop {
+        match start_of(child.try_wait(), at.elapsed()) {
+            Start::Waiting => std::thread::sleep(Duration::from_millis(50)),
+            Start::Up => return Ok(()),
+            Start::Failed(e) => return Err(e),
+        }
     }
 }
 
@@ -633,6 +652,27 @@ mod tests {
         assert!(matches!(start_of(ended("exit 127"), soon), Start::Failed(e) if e.contains("127")));
         assert!(matches!(start_of(ended("kill -SEGV $$"), soon), Start::Failed(_)));
         assert_eq!(start_of(Err(io::Error::other("x")), soon), Start::Up, "nothing says it failed");
+    }
+
+    /// #9871: the AppImage's nightly must not take itself for the AppImage.
+    #[test]
+    fn a_launcher_started_from_the_appimage_has_nothing_of_its_mount() {
+        let d = tmp("start");
+        let program = d.join("nightly/nvforever-launcher");
+        let said = d.join("said");
+        image(&program, "20261224.1", &format!("{{ pwd; echo \"$@\"; env | grep -E '^(APPDIR|APPIMAGE|ARGV0|OWD)='; }} >'{}'", said.display()));
+        let c = &mut command(&program);
+        for name in ["APPDIR", "APPIMAGE", "ARGV0", "OWD"] {
+            assert!(c.get_envs().any(|(k, v)| k == name && v.is_none()), "{name}");
+        }
+        let child = start(&program, ["--channel", "--add-source"]).unwrap();
+        assert_eq!(came_up(child), Ok(()));
+        assert_eq!(fs::read_to_string(&said).unwrap(), format!("{}\n--channel --add-source\n", d.join("nightly").display()));
+        // One that cannot run here says so.
+        image(&program, "20261224.1", "exit 127");
+        assert!(came_up(start(&program, ["--channel"]).unwrap()).unwrap_err().contains("127"));
+        assert!(start(&d.join("gone"), ["--channel"]).is_err());
+        let _ = fs::remove_dir_all(&d);
     }
 
     #[test]

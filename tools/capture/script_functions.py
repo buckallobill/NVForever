@@ -34,6 +34,7 @@ import re
 import struct
 import sys
 import xml.etree.ElementTree as ET
+from xml.parsers import expat
 import zlib
 
 SCHEMA = "fnv.script.functions/1"
@@ -221,9 +222,21 @@ def arg_kind(raw):
     return "other"
 
 
+def _reject_xml_dtd(*_args, **_kwargs):
+    raise ValueError("XML DTD and entity declarations are not accepted in wiki exports")
+
+
 def parse_wiki(path):
     ns = {"m": "http://www.mediawiki.org/xml/export-0.10/"}
-    root = ET.parse(path).getroot()
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    guard = expat.ParserCreate()
+    guard.StartDoctypeDeclHandler = _reject_xml_dtd
+    guard.EntityDeclHandler = _reject_xml_dtd
+    guard.UnparsedEntityDeclHandler = _reject_xml_dtd
+    guard.ExternalEntityRefHandler = _reject_xml_dtd
+    guard.Parse(raw, True)
+    root = ET.fromstring(raw)
     out = []
     for page in root.findall("m:page", ns):
         if page.find("m:ns", ns).text != "0":

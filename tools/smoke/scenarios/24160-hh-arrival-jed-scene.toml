@@ -1,0 +1,20 @@
+[[scenario]]
+name = "hh-arrival-jed-scene"
+source = "issue #9673, alone in the game: Zion's arrival (NVDLC02MQ00 stage 100) holds the controls until the last line of Jed's and Stella's scene (INFO 0x01011189) sets NVDLC02MQ01 5; two of its lines end in ResetAI on their speaker so that the next one is said (documented: HonestHearts.esm, INFO 0x0101118A and 0x01011187), and a periodic package choice right after such a line left the speaker done talking, the controls held for good"
+note = "the choice's timing decides at which line the old engine stopped, so a run could pass without the fix; the tests of crates/fnv-ai/tests/talk/package_talks.rs fix the order"
+areas = ["quests", "ai", "dialogue"]
+paths = ["crates/fnv-game/src/package_talk.rs", "crates/fnv-game/src/functions/ai_state.rs", "crates/fnv-game/src/ai.rs", "crates/fnv-ai/src/carry.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "3:setstage NVDLC02MQ00 100;3.5:close" }
+args = ["--cell", "GSGeneralStore", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 90
+order = [[
+  "NVDLC02MQ00 stage 100 set",
+  { re = 'NVDLC02JedREF says 0x..00A10F', label = "Jed greets the player" },
+  { re = 'NVDLC02StellaREF ended line 0x..01118A', label = "Stella's line that ends in her ResetAI" },
+  { re = 'NVDLC02StellaREF says 0x..01118B', label = "Stella goes on" },
+  { re = 'NVDLC02JedREF ended line 0x..011187', label = "Jed's line that ends in his ResetAI" },
+  { re = 'NVDLC02JedREF says 0x..011188', label = "Jed goes on" },
+  "NVDLC02MQ01 stage 5 set",
+  { text = "player controls: all enabled", label = "the scene gives the controls back" },
+]]
+forbid = [{ re = 'softlock: controls_held', label = "the player is not left held" }]

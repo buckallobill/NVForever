@@ -1,0 +1,16 @@
+[[scenario]]
+name = "scoped-fire-nod"
+source = "#10862: aimed through its scope a gun nods the view by its down-the-sights fire clip, as the original does (docs/spec-notes/combat-rules.md §3, plan `scopes`: Anti-Materiel Rifle 6.7 up / 0 down, where from the hip it dips 13.1), also with \"Don't Use 1st Person IS Animations\" set, as all three measured guns have it"
+note = "one shot each through the scope: the Anti-Materiel Rifle (0008F21C) at 10 s, the Sniper Rifle (00004353) at 25 s; the equip clips nod the view too, so each figure is looked for among the lines"
+areas = ["combat", "player-body"]
+paths = ["engine/nvforever/src/player_body.rs", "engine/nvf-play/src/aim_zoom.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_CONTROL = "3:equip=0008F21C,3.5:weapon,8:aim,10:fire,10.1:fire,15:aim,16.5:weapon,18:equip=00004353,18.5:weapon,23:aim,25:fire,25.1:fire,29:aim" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-69850,5700,8650", "--hour", "12", "--size", "1280x720"]
+run_seconds = 32
+expect = [
+  { re = 'scope: WeapNVAntiMaterielRifle \(\S+\) up', label = "the anti-materiel rifle's scope comes up" },
+  { re = 'first person: the clips turned the view 6\.\d+ deg up, (?P<n>[0-9.]+) deg down', range = [0.0, 0.05], all = true, label = "its shot nods the view 6.7 degrees up and back, without the hip clip's dip" },
+  { re = 'scope: WeapSniperRifle \(\S+\) up', label = "the sniper rifle's scope comes up" },
+  { re = 'first person: the clips turned the view (?P<n>3\.[89]\d*|4\.0\d*) deg up, 0\.0\d deg down', range = [3.9, 4.05], label = "its shot nods the view 4.0 degrees up and back" },
+  { re = 'combat: kick: .*view up (?P<n>[0-9.]+) deg', range = [0.0, 0.0], all = true, label = "no shot moves the aim" },
+]

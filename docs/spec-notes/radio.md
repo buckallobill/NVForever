@@ -415,12 +415,15 @@ No texts are printed.
   attenuation, DJ lines at full level, as for receivers. The station's programme is the
   one its receivers play (§6).
 - **The music** (#3311): while the Pip-Boy plays its station (received here, the
-  Radio volume above 0, not held by the Esc menu, a line or song of the station tuned
-  heard above zero level now or within 8 s), the place's music
-  is turned down to silence and fades back in, where it has got to, when it stops;
-  static alone leaves the music alone, battle music still plays over the radio, and
-  world receivers do not turn the music down [hypothesis: observer check 266; design:
-  the 8 s hold; audio.md §13.2 item 9]. With Play Music off the Pip-Boy's songs are
+  Radio volume above 0, a line or song of the station tuned heard above zero level now
+  or within 8 s; also while the Esc menu has paused it), the place's music and battle
+  music are turned down to silence and fade back in, where they have got to, when it
+  stops; static alone leaves the music alone, and
+  world receivers do not turn the music down. The silence, in fights and the Esc menu
+  too, is the original's [observed: p320]; there the place's track then starts again from
+  its beginning, and the station goes on in the Esc menu, which pauses ours [observed:
+  p320]. The rest [hypothesis: observer check 266; design: the 8 s hold; audio.md §13.2
+  item 9]. With Play Music off the Pip-Boy's songs are
   silent (§6), so they do not count as heard here; the music is silent then anyway.
 - **Through a loading screen** (#8039): behind the screen of a travel (a door, fast
   travel, a script moving the player, a seamless door's black) the Pip-Boy goes on with

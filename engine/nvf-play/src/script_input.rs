@@ -20,7 +20,7 @@ pub struct ScriptInputPlugin;
 pub(crate) struct ScriptInputSet;
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ScriptPadBlockSet;
+pub(crate) struct ScriptPadBlockSet;
 
 impl Plugin for ScriptInputPlugin {
     fn build(&self, app: &mut App) {

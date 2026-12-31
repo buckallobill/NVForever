@@ -3471,6 +3471,11 @@ pub fn spawn_model(
                 commands.entity(*e).insert(crate::light_shadows::LightFixture);
             }
         }
+        if let Some(x) = p.emittance {
+            for (e, material) in emittance.rig_materials(world, &mut models.materials, rig, &drawn, x) {
+                commands.entity(e).insert(MeshMaterial3d(material));
+            }
+        }
         // Drawn only: its idle plays, and that is all (no door, group, emitter, light or
         // node map; `object_anims::publish_poses` leaves it out).
         if scenery {

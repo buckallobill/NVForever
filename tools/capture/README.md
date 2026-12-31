@@ -795,6 +795,27 @@ Plays slots, blackjack and roulette in the original by script and counts the win
 (docs/spec-notes/casino-luck.md §2), with a small run anyone with the game can repeat:
 [casino_luck/README.md](casino_luck/README.md).
 
+## Creatures' hits, guns and armor (`creature_dt/`)
+
+Lets creatures and an armed NCR trooper hit a player who stands still, at set DT, DR and difficulty
+or in real armor, and logs the Health each hit takes and the time between blows, in the original and
+in NVForever (docs/spec-notes/combat-rules.md §10.2):
+[creature_dt/README.md](creature_dt/README.md).
+
+## The camera while a gun fires (`camera_recoil/`)
+
+Fires the original's guns by script and reads, frame by frame, the player's aim and where a point
+ahead is drawn (docs/spec-notes/combat-rules.md §3), and reads the same turn from the animation
+clips: [camera_recoil/README.md](camera_recoil/README.md).
+
+## Menu text: alignment, dimming and zoom (`menu_text_probe.py`)
+
+What the original does with a message box's `justify`, with a `brightness` or `alpha` whose
+operators begin without a `<copy>`, and with a text's `zoom`, with and without UIO. It puts
+texts of its own into a copy of the game, reads their traits with `GetUIFloat` and takes the
+files out again. How to run it is in its docstring; `menu_text/original.txt` holds what it
+printed for the original on 2026-12-30.
+
 ## NVSE / extender black-box probe harness (`nvse/`)
 
 `tools/capture/nvse/` contains a strictly read-only clean-room black-box

@@ -35,6 +35,7 @@ use bevy::prelude::*;
 pub mod binding;
 pub mod capture;
 pub mod device;
+mod focus;
 pub mod resolver;
 pub mod pointer;
 pub use device::{ActionButtons, LiveKeys, PageKeys, TakingKeys, ActionPads, InputSwitchPlugin, InputSwitchSystems, SwitchingInput, TouchDeviceSwitch, PlatformInputGate, PlatformInputSystems};
@@ -1767,16 +1768,6 @@ pub(crate) fn menu_button(pads: &crate::pad::ActionPads, bindings: Option<&crate
     bindings.is_some_and(|b| b.device == crate::bindings::InputDevice::Controller) && pads.iter().any(|g| g.just_pressed(button))
 }
 
-/// A controller's arrival and departure, in the log.
-fn log_pads(added: Query<(Entity, Option<&Name>), Added<Gamepad>>, mut gone: RemovedComponents<Gamepad>) {
-    for (e, name) in &added {
-        info!("controller: {} connected ({e})", name.map_or("a controller", |n| n.as_str()));
-    }
-    for e in gone.read() {
-        info!("controller: {e} disconnected");
-    }
-}
-
 pub struct PadPlugin;
 
 impl Plugin for PadPlugin {
@@ -1794,6 +1785,10 @@ impl Plugin for PadPlugin {
             .init_resource::<capture::PadCapture>()
             .add_message::<bevy::window::CursorMoved>()
             .add_systems(PreUpdate, (track_pad, update_stick_buttons, menu_keys, sync_labels).chain().after(InputSystems).after(device::automatic))
+            // What was held as the window lost the focus, or as a controller went, is let go
+            // (docs/design/controller.md §1b): before the device switch and every reader.
+            .add_message::<bevy::window::WindowFocused>()
+            .add_systems(PreUpdate, focus::follow.after(InputSystems).before(device::InputSwitchSystems::Switch))
             // The binding kinds (docs/design/controller.md §2a): after the switching filter,
             // before every reader (Update).
             .add_systems(PreUpdate, resolver::resolve.after(update_stick_buttons).after(device::automatic))
@@ -1808,7 +1803,7 @@ impl Plugin for PadPlugin {
             .add_systems(PreUpdate, crate::bindings::step_key_taps.after(InputSystems).after(device::automatic))
             // The pointer sleeps with the controller (#2310): before UI focus and picking read it.
             .add_systems(PreUpdate, pointer::follow.after(InputSystems).after(device::automatic).before(bevy::ui::UiSystems::Focus).before(bevy::picking::PickingSystems::ProcessInput))
-            .add_systems(Update, (log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
+            .add_systems(Update, (focus::log_pads, load_pad_glyphs.before(crate::PlaySet::Ui)));
         crate::settings::add_choice_list(
             app,
             crate::settings::Setting {

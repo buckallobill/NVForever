@@ -1,0 +1,14 @@
+[[scenario]]
+name = "ttw-far-bank-search-cost"
+kind = "tool"
+source = "issue #10300 (player report R-JZFUPTFM): fighters on two banks of the Potomac near Farragut West hitched the game by 0.12 to 0.36 s a search. Done when no path search takes over 100 ms there"
+note = "Needs Tale of Two Wastelands' masters in the Data folder (skipped otherwise). Two places about 2,530 units apart on two banks, for a creature that keeps out of the water: a way of about 57,000 units leads round. Labelling the ground of the whole worldspace after 10,000 triangles took over 200 ms here (docs/design/navmesh.md, Ground one kind of actor can cross). search_ms is wall time: on a machine busy with builds run it again alone before believing a FAIL."
+areas = ["nav", "ai", "ttw"]
+paths = ["crates/fnv-nav/", "crates/fnvtool/src/nav_path.rs"]
+data_files = ["Fallout3.esm", "TaleOfTwoWastelands.esm"]
+commands = [["nav", "path", "{data}", "FalloutNV.esm", "DeadMoney.esm", "HonestHearts.esm", "OldWorldBlues.esm", "LonesomeRoad.esm", "GunRunnersArsenal.esm", "ClassicPack.esm", "MercenaryPack.esm", "TribalPack.esm", "CaravanPack.esm", "Fallout3.esm", "Anchorage.esm", "ThePitt.esm", "BrokenSteel.esm", "PointLookout.esm", "Zeta.esm", "TaleOfTwoWastelands.esm", "--schema", "schemas/fnv", "--space", "Wasteland", "--from=39470.8,-21961.7,10766.5", "--to=39650.1,-24486.5,10655.7", "--no-water"]]
+expect = [
+  { json = "path.length", schema = "fnv.nav.path/1", range = [50000, 65000], count = 1, label = "the long way round is found" },
+  { json = "path.expanded", schema = "fnv.nav.path/1", range = [10001, 60000], count = 1, label = "after more triangles than the look at the ground waits for" },
+  { json = "search_ms", schema = "fnv.nav.path/1", range = [0, 100], count = 1, label = "in under 100 ms" },
+]

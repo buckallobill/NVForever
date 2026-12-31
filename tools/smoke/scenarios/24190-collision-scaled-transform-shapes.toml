@@ -1,0 +1,15 @@
+[[scenario]]
+name = "collision-scaled-transform-shapes"
+kind = "tool"
+source = "issue #9489; docs/spec-notes/collision.md §3 (Transform matrices): a scale of 1/7 in a bhkTransformShape's matrix is not a scale of the shape under it [observed: the shapes then have the size and place of the visible mesh, and in the original the player is held where that puts a fence's box, observer check 9489-scaled-transform-shapes]"
+note = "The four stools of nv_blackjacktablegambler.nif: the visible mesh reaches from (-88, -105, 0) to (21, 104, 73), the table included. With the scale applied the stools' collision was four bricks of 4 units, 20 up in the air: (-74, -94, 20) to (-33, 94, 27) [fnvtool collide objects, 2026-12-29]."
+areas = ["physics", "assets"]
+paths = ["crates/fnv-collide/src/nif.rs", "crates/fnv-collide/src/shape.rs"]
+commands = [["collide", "objects", "{data}/Fallout - Meshes.bsa", "--schema", "schemas/nif", "--filter", "nv_blackjacktablegambler"]]
+expect = [
+  { json = "objects.0.aabb_min.0", range = [-90, -86], count = 1, label = "the stools reach as far out as the visible ones" },
+  { json = "objects.0.aabb_min.1", range = [-109, -103], count = 1, label = "on the one side" },
+  { json = "objects.0.aabb_max.1", range = [102, 109], count = 1, label = "and the other" },
+  { json = "objects.0.aabb_min.2", range = [-1, 1], count = 1, label = "they stand on the floor" },
+  { json = "objects.0.aabb_max.2", range = [45, 49], count = 1, label = "and are as high as a seat" },
+]

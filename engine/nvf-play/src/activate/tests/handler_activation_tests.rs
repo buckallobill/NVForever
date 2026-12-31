@@ -215,3 +215,82 @@ fn an_expression_handler_refuses_the_drink_while_aim_is_held() {
     press_e(&mut app);
     assert_eq!(drinks(&mut app), 1);
 }
+
+const TRUNK: u32 = 0x915;
+const TRUNK_REF: u32 = 0x925;
+const LOOT: [u32; 2] = [0x916, 0x917];
+
+/// The player facing a trunk that holds one of each of [`LOOT`], with Quick Loot's systems
+/// where the game has them.
+fn facing_the_trunk() -> App {
+    let text = |s: &str| [s.as_bytes(), &[0]].concat();
+    let entry = |item: u32| (*b"CNTO", [item.to_le_bytes(), 1i32.to_le_bytes()].concat());
+    let misc = |id: u32, name: &str| rec(*b"MISC", id, &[(*b"EDID", text(name)), (*b"FULL", text(name)), (*b"DATA", vec![0; 8])]);
+    let placed = rec(*b"REFR", TRUNK_REF, &[(*b"NAME", TRUNK.to_le_bytes().to_vec()), (*b"DATA", vec![0; 24])]);
+    let cell = [rec(*b"CELL", CELL, &[(*b"DATA", vec![1])]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &placed))].concat();
+    let mut play = play_over(&[
+        // The player, whose inventory the list's other side is.
+        group(*b"NPC_", 0, &rec(*b"NPC_", FormId::PLAYER_BASE.0, &[(*b"EDID", text("Player"))])),
+        group(*b"MISC", 0, &[misc(LOOT[0], "TestCup"), misc(LOOT[1], "TestPlate")].concat()),
+        group(*b"CONT", 0, &rec(*b"CONT", TRUNK, &[(*b"EDID", text("TestTrunk")), (*b"FULL", text("Test Trunk")), entry(LOOT[0]), entry(LOOT[1]), (*b"DATA", vec![0; 5])])),
+        group(*b"CELL", 0, &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cell))),
+    ]);
+    play.0.index = Box::leak(Box::new(WorldIndex::build(play.lo, play.schema)));
+    let mut app = scene(&[(TRUNK_REF, 60.0)]);
+    app.init_resource::<Time>()
+        .init_resource::<crate::quick_loot::QuickLoot>()
+        .init_resource::<bevy::input::mouse::AccumulatedMouseScroll>()
+        .add_message::<crate::crime::ItemsTaken>()
+        .add_systems(Update, crate::quick_loot::follow.after(find_target).before(activate));
+    app.insert_resource(SimState::new(play.lo, play.schema, play.index));
+    app.insert_resource(ScriptState::over_plugins(play.lo.plugins));
+    app.insert_resource(play);
+    app
+}
+
+/// #10963: Quick Loot with Activate on another key: a press takes a stack and asks for no
+/// menu, that frame, while held or as the key comes up; only the next press, on what is
+/// now empty, opens it. In a process of its own: Quick Loot's switch and its hold on the
+/// keys are one for the whole process.
+#[test]
+fn a_rebound_activate_takes_from_the_quick_loot_list_and_opens_no_menu() {
+    const CHILD: &str = "NVF_QUICK_LOOT_REBOUND_CHILD";
+    const TEST: &str = "activate::tests::handler_activation_tests::a_rebound_activate_takes_from_the_quick_loot_list_and_opens_no_menu";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact", TEST, "--nocapture"]).env(CHILD, "1").output().unwrap();
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{stderr}");
+        return;
+    }
+    crate::quick_loot::switch_on_for_tests();
+    for key in [KeyCode::KeyE, KeyCode::KeyF] {
+        let mut app = facing_the_trunk();
+        app.world_mut().resource_mut::<crate::bindings::Bindings>().rebind(crate::bindings::Control::Activate, crate::bindings::Input::Key(key));
+        wait(&mut app, 0.1);
+        wait(&mut app, 0.1);
+        assert!(crate::quick_loot::holds_input(), "{key:?}: the list shows");
+        let has = |app: &mut App| LOOT.map(|i| app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, FormId(i)).unwrap()).iter().sum::<i32>();
+        // The menus asked for, counted every frame: a message is kept for two only.
+        let tap = |app: &mut App| {
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            let mut asked = drain::<OpenContainer>(app).len();
+            for held in [Some(0.1), Some(1.0), None, Some(0.1)] {
+                if let Some(seconds) = held {
+                    wait(app, seconds);
+                } else {
+                    // The key comes up: its edge is there for this frame.
+                    app.world_mut().resource_mut::<ButtonInput<KeyCode>>().release(key);
+                    app.update();
+                }
+                asked += drain::<OpenContainer>(app).len();
+            }
+            asked
+        };
+        for taken in 1..=2 {
+            assert_eq!(tap(&mut app), 0, "{key:?}: press {taken} opens nothing");
+            assert_eq!(has(&mut app), taken, "{key:?}: and takes one");
+        }
+        assert_eq!(tap(&mut app), 1, "{key:?}: the press on the emptied trunk opens the menu");
+    }
+}

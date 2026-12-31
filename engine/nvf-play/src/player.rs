@@ -624,10 +624,20 @@ impl Plugin for PlayerPlugin {
                 |w| w.resource::<Inertia>().weapon_handling,
                 |w, on| w.resource_mut::<Inertia>().weapon_handling = on,
             ),
+            // In Gameplay › Camera, off by default: in the original firing leaves the aim where it
+            // was (docs/spec-notes/combat-rules.md §3).
+            switch(
+                "camera-recoil",
+                "Camera Recoil",
+                "On: each shot kicks your aim up and a little sideways, and you pull it back down. Off: firing leaves your aim where it was, as in the original.",
+                "--camera-recoil --no-camera-recoil",
+                |w| w.resource::<Inertia>().camera_recoil,
+                |w, on| w.resource_mut::<Inertia>().camera_recoil = on,
+            ),
             switch(
                 "advanced-recoil",
                 "Advanced Recoil",
-                "On: a shot's kick eases the view up and part of it settles back down, and the view nudges back. Off: the whole kick stays, as in the original.",
+                "On: a shot's kick eases the view up and part of it settles back down, and the view nudges back. Off: the whole kick comes at once and stays.",
                 "--no-advanced-recoil",
                 |w| w.resource::<Inertia>().recoil,
                 |w, on| w.resource_mut::<Inertia>().recoil = on,

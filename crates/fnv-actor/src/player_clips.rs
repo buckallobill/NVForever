@@ -343,6 +343,10 @@ pub fn attack_stem(attack: Option<&str>) -> String {
     }
 }
 
+/// The clip stem of a blocked blow's recoil (`1hmrecoil.kf`, `2hmrecoil.kf`, `h2hrecoil.kf`)
+/// [observed: the `_1stperson` and `_male` file lists, #10777].
+pub const RECOIL: &str = "recoil";
+
 /// Attacking with weapon `prefix` (`1hpattackright.kf`; `…is.kf` down the sights; melee
 /// and fists have `_a`/`_b` variants, `1hmattackright_a.kf`) [observed: the
 /// `_1stperson` and `_male` file lists]: sneaking first when crouched, then the sights
@@ -350,8 +354,16 @@ pub fn attack_stem(attack: Option<&str>) -> String {
 /// `attack` is [`attack_stem`]'s result, or a melee swing's stem with its variant
 /// (`attackleft_b`, `fnv_combat::melee`): that form first, then the group's as above
 /// (`h2hattack5_b` falls back to `h2hattack5_a.kf`, `h2hattack6_a` to `h2hattack6.kf`).
+/// [`RECOIL`] is the stance's recoil clip or none: no attack stands in for it.
 pub fn attack_clips(stance: Stance, prefix: &str, attack: &str, sights: bool) -> Vec<String> {
     let mut out = Vec::new();
+    if attack == RECOIL {
+        if stance == Stance::Sneak {
+            out.push(format!("sneak{prefix}{attack}.kf"));
+        }
+        out.push(format!("{prefix}{attack}.kf"));
+        return out;
+    }
     let group = match attack.rsplit_once('_') {
         Some((g, "a" | "b")) => {
             if stance == Stance::Sneak {
@@ -679,6 +691,8 @@ mod tests {
         assert_eq!(attack_stem(Some("AttackLoop")), "attackloop");
         assert_eq!(attack_stem(Some("DEFAULT")), "attackright");
         assert_eq!(attack_stem(None), "attackright");
+        assert_eq!(attack_clips(Stance::Stand, "1hm", RECOIL, false), ["1hmrecoil.kf"], "never an attack in its place");
+        assert_eq!(attack_clips(Stance::Sneak, "h2h", RECOIL, false), ["sneakh2hrecoil.kf", "h2hrecoil.kf"]);
         let c = attack_clips(Stance::Stand, "1hp", "attackright", true);
         assert_eq!(c[..3], ["1hpattackrightis.kf".to_string(), "1hpattackright.kf".to_string(), "1hpattackright_a.kf".to_string()]);
         let c = attack_clips(Stance::Stand, "h2h", "attack5_b", false);

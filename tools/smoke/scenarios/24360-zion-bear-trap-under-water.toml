@@ -1,0 +1,13 @@
+[[scenario]]
+name = "zion-bear-trap-under-water"
+source = "#10996: a bear trap lying in Zion's river (ACTI NVDLC02BearTrap 0x0100CC84, reference 0x0100FB00) gives its own prompt to a player looking down at it from above the surface; before, the water took the crosshair and Activate drank [observed: the original gives the trap's prompt and opens its box, 2026-12-31, docs/spec-notes/activators.md §9.1]"
+note = "the player is put 70 units south of the trap in the water and looks at it (aimref), then presses E"
+areas = ["activation", "water"]
+paths = ["engine/nvf-play/src/activate.rs", "crates/fnv-phys/src/water.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "8:moveto:player:0x0100FB00:0:-70:20", NVF_PLAY_TEST_CONTROL = "11:aimref=0100FB00", NVF_PLAY_TEST_KEYS = "13:e" }
+args = ["--world", "NVDLC02ZionCanyon", "--pos=25741,-23605,5000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "HonestHearts.esm"]
+run_seconds = 17
+expect = [
+  { re = 'target 0x0100FB00 .* by (Collision|Bounds) at', label = "the trap under the surface is the crosshair's target" },
+  { re = 'activate 0x0100FB00 ', label = "E uses the trap, not the water" },
+]

@@ -43,6 +43,7 @@ jobs:
           # The first-parent history since the last green run, without file contents.
           fetch-depth: 0
           filter: blob:none
+          persist-credentials: false
       - name: Alarm
         env:
           GH_TOKEN: ${{ github.token }}

@@ -158,7 +158,17 @@ mod tests {
         lines.with_out(|out| out.extend_from_slice(b"direct\n"));
         assert_eq!(written(lines), "queued\ndirect\n");
         lines.push(b"later\n");
-        assert!(lines.try_with_out(|_| ()).is_some());
+        // The writer thread takes the output lock to write the queued line, and the
+        // push wakes it before this test asks: try again while it holds the lock
+        // (#10980), within a limit so a stuck writer does not hang the test.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            if lines.try_with_out(|_| ()).is_some() {
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline, "the output lock was never free");
+            std::thread::yield_now();
+        }
         assert_eq!(written(lines), "queued\ndirect\nlater\n");
     }
 

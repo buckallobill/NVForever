@@ -81,10 +81,24 @@ Laid out in `schemas/fnv/objects.json` [documented: xEdit wbDefinitionsFNV.pas]:
 - **A natural**: an ace and a ten-card in the first two. With the player's, the hole card
   is turned at once: the dealer's natural too is a push, else the player is paid the bet
   times the payout ratio (1.5: three to two, as the felt says [observed: "BLACKJACK PAYS 3
-  TO 2" on the screenshot]), rounded down [hypothesis]. The dealer does not look at the
-  hole card first: a dealer's natural shows when it is turned over, after the player has
-  played [hypothesis: the menu has no insurance; `Dealer_Reveal` comes after the player's
-  sequences].
+  TO 2" on the screenshot]). Half a chip counts as a whole one: a natural won 2, 3, 5, 8 and 38
+  chips at bets 1, 2, 3, 5 and 25, each time [observed: the counts below]; the same at every
+  bet and payout [hypothesis]. With the dealer's natural, an ace or a ten-card first, the round
+  ends at the deal too: the player loses the bet, or it is a push with a natural of their own,
+  before a card can be taken or the bet doubled [observed: the counts below]. So no hand is
+  split or surrendered against one [hypothesis: neither was tried].
+  - How it was counted [observed: FNV 1.4.0.525 from Steam, xNVSE 6.4.8, JIP LN 57.30, no
+    mods, the table at The Tops, 2026-12-28 to 30; setup and steps in
+    [tools/capture/casino_luck](../../tools/capture/casino_luck/README.md), output in
+    `counts/naturals.txt`]: hands played by scripts, the results read from the menu's line.
+    Standing at bet 1, 226 naturals won 2 chips each. At bet 2, 3,393 won 3 each. The rule was
+    then written down for bets 3, 5 and 25 (5, 8 and 38 chips) and tested on 540 new hands at
+    Luck 10: 24, 33 and 31 naturals, all as it says. A player who doubled every hand lost the
+    plain bet, never doubled, in 1,239 of 22,220 hands at bet 1 and 996 of 15,840 at bet 2.
+  - On pictures of the table at the end of 3,128 hands at bet 2, the dealer alone had a
+    natural in 229. The player held two cards in every one, also in the 143 that a script
+    would have doubled or hit. In the 1,769 such hands without a natural on either side they
+    held three. Both sides had a natural in 13 hands, all a push.
 - **The player's choices** [documented: the menu's six buttons, `BJM_Hit` …
   `BJM_Stay_Exit`, and their comments "P:" (play) / "D:" (deal)]:
   - Hit: one more card. 21 stands by itself [hypothesis].
@@ -260,8 +274,7 @@ numeric encoding.
 
 - The deal-phase button words, the status lines and the refusals (screenshots of a fresh
   table, a win, a loss, a push and a bust would settle them).
-- Whether the dealer peeks for a natural, whether split aces get one card, which choices are
-  hidden or dimmed.
+- Whether split aces get one card, which choices are hidden or dimmed.
 - What happens at the table the moment the max winnings threshold is reached (levels 1–3
   at `1/4`, `2/4`, `3/4` of `max_winnings` and `4` at `max_winnings` are now observed in §4).
 - The bet steps of Increase/Decrease Bet.

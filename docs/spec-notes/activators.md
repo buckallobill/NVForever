@@ -459,6 +459,16 @@ Not checked: flag 2, a loop asked for again while it plays, and actors (§7). On
   0.47 s), flag 1" [observed in NVForever, 2026-10-11: 50 asked (Backward 22, Forward 11,
   Left 17), 0 without a sequence of that name].
 
+**In co-op (#9023) [design].** An object whose use block plays its own group, and whose other
+blocks read that playback or a local the press wrote, is a shared mechanism: a guest's hand
+press runs on the host, with feature 9023 agreed, and the guest shows the host's playback.
+The press reads the same playback as the host's own press: a switch that acts only while a
+group its own script started plays does so for a guest too, and does nothing before or after.
+An object the host does not draw has no playback, so the host refuses the press until it
+draws it [observed in this engine: `object_anims::drive`, `is_anim_playing`]. The guest is
+shown nothing for a refused press. The rules are in
+[coop-quest-sync.md](../design/coop-quest-sync.md), section 8.
+
 ### 5.4 Not built, and questions for captures
 
 - Not built: particle, refraction and morph controllers in the
@@ -706,10 +716,28 @@ controller type, with the models, bases and references whose sequences have one:
 - As built: the view ray is met against the water surfaces within activation reach
   (`fnv_phys::PhysWorld::water_on_ray`): a placed volume's top, the cell's surface, by
   the precedence the swimming check uses (a placed volume over the cell water hides it).
-  The water is drunk from when its surface comes before the first solid hit and before
-  the target the crosshair would otherwise pick, so what floats above the surface or
-  stands in front of it keeps the crosshair [hypothesis: an item sunk under the surface
-  yields to the water]. The water is the placed reference's (its PWAT's water type),
+  The water is drunk from when its surface comes before the first solid hit and the
+  crosshair would otherwise pick nothing the player can use there. So what floats above
+  the surface or stands in front of it keeps the crosshair, and so does something usable
+  sunk under the surface within the ordinary reach: a bear trap, an item, a body
+  (#10996) [observed: the original with xNVSE, 2026-12-31, Zion's river with its surface at
+  5000, the eye above it, the view going down across the thing in steps of 1.5°:
+
+  | Thing | Units under water | Its own prompt | The water's prompt |
+  | --- | --- | --- | --- |
+  | bear trap 0x0100FB00 | 19 | 47° to 68° | 69.5° to 86° (nothing to 45.5°) |
+  | bear trap 0x0100FAFF | 59 | 44° to 68° | 26° to 42.5°, 69.5° to 86° |
+  | a dropped bottle | 23 | 41° to 60.5° | from 62° |
+  | a dropped bottle | about 5 | 39.5° to 57.5° | from 59° |
+  | a dropped bottle, out of reach | 137 | none | the water's alone; Activate drinks |
+
+  Activate on either trap opens its message box and does not drink. At 45° the trap under
+  water keeps its prompt to 176 units from the eye, the bottle to 166, where the water's takes
+  over: farther than our reach of 150 (#11018)]. For a body or a container under water, and
+  beside a large activator standing in it, the same rule is a [hypothesis: observer check
+  [10996-body-and-large-activator-in-water](../handoff/observer-checks/10996-body-and-large-activator-in-water.md)].
+  Under the surface, a thing that only shows its name and a hostile actor yield to the
+  water [design: neither can be used]. The water is the placed reference's (its PWAT's water type),
   else the cell's XCWT, else the worldspace's NAM2 [documented: GECK wiki
   GetCellWaterForm]. Cell water has no reference: the target is its water type
   (`Game::drink_water` takes a WATR as itself) [design]. Drink is offered only when the

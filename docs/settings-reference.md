@@ -418,6 +418,16 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
 - Command-line switches: `--no-weapon-lower`
 - Registered in `engine/nvforever/src/platform_rows.rs`
 
+### `camera-recoil`: Camera Recoil
+
+- On the page: On: each shot kicks your aim up and a little sideways, and you pull it back down. Off: firing leaves your aim where it was, as in the original.
+- In full: NVForever's own kick, 0.6° + 0.04° per point of damage a shot, half for
+  automatics (docs/spec-notes/combat-rules.md §3). Until this row it was always on.
+  Advanced Recoil (NVF Features) says how it moves the view.
+- Command-line switches: `--camera-recoil`, `--no-camera-recoil`
+- Off by default
+- Registered in `engine/nvf-play/src/player.rs`
+
 ### `gore-shake`: Gore shake
 
 - On the page: On: a body part blown apart right by you (a melee or point-blank kill)
@@ -1921,7 +1931,7 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
   are drawn. High draws them into a buffer of two
   fifths of the render size, Normal a third, Performance a quarter; Normal and Performance
   also look for cloud along each ray at twice the spacing. A prototype. The water's
-  reflection, the scope's lens and a mod's extra cameras keep the weather's flat clouds while
+  reflection and a mod's extra cameras keep the weather's flat clouds while
   it is drawn. With Cloud shadows on, switching it rebuilds the world's material pipelines.
   Off in every preset; not in the original. Outdoors only.
 - Shown as a list since 2026-11-23; an INI written while it was an on/off switch (`1`/`0`,
@@ -2888,7 +2898,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `advanced-recoil`: Advanced Recoil
 
-- On the page: On: a shot's kick eases the view up and part of it settles back down, and the view nudges back. Off: the whole kick stays, as in the original.
+- On the page: On: a shot's kick eases the view up and part of it settles back down, and the view nudges back. Off: the whole kick comes at once and stays.
+- In full: greyed while Camera Recoil (Gameplay › Camera) is off, as there is no kick then.
 - Command-line switches: `--no-advanced-recoil`
 - On by default, the one Advanced Movement part that is.
 - Registered in `engine/nvf-play/src/player.rs`
@@ -3218,6 +3229,12 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - On the page: Quick Loot lists each item's value divided by its weight.
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
+
+## Tweaks › Prompts and Subtitles
+
+[design] In the HUD group, **Subtitle Distance** (`tweak-subtitle-distance`) sets the
+range for general subtitles in game units. Zero keeps the default. Intercoms in the
+listener's interior or worldspace ignore this limit, including shared intercoms in co-op.
 
 ## Tweaks › Pip-Boy Items
 

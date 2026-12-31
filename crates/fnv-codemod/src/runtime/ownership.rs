@@ -2833,6 +2833,12 @@ impl super::Host {
                 };
                 scope.rebind(owner, RetireReason::Restore);
             }
+            // Rig writes compare each motion store's epoch to gameplay's.
+            for tier in module.motion.iter_mut().chain(&mut module.motion_workers) {
+                let scope = &mut tier.store.data_mut().scope;
+                let owner = OwnerScope { session, ..scope.owner.clone() };
+                scope.rebind(owner, RetireReason::Restore);
+            }
         }
         Ok(())
     }

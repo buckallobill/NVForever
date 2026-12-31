@@ -148,6 +148,77 @@ cargo build --release -p nvforever --features nvforever/tracy    # or nvforever/
     their sum. PIX or Nsight Graphics is still the tool for single draws and for hardware
     counters.
 
+#### What a Tracy build costs, and where a Goodsprings frame goes (#1362)
+
+[observed 2026-12-30, main c7a964735, Ryzen 7 7840HS, RTX 4050 Laptop (driver 621.47, Vulkan),
+16 GB, Windows 11 on mains power, balanced power plan; 1920x1080, enhanced look, no upscaler,
+display sync off, no frame cap] The player stands still in play at Goodsprings, 12:00, clear
+weather. Mean frame time over 28 s, five counted rounds:
+
+| Build | Mean frame | Over the default build (mean ± sd of the paired rounds) | Smallest and largest difference, ms |
+|---|---|---|---|
+| default | 12.27 ms | | |
+| `tracy`, nothing connected | 22.72 ms | +10.45 ± 3.58 ms (+85 %) | +7.1, +16.2 |
+| `tracy`, `tracy-capture` recording | 21.80 ms | +9.53 ± 0.88 ms (+78 %) | +8.0, +10.2 |
+| `tracy`, `NVF_PLAY_TEST_PROFILE=5` | 27.16 ms | +14.89 ± 0.39 ms (+121 %) | +14.3, +15.3 |
+| `tracy`, both | 31.69 ms | +19.41 ± 5.03 ms (+158 %) | +12.3, +24.8 |
+
+- **Nearly all of it goes away with the spans.** With `RUST_LOG=warn` on both builds, which
+  filters out the spans and the info lines, the `tracy` build costs +0.75 ms (+7 %; three
+  pairs: +0.41, +0.60, +1.23). A frame here has about 7,200 zones, 3,000 of them systems and
+  3,000 condition checks (`check_conditions`, one for each system).
+- **`ondemand` does not make an idle Tracy build cheap**: with and without a capture connected
+  differ by less than the round-to-round spread.
+- **The cost depends on the scene and on what sets the frame.** `--benchmark goodsprings-day`
+  (vanilla look, GPU timestamps in both builds, two counted pairs after a warm-up) shows
+  +0.56 and +0.72 ms (+8 % on average) with the same two builds. On a faster machine it was
+  0.85 ms where the CPU set the frame and nothing where the GPU did ("Many cells" below).
+- So take milliseconds from a default build, and use Tracy to see which work is large.
+
+The split, from the five captures without the span collector (`NVF_PLAY_TEST_PROFILE`): 46 s
+and 2,010 to 2,235 frames each, mean ± sd over the captures:
+
+| Per frame, `tracy` build | ms |
+|---|---|
+| Main app (`main app`) | 19.5 ± 0.8 |
+| of it `Update`, `PostUpdate`, `PreUpdate` | 11.4, 5.3, 1.1 |
+| Extract (`schedule{name=ExtractSchedule}`) | 1.95 ± 0.10 |
+| Render thread (`sub app{name=RenderApp}`), in parallel with the main app | 9.1 ± 0.4 |
+| GPU, sum of the timed scopes | 7.53 ± 0.05 |
+| of it opaque, depth prepass, ambient occlusion | 3.61, 1.44, 0.74 |
+| of it sun shadows, transparent, bloom | 0.57, 0.37, 0.23 |
+
+These captures suggest that the main thread sets the frame here. The default build's own limit
+was not measured; that it is the CPU too is likely [inferred: a 12.3 ms frame against 7.5 ms of
+GPU scopes, which leave out work outside them]. The CPU rows carry the cost of their own spans,
+so they are not a default build's milliseconds. With the collector on as well, the GPU's sum
+read 9.3 ± 1.2 ms; why was not looked into, so leave the collector off for GPU numbers.
+
+`schedule{name=Main}`, which `summarise.py` prints as "main", read only 0.25 ms in these
+captures, less than the schedules inside it. Read `main app` instead until #10988 is fixed.
+
+How it was measured:
+
+- `cargo build --release --locked -p nvforever`, and the same with `--features
+  nvforever/tracy` and `TRACY_CLIENT_SYS_CXXFLAGS=-DTRACY_NO_CRASH_HANDLER`. A fresh process
+  per run, the builds and options in a new random order each round, one uncounted round first
+  to fill the caches, a home of its own for each build with only `display-sync=off` stored. The
+  `RUST_LOG` and benchmark pairs came afterwards, the builds taking turns at going first.
+- `--data <Data> --play --no-voice --no-messages --cell Goodsprings --world WastelandNV --hour
+  12 --weather NVWastelandClear --size 1920x1080 --graphics enhanced --run-seconds 62`, with
+  `NVF_PLAY_TEST_GOD`, `_UNSEEN` and `_MUTE` set to 1, `NVF_PLAY_TEST_SCRIPT_MENUS=0.05` and
+  `NVF_REPORTS=0`.
+- Frame times come from `NVF_PLAY_TEST_FRAME_TELEMETRY=58`, seconds 28 to 56 of its clock.
+  It records frames only, so the default build takes no GPU timestamps, as for players;
+  `--log-frame-times` and `--benchmark` would add them and hide that part of the cost.
+- `tracy-capture -o <file> -f -s 46` (Tracy 0.14.1) from 22 s after the launch, then
+  `tracy-csvexport` and `tracy-csvexport -g`. As in `summarise.py`, a value is a zone's total
+  over the capture divided by the count of `schedule{name=Main}`; the GPU's sum is all "GPU
+  execution time" over the same count.
+- One machine and one place. One `tracy` round was far slower than the other four (27.5 ms
+  against 20.6 to 23.4) and is kept. A browser was playing media (about one core of
+  load) when the first runs started and had stopped by the end.
+
 ### The physics line and the `phys::*` zones
 
 [design: `engine/nvf-play/src/phys_load.rs`, `player.rs` `step` and `move_npcs`,
@@ -703,8 +774,7 @@ What is built now [design: `particles.rs` and `effect_particles.rs`, module note
   geometry build and the mesh write are left out for a system whose live particles' box
   (squares within half their size × √2, ribbons within their half width of every trail
   point, effect-shader squares the same) lies outside every active 3D camera drawing its
-  layers: the main camera, the water reflection camera while it is on, a 3D scope's lens
-  camera. The test uses each frustum's four sides only, so a box between a camera and its
+  layers: the main camera, the water reflection camera while it is on, a code mod's. The test uses each frustum's four sides only, so a box between a camera and its
   near plane, or under the reflection's water clip plane, counts as seen.
 - Meanwhile its render entity is hidden, so its old mesh cannot draw; its emitter is not
   touched. In doubt (no box, no placement, no active camera, a frustum not set) it is built

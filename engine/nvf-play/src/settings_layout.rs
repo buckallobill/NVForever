@@ -381,6 +381,7 @@ mod shared_table_tests {
         ("vanity-camera-swing-x", "Gameplay"),
         ("vanity-camera-swing-y", "Gameplay"),
         ("vanity-camera-distance", "Gameplay"),
+        ("camera-recoil", "Gameplay"),
         ("gore-shake", "Gameplay"),
         ("real-terminals", "Gameplay"),
         ("advanced-movement", "Gameplay"),

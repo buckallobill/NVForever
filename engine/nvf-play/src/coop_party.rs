@@ -76,6 +76,8 @@ pub enum Msg {
     Leave { seq: u32 },
     /// A guest uses a story object the host runs (`fnv_game::coop_party_menu`).
     Activate { seq: u32, reference: u32 },
+    /// Same object request, explicitly without a menu or character swap (#9023).
+    Mechanism { seq: u32, reference: u32 },
     /// A guest picks button `index` of the box the host sent it.
     Button { seq: u32, index: u8 },
     /// A guest picks item `item` of menu `base` at terminal `reference` (#10012).
@@ -98,7 +100,8 @@ pub enum Msg {
     /// `source`: the stage or line the karma and perks came from, when a claimed stage's replay
     /// runs it again.
     Traits { karma: f32, perks: Vec<(u32, u8)>, reps: Vec<(u32, f32, f32)>, source: Option<Source> },
-    /// The host's answer to an [`Msg::Activate`] or [`Msg::Button`].
+    /// The host's answer to an [`Msg::Activate`], [`Msg::Mechanism`], [`Msg::Button`] or
+    /// [`Msg::Terminal`].
     MenuReply { seq: u32, reply: MenuReply },
 }
 
@@ -130,6 +133,8 @@ const PERKS_MAX: usize = fnv_game::coop_party::PERKS_MAX;
 const REPS_MAX: usize = fnv_game::coop_party::REPS_MAX;
 /// The host's report of a script's change to a guest's character (#8660).
 const T_TRAITS: u8 = 8;
+/// A guest's use of a shared mechanism (#9023). 11, 13 and 14 are for #9950, #9524 and #9790.
+const T_MECHANISM: u8 = 12;
 /// A [`Msg::Traits`]' source: none, a quest's stage, a line's script.
 const S_NONE: u8 = 0;
 const S_STAGE: u8 = 1;
@@ -246,8 +251,9 @@ impl Msg {
             Msg::Leave { seq } => {
                 w.u8(T_LEAVE).u32(*seq);
             }
-            Msg::Activate { seq, reference } => {
-                w.u8(T_ACTIVATE).u32(*seq).u32(*reference);
+            Msg::Activate { seq, reference } | Msg::Mechanism { seq, reference } => {
+                let tag = if matches!(self, Msg::Mechanism { .. }) { T_MECHANISM } else { T_ACTIVATE };
+                w.u8(tag).u32(*seq).u32(*reference);
             }
             Msg::Button { seq, index } => {
                 w.u8(T_BUTTON).u32(*seq).u8(*index);
@@ -406,6 +412,7 @@ impl Msg {
             T_PICK => Msg::Pick { seq: r.u32()?, index: r.u8()?, info: r.u32()? },
             T_LEAVE => Msg::Leave { seq: r.u32()? },
             T_ACTIVATE => Msg::Activate { seq: r.u32()?, reference: r.u32()? },
+            T_MECHANISM => Msg::Mechanism { seq: r.u32()?, reference: r.u32()? },
             T_BUTTON => Msg::Button { seq: r.u32()?, index: r.u8()? },
             T_TERMINAL => Msg::Terminal { seq: r.u32()?, reference: r.u32()?, base: r.u32()?, item: r.u8()? },
             T_BLAST => Msg::Blast { explosion: r.u32()?, at: [r.f32()?, r.f32()?, r.f32()?] },
@@ -539,6 +546,8 @@ type Snapshot = (u32, Vec<(FormId, i32)>, bool);
 #[derive(Default)]
 struct Held {
     items: HashMap<u8, Snapshot>,
+    /// Last mechanism press per negotiated guest on the ordered stream.
+    mechanisms: HashMap<u8, u32>,
     /// A guest: the next request's sequence.
     seq: u32,
     /// A guest: the refresh of its choices it waits for the host's answer to, by sequence; a
@@ -550,10 +559,18 @@ struct Held {
     pending: Option<u32>,
     /// A guest: the object activate or button it waits for the host's menu answer to, by sequence.
     menu_pending: Option<u32>,
+    /// Guest: identify the newest press for logging only. It never blocks the next one.
+    last_mechanism: Option<u32>,
     /// The host: its rule that listeners' skills count (`crate::coop_listen::SKILLS_ROW`) is off.
     skills_off: bool,
     /// The host: when each guest's quest weapon last set off a blast here (`PartyState::clock`).
     blasts: HashMap<u8, f64>,
+}
+
+// Other Party requests can use the high bit for host-initiated replies.
+// Compare the low 31 bits on both builds, keeping the full sequence for replies.
+fn newer_press(seq: u32, last: u32) -> bool {
+    matches!(seq.wrapping_sub(last) & 0x7fff_ffff, 1..=0x3fff_ffff)
 }
 
 pub struct CoopPartyPlugin;
@@ -581,6 +598,9 @@ fn talks(
         g.party_menu_clear();
         g.party = Default::default();
         held.items.clear();
+        held.mechanisms.clear();
+        held.blasts.clear();
+        held.last_mechanism = None;
         held.pending = None;
         held.refresh = None;
         held.menu_pending = None;
@@ -632,14 +652,28 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party.on = party;
     }
     g.party.spots = tables.spots.iter().map(|(&id, &(space, feet))| (id, (FormId(space), feet))).collect();
-    // A guest that left takes its talk with it; turning party mode off clears all open host boxes.
-    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    // Turning party mode off clears all open host boxes.
     if !party {
         g.party.menu.boxes.clear();
     } else {
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
     held.items.retain(|id, _| tables.names.contains_key(id));
+    // A restart keeps the slot in names and can reuse the last snapshot's
+    // sequence. Forget the old run before taking any new request fragments.
+    for id in std::mem::take(&mut tables.started_over) {
+        held.mechanisms.remove(&id);
+        held.blasts.remove(&id);
+        held.items.remove(&id);
+        g.party_leave(id);
+        g.party_menu_forget(id);
+        g.party.traits.remove(&id);
+        g.party.echo.remove(&id);
+    }
+    // A departed guest is already absent from names. Let party_leave finish
+    // the speaker's Dialogue package before pruning any remaining talks.
+    g.party.talks.retain(|id, _| tables.names.contains_key(id));
+    held.mechanisms.retain(|id, _| tables.mechanism_peers.contains(id));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
     g.party.echo.retain(|id, _| tables.names.contains_key(id));
     // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
@@ -699,6 +733,18 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 let asked = topic.map_or(String::new(), |t| format!(" (its script's force greet, topic {})", g.data.name(t)));
                 info!("party mode: {} asks to talk to {}{asked}: {}", tables.name(from), g.data.name(FormId(actor)), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
+            }
+            Msg::Mechanism { seq, reference } => {
+                if from == 0 || !tables.mechanism_peers.contains(&from) {
+                    continue;
+                }
+                if held.mechanisms.get(&from).is_some_and(|&last| !newer_press(seq, last)) {
+                    continue;
+                }
+                held.mechanisms.insert(from, seq);
+                let r = g.party_mechanism(from, at, FormId(reference), tables.mechanisms_drawn.contains(&reference));
+                info!("co-op: guest {from} uses mechanism {reference:08X}: {}", menu_outcome(&r));
+                tables.send(u32::from(from), game::PARTY, menu_reply(seq, r));
             }
             Msg::Activate { seq, .. } | Msg::Button { seq, .. } | Msg::Terminal { seq, .. } if !party => {
                 g.party_menu_forget(from);
@@ -805,6 +851,7 @@ fn guest_talks(
     held: &mut Held,
     corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>,
 ) {
+    g.party.mechanisms = tables.mechanism_peers.contains(&0);
     if g.party.remote != on {
         info!("party mode: {} for this game", if on { "on" } else { "off" });
         g.party.remote = on;
@@ -843,6 +890,10 @@ fn guest_talks(
                 };
                 info!("party mode: the host's script changed this game's character: karma {:+}, {} perks, {} reputations", c.karma, c.perks.len(), c.reps.len());
                 g.party_apply_traits(&c);
+            }
+            Some(Msg::MenuReply { seq, reply }) if held.last_mechanism == Some(seq) => {
+                held.last_mechanism = None;
+                info!("co-op: mechanism request {seq}: {}", menu_outcome(&reply));
             }
             Some(Msg::MenuReply { seq, reply }) => {
                 g.party_begin_traits();
@@ -896,6 +947,9 @@ fn guest_talks(
         }
     }
     for req in std::mem::take(&mut g.party.out) {
+        if matches!(req, Request::Mechanism { .. }) && !g.party.mechanisms {
+            continue;
+        }
         if !on && matches!(req, Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. }) {
             continue;
         }
@@ -910,7 +964,7 @@ fn guest_talks(
         }
         held.seq = held.seq.wrapping_add(1);
         let seq = held.seq;
-        if !matches!(req, Request::Leave) {
+        if !matches!(req, Request::Leave | Request::Mechanism { .. }) {
             let mut items: Vec<(FormId, i32)> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
             items.sort_by_key(|(i, _)| i.0);
             let told = g.party_my_traits();
@@ -931,6 +985,7 @@ fn guest_talks(
             Request::Pick { index, info } => Msg::Pick { seq, index: index.min(255) as u8, info: info.0 },
             Request::Leave => Msg::Leave { seq },
             Request::Activate { reference } => Msg::Activate { seq, reference: reference.0 },
+            Request::Mechanism { reference } => Msg::Mechanism { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
             Request::Terminal { reference, base, item } => Msg::Terminal { seq, reference: reference.0, base: base.0, item: item.min(255) as u8 },
             Request::Blast { .. } => continue,
@@ -942,6 +997,8 @@ fn guest_talks(
             Request::Refresh => held.refresh = Some(seq),
             Request::Leave => held.pending = None,
             Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. } => held.menu_pending = Some(seq),
+            // Its answer carries no items or box. Never hold up another press.
+            Request::Mechanism { .. } => held.last_mechanism = Some(seq),
             Request::Blast { .. } => {}
         }
         tables.send(0, game::PARTY, m.encode());
@@ -954,6 +1011,17 @@ mod tests {
 
     fn choice(topic: u32, info: u32) -> Choice {
         Choice { topic: FormId(topic), info: FormId(info), chars: 12, prompt: false, goodbye: false, darkened: false, challenge: None, dumb: false }
+    }
+
+    #[test]
+    fn mechanism_wire_tag_and_request_wrap() {
+        let press = Msg::Mechanism { seq: 1, reference: 2 };
+        assert_eq!(press.encode(), [12, 1, 0, 0, 0, 2, 0, 0, 0]);
+        assert!(newer_press(1, 0x7fff_ffff));
+        assert!(newer_press(0, u32::MAX));
+        assert!(newer_press(0x8000_0000, 0x7fff_ffff));
+        assert!(!newer_press(1, 1));
+        assert!(!newer_press(0x7fff_ffff, 1));
     }
 
     #[test]
@@ -970,6 +1038,7 @@ mod tests {
             Msg::Pick { seq: 9, index: 3, info: 0x0012_3456 },
             Msg::Leave { seq: 10 },
             Msg::Activate { seq: 11, reference: 0x000A_CDA3 },
+            Msg::Mechanism { seq: 12, reference: 0x437 },
             Msg::Button { seq: 12, index: 2 },
             Msg::MenuReply { seq: 11, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x000A_F687), buttons: 3, hidden: vec![1], vars: vec![] }, items: vec![] } },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Shown { message: FormId(0x0003_1000), buttons: 0, hidden: vec![], vars: vec![28.0, -0.5, 1e12] }, items: vec![] } },
@@ -1238,7 +1307,7 @@ mod tests {
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
         assert_eq!(Msg::Listeners { seq: 1, refresh: true, lent: vec![] }.encode()[0], T_LISTENERS);
-        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_LISTENERS, T_REPLY, T_MENU_REPLY];
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_MECHANISM, T_LISTENERS, T_REPLY, T_MENU_REPLY];
         assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
@@ -1380,6 +1449,8 @@ mod tests {
     const CLERK: FormId = FormId(0x320);
     const SHOP: FormId = FormId(0x200);
     const DELIVER: FormId = FormId(0xA03);
+    const VALVE: FormId = FormId(0x345);
+    const BLAST: FormId = FormId(0x346);
 
     /// A clerk in a shop with a greeting, a chat, a goodbye and a delivery: offered to a player
     /// holding a token (`GetItemCount >= 1` on the target), its result takes the token and
@@ -1425,14 +1496,36 @@ mod tests {
         let misc = |form: u32, edid: &str| record(b"MISC", form, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
         let npc = |form: u32, edid: &str| record(b"NPC_", form, &[sub(b"EDID", z(edid))]);
         let quest = record(b"QUST", 0x900, &[sub(b"EDID", z("ShopQuest")), sub(b"DATA", vec![1, 50, 0, 0, 0, 0, 0, 0])]);
-        let placed = record(b"ACHR", CLERK.0, &[sub(b"EDID", z("ShopClerkREF")), sub(b"NAME", id(0x920)), sub(b"DATA", vec![0; 24])]);
+        let mut placed = record(b"ACHR", CLERK.0, &[sub(b"EDID", z("ShopClerkREF")), sub(b"NAME", id(0x920)), sub(b"DATA", vec![0; 24])]);
+        placed.extend(record(b"REFR", VALVE.0, &[sub(b"NAME", id(0x925)), sub(b"DATA", vec![0; 24])]));
+        // Compile from synthetic source. An unconditional play makes a replay observable.
+        let mut valve = vec![sub(b"EDID", z("ShopValveScript"))];
+        valve.extend(unit(&[0x1D, 0, 0, 0], &[]));
+        let source = "scn ShopValveScript\nstring_var scratch\nshort turns\n\
+                      begin OnActivate\nPlayGroup Right 1\nset turns to turns + 1\nend\n\
+                      begin GameMode\nif turns > 3\nset turns to 0\nendif\nend\n";
+        valve.push(sub(b"SCTX", source.as_bytes().to_vec()));
+        // A quest weapon whose OnFire starts a scripted quest and names an explosion.
+        let mut fire = vec![sub(b"EDID", z("ShopFireScript"))];
+        fire.extend(unit(&[0x1D, 0, 0, 0], &[]));
+        let source = "scn ShopFireScript\nstring_var scratch\nbegin OnFire\nStartQuest ShopShot\nPlaceAtMe ShopBlast 1\nend\n";
+        fire.push(sub(b"SCTX", source.as_bytes().to_vec()));
+        let shot = record(b"QUST", 0x927, &[sub(b"EDID", z("ShopShot")), sub(b"SCRI", id(0x928)), sub(b"DATA", vec![0; 8])]);
         let shop = [record(b"CELL", SHOP.0, &[sub(b"EDID", z("Shop")), sub(b"DATA", vec![1])]), group(SHOP.0.to_le_bytes(), 6, &group(SHOP.0.to_le_bytes(), 9, &placed))].concat();
         let end = || unit(&[], &[]);
         let bytes = [
             record(b"TES4", 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0i32.to_le_bytes(), 0x800u32.to_le_bytes()].concat())]),
             group(*b"MISC", 0, &[misc(TOKEN.0, "ShopToken"), misc(PAY.0, "ShopPay")].concat()),
             group(*b"NPC_", 0, &[npc(FormId::PLAYER_BASE.0, "Player"), npc(0x920, "ShopClerk")].concat()),
-            group(*b"QUST", 0, &quest),
+            group(*b"QUST", 0, &[quest, shot].concat()),
+            group(*b"SCPT", 0, &[
+                record(b"SCPT", 0x926, &valve),
+                record(b"SCPT", 0x928, &unit(&[], &[])),
+                record(b"SCPT", 0x929, &fire),
+            ].concat()),
+            group(*b"WEAP", 0, &record(b"WEAP", 0x92A, &[sub(b"EDID", z("ShopGun")), sub(b"SCRI", id(0x929))])),
+            group(*b"EXPL", 0, &record(b"EXPL", BLAST.0, &[sub(b"EDID", z("ShopBlast"))])),
+            group(*b"ACTI", 0, &record(b"ACTI", 0x925, &[sub(b"SCRI", id(0x926))])),
             group(
                 *b"DIAL",
                 0,
@@ -1453,7 +1546,11 @@ mod tests {
     /// One player's game with [`talks`], as the engine keeps it: the played world in
     /// [`SimState`], an empty stand-in in the game.
     fn player_app(host: bool) -> App {
-        let mut script = ScriptState::over_plugins(&[clerk_plugin()]);
+        player_app_with(host, |_| {})
+    }
+
+    fn player_app_with(host: bool, tweak: impl FnOnce(&mut fnv_game::GameData)) -> App {
+        let mut script = ScriptState::over_plugins_with(&[clerk_plugin()], tweak);
         let rt = script.rt.as_mut().unwrap();
         let (forms, refs) = (rt.game.world.forms, rt.game.world.placed);
         let world = std::mem::replace(&mut rt.game.world, fnv_sim::World::new(forms, refs, Default::default()));
@@ -1520,6 +1617,164 @@ mod tests {
 
     fn carried(app: &mut App, item: FormId) -> i32 {
         app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, item).unwrap()
+    }
+
+    #[test]
+    fn a_negotiated_mechanism_needs_no_party_or_items_and_a_refused_press_can_be_retried() {
+        let (mut host, mut guest) = (player_app(true), player_app(false));
+        for app in [&mut host, &mut guest] {
+            assert!(app.world_mut().resource_mut::<LobbySettings>().set_own(KEY, "0"));
+            play(app, |g| {
+                g.player_entered(Some(SHOP));
+                g.anims.driven = true;
+            });
+        }
+        // Even with a listener lending a skill, a press carries no character snapshot.
+        set_listening(&mut host, true, &[0, 1]);
+        set_listening(&mut guest, true, &[]);
+        play(&mut guest, |g| g.coop_listen_boost = [(SPEECH, 80.0)].into_iter().collect());
+        guest.world_mut().resource_mut::<Tables>().mechanism_peers.push(0);
+        guest.update();
+        let press = |guest: &mut App| {
+            play(guest, |g| {
+                g.activate(FormId::PLAYER_REF, VALVE, fnv_game::game::ActMode::Hand).unwrap();
+                assert!(g.anims.requests.is_empty() && g.party.menu.waiting.is_none());
+            });
+            guest.update();
+        };
+        // No agreement at the receiver. Even a forged request gets no execution.
+        press(&mut guest);
+        assert!(matches!(&deliver_messages(&mut guest, 1, &mut host)[..], [Msg::Mechanism { .. }]));
+        assert!(deliver_messages(&mut host, 0, &mut guest).is_empty());
+        host.world_mut().resource_mut::<Tables>().mechanism_peers.push(1);
+        press(&mut guest);
+        deliver_messages(&mut guest, 1, &mut host);
+        // Not drawn. Leave the refusal in flight and press again after the host draws it.
+        assert_eq!(play(&mut host, |g| g.anims.requests.len()), 0);
+        host.world_mut().resource_mut::<Tables>().mechanisms_drawn.insert(VALVE.0);
+        press(&mut guest);
+        let sent = deliver_messages(&mut guest, 1, &mut host);
+        let [Msg::Mechanism { seq, .. }] = &sent[..] else { panic!("unexpected snapshot or request: {sent:?}") };
+        host.world_mut().resource_mut::<Tables>().actions_in.push((1, 0, game::PARTY, sent[0].encode()));
+        host.update();
+        assert_eq!(play(&mut host, |g| g.anims.requests.len()), 1);
+        let replies = deliver_messages(&mut host, 0, &mut guest);
+        assert_eq!(replies, [
+            Msg::MenuReply { seq: *seq - 1, reply: MenuReply::refused(Refusal::NotAvailable) },
+            Msg::MenuReply { seq: *seq, reply: MenuReply { then: MenuThen::Done, items: vec![] } },
+        ]);
+        press(&mut guest);
+        assert_eq!(guest.world().resource::<Tables>().actions_out.len(), 1);
+        guest.world_mut().resource_mut::<Tables>().actions_out.clear();
+        // A game that crashed and came back in its slot numbers its presses from 1 again:
+        // the old numbers do not swallow them.
+        let first = Msg::Mechanism { seq: 1, reference: VALVE.0 };
+        for (anew, answers) in [(false, 0), (true, 1)] {
+            let mut tables = host.world_mut().resource_mut::<Tables>();
+            if anew {
+                tables.started_over.push(1);
+            }
+            tables.actions_in.push((1, 0, game::PARTY, first.encode()));
+            host.update();
+            assert_eq!(deliver_messages(&mut host, 0, &mut guest).len(), answers);
+            assert_eq!(play(&mut host, |g| g.anims.requests.len()), 1 + answers);
+        }
+    }
+
+    #[test]
+    fn disconnect_without_a_replacement_finishes_the_speakers_dialogue_package() {
+        use fnv_game::package::{PackageDef, PackageType};
+
+        let (talk, work) = (FormId(0x950), FormId(0x951));
+        let mut host = player_app_with(true, |data| {
+            data.package_defs.insert(talk, PackageDef { ty: PackageType::Dialogue, ..Default::default() });
+            data.package_defs.insert(work, PackageDef { ty: PackageType::Sandbox, ..Default::default() });
+            data.actors.get_mut(&FormId(0x920)).unwrap().packages = vec![talk, work];
+        });
+        play(&mut host, |g| {
+            g.cfg.package_interval = Some(fnv_game::ai::PACKAGE_INTERVAL);
+            assert_eq!(g.evaluate_package(CLERK), Some(talk));
+        });
+        let mut guest = player_app(false);
+        open_talk(&mut guest, &mut host);
+        play(&mut host, |g| {
+            assert!(g.party.talks.contains_key(&1));
+            assert_eq!(g.extra[&CLERK].current_package, Some(talk));
+        });
+        let mut tables = host.world_mut().resource_mut::<Tables>();
+        tables.names.remove(&1);
+        tables.spots.remove(&1);
+        tables.started_over.push(1);
+        host.update();
+        play(&mut host, |g| {
+            assert!(!g.party.talks.contains_key(&1));
+            assert_eq!(g.extra[&CLERK].talked_package, Some(talk));
+            assert_eq!(g.extra[&CLERK].current_package, Some(work));
+        });
+    }
+
+    #[test]
+    fn a_quest_weapon_cooldown_belongs_to_one_guest_in_one_session() {
+        use fnv_game::combat::CombatRequest;
+
+        let mut host = player_app(true);
+        play(&mut host, |g| {
+            g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(SHOP);
+            assert!(g.data.quest_tools().blasts.contains(&BLAST));
+        });
+        let fire = |host: &mut App| {
+            let blast = Msg::Blast { explosion: BLAST.0, at: [100.0, 0.0, 0.0] };
+            host.world_mut().resource_mut::<Tables>().actions_in.push((1, 0, game::PARTY, blast.encode()));
+            host.update();
+            assert!(host.world().resource::<Tables>().actions_out.is_empty());
+            play(host, |g| g.combat_requests.iter().filter(|r| matches!(r, CombatRequest::Explode { explosion, .. } if *explosion == BLAST)).count())
+        };
+        // The host clock stays fixed throughout, inside the same cooldown.
+        assert_eq!(fire(&mut host), 1);
+        assert_eq!(fire(&mut host), 1);
+        host.world_mut().resource_mut::<Tables>().started_over.push(1);
+        assert_eq!(fire(&mut host), 2);
+        assert_eq!(fire(&mut host), 2);
+
+        host.world_mut().resource_mut::<Tables>().on = false;
+        host.update();
+        host.world_mut().resource_mut::<Tables>().on = true;
+        assert_eq!(fire(&mut host), 3);
+    }
+
+    #[test]
+    fn restarting_in_the_same_slot_retires_the_talk_and_its_inventory() {
+        let (mut host, mut first) = (player_app(true), player_app(false));
+        give(&mut first, TOKEN, 1);
+        let old = open_talk(&mut first, &mut host);
+        assert!(offered(&mut first).contains(&DELIVER));
+        assert!(old.iter().any(|m| matches!(m, Msg::Open { seq: 1, .. })));
+
+        // A waiting box is keyed by the same slot. A different guest keeps its box.
+        play(&mut host, |g| {
+            let state = fnv_game::game::MessageBox { message: FormId(0x300), buttons: 1, pressed: None, owner: None, hidden: vec![] };
+            let waiting = fnv_game::coop_party_menu::HostBox { reference: VALVE, state };
+            g.party.menu.boxes.insert(1, waiting.clone());
+            g.party.menu.boxes.insert(2, waiting);
+        });
+        {
+            let mut tables = host.world_mut().resource_mut::<Tables>();
+            tables.names.insert(2, "Other".into());
+            tables.started_over.push(1);
+        }
+        host.update();
+        play(&mut host, |g| {
+            assert!(!g.party.talks.contains_key(&1));
+            assert!(!g.party.traits.contains_key(&1));
+            assert!(!g.party.echo.contains_key(&1));
+            assert!(!g.party.menu.boxes.contains_key(&1));
+            assert!(g.party.menu.boxes.contains_key(&2));
+        });
+
+        let mut fresh = player_app(false);
+        let new = open_talk(&mut fresh, &mut host);
+        assert!(new.iter().any(|m| matches!(m, Msg::Items { seq: 1, last: true, entries } if entries.is_empty())));
+        assert!(!offered(&mut fresh).contains(&DELIVER));
     }
 
     #[test]

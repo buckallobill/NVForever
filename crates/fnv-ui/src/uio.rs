@@ -36,17 +36,36 @@ pub enum Condition {
     Or(Vec<Condition>),
 }
 
+/// Maximum nesting depth permitted by [`Condition::parse`], bounding recursion across
+/// parsing, evaluation, and `Drop`.
+const MAX_CONDITION_DEPTH: usize = 64;
+
 impl Condition {
     pub fn parse(text: &str) -> Result<Self, String> {
+        Self::parse_depth(text, 0)
+    }
+
+    fn parse_depth(text: &str, depth: usize) -> Result<Self, String> {
+        if depth > MAX_CONDITION_DEPTH {
+            return Err(format!("condition nesting exceeds {MAX_CONDITION_DEPTH}"));
+        }
         let text = text.trim();
         if text.contains("||") {
-            return text.split("||").map(Self::parse).collect::<Result<_, _>>().map(Self::Or);
+            return text
+                .split("||")
+                .map(|part| Self::parse_depth(part, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Self::Or);
         }
         if text.contains("&&") {
-            return text.split("&&").map(Self::parse).collect::<Result<_, _>>().map(Self::And);
+            return text
+                .split("&&")
+                .map(|part| Self::parse_depth(part, depth + 1))
+                .collect::<Result<_, _>>()
+                .map(Self::And);
         }
         if let Some(rest) = text.strip_prefix('!') {
-            return Self::parse(rest).map(Box::new).map(Self::Not);
+            return Self::parse_depth(rest, depth + 1).map(Box::new).map(Self::Not);
         }
         if text.is_empty() || text.contains(['|', ':', '!']) {
             return Err(format!("malformed condition {text:?}"));
@@ -965,5 +984,32 @@ mod tests {
         ui.add_code_tile_from_template(&src, "MapMenu/ListHost", "RowTemplate", Some("Row0")).unwrap();
         ui.update();
         assert_eq!(ui.get_float("MapMenu/ListHost/Row0/RowExtra/systemcolor"), Some(4.0));
+    }
+
+    #[test]
+    fn condition_parse_bounds_recursion_depth_without_stack_overflow() {
+        let at_limit = format!("{}true", "!".repeat(MAX_CONDITION_DEPTH));
+        let parsed = Condition::parse(&at_limit).expect("nesting at MAX_CONDITION_DEPTH must parse");
+        let src = MemSource::default();
+        let mut unknown = Vec::new();
+        assert_eq!(parsed.evaluate(&src, &|_| false, &mut unknown), MAX_CONDITION_DEPTH.is_multiple_of(2));
+        assert!(unknown.is_empty());
+
+        let over_limit = format!("{}true", "!".repeat(MAX_CONDITION_DEPTH + 1));
+        assert!(Condition::parse(&over_limit).is_err(), "nesting past MAX_CONDITION_DEPTH must return Err");
+
+        // Regression for fuzz-discovered stack overflow on deep negation chains.
+        let deep_bangs = "!".repeat(4000);
+        assert!(Condition::parse(&deep_bangs).is_err());
+        let spaced_bangs = format!("{}true", "! ".repeat(4000));
+        assert!(Condition::parse(&spaced_bangs).is_err());
+
+        // Deep negation inside a UIO list warns and skips the bad entry while keeping valid neighbors.
+        let list_text = format!("bad.xml::HUDMainMenu\n{deep_bangs}\ngood.xml::HUDMainMenu\ntrue\n");
+        let parsed_list = Lists::parse("deep.txt", &list_text);
+        assert_eq!(parsed_list.entries.len(), 1);
+        assert_eq!(parsed_list.entries[0].include, "good.xml");
+        assert_eq!(parsed_list.entries[0].condition, Condition::True);
+        assert_eq!(parsed_list.warnings.len(), 1, "{:?}", parsed_list.warnings);
     }
 }
