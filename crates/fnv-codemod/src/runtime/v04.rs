@@ -25,11 +25,12 @@ use fnv_sim::{forms::ItemKind, FormId};
 use fnv_codemod_wit::v04 as wit_v04;
 pub(super) use wit_v04::nvforever::api0_4_0::{
     anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
-    dialogue_v04, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
-    world_destruct,
+    dialogue_v04, dust, events_v04, external_bridge, forms_v04, motion_debug, motion_kernels,
+    motion_types, movement_control, physical_rig, pose_control, procedural_gfx, radio_audio,
+    vehicle_pivots, vfx_render_v04, world_builder_v04, world_destruct,
 };
 pub(super) use wit_v04::nvforever::api0_4_0::{actor_control_v04, coop_revive_v04, lang_v04, screen_v04, second_action_v04, split_premades_v04, world_read_v04};
+use wit_v04::nvforever::api0_4_0::{light_input, crosshair};
 pub(super) use wit_v04::{CodeModHostV04, CodeModHostV04Pre};
 
 /// `on-event-v04`: `(event) -> ()`.
@@ -207,6 +208,68 @@ impl motion_types::Host for Data {
             .and_then(|host| host.motion_load(&self.id))
             .filter(|load| load.is_finite())
             .map_or(0.0, |load| load.max(0.0))
+    }
+
+    fn draw_clock(&mut self) -> f64 {
+        if !self.motion {
+            return 0.0;
+        }
+        self.phase4a_host()
+            .ok()
+            .and_then(|host| host.draw_clock())
+            .filter(|clock| clock.is_finite())
+            .map_or(0.0, |clock| clock.max(0.0))
+    }
+}
+
+impl vehicle_pivots::Host for Data {
+    fn set_pivot_target(
+        &mut self,
+        handle: super::v02::modifier_types::OwnedHandle,
+        node: String,
+        spec: vehicle_pivots::PivotTarget,
+    ) -> Result<f32, types::Error> {
+        self.v04_claim_stage("vehicle-pivots", "vehicles.control")?;
+        let token = self.check_handle(handle, HandleKind::Vehicle)?;
+        let vehicle_pivots::PivotTarget {
+            pitch,
+            lower,
+            upper,
+            rate,
+            target,
+        } = spec;
+        if ![lower, upper, rate, target].into_iter().all(f32::is_finite)
+            || lower > upper
+            || lower < -1000.0
+            || upper > 1000.0
+            || rate <= 0.0
+            || rate > 500.0
+            || node.len() > 44
+            || node.contains(char::is_control)
+            || (upper - lower > std::f32::consts::TAU && !crate::phase2d::full_turn(lower, upper))
+        {
+            return Err(invalid_arg("invalid pivot limits, node or rate"));
+        }
+        crate::phase2d::validate_part_transform(&node, [0.0; 3], [0., 0., 0., 1.], [1.; 3])
+            .map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        let mut state = self.scope.state();
+        let angle = state
+            .reserve_pivot(&owner, token, &node, (lower, upper))
+            .map_err(super::v02::p2b_host_err)?;
+        state.record_phase2d_command(
+            &owner,
+            crate::phase2d::Phase2dCommand::SetPivot {
+                token,
+                node,
+                pitch,
+                lower,
+                upper,
+                rate,
+                target: target.clamp(lower, upper),
+            },
+        );
+        Ok(angle)
     }
 }
 
@@ -462,19 +525,43 @@ impl motion_kernels::Host for Data {
     }
 }
 
+fn rig_error(reason: phase4a::RigRefusal) -> types::Error {
+    use phase4a::{RigRefusal, SuspendReason};
+    match reason {
+        RigRefusal::Guest => denied("only the co-op host can drive this actor"),
+        RigRefusal::NotOwned => denied("this mod does not hold a rig on this actor"),
+        RigRefusal::Suspended(why) => denied(match why {
+            SuspendReason::Dialogue => "the actor is in dialogue",
+            SuspendReason::Dead => "the actor is dead",
+            SuspendReason::OutCold => "the actor is unconscious",
+            SuspendReason::Scripted => "the actor is in a scripted animation",
+            SuspendReason::Other => "the engine controls the actor",
+        }),
+        RigRefusal::MissingRig => gameplay::error(ErrorCode::NotFound, "no rig built for this actor"),
+        RigRefusal::MissingBody(body) => {
+            gameplay::error(ErrorCode::NotFound, format!("rig body {body} is missing"))
+        }
+    }
+}
+
 impl Data {
     /// Rig commands: the motion instance, inside a motion stage.
     fn rig_command(&mut self, command: phase4a::RigCommand) -> Result<(), types::Error> {
         self.v04_api("physical-rig")?;
         self.check_permission("physics.rig")?;
+        let host = self.phase4a_host();
         let Some(buffer) = self.keys.as_mut() else {
             return Err(wrong_stage(
                 "physical-rig commands run only inside on-motion-prepare or on-pose-finalize",
             ));
         };
         buffer
-            .push_rig(command)
-            .map_err(|e| invalid_arg(e.to_string()))
+            .check_rig(&command)
+            .map_err(|e| invalid_arg(e.to_string()))?;
+        host?.check_rig_command(&self.scope.owner, &command)
+            .map_err(rig_error)?;
+        buffer.rig.push(command);
+        Ok(())
     }
 
     /// Rig reads: the motion instance.
@@ -1177,6 +1264,79 @@ impl Data {
             .release_handle(&self.scope.owner, token, kind)
             .map_err(handle_error)?;
         Ok(Some(token))
+    }
+}
+
+impl dust::Host for Data {
+    fn emit_dust(&mut self, d: dust::DustSpec) -> Result<(), types::Error> {
+        self.puff(d, None)
+    }
+
+    fn emit_puff(&mut self, d: dust::DustSpec, m: dust::PuffMotion) -> Result<(), types::Error> {
+        let motion = crate::phase2a::PuffMotion {
+            growth: m.growth,
+            wind: m.wind,
+            rise: m.rise,
+            drag: m.drag,
+            swirl: m.swirl,
+            camera_fade: m.camera_fade,
+        };
+        self.puff(d, Some(motion))
+    }
+}
+
+impl Data {
+    fn puff(
+        &mut self,
+        d: dust::DustSpec,
+        motion: Option<crate::phase2a::PuffMotion>,
+    ) -> Result<(), types::Error> {
+        use crate::phase2a::{
+            validate_particle_spec, ParticleEmitterSpec, Phase2aCommand, Rgb, VfxAnchor,
+        };
+        self.v04_claim_stage("dust", "vfx.draw")?;
+        if !(0.0..=512.0).contains(&d.size) || !(0.0..=15.0).contains(&d.lifetime) {
+            return Err(invalid_arg("dust size or lifetime out of range"));
+        }
+        let color = Rgb {
+            r: d.color.r,
+            g: d.color.g,
+            b: d.color.b,
+        };
+        let spec = ParticleEmitterSpec {
+            anchor: VfxAnchor::World(from_vec3(d.pos)),
+            velocity: from_vec3(d.vel),
+            spread_angle: 0.15,
+            rate: 0.0,
+            lifetime: d.lifetime,
+            size_start: d.size,
+            size_end: d.size * 2.2,
+            color_start: color,
+            color_end: color,
+            alpha: d.strength,
+            gravity: 0.0,
+            texture: None,
+            burst_count: 1,
+            additive: false,
+            emit_radius: 0.0,
+        };
+        validate_particle_spec(&spec, true).map_err(invalid_arg)?;
+        if let Some(motion) = &motion {
+            crate::phase2a::validate_puff_motion(motion).map_err(invalid_arg)?;
+        }
+        if d.strength > 0.0 {
+            let owner = self.scope.owner.clone();
+            self.scope.state().record_command(
+                &owner,
+                Phase2aCommand::EmitDust {
+                    owner: owner.clone(),
+                    spec,
+                    motion,
+                    facing_light: d.facing_light,
+                },
+            );
+        }
+        Ok(())
     }
 }
 
@@ -2586,6 +2746,46 @@ impl split_premades_v04::Host for Data {
     }
 }
 
+impl light_input::Host for Data {
+    fn take_light_toggle(&mut self) -> Result<light_input::LightToggle, types::Error> {
+        use super::LightTick;
+        self.v04_claim_stage("light-input", "input.bind")?;
+        if self.light_tick == LightTick::Closed {
+            return Ok(light_input::LightToggle {
+                fired: false,
+                label: None,
+                hold: None,
+            });
+        }
+        let toggle = self
+            .phase2b_host()
+            .map(|h| h.light_toggle())
+            .unwrap_or_default();
+        let fired = toggle.fired && self.light_tick == LightTick::Ready;
+        if fired {
+            self.light_tick = LightTick::Taken;
+        }
+        let (label, hold) = toggle.hint.unzip();
+        Ok(light_input::LightToggle { fired, label, hold })
+    }
+}
+
+impl crosshair::Host for Data {
+    fn visible(&mut self) -> Result<bool, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        Ok(self.phase2b_host().is_some_and(|h| h.crosshair_visible()))
+    }
+
+    fn hud_color(&mut self) -> Result<crosshair::Rgb, types::Error> {
+        self.v04_read_stage("crosshair", "ui.overlay")?;
+        let host = self
+            .phase2b1_host()
+            .ok_or_else(|| failed("no HUD to read"))?;
+        let [r, g, b] = host.hud_color();
+        Ok(crosshair::Rgb { r, g, b })
+    }
+}
+
 impl screen_v04::Host for Data {
     /// The window's size as the HUD draws in it; none without the permission or a window.
     fn size(&mut self) -> Option<screen_v04::ScreenSize> {
@@ -2847,6 +3047,23 @@ impl dialogue_v04::Host for Data {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn physical_rig_reports_missing_and_denied_separately() {
+        use phase4a::{RigRefusal, SuspendReason};
+        assert_eq!(rig_error(RigRefusal::MissingRig).code, ErrorCode::NotFound);
+        assert_eq!(rig_error(RigRefusal::MissingBody(5)).code, ErrorCode::NotFound);
+        for (reason, text) in [
+            (SuspendReason::Dialogue, "dialogue"),
+            (SuspendReason::OutCold, "unconscious"),
+            (SuspendReason::Dead, "dead"),
+            (SuspendReason::Scripted, "scripted"),
+        ] {
+            let error = rig_error(RigRefusal::Suspended(reason));
+            assert_eq!(error.code, ErrorCode::Denied);
+            assert!(error.message.contains(text));
+        }
+    }
 
     #[test]
     fn flags_convert_bit_for_bit() {

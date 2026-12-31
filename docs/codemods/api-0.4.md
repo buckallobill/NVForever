@@ -76,6 +76,10 @@ checks.
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
 | `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
+| `input.bind` *(0.2+)* | `light-input` | Claim the personal light toggle during a gameplay tick |
+| `ui.overlay` *(0.2+)* | `crosshair` | Read crosshair visibility and the HUD colour |
+| `vfx.draw` *(0.2+)* | `dust` | [Dust puffs](README.md#dust-puffs-api-04) that drift with the wind |
+| `vehicles.control` *(0.2+)* | `vehicle-pivots` | Turn a named vehicle part to an angle at a set rate |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -93,6 +97,30 @@ motion tier design and budgets.
 
 All API `0.1`–`0.3.1` tokens (including `net.sync` and consent-gated
 `render.shader`) remain available under `api = "0.4"`.
+
+#### Physical rig command results
+
+[design] Create the rig on the gameplay instance. In either motion callback,
+`set-modes`, `set-targets`, `impulse-at`, `set-hit-reactions` and `set-death-hold`
+return the following results for an actor in the call.
+
+| Result | What the mod can do |
+| --- | --- |
+| Success | The command is queued. Losing control or replacing the rig before the step can cancel it. Motors need a powered body and a usable joint. |
+| `not-found` | Check `body-states` for the requested indices. A new rig may need a physics step before its bodies are available. A missing index rejects the entire list. |
+| `denied` | Stop driving the actor. The message identifies dialogue, unconsciousness, death, scripted animation, missing ownership or co-op host control. Resume after suspension ends or release the handle in gameplay. A held death stays under mod control until handoff. |
+| `invalid-arg` | Check the arguments, the current actor batch and the call limits. The 256-command budget includes requests refused by the engine. |
+
+[design] The host drives shared NPCs. A guest can still pose them locally
+and drive its own player. For a powered or limp root, motion distance follows
+the last physics position. Each mod can keep its four nearest controlled roots
+beyond 4,096 units updating every fourth frame. Extra updates require both
+the pose claim and the rig handle that set the root mode. Releasing just
+the pose claim leaves distance measured at the physics root. If another
+handle keeps the rig alive after the driver leaves, the root returns to
+kinematic unless a new driver takes over in that step. Returning the root
+to kinematic restores ordinary distance checks. Suspended distant roots
+use no slot. Only loaded actors qualify. No extra cells are loaded.
 
 ### Luau package
 
@@ -157,12 +185,28 @@ permissions = ["events", "audio.radio"]
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
 | `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
+| `light-input` | `input.take_light_toggle` | `v04::light_input` |
+| `crosshair` | `hud_overlay.crosshair`, `hud_overlay.color` | `v04::crosshair` |
+| `dust` | `vfx.emit_dust` | `v04::dust` |
+| `vehicle-pivots` | `vehicles.set_pivot_target` | `v04::vehicle_pivots` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
 in Rust). Motion-tier interfaces (`pose-control`, `movement-control`,
 `physical-rig`, `anim-assets`, `motion-kernels`, `anim-events`, `motion-debug`)
 are Wasm-only.
+
+### When a callback fails
+
+A Luau callback fails when it raises an uncaught error or returns a value of the
+wrong type. A registered function also fails when it returns an error. The mod
+stays loaded and later events still run, but some of what the failed callback
+asked for is dropped: its dust, its pivot targets, its gunfire and crosshair
+holds, its light claim and its view request. Its other commands still apply.
+
+The sound callbacks and `on_audio_tick` of one frame share a transaction. When one of
+them fails, the gunfire and crosshair holds of all of them are dropped, those of
+the earlier good ones too. Dust and pivot targets of the good ones stay.
 
 ## Extensions overview
 
@@ -461,3 +505,81 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+### 21. The local HUD and controls (`light-input`, `crosshair`, `input.bind` / `ui.overlay`)
+
+With `ui.overlay`, use `local c, err = hud_overlay.color()` when drawing.
+The current HUD colour has `r`, `g`, `b` channels from 0 to 1.
+`local mark = hud_overlay.crosshair()` gives the native crosshair's last
+drawn `visible` state before code mods hide it. Neither read changes the HUD.
+
+With `input.bind`, call `hud_overlay.hide_crosshair()` each frame you draw a
+replacement. The activation prompt stays. Call `input.hold_fire()` before the
+trigger can be pulled and renew it every tick. It blocks ordinary shots and
+throws in the next combat update. A held trigger can fire when the hold expires.
+Melee and VATS shots continue. These helpers wrap
+`input.consume_control("crosshair")` and `input.consume_control("gunfire")`.
+Each owner releases its own hold on unload. To block a bound control across
+frames, use `input.set_control_blocked(name, true)` (0.3.1+, `input.bind`).
+`input.control_state(name)` reports it as unpressed until all owners release it.
+A gunfire hold leaves the bound control available to other actions.
+
+With `input.bind` in a 0.4 gameplay tick, use
+`local fired, label, hold = input.take_light_toggle()`. When `fired` is true,
+switch your own light. A label may be absent. Prefix it with “Hold” when
+`hold` is true. A permission error returns nil and an error instead.
+When the key controls a scope's night vision, `fired` is false and the
+scope handles the switch.
+Only the first successful tick taking a fired toggle claims it. Otherwise the
+engine handles the switch. A Menu Mode tap still opens the inventory.
+A failed callback loses its light claim, both holds and its view request (see
+[When a callback fails](#when-a-callback-fails)). It can still consume other
+controls, set or release control blocks, and mark actions as consumed or
+unconsumed.
+
+## Turning a named vehicle part
+
+Use `vehicles.control` on the gameplay tier. Once the vehicle has spawned,
+set a local target in radians and a positive rate in radians per second.
+The result is the current angle before the new target takes effect, initially
+zero. The engine moves the part on playing frames without another script call.
+
+```luau
+local angle, err = vehicles.set_pivot_target(vehicle, "hinge", {
+    pitch = false, lower = -math.pi, upper = math.pi, rate = 1.5, target = 0.8,
+})
+```
+
+Use pitch for X rotation or yaw for Z. A span within 0.00001 radians of a
+full turn takes the shortest route across the seam. A smaller range outside
+that tolerance clamps the target to its stops. Use a nonempty node name of up to
+44 bytes without control characters, finite limits within ±1000 radians spanning
+at most one turn plus the tolerance, and a rate up to 500.
+Each vehicle has up to 16 pivots within its 64 part overrides. Pending writes
+count in call order. A pivot request beyond either limit returns an error.
+A direct `vehicles.set_part_transform` on that node ends the pivot. As in 0.2,
+a direct write to a new node at the part limit succeeds and has no effect.
+A failed callback's pending targets are discarded (see
+[When a callback fails](#when-a-callback-fails)). Targets from earlier
+successful callbacks still apply.
+Travel resets the driven rotations. In Rust use
+`vehicle_pivots::set_pivot_target` and `PivotTarget`.
+
+## Drawing between movement samples
+
+Compiled motion mods can read `motion_types::draw_clock()` in
+`on_pose_finalize`. It returns movement steps completed minus one plus the
+engine's render fraction. The step count follows the player through seamless
+doors, excluding steps taken independently in a staged place.
+Playing frames with a pose or movement claim update the clock even when the
+actor has no loaded skeleton. Prepare sees the previous measurement. The clock
+returns zero before the first measurement and outside the motion tier.
+
+```rust
+let t = motion_types::draw_clock();
+let fraction = (t - previous_step as f64).clamp(0.0, 1.0) as f32;
+let angle = previous_angle + (current_angle - previous_angle) * fraction;
+```
+
+This example assumes consecutive steps. Capture and replay preserve the clock
+answer when queried. Without a query no clock answer is added to the tape.

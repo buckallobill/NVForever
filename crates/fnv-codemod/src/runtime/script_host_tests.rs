@@ -18,7 +18,7 @@ fn package(path: &Path, manifest: &str, script: &str) -> Package {
 }
 
 #[derive(Clone, Default)]
-struct Log(Arc<Mutex<Vec<u8>>>);
+pub(super) struct Log(pub(super) Arc<Mutex<Vec<u8>>>);
 
 impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -39,7 +39,7 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Log {
     }
 }
 
-fn capture_logs() -> (Log, tracing::subscriber::DefaultGuard) {
+pub(super) fn capture_logs() -> (Log, tracing::subscriber::DefaultGuard) {
     // Ensure a process-wide INFO sink is installed before any sibling test
     // can cache `Interest::never()` on a callsite (without enabling TRACE,
     // which slows down Cranelift/Wasmtime).
@@ -1062,6 +1062,31 @@ end
     assert_eq!(h.snapshot()["v04-content"].storage["defined"], b"1");
 }
 
+
+#[test]
+fn luau_controls_hud_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_v04 = api != "0.3.1";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(input.take_light_toggle) == "function") == {has_v04})
+    assert((type(hud_overlay.crosshair) == "function") == {has_v04})
+    assert((type(hud_overlay.color) == "function") == {has_v04})
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
 
 #[test]
 fn luau_v041_keeps_the_v04_bindings() {

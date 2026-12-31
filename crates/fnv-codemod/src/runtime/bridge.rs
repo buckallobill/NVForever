@@ -249,7 +249,7 @@ pub(super) fn to_wit(value: XVal, kind: ParamKind) -> Result<types::Value, Guest
 pub(super) type FunctionArgs = (u32, Vec<types::Value>, CallCtx);
 pub(super) enum GuestOutput {
     Unit,
-    Function(Result<types::Value, String>),
+    Function(Result<XVal, GuestError>),
     Hook(Vec<u8>),
     PreDamage(super::v02::combat_pipeline::DamageDecision),
     DialogueChoice(super::v02::dialogue_audio::DialogueResponse),
@@ -274,6 +274,7 @@ pub(super) enum GuestCall<'a> {
     Shutdown,
     Function {
         id: u32,
+        returns: ParamKind,
         args: &'a [types::Value],
         context: &'a CallCtx,
     },
@@ -370,14 +371,32 @@ impl GuestCall<'_> {
                 return Ok(GuestOutput::Hook(value));
             }
             Self::Shutdown => tier.bindings.call_on_shutdown(&mut tier.store).await?,
-            Self::Function { id, args, context } => {
+            Self::Function {
+                id,
+                returns,
+                args,
+                context,
+            } => {
                 let f = tier
                     .call_function
                     .ok_or_else(|| wasmtime::Error::msg("guest call-function export is missing"))?;
                 let (value,) = f
                     .call_async(&mut tier.store, (id, args.to_vec(), context.clone()))
                     .await?;
-                return Ok(GuestOutput::Function(value));
+                // Reject the result before run_gameplay commits. A function error is
+                // recoverable, so keep the guest and its other actions live.
+                let result = match value.map(from_wit) {
+                    Ok(value) if returns.accepts(&value) => Ok(value),
+                    Ok(_) => Err(GuestError::new(
+                        ErrorCode::WrongType,
+                        "code-mod return value does not match its signature",
+                    )),
+                    Err(message) => Err(GuestError::from(message)),
+                };
+                if result.is_err() {
+                    tier.store.data().scope.fail_function();
+                }
+                return Ok(GuestOutput::Function(result));
             }
             Self::InteropCall {
                 caller_mod_id,

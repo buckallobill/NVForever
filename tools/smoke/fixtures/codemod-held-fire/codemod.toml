@@ -1,0 +1,11 @@
+id = "held-fire-smoke"
+name = "Held fire smoke test"
+version = "0.1.0"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Holds gunfire through one trigger press, hides the crosshair and takes one light toggle."
+permissions = ["events", "game.read", "input.bind", "ui.overlay"]
+function-prefix = "HeldFireSmoke_"

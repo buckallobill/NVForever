@@ -1,0 +1,23 @@
+[[scenario]]
+name = "codemod-dust"
+source = "[design] docs/spec-notes/codemod-dust.md and the API 0.4.1 superset in docs/codemods/api-0.4.md"
+areas = ["codemod", "renderer"]
+paths = [
+  "engine/nvforever/src/codemod_vfx/dust.rs",
+  "engine/nvforever/src/codemod_vfx.rs",
+  "engine/nvf-codemods/src/codemod_p2a.rs",
+  "crates/fnv-codemod/src/runtime/v04.rs",
+  "crates/fnv-codemod/luau-host/src/api_v02.rs",
+  "crates/fnv-codemod/luau-host/src/lib.rs",
+  "crates/fnv-codemod/assets/luau_host.wasm",
+  "tools/smoke/fixtures/codemod-dust/**",
+]
+env = { NVF_PLAY_TEST_SHOTS = "11:codemod_dust.png", NVF_PLAY_TEST_LOOK = "8:0:-8" }
+args = ["--play", "--cell", "Goodsprings", "--pos=-68375,4800,8700", "--hour", "12", "--no-messages", "--codemod", "{repo}/tools/smoke/fixtures/codemod-dust"]
+run_seconds = 14
+expect = [
+  { text = "codemod[dust-smoke]: both dust calls accepted", count = 1, label = "plain and moving puffs accepted" },
+  { text = "test aid: screenshot codemod_dust.png", count = 1, label = "screenshot requested" },
+]
+forbid = ["codemod[dust-smoke]: gameplay stopped", "codemod[dust-smoke]: init failed"]
+manual = "Inspect codemod_dust.png for ground-lit dust on the left and a taller, wider patch of camera-lit dust on the right."

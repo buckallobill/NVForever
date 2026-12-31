@@ -4,7 +4,21 @@
 // byte-identical to schemas/codemod/wit, wit-v02 and wit-v03.
 package nvforever:api@0.4.0;
 
-// Types shared by the motion tier. Ungated: it holds types and one query.
+interface vehicle-pivots {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    record pivot-target {
+        pitch: bool,
+        lower: f32,
+        upper: f32,
+        rate: f32,
+        target: f32,
+    }
+    /// Spans within 0.00001 radians of one turn take the shortest route.
+    set-pivot-target: func(handle: owned-handle, node: string, spec: pivot-target) -> result<f32, error>;
+}
+
+// Types shared by the motion tier. Ungated: it holds types and motion queries.
 // Positions are game units with Z up; rotations are unit quaternions in the
 // game's axes. Bone poses are local to the bone's parent.
 interface motion-types {
@@ -180,6 +194,17 @@ interface motion-types {
     // tier, a mod sheds work as it nears 1: past the budget a call is
     // interrupted and the instance stopped.
     motion-load: func() -> f32;
+
+    // The time this frame is drawn at, on the movement steps' clock: the
+    // steps taken, less one, plus the share of the next step the frame has
+    // gone into (the same time the engine draws stepped things at). What a mod
+    // wrote in two steps that follow each other can be sampled between them
+    // with it, instead of estimating that share from frame times. In
+    // on-pose-finalize it is this frame's; in on-motion-prepare, which runs
+    // before the steps, the last measurement. Playing frames with a pose or
+    // movement claim are measured even without a loaded skeleton. 0 outside
+    // the motion tier and before a frame is measured.
+    draw-clock: func() -> f64;
 }
 
 // Gated by `anim.pose` (api = "0.4"). Gameplay tier.
@@ -1273,9 +1298,72 @@ interface screen-v04 {
     size: func() -> option<screen-size>;
 }
 
+// Requires vfx.draw.
+interface dust {
+    use nvforever:api/types@0.1.0.{vec3, error};
+    use nvforever:api/weather-sky@0.2.0.{rgb};
+    record dust-spec {
+        pos: vec3,
+        vel: vec3,
+        strength: f32,
+        color: rgb,
+        size: f32,
+        lifetime: f32,
+        /// Lit by the side it turns to the camera, brighter with the sun behind you and darker
+        /// against it. False: lit like open ground, the same from every side.
+        facing-light: bool,
+    }
+    emit-dust: func(spec: dust-spec) -> result<_, error>;
+    /// How a puff moves and spreads after it is let go.
+    record puff-motion {
+        /// Diameter at the end of its life over the diameter at the start.
+        growth: f32,
+        /// The share of the game's wind it takes on.
+        wind: f32,
+        /// How fast it rises once its own speed is gone, units a second.
+        rise: f32,
+        /// How fast its own speed gives way to wind and rise, per second.
+        drag: f32,
+        /// How fast its parts wander sideways, units a second.
+        swirl: f32,
+        /// Closer than this to the camera it thins out; 0 never.
+        camera-fade: f32,
+    }
+    /// A dust puff that moves and spreads as asked.
+    emit-puff: func(spec: dust-spec, motion: puff-motion) -> result<_, error>;
+}
+
+// Gated by `input.bind` (api = "0.4"). Gameplay ticks only.
+interface light-input {
+    use nvforever:api/types@0.1.0.{error};
+
+    record light-toggle { fired: bool, label: option<string>, hold: option<bool> }
+    /// Take this frame's personal light decision once. A tap still opens the inventory.
+    take-light-toggle: func() -> result<light-toggle, error>;
+}
+
+// Gated by `ui.overlay` (api = "0.4"). To keep the crosshair off, or to hold
+// the player's shot, a mod calls `input-camera.consume-control` with "crosshair" or
+// "gunfire" each frame. What else of the HUD a mod may read goes here too.
+interface crosshair {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// 0 to 1 each, as `hud-overlay` takes them.
+    record rgb { r: f32, g: f32, b: f32 }
+
+    /// Whether the engine's crosshair shows on this machine's screen, as last drawn: false
+    /// in menus, down true iron sights or a scope, and when the player has it off. What
+    /// mods hold with `consume-control("crosshair")` does not count.
+    visible: func() -> result<bool, error>;
+    /// The colour the player has the HUD and the menus in now, at full brightness. The
+    /// player may change it at any time: ask again when drawing.
+    hud-color: func() -> result<rgb, error>;
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
+    import vehicle-pivots;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -1284,6 +1372,7 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import dust;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;
@@ -1303,11 +1392,14 @@ world code-mod-host-v04 {
     import split-premades-v04;
     import actor-control-v04;
     import screen-v04;
+    import light-input;
+    import crosshair;
     import events-v04;
 }
 
 world code-mod-v04 {
     include nvforever:api/code-mod-v031@0.3.1;
+    import vehicle-pivots;
     import motion-types;
     import pose-control;
     import movement-control;
@@ -1316,6 +1408,7 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import dust;
     import radio-audio;
     import combat-vats;
     import camera-cinematic;
@@ -1335,6 +1428,8 @@ world code-mod-v04 {
     import split-premades-v04;
     import actor-control-v04;
     import screen-v04;
+    import light-input;
+    import crosshair;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};

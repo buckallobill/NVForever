@@ -12,6 +12,7 @@ expect = [
   { text = "codemod[motion-lean]: motion-lean: claimed the player's pose and movement", count = 1, label = "the gameplay instance claims the player once" },
   { re = 'codemod\[motion-lean\]: motion-lean: skeleton of [1-9]\d* bones, [1-9]\d* spine bones, ground found', label = "the motion instance gets the skeleton and the frame's ground sample" },
   { re = 'codemod\[motion-lean\]: motion-lean: posing [1-9]\d* spine bones of [1-9]\d*', label = "on-pose-finalize writes the spine over the game's pose" },
+  { re = 'codemod\[motion-lean\]: motion-lean: draw clock from \d+\.\d{3} to \d+\.\d{3}', count = 1, label = "the draw clock advances between poses" },
 ]
 forbid = [{ re = 'codemod\[motion-lean\]: .*?(stopped|init failed)' }]
 order = [[

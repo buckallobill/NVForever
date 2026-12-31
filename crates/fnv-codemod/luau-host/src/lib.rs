@@ -26,6 +26,10 @@ mod bindings {
 
         world sandbox {
             include nvforever:api/rust-sdk-v04@0.4.0;
+            import discard-dust: func();
+            import discard-callback-pivots: func(count: u32);
+            import callback-failed: func();
+            import camera-allowed: func() -> bool;
             export prepare-scripts: func(files: list<tuple<string, list<u8>>>) -> result<_, string>;
             export eval-repl: func(source: string) -> result<string, string>;
         }
@@ -99,6 +103,7 @@ mod bindings {
             "nvforever:api/actor-query@0.3.1": nvforever_codemod::v031::actor_query,
             "nvforever:api/render-ext@0.3.1": nvforever_codemod::v031::render_ext,
             "nvforever:api/audio-live@0.3.1": nvforever_codemod::v031::audio_live,
+            "nvforever:api/vehicle-pivots@0.4.0": nvforever_codemod::v04::vehicle_pivots,
             "nvforever:api/motion-types@0.4.0": nvforever_codemod::v04::motion_types,
             "nvforever:api/pose-control@0.4.0": nvforever_codemod::v04::pose_control,
             "nvforever:api/movement-control@0.4.0": nvforever_codemod::v04::movement_control,
@@ -107,6 +112,7 @@ mod bindings {
             "nvforever:api/anim-events@0.4.0": nvforever_codemod::v04::anim_events,
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
+            "nvforever:api/dust@0.4.0": nvforever_codemod::v04::dust,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
             "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
@@ -126,6 +132,8 @@ mod bindings {
             "nvforever:api/split-premades-v04@0.4.0": nvforever_codemod::v04::split_premades_v04,
             "nvforever:api/actor-control-v04@0.4.0": nvforever_codemod::v04::actor_control_v04,
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
+            "nvforever:api/light-input@0.4.0": nvforever_codemod::v04::light_input,
+            "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });
@@ -155,6 +163,9 @@ impl Drop for ScriptHost {
 
 thread_local! {
     static HOST: RefCell<Option<ScriptHost>> = const { RefCell::new(None) };
+    // Only successful set-pivot-target calls queue commands. Several audio callbacks
+    // can share one transaction, so report only the failed callback's count.
+    static CALLBACK_PIVOTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
 /// The manifest's API version as a comparable `(major, minor, patch)` tuple, so a
@@ -184,6 +195,10 @@ fn is_v031_or_newer() -> bool {
 }
 
 fn is_v04() -> bool {
+    api_version_tuple() >= (0, 4, 0)
+}
+
+fn supports_dust() -> bool {
     api_version_tuple() >= (0, 4, 0)
 }
 
@@ -253,7 +268,19 @@ impl ScriptHost {
 }
 
 fn with_host<R>(f: impl FnOnce(&mut ScriptHost) -> Result<R, String>) -> Result<R, String> {
-    HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?))
+    CALLBACK_PIVOTS.set(0);
+    let result =
+        HOST.with_borrow_mut(|host| f(host.as_mut().ok_or("scripts were not prepared")?));
+    let pivots = CALLBACK_PIVOTS.replace(0);
+    // Event errors are logged and recovered, so the outer transaction can still commit.
+    if result.is_err() {
+        bindings::discard_dust();
+        if pivots != 0 {
+            bindings::discard_callback_pivots(pivots);
+        }
+        bindings::callback_failed();
+    }
+    result
 }
 
 fn log_error(result: Result<(), String>) {

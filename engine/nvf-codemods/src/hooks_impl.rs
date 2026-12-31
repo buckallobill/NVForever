@@ -228,6 +228,12 @@ impl CodemodSession for Session {
         self.host.is_some()
     }
 
+    fn accepts_light_input(&self) -> bool {
+        self.host.as_ref().is_some_and(|host| {
+            host.try_lock().is_ok_and(|h| h.accepts_light_input())
+        })
+    }
+
     fn begin_frame(&mut self, game: &fnv_game::Game<'_>, world: &fnv_sim::World<'_>, frame: Option<u32>) {
         Session::begin_frame(self, game, world, frame);
     }

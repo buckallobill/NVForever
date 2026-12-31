@@ -21,6 +21,7 @@ use nvforever_codemod::v02::{
     RadialEntry, RadialMenuSpec, Rgb, Rgba, SoundSource, SpawnRefSpec, SwingMode, TextAlign,
     VfxAnchor, WeaponDef, WeatherLayerPatch, WorldObjectDef, WorldObjectKind,
 };
+use nvforever_codemod::v03::pad_input;
 
 /// Opaque handle userdata. Scripts can only pass it back to host APIs.
 #[derive(Clone, Copy)]
@@ -695,6 +696,60 @@ fn install_vfx(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::supports_dust() {
+        use nvforever_codemod::v04::dust;
+        lib.set(
+            "emit_dust",
+            lua.create_function(|lua, t: Table| {
+                let spec = dust::DustSpec {
+                    pos: parse_vec3_value(&t.get("pos")?, "pos")?,
+                    vel: parse_vec3_value(&t.get("vel")?, "vel")?,
+                    strength: t.get("strength")?,
+                    color: parse_rgb_value(&t.get("color")?, "color")?,
+                    size: t.get("size")?,
+                    lifetime: t.get("lifetime")?,
+                    facing_light: match t.get::<Value>("facing_light")? {
+                        Value::Nil => false,
+                        Value::Boolean(v) => v,
+                        _ => return Err(Error::runtime("expected a boolean for facing_light")),
+                    },
+                };
+                let (growth, wind, rise) = (
+                    opt_f32(&t, "growth")?,
+                    opt_f32(&t, "wind")?,
+                    opt_f32(&t, "rise")?,
+                );
+                let (drag, swirl, camera_fade) = (
+                    opt_f32(&t, "drag")?,
+                    opt_f32(&t, "swirl")?,
+                    opt_f32(&t, "camera_fade")?,
+                );
+                let sent = if [growth, wind, rise, drag, swirl, camera_fade]
+                    .iter()
+                    .any(Option::is_some)
+                {
+                    // What is left out keeps the plain puff's value.
+                    dust::emit_puff(
+                        spec,
+                        dust::PuffMotion {
+                            growth: growth.unwrap_or(2.2),
+                            wind: wind.unwrap_or(0.24),
+                            rise: rise.unwrap_or(0.0),
+                            drag: drag.unwrap_or(2.3),
+                            swirl: swirl.unwrap_or(0.0),
+                            camera_fade: camera_fade.unwrap_or(0.0),
+                        },
+                    )
+                } else {
+                    dust::emit_dust(spec)
+                };
+                match sent {
+                    Ok(()) => multi_ok_unit(),
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     lib.set(
         "burst_particles",
         lua.create_function(|lua, spec_tbl: Table| {
@@ -1186,6 +1241,13 @@ fn install_physics(lua: &Lua) -> Result<()> {
     Ok(())
 }
 
+fn consume_control(lua: &Lua, name: &str) -> Result<MultiValue> {
+    match input_camera::consume_control(name) {
+        Ok(()) => multi_ok_unit(),
+        Err(error) => multi_err(lua, error),
+    }
+}
+
 fn install_input(lua: &Lua) -> Result<()> {
     let lib = lua.create_table()?;
     lib.set(
@@ -1218,14 +1280,36 @@ fn install_input(lua: &Lua) -> Result<()> {
             Ok(input_camera::axis(kind))
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 3, 0) {
+        lib.set(
+            "pad_active",
+            lua.create_function(|_, ()| Ok(pad_input::pad_active()))?,
+        )?;
+        lib.set(
+            "pad_axis",
+            lua.create_function(|_, name: LuaString| {
+                use pad_input::PadAxisKind::*;
+                let axis = match text(&name)?.as_str() {
+                    "left-x" => LeftX,
+                    "left-y" => LeftY,
+                    "right-x" => RightX,
+                    "right-y" => RightY,
+                    "left-trigger" => LeftTrigger,
+                    "right-trigger" => RightTrigger,
+                    _ => return Err(Error::runtime("unknown pad axis")),
+                };
+                Ok(pad_input::pad_axis(axis))
+            })?,
+        )?;
+    }
     lib.set(
         "consume_control",
-        lua.create_function(|lua, name: LuaString| {
-            match input_camera::consume_control(&text(&name)?) {
-                Ok(()) => multi_ok_unit(),
-                Err(error) => multi_err(lua, error),
-            }
-        })?,
+        lua.create_function(|lua, name: LuaString| consume_control(lua, &text(&name)?))?,
+    )?;
+    // `consume_control("gunfire")` under a name of its own: call it each frame.
+    lib.set(
+        "hold_fire",
+        lua.create_function(|lua, ()| consume_control(lua, "gunfire"))?,
     )?;
     lua.globals().set("input", lib)?;
     Ok(())
@@ -1959,6 +2043,40 @@ fn install_hud_overlay(lua: &Lua) -> Result<()> {
                 Err(e) => multi_err(lua, e),
             }
         })?,
+    )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        lib.set(
+            "crosshair",
+            lua.create_function(
+                |lua, ()| match nvforever_codemod::v04::crosshair::visible() {
+                    Ok(visible) => {
+                        let t = lua.create_table()?;
+                        t.set("visible", visible)?;
+                        Ok(MultiValue::from_iter([Value::Table(t)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+        lib.set(
+            "color",
+            lua.create_function(
+                |lua, ()| match nvforever_codemod::v04::crosshair::hud_color() {
+                    Ok(c) => {
+                        let t = lua.create_table()?;
+                        t.set("r", c.r)?;
+                        t.set("g", c.g)?;
+                        t.set("b", c.b)?;
+                        Ok(MultiValue::from_iter([Value::Table(t)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                },
+            )?,
+        )?;
+    }
+    lib.set(
+        "hide_crosshair",
+        lua.create_function(|lua, ()| consume_control(lua, "crosshair"))?,
     )?;
     lua.globals().set("hud_overlay", lib.clone())?;
     ensure_nvf_table(lua)?.set("hud_overlay", lib)?;
@@ -3255,6 +3373,28 @@ fn install_vehicles(lua: &Lua) -> Result<()> {
             }
         })?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        use nvforever_codemod::v04::vehicle_pivots;
+        lib.set(
+            "set_pivot_target",
+            lua.create_function(|lua, (v, name, t): (Value, LuaString, Table)| {
+                let spec = vehicle_pivots::PivotTarget {
+                    pitch: t.get("pitch")?,
+                    lower: t.get("lower")?,
+                    upper: t.get("upper")?,
+                    rate: t.get("rate")?,
+                    target: t.get("target")?,
+                };
+                match vehicle_pivots::set_pivot_target(handle(&v)?, &text(&name)?, spec) {
+                    Ok(a) => {
+                        crate::CALLBACK_PIVOTS.set(crate::CALLBACK_PIVOTS.get() + 1);
+                        Ok(MultiValue::from_iter([Value::Number(a as f64)]))
+                    }
+                    Err(e) => multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     lib.set(
         "set_part_transform",
         lua.create_function(

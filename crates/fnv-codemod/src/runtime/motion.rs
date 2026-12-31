@@ -260,7 +260,7 @@ impl Host {
                 continue;
             }
             if let Some(t) = &self.tape {
-                t.begin_replay(call.answers.clone());
+                t.begin_versioned_replay(capture.version, call.answers.clone());
             }
             let started = Instant::now();
             let outcome = match &call.input {
@@ -461,7 +461,7 @@ impl Host {
     }
 
     /// Whether a call with `n` actors for `mod_id` is split between its
-    /// instances: it has workers, two actors or more, and no capture runs
+    /// instances: it has workers, two actors or more, and no capture or replay runs
     /// (a capture's tape keeps one call's answers in order).
     fn splits(&self, mod_id: &str, n: usize) -> bool {
         n >= 2
@@ -471,6 +471,7 @@ impl Host {
                 .iter()
                 .find(|m| m.id == mod_id)
                 .is_some_and(|m| m.motion.is_some() && !m.motion_workers.is_empty())
+            && self.tape.as_ref().is_none_or(|t| !t.replaying())
     }
 
     /// [`Host::call_motion`] split between the mod's instances, each on its

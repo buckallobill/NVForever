@@ -133,7 +133,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01("visual.nif-data", "Read model metadata", &["nif-data"]),
     v01("visual.world", "Query the visible world", &["world-query"]),
     v02("weather.write", "Change weather and sky", &["weather-sky"]),
-    v02("vfx.draw", "Draw lights and effects", &["vfx-render", "vfx-render-v04", "render-ext"]),
+    v02(
+        "vfx.draw",
+        "Draw lights and effects",
+        &["vfx-render", "dust", "vfx-render-v04", "render-ext"],
+    ),
     v02(
         "audio.play",
         "Play sounds and music",
@@ -147,10 +151,26 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v02(
         "input.bind",
         "Add controls and camera changes",
-        &["input-camera", "pad-input", "input-camera-ext", "render-ext", "second-action-v04", "game-controls"],
+        &[
+            "input-camera",
+            "pad-input",
+            "input-camera-ext",
+            "render-ext",
+            "second-action-v04",
+            "game-controls",
+            "light-input",
+        ],
     ),
-    v02("anim.play", "Play animations", &["animations", "render-ext", "viewmodel"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext", "screen-v04"]),
+    v02(
+        "anim.play",
+        "Play animations",
+        &["animations", "render-ext", "viewmodel"],
+    ),
+    v02(
+        "ui.overlay",
+        "Draw 2D HUD overlays",
+        &["hud-overlay", "render-ext", "screen-v04", "crosshair"],
+    ),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -163,7 +183,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols", "ai-pursuit"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02(
+        "vehicles.control",
+        "Spawn and drive vehicles",
+        &["vehicles", "vehicle-pivots"],
+    ),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
@@ -418,6 +442,7 @@ const V04_UNGATED: &[&str] = &["motion-types", "lang-v04"];
 
 /// Gated interfaces in `nvforever:api@0.4.0`.
 const V04_GATED: &[&str] = &[
+    "vehicle-pivots",
     "pose-control",
     "movement-control",
     "anim-assets",
@@ -425,6 +450,7 @@ const V04_GATED: &[&str] = &[
     "anim-events",
     "physical-rig",
     "motion-debug",
+    "dust",
     "radio-audio",
     "combat-vats",
     "camera-cinematic",
@@ -443,6 +469,8 @@ const V04_GATED: &[&str] = &[
     "split-premades-v04",
     "actor-control-v04",
     "screen-v04",
+    "light-input",
+    "crosshair",
     "events-v04",
 ];
 
@@ -554,7 +582,7 @@ pub(crate) fn import_any_permissions(
         "nif-data" => &["visual.nif-data"],
         "world-query" => &["visual.world"],
         "weather-sky" => &["weather.write"],
-        "vfx-render" => &["vfx.draw"],
+        "vfx-render" | "dust" => &["vfx.draw"],
         "audio-3d" => &["audio.play"],
         "physics-movement" => &["physics.write"],
         "input-camera" => &["input.bind"],
@@ -566,7 +594,7 @@ pub(crate) fn import_any_permissions(
         "content" | "quests-world" | "rpg-economy" | "status-effects" => &["content.define"],
         "ai-patrols" => &["ai.control"],
         "dialogue-audio" => &["dialogue.write"],
-        "vehicles" => &["vehicles.control"],
+        "vehicles" | "vehicle-pivots" => &["vehicles.control"],
         "coop-net" => &["net.sync"],
         "world-builder" => &["world.build"],
         "actor-query" => &["game.read"],
@@ -648,6 +676,8 @@ pub(crate) fn import_any_permissions(
         "second-action-v04" => &["input.bind"],
         "actor-control-v04" => &["game.write"],
         "screen-v04" => &["ui.overlay"],
+        "light-input" => &["input.bind"],
+        "crosshair" => &["ui.overlay"],
         "world-read-v04" => &["game.read"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
@@ -674,10 +704,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn vehicle_pivots_require_vehicle_control_in_v04() {
+        assert_eq!(
+            import_rule(ApiVersion::V04, (0, 4, 0), "vehicle-pivots").unwrap(),
+            ImportRule::Gated
+        );
+        assert_eq!(
+            import_permission("vehicle-pivots", Some("set-pivot-target")),
+            Some("vehicles.control")
+        );
+        assert!(import_rule(ApiVersion::V031, (0, 4, 0), "vehicle-pivots").is_err());
+    }
+
+    #[test]
     fn visual_share_is_a_gated_0_3_interface_under_visual_bones() {
         assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
         assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
         assert!(V03_GATED.contains(&"visual-share"));
+    }
+
+    #[test]
+    fn light_input_and_related_reads_require_v04() {
+        for (interface, permission) in [("light-input", "input.bind"), ("crosshair", "ui.overlay")]
+        {
+            assert!(import_rule(ApiVersion::V031, (0, 4, 0), interface).is_err());
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert_eq!(import_permission(interface, None), Some(permission));
+        }
     }
 
     #[test]

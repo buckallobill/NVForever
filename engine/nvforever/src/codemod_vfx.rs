@@ -7,6 +7,8 @@
 //! PNG/DDS decoding), procedural mesh instances, and layered post-process
 //! overrides (with an empty-layer fast path).
 
+mod dust;
+
 use bevy::camera::visibility::RenderLayers;
 use bevy::light::NotShadowCaster;
 use bevy::pbr::decal::{ForwardDecal, ForwardDecalMaterial, ForwardDecalMaterialExt};
@@ -115,6 +117,7 @@ pub struct CodemodVfxState {
     emitters: BTreeMap<(OwnerScope, HandleToken), EmitterEntry>,
     pending_bone_bursts: Vec<ParticleEmitterSpec>,
     particles: Vec<LiveParticle>,
+    dust: dust::Pool,
     particle_mesh: Option<Handle<Mesh>>,
     particle_tex: Option<Handle<Image>>,
     decal_tex_cache: BTreeMap<(String, String), Handle<Image>>,
@@ -609,7 +612,7 @@ fn spawn_one_particle(
     spec: &ParticleEmitterSpec,
     rng: &mut u64,
 ) {
-    if state.particles.len() >= MAX_CODEMOD_PARTICLES {
+    if state.particles.len() + state.dust.len() >= MAX_CODEMOD_PARTICLES {
         return;
     }
     let mesh = state
@@ -764,7 +767,15 @@ fn retire_vfx_handle(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Give live cards one cleanup tick if the last host goes away.
+pub fn vfx_active(
+    script: Option<Res<nvf_play::script::ScriptState>>,
+    state: Option<Res<CodemodVfxState>>,
+) -> bool {
+    nvf_codemods::codemods::host_active(script) || state.is_some_and(|s| s.dust.running())
+}
+
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 pub fn drive_vfx(
     mut commands: Commands,
     bridge: Option<Res<Phase2aBridge>>,
@@ -780,7 +791,21 @@ pub fn drive_vfx(
     mut point_lights: Query<&mut PointLight>,
     mut spot_lights: Query<&mut SpotLight>,
     mut transforms: Query<(&mut Transform, &mut Visibility)>,
+    (sky, travels, swaps, play, hold, script): (
+        Option<Res<crate::sky::SkyState>>,
+        Option<MessageReader<nvf_play::Travel>>,
+        Option<MessageReader<nvf_play::seamless::PlaceSwap>>,
+        Option<Res<State<nvf_play::PlayState>>>,
+        Option<Res<nvf_play::coop_hold::CoopHold>>,
+        Option<Res<nvf_play::script::ScriptState>>,
+    ),
 ) {
+    // Standalone VFX apps have no script resource and still advance their own particles.
+    if state.dust.running() && script.is_some() && !nvf_codemods::codemods::host_active(script) {
+        state.dust.retire(&mut commands, None);
+        return;
+    }
+
     // Expire previous frame's one-shot `draw-beam` meshes.
     for e in state.frame_beams.drain(..) {
         commands.entity(e).try_despawn();
@@ -791,6 +816,38 @@ pub fn drive_vfx(
         .single()
         .ok()
         .map_or(Quat::IDENTITY, |gt| gt.to_scale_rotation_translation().1);
+
+    // Drain both readers even with an empty pool. Only the crossing frame's
+    // queued puffs belong to the old place.
+    let travelled = travels.is_some_and(|mut events| events.read().count() > 0);
+    let swapped = swaps.is_some_and(|mut events| events.read().count() > 0);
+    let play = play.map_or(nvf_play::PlayState::Playing, |s| *s.get());
+    let reset_dust = travelled || swapped || play == nvf_play::PlayState::Loading;
+    if state.dust.running() {
+        if reset_dust {
+            state.dust.retire(&mut commands, None);
+        } else if nvf_play::coop_hold::world_goes_on(
+            play,
+            hold.as_deref().copied().unwrap_or_default(),
+        ) {
+            let eye = cam
+                .single()
+                .map_or(Vec3::INFINITY, GlobalTransform::translation);
+            let wind = sky
+                .as_deref()
+                .and_then(crate::wind_dust::game_wind_velocity)
+                .unwrap_or_default();
+            state.dust.align_ground(&mut meshes, cam_rot);
+            state.dust.advance(
+                &mut commands,
+                &mut materials,
+                &mut transforms,
+                (eye, cam_rot),
+                wind,
+                dt,
+            );
+        }
+    }
 
     if let Some(bridge) = bridge.as_deref() {
         let actions = bridge.drain_vfx();
@@ -998,6 +1055,53 @@ pub fn drive_vfx(
                             }
                             entry.spec = spec;
                         }
+                    }
+                    Phase2aCommand::EmitDust {
+                        owner,
+                        spec,
+                        motion,
+                        facing_light,
+                    } => {
+                        if reset_dust {
+                            continue;
+                        }
+                        let VfxAnchor::World(pos) = &spec.anchor else {
+                            continue;
+                        };
+                        let Ok(camera) = cam.single() else { continue };
+                        let origin = nvf_play::space::to_bevy(*pos);
+                        if !dust::nearby(origin, camera.translation())
+                            || !state.dust.room(dust::SLICES)
+                            || state.particles.len() + state.dust.len() + dust::SLICES
+                                > MAX_CODEMOD_PARTICLES
+                        {
+                            continue;
+                        }
+                        let mesh = if facing_light {
+                            state
+                                .particle_mesh
+                                .get_or_insert_with(|| meshes.add(Rectangle::new(1.0, 1.0)))
+                                .clone()
+                        } else {
+                            state.dust.ground_mesh(&mut meshes, cam_rot)
+                        };
+                        let tex = state
+                            .particle_tex
+                            .get_or_insert_with(|| {
+                                images.add(crate::codemod_weather::soft_radial_puff_image())
+                            })
+                            .clone();
+                        let mut rng = 0xD1B5_4A32_D192_ED03 ^ u64::from(state.particles_emitted);
+                        state.dust.emit(
+                            &mut commands,
+                            &mut materials,
+                            (mesh, tex),
+                            (&owner, &spec, motion),
+                            origin,
+                            &mut rng,
+                        );
+                        state.particles_emitted =
+                            state.particles_emitted.wrapping_add(dust::SLICES as u32);
                     }
                     Phase2aCommand::BurstParticles { spec, .. } => match &spec.anchor {
                         VfxAnchor::World(p) => {
@@ -1261,6 +1365,7 @@ pub fn drive_vfx(
                         }
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
+                        state.dust.retire(&mut commands, Some(&owner));
                         let light_keys: Vec<_> = state
                             .lights
                             .keys()
@@ -2028,6 +2133,151 @@ mod tests {
             additive: false,
             emit_radius: 0.0,
         }
+    }
+
+    fn setup_dust_test_app() -> (App, impl Fn(f32)) {
+        use nvf_play::seamless::PlaceSwap;
+        let (mut app, bridge) = setup_bone_vfx_test_app(1, &[]);
+        app.add_message::<nvf_play::Travel>().add_message::<PlaceSwap>();
+        app.world_mut().spawn((
+            crate::FlyCam {
+                yaw: 0.0,
+                pitch: 0.0,
+                speed: 0.0,
+            },
+            Transform::IDENTITY,
+        ));
+        let emit = move |x| {
+            let mut spec = test_bone_emitter_spec(1, "Root", [0.0; 3], 0.0);
+            spec.anchor = VfxAnchor::World([x, 0.0, 0.0]);
+            spec.lifetime = 0.12;
+            bridge.apply_action(Phase2aAction::Command(Phase2aCommand::EmitDust {
+                owner: owner("dust", 1),
+                spec,
+                motion: None,
+                facing_light: false,
+            }));
+        };
+        app.update();
+        (app, emit)
+    }
+
+    #[test]
+    fn menu_dust_waits_for_the_shared_world_to_step() {
+        use nvf_play::{coop_hold::CoopHold, PlayState};
+
+        let (mut app, emit) = setup_dust_test_app();
+        let cards = |app: &App| app.world().resource::<CodemodVfxState>().dust.len();
+        app.insert_resource(State::new(PlayState::Playing));
+        emit(1.0);
+        app.update();
+        assert_eq!(cards(&app), 3);
+
+        // Each frame is 50 ms. Both puffs must outlast their 120 ms lifetime
+        // while the menu holds the world, including the one emitted in it.
+        app.insert_resource(State::new(PlayState::Menu));
+        emit(2.0);
+        for _ in 0..4 {
+            app.update();
+            assert_eq!(cards(&app), 6);
+        }
+        app.insert_resource(State::new(PlayState::Playing));
+        app.update();
+        assert_eq!(cards(&app), 6);
+
+        app.insert_resource(State::new(PlayState::Menu));
+        app.insert_resource(CoopHold::of(&[true], true));
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(cards(&app), 6);
+        app.insert_resource(CoopHold::of(&[false], true));
+        app.update();
+        assert_eq!(cards(&app), 6);
+        app.update();
+        assert_eq!(cards(&app), 0);
+
+        emit(1.0);
+        app.update();
+        assert_eq!(cards(&app), 3);
+        app.insert_resource(State::new(PlayState::Loading));
+        emit(2.0);
+        app.update();
+        assert_eq!(cards(&app), 0);
+    }
+
+    #[test]
+    fn idle_dust_is_free_and_only_nearby_puffs_take_a_slot() {
+        use nvf_play::seamless::{PlaceSwap, SwapMode};
+        let (mut app, emit) = setup_dust_test_app();
+        emit(9000.0);
+        app.update();
+        let state = app.world().resource::<CodemodVfxState>();
+        assert!(!state.dust.running());
+        assert!(state.particle_tex.is_none());
+        assert_eq!(state.particles_emitted, 0);
+        let travel = nvf_play::Travel {
+            world: Some(7),
+            interior: None,
+            feet: [0.0; 3],
+            heading_deg: 0.0,
+            pitch_deg: None,
+        };
+        let swap = PlaceSwap {
+            from: nvf_play::Location { world: 7, interior: None },
+            to: nvf_play::Location { world: 7, interior: Some(8) },
+            door: 1,
+            partner: 2,
+            cell: 8,
+            feet: [0.0; 3],
+            heading_deg: 0.0,
+            mode: SwapMode::Cut,
+        };
+        for (travelled, swapped) in [(true, false), (false, true), (true, true)] {
+            for active in [false, true] {
+                if active {
+                    emit(1.0);
+                    app.update();
+                    assert_eq!(app.world().resource::<CodemodVfxState>().dust.len(), 3);
+                }
+                if travelled {
+                    app.world_mut().write_message(travel);
+                }
+                if swapped {
+                    app.world_mut().write_message(swap);
+                }
+                emit(1.0);
+                app.update();
+                assert!(!app.world().resource::<CodemodVfxState>().dust.running());
+            }
+        }
+        for _ in 0..2 {
+            for _ in 0..150 {
+                emit(5.0);
+            }
+            app.update();
+            assert_eq!(app.world().resource::<CodemodVfxState>().dust.len(), 384);
+            assert_eq!(
+                app.world().resource::<Assets<StandardMaterial>>().len(),
+                384
+            );
+            app.update();
+            assert!(app.world().resource::<CodemodVfxState>().dust.running());
+            for _ in 0..3 {
+                app.update();
+            }
+            assert!(!app.world().resource::<CodemodVfxState>().dust.running());
+        }
+        emit(1.0);
+        let bridge = app.world().resource::<Phase2aBridge>();
+        bridge.apply_action(Phase2aAction::Scope(ScopeEvent::OwnerRetired {
+            owner: owner("dust", 1),
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![],
+            released: vec![],
+        }));
+        app.update();
+        assert!(!app.world().resource::<CodemodVfxState>().dust.running());
     }
 
     #[test]

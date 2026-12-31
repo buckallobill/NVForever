@@ -412,3 +412,243 @@ end
     // Unload triggers `on_shutdown` which verifies `wrong-stage` guard.
     assert!(h.unload("p2b1-lifecycle").unwrap());
 }
+
+#[test]
+fn dust_rejects_invalid_inputs_and_discards_failed_callbacks() {
+    for api in ["0.4", "0.4.1"] {
+        check_dust_callbacks(api);
+    }
+}
+
+fn check_dust_callbacks(api: &str) {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "dust-test",
+        api,
+        "luau",
+        "luau",
+        r#""events", "vfx.draw""#,
+        r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    local puff = {pos={x=0,y=0,z=0}, vel={x=0,y=0,z=15}, color={r=1,g=0.7,b=0.4},
+                  strength=0.5, size=30, lifetime=1}
+    assert(vfx.emit_dust(puff))
+    puff.facing_light = 1
+    assert(not pcall(vfx.emit_dust, puff))
+    puff.facing_light = false
+    puff.strength = 2
+    assert(vfx.emit_dust(puff) == nil)
+    puff.strength, puff.growth, puff.facing_light = 0.5, 6, true
+    assert(vfx.emit_dust(puff))
+    puff.wind = -1
+    assert(vfx.emit_dust(puff) == nil)
+    puff.strength, puff.wind = 0, 1
+    assert(vfx.emit_dust(puff))
+    if first then first = false error("cancel") end
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let effects = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    h.set_phase2a_host(effects.clone()).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(effects.actions().is_empty());
+    h.gameplay_stage(&mut game, Some(0.016));
+    use crate::phase2a::{Phase2aAction, Phase2aCommand};
+    let puffs: Vec<_> = effects
+        .actions()
+        .into_iter()
+        .filter_map(|a| match a {
+            Phase2aAction::Command(Phase2aCommand::EmitDust {
+                motion,
+                facing_light,
+                ..
+            }) => Some((motion, facing_light)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        puffs,
+        [
+            (None, false),
+            (
+                Some(crate::phase2a::PuffMotion {
+                    growth: 6.0,
+                    wind: 0.24,
+                    rise: 0.0,
+                    drag: 2.3,
+                    swirl: 0.0,
+                    camera_fade: 0.0,
+                }),
+                true
+            )
+        ],
+        "what is left out keeps the plain puff's value"
+    );
+}
+
+#[test]
+fn dust_requires_draw_permission_and_api_04() {
+    for api in ["0.3", "0.3.1", "0.4", "0.4.1"] {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = if matches!(api, "0.3" | "0.3.1") {
+            "assert(vfx.emit_dust == nil)"
+        } else {
+            r#"
+local ok, err = vfx.emit_dust({
+    pos={x=0,y=0,z=0}, vel={x=1,y=0,z=2}, color={r=1,g=1,b=1},
+    strength=1, size=4, lifetime=1,
+})
+assert(not ok and err.code == "denied")
+"#
+        };
+        let pkg = script_pkg(tmp.path(), "dust-gate", api, "luau", "luau", "", src);
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        host()
+            .load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+    }
+}
+
+#[test]
+fn crosshair_reads_and_holds_use_separate_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "hud-read",
+        "0.4",
+        "luau",
+        "luau",
+        r#""ui.overlay""#,
+        r#"
+function on_init()
+    assert(hud_overlay.crosshair().visible == false)
+    local ok, err = hud_overlay.hide_crosshair()
+    assert(ok == nil and err.code == "denied")
+    ok, err = input.hold_fire()
+    assert(ok == nil and err.code == "denied")
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    host()
+        .load_package_in_game(&pkg, tmp.path(), None, &mut world.game())
+        .unwrap();
+}
+
+#[test]
+fn crosshair_visibility_comes_from_the_adapter_only_with_ui_permission() {
+    struct Visible;
+    impl crate::phase2b::Phase2bHost for Visible {
+        fn crosshair_visible(&self) -> bool {
+            true
+        }
+        fn apply_action(&self, _: crate::phase2b::Phase2bAction) {}
+    }
+    let mut h = host();
+    h.set_phase2b_host(Arc::new(Visible)).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    for (id, permissions, check) in [
+        ("hud-visible", r#""ui.overlay""#, "assert(mark.visible == true)"),
+        ("hud-denied", r#""input.bind""#, r#"assert(mark == nil and err.code == "denied")"#),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = format!("function on_init() local mark, err = hud_overlay.crosshair() {check} end");
+        let pkg = script_pkg(tmp.path(), id, "0.4", "luau", "luau", permissions, &source);
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    }
+}
+
+#[test]
+fn warned_events_still_publish_legacy_input_blocks_and_releases() {
+    use crate::phase2b::{Phase2bCommand, RecordingPhase2bHost};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(), "block-retry", "0.3.1", "luau", "luau", r#""events", "input.bind""#,
+        r#"
+local tick = 0
+function on_init()
+    assert(input.register_action("jump_key", "Space"))
+    events.subscribe("tick")
+end
+function on_event()
+    tick += 1
+    assert(input.set_control_blocked("Activate", tick < 3))
+    assert(input.set_input_consumed("jump_key", tick < 3))
+    if tick ~= 2 then error("warn after changing input") end
+end
+"#,
+    );
+    let mut h = host();
+    let input = Arc::new(RecordingPhase2bHost::default());
+    input.set_control("Activate", Default::default());
+    let blocks = Arc::new(RecordingPhase2b1Host::default());
+    h.set_phase2b_host(input.clone()).unwrap();
+    h.set_phase2b1_host(blocks.clone()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    assert!(matches!(input.commands().as_slice(), [Phase2bCommand::RegisterAction { .. }]));
+    let _ = input.take_actions();
+    // A warned block, a successful repeat, then a warned release.
+    for expected in [true, true, false] {
+        h.gameplay_stage(&mut game, Some(0.016));
+        assert!(matches!(
+            blocks.commands().as_slice(),
+            [Phase2b1Command::SetControlBlocked { blocked, .. }] if *blocked == expected
+        ));
+        assert!(matches!(
+            input.commands().as_slice(),
+            [Phase2bCommand::ConsumeAction { consumed, .. }] if *consumed == expected
+        ));
+        let _ = blocks.take_actions();
+        let _ = input.take_actions();
+    }
+}
+
+#[test]
+fn a_mod_reads_the_hud_colour_as_it_is_now() {
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+
+function on_event()
+    local c, err = hud_overlay.color()
+    storage.set("seen", c and string.format("%g %g %g", c.r, c.g, c.b) or err.code)
+end
+"#;
+    let seen = |id: &str, api: &str, permissions: &str| {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, api, "luau", "luau", permissions, SRC);
+        let hud = Arc::new(RecordingPhase2b1Host::default());
+        let mut h = host();
+        h.set_phase2b1_host(Arc::clone(&hud) as Arc<dyn crate::phase2b1::Phase2b1Host>)
+            .unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        [[1.0, 0.75, 0.25], [0.0, 1.0, 0.5]].map(|color| {
+            hud.set_hud_color(color);
+            h.gameplay_stage(&mut game, Some(0.016));
+            String::from_utf8(h.snapshot()[id].storage["seen"].clone()).unwrap()
+        })
+    };
+    // The second answer is the colour the player changed to in between.
+    let all = r#""ui.overlay", "events", "save""#;
+    assert_eq!(seen("hud-colour", "0.4", all), ["1 0.75 0.25", "0 1 0.5"]);
+    assert_eq!(
+        seen("hud-colour-denied", "0.4", r#""events", "save""#),
+        ["denied", "denied"]
+    );
+}

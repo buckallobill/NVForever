@@ -44,3 +44,29 @@ under [§17 item 1](../design/code-mods.md#17-owner-decisions-items-1-7-ruled-20
 The character motion tier (API 0.4: pose and movement claims, physical rigs on living
 actors, motion kernels) is designed in [code-mods-0.4-animation](../design/code-mods-0.4-animation.md);
 its smoke example is [motion-lean](../../examples/codemods/motion-lean/README.md).
+
+### Dust puffs (API 0.4)
+
+With `vfx.draw`, call `vfx.emit_dust` in a gameplay callback at a footfall
+or after travelling a short distance. It returns `true` on success or
+`nil, err` on host rejection. Malformed Luau arguments can raise a script error.
+
+```luau
+vfx.emit_dust {
+    pos = point, vel = {x=0, y=0, z=22}, color = {r=0.62, g=0.45, b=0.27},
+    strength = 0.5, size = 32, lifetime = 1.3,
+    growth = 4, wind = 0.5, rise = 8, drag = 2, swirl = 12, camera_fade = 120,
+    facing_light = true,
+}
+```
+
+Use game units and seconds. Strength is 0–1 (zero emits nothing), size is
+positive up to 512 and lifetime is positive up to 15. Omit the last two lines
+for a plain puff. Motion options are final size multiplier (0.1–16), wind share
+(0–2), rise speed (−1000–1000), drag per second (0–20), swirl speed (0–1000)
+and near-camera fade distance (0–4096), respectively. With any motion option,
+omitted values default to 2.2, 0.24, 0, 2.3, 0 and 0. Zero drag keeps initial
+velocity. Facing light uses the camera-facing normal instead of the ground
+normal. Puffs are local and transient. Each takes three of 384 dust slots
+within the existing particle budget. Distant and excess puffs are skipped.
+Travel and seamless door crossings clear active and queued puffs.

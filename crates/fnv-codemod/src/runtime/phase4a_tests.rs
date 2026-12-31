@@ -16,7 +16,9 @@ use tempfile::tempdir;
 
 #[derive(Default)]
 struct RecordingPhase4aHost {
+    rig_refusal: Mutex<Option<crate::phase4a::RigRefusal>>,
     actions: Mutex<Vec<Phase4aAction>>,
+    clock: Mutex<Option<f64>>,
     cache: Mutex<std::collections::HashMap<(String, String), Vec<u8>>>,
 }
 
@@ -44,8 +46,20 @@ impl RecordingPhase4aHost {
 }
 
 impl Phase4aHost for RecordingPhase4aHost {
+    fn check_rig_command(
+        &self,
+        _owner: &crate::modifiers::OwnerScope,
+        _command: &crate::phase4a::RigCommand,
+    ) -> Result<(), crate::phase4a::RigRefusal> {
+        self.rig_refusal.lock().unwrap().map_or(Ok(()), Err)
+    }
+
     fn apply_actions(&self, actions: &[Phase4aAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
+    }
+
+    fn draw_clock(&self) -> Option<f64> {
+        *self.clock.lock().unwrap()
     }
 
     fn read_cache_file(&self, mod_id: &str, name: &str) -> Result<Option<Vec<u8>>, String> {
@@ -151,6 +165,7 @@ fn wit_v04_mirror_is_byte_identical() {
         "deps/api-0.1.0/world.wit",
         "deps/api-0.2.0/world.wit",
         "deps/api-0.3.0/world.wit",
+        "deps/api-0.3.1/world.wit",
     ] {
         let schema = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(file)).unwrap();
         let sdk = std::fs::read(root.join("../nvforever-codemod/wit-v04").join(file)).unwrap();
@@ -159,7 +174,7 @@ fn wit_v04_mirror_is_byte_identical() {
             "wit-v04/{file} SDK mirror must be byte-identical"
         );
     }
-    // The frozen packages under deps/ are the released ones.
+    // Each dependency must match its canonical API package.
     for (dep, released) in [
         (
             "deps/api-0.1.0/world.wit",
@@ -173,11 +188,55 @@ fn wit_v04_mirror_is_byte_identical() {
             "deps/api-0.3.0/world.wit",
             "../../schemas/codemod/wit-v03/world.wit",
         ),
+        (
+            "deps/api-0.3.1/world.wit",
+            "../../schemas/codemod/wit-v031/world.wit",
+        ),
     ] {
         let copy = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(dep)).unwrap();
         let original = std::fs::read(root.join(released)).unwrap();
         assert_eq!(copy, original, "{dep} must match {released}");
     }
+}
+
+#[test]
+fn luau_maps_every_import_of_the_v04_guest_world() {
+    let wit = include_str!("../../../../schemas/codemod/wit-v04/world.wit");
+    let bindings = include_str!("../../luau-host/src/lib.rs");
+    let (_, guest) = wit.split_once("world code-mod-v04 {").unwrap();
+    for line in guest.lines().take_while(|line| *line != "}") {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("import ")
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            let mapping = format!(
+                "\"nvforever:api/{name}@0.4.0\": nvforever_codemod::v04::{}",
+                name.replace('-', "_")
+            );
+            assert!(
+                bindings.contains(&mapping),
+                "missing Luau mapping for {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn existing_motion_component_needs_no_dust_permission() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-legacy", "0.4", ALL_PERMS);
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let motion = Arc::new(RecordingPhase4aHost::default());
+    host.set_phase4a_host(motion.clone()).unwrap();
+    let other = Arc::new(crate::phase2a::RecordingPhase2aHost::default());
+    host.set_phase2a_host(other.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(motion.commands().len(), 3);
+    assert!(other.actions().is_empty());
 }
 
 #[test]
@@ -205,6 +264,12 @@ fn claims_reach_the_bridge_and_both_stages_round_trip() {
         }
     ));
     assert_eq!(host.motion_mods(), ["m1-main"]);
+    let data = host.mods[0].motion.as_mut().unwrap().store.data_mut();
+    assert_eq!(v04::motion_types::Host::draw_clock(data), 0.0);
+    *rec.clock.lock().unwrap() = Some(12.25);
+    assert_eq!(v04::motion_types::Host::draw_clock(data), 12.25);
+    let gameplay = host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert_eq!(v04::motion_types::Host::draw_clock(gameplay), 0.0);
 
     let mut first = frame(0x14, [100.0, 0.0, -4.0]);
     first.events = vec![AnimEvent::Jump, AnimEvent::Land(300.0)];
@@ -546,7 +611,7 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     // The file the fixture reads at init, as the test host gives it.
     std::fs::create_dir_all(pkg.folder().join("data")).unwrap();
     std::fs::write(pkg.folder().join("data/clip.bin"), [7u8; 42]).unwrap();
-    let (mut host, _rec, _fixture) = load(tmp.path(), &pkg);
+    let (mut host, rec, _fixture) = load(tmp.path(), &pkg);
     assert!(host.start_motion_capture());
     let first = host
         .motion_prepare(
@@ -558,8 +623,10 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
         .unwrap();
     let mut next = frame(0x14, [0.0; 3]);
     next.state = first.outputs[0].state.clone();
-    host.motion_prepare("m1-replay", 0.5, vec![next], BUDGET)
-        .unwrap();
+    let refusal = crate::phase4a::RigRefusal::Suspended(crate::phase4a::SuspendReason::Dialogue);
+    *rec.rig_refusal.lock().unwrap() = Some(refusal);
+    let second = host.motion_prepare("m1-replay", 0.5, vec![next], BUDGET).unwrap();
+    assert!(second.rig.is_empty(), "refused set-modes stops the fixture's follow-up writes");
     host.pose_finalize(
         "m1-replay",
         0.5,
@@ -575,7 +642,9 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
     let capture = host.finish_motion_capture().unwrap();
     assert!(!host.motion_capturing());
     assert_eq!(capture.calls.len(), 3);
-    assert!(capture.calls[0].answers.is_empty(), "the fixture asks the host nothing while preparing");
+    use crate::motion_capture::Answer;
+    assert_eq!(capture.calls[0].answers, vec![Answer::RigCommand(Ok(())); 3]);
+    assert_eq!(capture.calls[1].answers, [Answer::RigCommand(Err(refusal))]);
     let capture = crate::motion_capture::Capture::from_bytes(&capture.to_bytes().unwrap()).unwrap();
 
     let replay = |capture: &crate::motion_capture::Capture| {
@@ -590,6 +659,28 @@ fn a_capture_replays_on_a_fresh_instance_without_a_game() {
         fresh.replay_motion(capture, BUDGET)
     };
     let report = replay(&capture);
+    assert!(report.reproduced(), "{report:?}");
+    assert_eq!((report.missed_answers, report.unused_answers), (0, 0));
+
+    // MissingRig also stops this fixture's follow-up writes, so losing a
+    // taped refusal can leave the output digest unchanged.
+    let mut missing = capture.clone();
+    missing.calls[1].answers.clear();
+    let report = replay(&missing);
+    assert_eq!((report.matched, report.missed_answers), (3, 1));
+    assert!(!report.reproduced());
+    let mut extra = capture.clone();
+    extra.calls[1].answers.push(Answer::RigCommand(Ok(())));
+    let report = replay(&extra);
+    assert_eq!((report.matched, report.unused_answers), (3, 1));
+    assert!(!report.reproduced());
+
+    let mut legacy = capture.clone();
+    legacy.version = 1;
+    legacy.calls.truncate(1);
+    legacy.calls[0].answers.clear();
+    let legacy = crate::motion_capture::Capture::from_bytes(&legacy.to_bytes().unwrap()).unwrap();
+    let report = replay(&legacy);
     assert!(report.reproduced(), "{report:?}");
     assert_eq!((report.missed_answers, report.unused_answers), (0, 0));
 
@@ -653,6 +744,27 @@ fn motion_workers_split_a_call_and_match_one_instance() {
             })
             .collect();
         let pose = host.pose_finalize(id, 0.5, posts, BUDGET).unwrap();
+        if instances > 1 {
+            // The fixture emits one invalid output per invocation, so splitting
+            // a recorded batch would change the number of refused outputs.
+            assert!(host.start_motion_capture());
+            let captured = host.motion_prepare(id, 0.5, frames(), BUDGET).unwrap();
+            assert_eq!(captured.refused, [OutputError::UnknownActor(0x99)]);
+            let tape = host.finish_motion_capture().unwrap();
+            let report = host.replay_motion(&tape, BUDGET);
+            assert!(report.reproduced(), "{report:?}");
+            assert_eq!((report.missed_answers, report.unused_answers), (0, 0));
+
+            let old = host.session_epoch();
+            host.restore(Default::default()).unwrap();
+            let gameplay = host.scope_owner(id, TierKind::Gameplay).unwrap();
+            assert_ne!(gameplay.session, old);
+            let module = &host.mods[0];
+            for (index, tier) in module.motion.iter().chain(&module.motion_workers).enumerate() {
+                let expected = gameplay.with_tier(TierKind::Motion).with_worker(index as u8);
+                assert_eq!(tier.store.data().scope.owner, expected);
+            }
+        }
         (
             instances,
             format!("{:?}", out.outputs),

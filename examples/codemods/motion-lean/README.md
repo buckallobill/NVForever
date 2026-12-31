@@ -10,7 +10,8 @@ The smallest complete use of the code-mod API 0.4 motion tier
   that velocity. The lean and the last velocity are the per-actor state the host keeps.
   The frame's ground sample says whether the player stands on the ground.
 - **Motion instance, `on-pose-finalize`:** takes the game's own pose and turns the spine
-  bones (names containing `Spine`) by the lean, writing only those bones.
+  bones (names containing `Spine`) by the lean, writing only those bones. It also reads
+  `draw_clock` and logs once that it advances.
 
 It shows the player in third person only; in first person the body it poses is not
 drawn.

@@ -197,15 +197,22 @@ enum ScopeAction {
     Scope(ScopeEvent),
 }
 
+const MAX_TRANSACTION_ACTIONS: usize = 4096;
+
 type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
 /// Changes staged by one guest call. Commit publishes the events; rollback
 /// restores the registries and drops the events.
 #[derive(Default)]
 struct Transaction {
+    callback_failed: bool,
     weather: crate::surface_weather::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    overflow_reported: bool,
+    // Actions before this index belong to completed callbacks in the same batch.
+    callback_start: usize,
+    staged_parts: BTreeMap<HandleToken, crate::phase2d::PartAngles>,
     staged_state_sets: BTreeSet<(String, String)>,
     staged_state_deletes: BTreeSet<(String, String)>,
     staged_entities: BTreeMap<HandleToken, String>,
@@ -1471,6 +1478,12 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn callback_failed(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.callback_failed = true;
+        }
+    }
+
     pub(super) fn surface_request(
         &mut self,
         owner: &OwnerScope,
@@ -1495,6 +1508,12 @@ impl ScopeState {
                             phase2a.apply_action(Phase2aAction::Command(command));
                         }
                     }
+                    // Warned callbacks still publish legacy input commands. Only the two
+                    // new holds are discarded, using the same names as the play adapter.
+                    ScopeAction::Phase2b(Phase2bCommand::ConsumeControl { ref control_name, .. })
+                        if transaction.callback_failed
+                            && (control_name.trim().eq_ignore_ascii_case("gunfire")
+                                || control_name.trim().eq_ignore_ascii_case("crosshair")) => {}
                     ScopeAction::Phase2b(command) => {
                         if let Some(phase2b) = &self.phase2b {
                             phase2b.apply_action(Phase2bAction::Command(command));
@@ -1828,8 +1847,21 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn discard_dust(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.actions
+                .extract_if(tx.callback_start.., |a| {
+                    matches!(a, ScopeAction::Phase2a(Phase2aCommand::EmitDust { .. }))
+                })
+                .for_each(drop);
+        }
+    }
+
     pub(super) fn record_command(&mut self, owner: &OwnerScope, command: Phase2aCommand) {
         match self.open.get_mut(owner) {
+            Some(transaction) if matches!(&command, Phase2aCommand::EmitDust { .. }) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2a(command));
+            }
             Some(transaction) => transaction.actions.push(ScopeAction::Phase2a(command)),
             None => {
                 if let Some(phase2a) = &self.phase2a {
@@ -1840,10 +1872,10 @@ impl ScopeState {
     }
 
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        const MAX_TRANSACTION_ACTIONS: usize = 4096;
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             transaction.actions.push(action);
-        } else if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
+        } else if !transaction.overflow_reported {
+            transaction.overflow_reported = true;
             tracing::warn!(
                 "codemod[{owner}]: per-call command queue reached {MAX_TRANSACTION_ACTIONS}; \
                  dropping further commands in this call"
@@ -1899,20 +1931,91 @@ impl ScopeState {
         }
     }
 
+    /// Project a command the same way the vehicle bridge applies it. A direct
+    /// transform past the part limit is a successful no-op for the caller.
+    fn project_part(
+        parts: &mut crate::phase2d::PartAngles,
+        node: &str,
+        limits: Option<(f32, f32)>,
+    ) -> Result<f32, String> {
+        if parts.len() >= 64 && !parts.contains_key(node) {
+            return Err("part limit reached".into());
+        }
+        let previous = parts.get(node).copied().flatten();
+        if limits.is_some() && previous.is_none() && parts.values().flatten().count() >= 16 {
+            return Err("pivot limit reached".into());
+        }
+        let angle = previous.unwrap_or(0.0);
+        let next = limits.map(|(lo, hi)| crate::phase2d::pivot_angle_in_range(angle, lo, hi));
+        parts.insert(node.to_owned(), next);
+        Ok(angle)
+    }
+
+    /// Only pivot users need a snapshot. Include earlier direct writes, and
+    /// replay surviving commands if a failed audio callback invalidated it.
+    pub(super) fn reserve_pivot(
+        &mut self,
+        owner: &OwnerScope,
+        token: HandleToken,
+        node: &str,
+        limits: (f32, f32),
+    ) -> Result<f32, String> {
+        use std::collections::btree_map::Entry;
+
+        let host = self.phase2d.as_ref().ok_or("vehicle host unavailable")?;
+        let tx = self.open.get_mut(owner).ok_or("no vehicle transaction")?;
+        if tx.actions.len() >= MAX_TRANSACTION_ACTIONS {
+            return Err("command queue full".into());
+        }
+        let parts = match tx.staged_parts.entry(token) {
+            Entry::Occupied(entry) => entry.into_mut(),
+            Entry::Vacant(entry) => {
+                let commands = tx.actions.iter().filter_map(|action| match action {
+                    ScopeAction::Phase2d { command, .. } => Some(command),
+                    _ => None,
+                });
+                let spawned = commands.clone().any(|cmd| {
+                    matches!(cmd, Phase2dCommand::SpawnVehicle { token: t, .. } if *t == token)
+                });
+                let mut parts = if spawned { BTreeMap::new() } else { host.part_angles(owner, token)? };
+                for cmd in commands {
+                    match cmd {
+                        Phase2dCommand::SetPartTransform { token: t, part_name, .. } if *t == token => {
+                            let _ = Self::project_part(&mut parts, part_name, None);
+                        }
+                        Phase2dCommand::SetPivot { token: t, node, lower, upper, .. } if *t == token => {
+                            Self::project_part(&mut parts, node, Some((*lower, *upper)))?;
+                        }
+                        _ => {}
+                    }
+                }
+                entry.insert(parts)
+            }
+        };
+        Self::project_part(parts, node, Some(limits))
+    }
+
     pub(super) fn record_phase2d_command(
         &mut self,
         owner: &OwnerScope,
         command: Phase2dCommand,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(
-                owner,
-                transaction,
-                ScopeAction::Phase2d {
-                    owner: owner.clone(),
-                    command,
-                },
-            ),
+            Some(transaction) => {
+                if let Phase2dCommand::SetPartTransform { token, part_name, .. } = &command {
+                    if let Some(parts) = transaction.staged_parts.get_mut(token) {
+                        let _ = Self::project_part(parts, part_name, None);
+                    }
+                }
+                Self::push_bounded_action(
+                    owner,
+                    transaction,
+                    ScopeAction::Phase2d {
+                        owner: owner.clone(),
+                        command,
+                    },
+                );
+            }
             None => {
                 if let Some(phase2d) = &self.phase2d {
                     phase2d.apply_actions(&[Phase2dAction::Command {
@@ -2631,6 +2734,57 @@ impl TierScope {
         self.state().begin(&self.owner);
     }
 
+    // Luau recovers errors per callback. A trap still rolls back the whole audio batch.
+    pub(super) fn finish_audio_callback(&self) {
+        if let Some(tx) = self.state().open.get_mut(&self.owner) {
+            tx.callback_start = tx.actions.len();
+        }
+    }
+
+    /// A recovered Luau error ends just one callback, even in a shared audio
+    /// transaction. Keep earlier pivots and all other commands in their original order.
+    pub(super) fn discard_callback_pivots(&self, count: usize) {
+        let mut state = self.state();
+        let Some(tx) = state.open.get_mut(&self.owner) else { return };
+        let pivot = |action: &ScopeAction| matches!(
+            action,
+            ScopeAction::Phase2d { command: Phase2dCommand::SetPivot { .. }, .. }
+        );
+        let mut keep = tx.actions.iter().filter(|a| pivot(a)).count().saturating_sub(count);
+        tx.actions.retain(|action| {
+            if !pivot(action) {
+                return true;
+            }
+            if keep == 0 {
+                return false;
+            }
+            keep -= 1;
+            true
+        });
+        tx.staged_parts.clear();
+    }
+
+    /// The script host does the same for a callback that fails inside it. A guest's
+    /// function also fails here, by an error it returns or a result of the wrong type.
+    /// It has a transaction of its own, so every pivot in it is its own.
+    pub(super) fn fail_function(&self) {
+        self.discard_callback_pivots(usize::MAX);
+        let mut state = self.state();
+        state.discard_dust(&self.owner);
+        state.callback_failed(&self.owner);
+    }
+
+    /// Light and view requests are published outside the adapter action queue.
+    pub(super) fn commit_gameplay(&self) -> bool {
+        let mut state = self.state();
+        let failed = state
+            .open
+            .get(&self.owner)
+            .is_some_and(|tx| tx.callback_failed);
+        state.commit(&self.owner);
+        !failed
+    }
+
     pub(super) fn commit(&self) {
         self.state().commit(&self.owner);
     }
@@ -2833,6 +2987,12 @@ impl super::Host {
                 };
                 scope.rebind(owner, RetireReason::Restore);
             }
+            // Rig writes compare each motion store's epoch to gameplay's.
+            for tier in module.motion.iter_mut().chain(&mut module.motion_workers) {
+                let scope = &mut tier.store.data_mut().scope;
+                let owner = OwnerScope { session, ..scope.owner.clone() };
+                scope.rebind(owner, RetireReason::Restore);
+            }
         }
         Ok(())
     }
@@ -2986,6 +3146,70 @@ mod tests {
                 mode: BlendMode::Add,
                 value: 1.0,
             },
+        }
+    }
+
+    #[test]
+    fn dropped_puffs_warn_once_per_transaction() {
+        use crate::phase2a::{ParticleEmitterSpec, Rgb, VfxAnchor};
+
+        let note = include_str!("../../../../docs/spec-notes/codemod-dust.md");
+        assert!(note.contains("warns once per transaction"));
+        assert!(!note.contains("once per callback"));
+
+        let state = ScopeState::new(Box::<RecordingScopeAdapter>::default());
+        let m = owner(1);
+        let scope = TierScope::new(Arc::new(Mutex::new(state)), m.clone());
+        let puff = Phase2aCommand::EmitDust {
+            owner: m.clone(),
+            spec: ParticleEmitterSpec {
+                anchor: VfxAnchor::World([0.0; 3]),
+                velocity: [0.0; 3],
+                spread_angle: 0.15,
+                rate: 0.0,
+                lifetime: 1.0,
+                size_start: 1.0,
+                size_end: 2.2,
+                color_start: Rgb::new(1.0, 1.0, 1.0),
+                color_end: Rgb::new(1.0, 1.0, 1.0),
+                alpha: 1.0,
+                gravity: 0.0,
+                texture: None,
+                burst_count: 1,
+                additive: false,
+                emit_radius: 0.0,
+            },
+            motion: None,
+            facing_light: false,
+        };
+        let (log, _guard) = crate::runtime::script_host_tests::capture_logs();
+        let warnings = || {
+            String::from_utf8_lossy(&log.0.lock().unwrap())
+                .matches("per-call command queue reached")
+                .count()
+        };
+        for previous in 0..2 {
+            scope.begin();
+            {
+                let mut state = scope.state();
+                for _ in 0..4096 {
+                    state.record_command(&m, puff.clone());
+                }
+            }
+            assert_eq!(warnings(), previous);
+            // Sound start, stop and tick can all overflow the same transaction.
+            for callback in 0..3 {
+                if callback != 0 {
+                    scope.finish_audio_callback();
+                }
+                let mut state = scope.state();
+                for _ in 0..100 {
+                    state.record_command(&m, puff.clone());
+                }
+                assert_eq!(state.open[&m].actions.len(), 4096);
+                assert_eq!(warnings(), previous + 1);
+            }
+            scope.rollback();
         }
     }
 

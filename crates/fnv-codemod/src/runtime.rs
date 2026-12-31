@@ -244,6 +244,15 @@ impl ResourceLimiter for Limits {
 /// The bytes a mod's gameplay tier hands its visual tier (`visual-share`).
 type VisualShare = Arc<Mutex<Option<Vec<u8>>>>;
 
+/// A guest may drain the light once in its tick. Only publish the drain on success.
+#[derive(Default, PartialEq, Eq)]
+enum LightTick {
+    #[default]
+    Closed,
+    Ready,
+    Taken,
+}
+
 struct Data {
     id: String,
     time: GameTime,
@@ -269,6 +278,7 @@ struct Data {
     extensions: extensions::State,
     in_hook: bool,
     in_shutdown: bool,
+    light_tick: LightTick,
     in_audio_decide: bool,
     audio_hook_registered: bool,
     audio_hook_categories: std::collections::BTreeSet<String>,
@@ -496,7 +506,7 @@ pub struct Host {
     mods: Vec<RunningMod>,
     pending_box_purges: Vec<InstanceIdentity>,
     registry: Registry,
-    call_stack: Vec<usize>,
+    call_stack: Vec<ActiveCall>,
     interop_call_stack: Vec<String>,
     interop_root_caller: Option<String>,
     saved: BTreeMap<String, CodeModSaveState>,
@@ -526,6 +536,11 @@ pub struct Host {
     motion_workers: usize,
 }
 
+struct ActiveCall {
+    index: usize,
+    view: Option<bool>,
+}
+
 /// Owns the host borrow while a store runs. The active frame always ends
 /// before the caller handles a guest error or disposes of the store.
 struct CallFrame<'a> {
@@ -534,8 +549,19 @@ struct CallFrame<'a> {
 
 impl<'a> CallFrame<'a> {
     fn new(host: &'a mut Host, index: usize) -> Self {
-        host.call_stack.push(index);
+        host.call_stack.push(ActiveCall { index, view: None });
         Self { host }
+    }
+
+    fn commit_view(&mut self, game: Option<&mut Game<'_>>) {
+        let calls = &mut self.host.call_stack;
+        if let (Some(game), Some(first)) = (game, calls.last().and_then(|c| c.view)) {
+            game.gaps.view_request = Some(first);
+            // A nested success supersedes every earlier request on this stack.
+            for call in calls {
+                call.view = None;
+            }
+        }
     }
 }
 
@@ -665,7 +691,38 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v04 = v04_linker(script_engine)?;
+        let mut script_linker_v04 = v04_linker(script_engine)?;
+        // These are private to the bundled interpreter. Recovered Luau errors otherwise look
+        // like successful returns, and a script can also log a warning on success.
+        script_linker_v04.root().func_wrap(
+            "discard-dust",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                let scope = &store.data().scope;
+                scope.state().discard_dust(&scope.owner);
+                Ok(())
+            },
+        )?;
+        script_linker_v04.root().func_wrap(
+            "discard-callback-pivots",
+            |store, (count,): (u32,)| {
+                store.data().scope.discard_callback_pivots(count as usize);
+                Ok(())
+            },
+        )?;
+        script_linker_v04.root().func_wrap(
+            "callback-failed",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                let scope = &store.data().scope;
+                scope.state().callback_failed(&scope.owner);
+                Ok(())
+            },
+        )?;
+        script_linker_v04.root().func_wrap(
+            "camera-allowed",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                Ok((store.data().permissions.contains("script.functions"),))
+            },
+        )?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -1751,6 +1808,7 @@ impl Host {
                 extensions,
                 in_hook: false,
                 in_shutdown: false,
+                light_tick: LightTick::Closed,
                 in_audio_decide: false,
                 audio_hook_registered: false,
                 audio_hook_categories: std::collections::BTreeSet::new(),
@@ -1766,8 +1824,10 @@ impl Host {
             TierKind::Visual => VISUAL_HOSTCALL_FUEL,
         });
         store.set_fuel(INIT_FUEL)?;
+        // A component start function can call gameplay imports before init.
+        let mut frame = CallFrame::new(self, start.identity.index);
         let instance = bridge.drive(
-            self,
+            frame.host,
             game.as_deref_mut(),
             pre.instance_pre().instantiate_async(&mut store),
         )?;
@@ -1832,7 +1892,6 @@ impl Host {
             .get_func(&mut store, "on-config-changed")
             .map(|f| f.typed(&store))
             .transpose()?;
-        let mod_index = start.identity.index;
         let game_loaded = instance
             .get_func(&mut store, "on-game-loaded")
             .map(|f| f.typed::<(), ()>(&store))
@@ -1875,21 +1934,17 @@ impl Host {
         };
         store.data_mut().init = true;
         store.data().scope.begin();
-        let outcome = {
-            let frame = CallFrame::new(self, mod_index);
-            bridge.drive(frame.host, game, async {
-                if let Some(files) = start.scripts {
-                    if let Err(message) = script_host::prepare(&instance, &mut store, files).await?
-                    {
-                        return Ok(Err(message));
-                    }
+        let outcome = bridge.drive(frame.host, game.as_deref_mut(), async {
+            if let Some(files) = start.scripts {
+                if let Err(message) = script_host::prepare(&instance, &mut store, files).await? {
+                    return Ok(Err(message));
                 }
-                if start.check_only {
-                    return Ok(Ok(()));
-                }
-                bindings.call_init(&mut store).await
-            })
-        };
+            }
+            if start.check_only {
+                return Ok(Ok(()));
+            }
+            bindings.call_init(&mut store).await
+        });
         store.data_mut().init = false;
         if let Some(state) = &mut store.data_mut().visual_state {
             state.end_call();
@@ -1898,7 +1953,7 @@ impl Host {
             bail!("guest init: {message}");
         }
         ensure!(
-            call_function.is_some() || !self.registry.has_mod(mod_index),
+            call_function.is_some() || !frame.host.registry.has_mod(start.identity.index),
             "guest registered functions without a call-function export"
         );
         ensure!(
@@ -1908,6 +1963,7 @@ impl Host {
         // Init succeeded: publish its staged scope changes. A store dropped
         // from here on without an explicit reason is a host-drop backstop.
         store.data().scope.commit();
+        frame.commit_view(game);
         store.data_mut().scope.reason = ownership::RetireReason::Dropped;
         Ok(Tier {
             store,
@@ -2098,6 +2154,7 @@ impl Host {
                 )?;
                 if res.0.is_ok() {
                     tier.store.data().scope.commit();
+                    running.frame.commit_view(game.as_deref_mut());
                 } else {
                     tier.store.data().scope.rollback();
                 }
@@ -2205,6 +2262,7 @@ impl Host {
                 extensions: extensions::State::default(),
                 in_hook: false,
                 in_shutdown: false,
+                light_tick: LightTick::Closed,
                 in_audio_decide: false,
                 audio_hook_registered: false,
                 audio_hook_categories: std::collections::BTreeSet::new(),
@@ -2841,6 +2899,17 @@ impl Host {
         self.begin_frame(time);
     }
 
+    /// Keep the native light timing when no gameplay guest can take the toggle.
+    pub fn accepts_light_input(&self) -> bool {
+        self.mods
+            .iter()
+            .filter_map(|m| m.gameplay.as_ref())
+            .any(|tier| {
+                let data = tier.store.data();
+                data.api >= ApiVersion::V04 && data.permissions.contains("input.bind")
+            })
+    }
+
     pub fn gameplay_active(&self, id: &str) -> bool {
         self.loaded.read().unwrap().contains_key(id)
     }
@@ -2992,7 +3061,18 @@ impl Host {
             ));
         }
         let Some(kind) = kind else {
-            return match game.invoke_gameplay_extender(name, ctx, &args) {
+            // Use the game's own argument checks. Keep a guest's successful request
+            // private until its frame commits, even if it repeats the pending value.
+            let previous = game.gaps.view_request;
+            let result = game.invoke_gameplay_extender(name, ctx, &args);
+            if let (Some(call), true, Some(Ok(_))) = (
+                self.call_stack.last_mut(),
+                name.eq_ignore_ascii_case("ToggleFirstPerson"),
+                &result,
+            ) {
+                call.view = std::mem::replace(&mut game.gaps.view_request, previous);
+            }
+            return match result {
                 Some(result) => result.map_err(GuestError::from),
                 None => Err(GuestError::new(
                     types::ErrorCode::NotFound,
@@ -3014,7 +3094,7 @@ impl Host {
         ctx: &Ctx,
         args: Vec<XVal>,
     ) -> std::result::Result<XVal, GuestError> {
-        if self.call_stack.len() >= 8 || self.call_stack.contains(&index) {
+        if self.call_stack.len() >= 8 || self.call_stack.iter().any(|c| c.index == index) {
             return Err(GuestError::new(
                 types::ErrorCode::Denied,
                 "code-mod function re-entry denied",
@@ -3044,6 +3124,7 @@ impl Host {
                 Some(game),
                 GuestCall::Function {
                     id,
+                    returns: signature.returns,
                     args: &args,
                     context: &context,
                 },
@@ -3052,14 +3133,7 @@ impl Host {
         let bridge::GuestOutput::Function(value) = returned else {
             unreachable!("function result");
         };
-        let value = bridge::from_wit(value.map_err(GuestError::from)?);
-        if !signature.returns.accepts(&value) {
-            return Err(GuestError::new(
-                types::ErrorCode::WrongType,
-                "code-mod return value does not match its signature",
-            ));
-        }
-        Ok(value)
+        value
     }
 
     fn purge_faulted_boxes(&mut self, game: Option<&mut Game<'_>>) {
@@ -3123,7 +3197,7 @@ impl Host {
                 0,
             );
         };
-        if self.call_stack.contains(&target_index) {
+        if self.call_stack.iter().any(|c| c.index == target_index) {
             return (
                 Err(gameplay::error(
                     ErrorCode::Denied,
@@ -3248,6 +3322,7 @@ impl Host {
                 }
                 tier.store.data().scope.commit();
                 module.gameplay = running.tier.take();
+                running.frame.commit_view(game);
                 (Ok(bytes), used)
             }
             Ok(bridge::GuestOutput::InteropCall(Err(guest_err))) => {
@@ -3330,12 +3405,31 @@ impl Host {
             let bridge = tier.store.data().bridge.clone();
             tier.store.data_mut().in_hook = matches!(call, GuestCall::Hook(..));
             tier.store.data_mut().in_shutdown = matches!(call, GuestCall::Shutdown);
+            if is_tick
+                && tier.store.data().api >= ApiVersion::V04
+                && tier.store.data().permissions.contains("input.bind")
+                && game
+                    .as_deref()
+                    .is_some_and(|g| !g.is_dead(fnv_sim::FormId::PLAYER_REF))
+            {
+                tier.store.data_mut().light_tick = LightTick::Ready;
+            }
             tier.store.data().scope.begin();
             let result = bridge.drive(running.frame.host, game.as_deref_mut(), call.run(tier));
             tier.store.data_mut().in_hook = false;
             tier.store.data_mut().in_shutdown = false;
+            let light_tick = std::mem::take(&mut tier.store.data_mut().light_tick);
             let result = result?;
-            tier.store.data().scope.commit();
+            if !tier.store.data().scope.commit_gameplay() {
+                return Ok(result);
+            }
+            running.frame.commit_view(game.as_deref_mut());
+            if light_tick == LightTick::Taken {
+                let data = tier.store.data();
+                if let Some(input) = data.phase2b_host() {
+                    input.commit_light_toggle(&data.scope.owner);
+                }
+            }
             Ok(result)
         });
         let used = budget - tier.store.get_fuel()?;
@@ -3506,6 +3600,7 @@ impl Host {
                                 let (decisions,) = Bridge::without_game(
                                     func.call_async(&mut tier.store, (batch,)),
                                 )?;
+                                tier.store.data().scope.finish_audio_callback();
                                 for (slot, raw_dec) in
                                     matching_indices.into_iter().zip(decisions)
                                 {
@@ -3524,6 +3619,7 @@ impl Host {
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
+                            tier.store.data().scope.finish_audio_callback();
                         }
                     }
                     if dt > 0.0 && dt.is_finite() {
@@ -3719,6 +3815,8 @@ mod phase2a_tests;
 
 #[cfg(test)]
 mod phase2b_tests;
+#[cfg(test)]
+mod camera_pov_tests;
 #[cfg(test)]
 mod phase2b1_tests;
 #[cfg(test)]

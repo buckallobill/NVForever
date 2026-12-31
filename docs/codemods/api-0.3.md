@@ -71,7 +71,7 @@ Validate dependency graphs offline with `fnvtool codemod check-graph`.
 | `ui-menus` | `ui_menus` | `v03::ui_menus` |
 | `world-sim` | `world_sim` | `v03::world_sim` |
 | `events-v03` | `events_v03` | `v03::events_v03` |
-| `pad-input` | not yet (needs a Luau host rebuild) | `v03::pad_input` |
+| `pad-input` | `input.pad_active`, `input.pad_axis` | `v03::pad_input` |
 | `player-facing` | not yet (needs a Luau host rebuild) | `v03::player_facing` |
 | `visual-share` | not yet (needs a Luau host rebuild) | `v03::visual_share` |
 
@@ -343,3 +343,20 @@ See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L236
   package LIP and channels to a map of channel names to targets. Set jaw to a
   target for an amplitude-only fallback without a LIP. Optional fade_ms blends
   facial weights at the ends (0–5000 ms). Explicit weights take priority.
+
+### Controller input and perspective
+
+With `input.bind`, use `if input.pad_active() then local x = input.pad_axis("right-x") end`.
+The axes are `left-x`, `left-y`, `right-x`, `right-y` (−1 to 1 after dead zones,
+up positive), `left-trigger` and `right-trigger` (0 to 1). When the controller
+is inactive the engine reports false and zero. Mouse movement is separate.
+
+With `script.functions` and `game.write`, save `local old = camera.get_pov()`
+before calling `camera.set_pov("third")`. Restore with
+`if old then camera.set_pov(old) end` when the scene ends. Only `"first"` and
+`"third"` are valid. The getter returns the last player view the engine sent
+to scripts. It ignores conversation zoom and orbit, so a close-up can hide
+the player while `camera.get_pov()` still returns `"third"`.
+A refused request returns false and an unavailable read gives nil.
+Calling `ToggleFirstPerson` through `script.call` also requires both permissions.
+The existing `script.call("IsPC1stPerson")` still needs only `game.write`.

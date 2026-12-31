@@ -6188,10 +6188,7 @@ mod tests {
         assert!((chance_of(&cf, &gun, [0.0; 3], Some(2.0)) - (near + 10.0)).abs() < 1e-3);
     }
 
-    /// #9286: VATS mode entered with the gun still away marks at the chance its shots roll
-    /// once the gun is out: the cone is set with the weapon away, a crippled arm included.
-    #[test]
-    fn the_marking_chance_with_the_weapon_away_is_the_rolled_chance() {
+    pub(super) fn rifle_app() -> (App, InHand) {
         use crate::{combat::{CasingFx, CombatStats, PlayerLimbs, ShotFired}, sfx::ScaledSound, sim::test_world};
         use bevy::ecs::system::RunSystemOnce;
 
@@ -6260,6 +6257,14 @@ mod tests {
         assert_eq!(app.world().resource::<Combat>().vats_cone, None);
 
         let gun = InHand { id: GUN, reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 0.0, skill: 35.0, hit: HitTuning::default(), special: None };
+        (app, gun)
+    }
+
+    /// #9286: VATS mode entered with the gun still away marks at the chance its shots roll
+    /// once the gun is out: the cone is set with the weapon away, a crippled arm included.
+    #[test]
+    fn the_marking_chance_with_the_weapon_away_is_the_rolled_chance() {
+        let (mut app, gun) = rifle_app();
         let head = Spot { point: [653.0, 0.0, 112.0], part: "Head".into(), base: 30.0, size: 0.89, ..Default::default() };
         let eye = [0.0, 0.0, 112.0];
 
