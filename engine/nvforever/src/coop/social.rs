@@ -412,10 +412,10 @@ impl GameRule for Companions {
                 actor
             }
             C::Stimpak { actor, item } | C::Spent { actor, item, .. } if item_ok(item) => actor,
-            C::InvOpen { actor } => actor,
+            C::InvOpen { actor, .. } => actor,
             // The moves are of at least one and of items the game has: what the companion
             // holds and what it may be given is the host's game's to judge.
-            C::InvMoves { actor, moves }
+            C::InvMoves { actor, moves, .. }
                 if !moves.is_empty()
                     && moves.len() <= fnv_game::coop_companions::MOVES_MAX
                     && moves.iter().all(|&(item, count, _)| count >= 1 && item_ok(item)) =>
@@ -589,6 +589,15 @@ pub(super) fn host_rules(open: Open) -> Actions {
     a
 }
 
+/// Leave only unsent pack moves for the guest to reverse on departure.
+fn disconnected(tables: &mut Tables) {
+    use nvf_play::coop_companions::Msg as Companion;
+    tables.actions_out.retain(|(_, kind, blob)| {
+        *kind == game::COMPANION && matches!(Companion::decode(blob), Some(Companion::InvMoves { .. }))
+    });
+    tables.reset_companion_pack = !tables.actions_out.is_empty();
+}
+
 // The Party system can be absent for several pumps while a world loads.
 fn retire_party_actions(tables: &mut Tables, started_over: &[u8]) {
     tables.actions_in.retain(|(from, _, game_id, _)| *game_id != game::PARTY || !started_over.contains(from));
@@ -649,7 +658,10 @@ pub(super) fn pump(
         // Left, closed or dropped: over for the tables open here too (`Tables::over`).
         coop.restarts.clear();
         if tables.on || !tables.over {
+            let queued = std::mem::take(&mut tables.actions_out);
             *tables = Tables::default();
+            tables.actions_out = queued;
+            disconnected(&mut tables);
             tables.over = true;
         }
         return;
@@ -718,7 +730,7 @@ pub(super) fn pump(
         tables.spots = spots;
     }
     if !on {
-        tables.actions_out.clear();
+        disconnected(&mut tables);
         return;
     }
     // A game that started again, on every game in the session: here, and from the host to
@@ -740,6 +752,16 @@ pub(super) fn pump(
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
     for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+        let pack_paused = (coop.ended || coop.host_lost)
+            && g == game::COMPANION
+            && matches!(nvf_play::coop_companions::Msg::decode(&blob), Some(nvf_play::coop_companions::Msg::InvMoves { .. }));
+        if !host && g == game::COMPANION
+            && (pack_paused || tables.reset_companion_pack || !matches!(coop.leaving, super::leave::Leaving::No))
+        {
+            // Leave unsent moves for the guest to undo before it forgets the old pack.
+            tables.actions_out.push((table, g, blob));
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -754,13 +776,13 @@ pub(super) fn pump(
         if !host && g == game::PARTY && !tables.mechanism_peers.contains(&0) && matches!(PartyMsg::decode(&blob), Some(PartyMsg::Mechanism { .. })) {
             continue;
         }
-        let outgoing = Action { game: g, from, table, blob };
-        let Some(item) = outgoing.encode() else {
-            warn!("co-op actions: an action of game {g} is too long to send");
-            continue;
-        };
+        let action = Action { game: g, from, table, blob };
         // Listen to Conversation's messages go to the guests that agreed to it.
         if host && g == game::LISTEN {
+            let Some(item) = action.encode() else {
+                warn!("co-op actions: an action of game {g} is too long to send");
+                continue;
+            };
             for &guest in tables.listen_peers.iter().filter(|&&p| p != 0) {
                 if !link.send_reliable(Some(guest), item.clone()) {
                     warn!("co-op actions: player {}'s stream refused an action of game {g} (full)", guest + 1);
@@ -768,30 +790,33 @@ pub(super) fn pump(
             }
             continue;
         }
-        // A party-mode answer is for the one guest it names (its items are its own), and so
-        // is a chat part: the host sends each negotiated player its own copy (`nvf_play::coop_chat`).
-        let to = (host && (g == game::PARTY || g == game::CHAT)).then(|| u8::try_from(table).ok()).flatten();
+        // Older guests also act on companion replies addressed to somebody else.
+        let to = action_target(host, g, table);
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
-        let sent = if host && g == game::PARTY && nvf_play::coop_party::is_blast(&outgoing.blob) {
+        if host && g == game::PARTY && nvf_play::coop_party::is_blast(&action.blob) {
             let Some(id) = to else { continue };
+            let Some(item) = action.encode() else {
+                warn!("co-op actions: an action of game {g} is too long to send");
+                continue;
+            };
             match link.send_to_current_guest(id, item) {
-                Some(sent) => sent,
+                Some(true) => {}
                 // A known token's first pose or ping will settle this. Leave the
                 // reply where forget_quest_blast can still retire it on restart.
                 None if tables.actions_out.len() < nvf_coop::rel::MAX_UNACKED => {
-                    tables.actions_out.push((table, g, outgoing.blob));
-                    continue;
+                    tables.actions_out.push((table, g, action.blob));
                 }
-                None => false,
+                Some(false) | None => warn!("co-op actions: the stream refused an action of game {g} (full)"),
             }
-        } else {
-            link.send_reliable(to, item)
-        };
-        if !sent {
-            warn!("co-op actions: the stream refused an action of game {g} (full)");
+            continue;
         }
+        let reply_to = to.filter(|_| pack_reply(g, &action.blob));
+        send_action(&mut tables, action, |item| match reply_to {
+            Some(id) => link.send_pack_reply(id, item),
+            None => link.send_reliable(to, item),
+        });
     }
     for (id, item) in inbox {
         let Some(a) = Action::decode(&item) else { continue };
@@ -869,6 +894,41 @@ fn mechanism_sender(coop: &Coop, from: u8) -> bool {
     })
 }
 
+/// A failed wheel command with zero info looks like a pack error.
+pub(super) fn pack_reply(kind: u8, blob: &[u8]) -> bool {
+    use nvf_play::coop_companions::{Answer, Msg as C};
+    kind == game::COMPANION && matches!(C::decode(blob), Some(
+        C::InvRefused { .. } | C::InvList { .. } | C::Answer { info: 0, answer: Answer::Refused(_), .. }
+    ))
+}
+
+fn send_action(tables: &mut Tables, action: Action, send: impl FnOnce(Vec<u8>) -> bool) {
+    use nvf_play::coop_companions::Msg as Companion;
+    let g = action.game;
+    let Some(item) = action.encode() else {
+        warn!("co-op actions: an action of game {g} is too long to send");
+        return;
+    };
+    if send(item) {
+        return;
+    }
+    // A guest has just one stream. False means nothing was numbered.
+    // A host broadcast can already have reached some of its recipients.
+    if !tables.host && g == game::COMPANION && matches!(Companion::decode(&action.blob), Some(Companion::InvMoves { .. })) {
+        tables.actions_out.push((action.table, g, action.blob));
+    } else {
+        warn!("co-op actions: the stream refused an action of game {g} (full)");
+    }
+}
+
+fn action_target(host: bool, game: u8, table: u32) -> Option<u8> {
+    if host && matches!(game, game::PARTY | game::CHAT | game::COMPANION) {
+        u8::try_from(table).ok()
+    } else {
+        None
+    }
+}
+
 /// Whether the host passes a guest's action on to the other guests: not a party-mode request or
 /// a chat part (the host's alone), nor a guest's heard-stations list (only the host reads it).
 fn relays_to_guests(a: &Action) -> bool {
@@ -878,6 +938,133 @@ fn relays_to_guests(a: &Action) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn guest_with_queued_pack_page() -> (App, Vec<u8>) {
+        use nvf_coop::net::{Link, Session};
+        use nvf_coop::seam::{SharedSecret, Transport};
+        use nvf_play::coop_companions::Msg as Companion;
+        use std::net::{Ipv4Addr, SocketAddr};
+        use std::sync::mpsc::{channel, Receiver, Sender};
+
+        // A guest needs a Welcome to reach the send loop. Carry it in memory.
+        struct End(SocketAddr, Sender<(Vec<u8>, SocketAddr)>, Receiver<(Vec<u8>, SocketAddr)>);
+        impl Transport for End {
+            fn send_to(&self, bytes: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                let _ = self.1.send((bytes.to_vec(), self.0));
+                Ok(bytes.len())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                let Ok((bytes, from)) = self.2.try_recv() else { return Ok(None) };
+                buf[..bytes.len()].copy_from_slice(&bytes);
+                Ok(Some((bytes.len(), from)))
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> { Ok(self.0) }
+        }
+        let (to_host, at_host) = channel();
+        let (to_guest, at_guest) = channel();
+        let addr = |port| SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let secret = || Box::new(SharedSecret::new(7).unwrap());
+        let mut host = Session::host_on(Box::new(End(addr(1), to_guest, at_host)), secret());
+        let mut guest = Session::join_on(Box::new(End(addr(2), to_host, at_guest)), secret(), &[addr(1)], 0, "", 9);
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.id(), Some(1));
+
+        let mut coop = Coop::new(String::new());
+        coop.link = Some(Link::new(guest).unwrap());
+        let mut app = App::new();
+        app.insert_resource(coop).init_resource::<Tables>().add_systems(Update, pump);
+        let page = Companion::InvMoves { id: 1, actor: 1, moves: vec![(2, 1, true)] }.encode();
+        app.world_mut().resource_mut::<Tables>().actions_out.push((0, game::COMPANION, page.clone()));
+        (app, page)
+    }
+
+    #[test]
+    fn the_last_page_stays_local_while_the_host_is_lost_or_gone() {
+        let (mut app, page) = guest_with_queued_pack_page();
+        // A guest still has its id before the leave save starts.
+        for ended in [false, true] {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.ended = ended;
+            coop.host_lost = !ended;
+            app.update();
+            assert_eq!(app.world().resource::<Tables>().actions_out, [(0, game::COMPANION, page.clone())]);
+        }
+    }
+
+    #[test]
+    fn pump_holds_a_leaving_guests_page_even_with_room_on_the_live_link() {
+        let (mut app, page) = guest_with_queued_pack_page();
+        app.world_mut().resource_mut::<Coop>().leaving = crate::coop::leave::Leaving::Exit { since: 0.0, asked: false };
+        app.update();
+        let tables = app.world().resource::<Tables>();
+        assert!(tables.on && !tables.host && !tables.reset_companion_pack);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, page)]);
+        app.world_mut().resource_mut::<Coop>().leaving = crate::coop::leave::Leaving::No;
+        app.update();
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+    }
+
+    #[test]
+    fn a_full_guest_stream_keeps_the_page_until_one_send_succeeds_or_the_guest_leaves() {
+        use nvf_coop::rel::{Reliable, MAX_UNACKED};
+        use nvf_play::coop_companions::Msg as Companion;
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        let mut tables = Tables::default();
+        let blob = Companion::InvMoves { id: 1, actor: 1, moves: vec![(2, 1, true), (3, 2, false)] }.encode();
+        let page = Action { game: game::COMPANION, from: ANYONE, table: 0, blob: blob.clone() };
+        send_action(&mut tables, page.clone(), |item| stream.push(item));
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, blob.clone())]);
+        let (table, kind, queued) = tables.actions_out.pop().unwrap();
+        stream.acked(MAX_UNACKED as u32);
+        send_action(&mut tables, Action { table, game: kind, from: ANYONE, blob: queued }, |item| stream.push(item));
+        assert_eq!(stream.pending(), 1);
+        assert!(tables.actions_out.is_empty());
+
+        send_action(&mut tables, page, |_| false);
+        disconnected(&mut tables);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, blob)]);
+        assert!(tables.reset_companion_pack);
+    }
+
+    #[test]
+    fn leaving_keeps_only_unsent_pack_moves_for_rollback() {
+        use nvf_play::coop_companions::Msg as Companion;
+        let moves = Companion::InvMoves { id: 1, actor: 1, moves: vec![(2, 1, true)] }.encode();
+        let mut tables = Tables::default();
+        tables.actions_out.push((0, game::COMPANION, moves.clone()));
+        tables.actions_out.push((0, game::COMPANION, Companion::InvOpen { id: 1, actor: 1 }.encode()));
+        tables.actions_out.push((0, game::SOCIAL, vec![]));
+        disconnected(&mut tables);
+        assert!(tables.reset_companion_pack);
+        assert_eq!(tables.actions_out, [(0, game::COMPANION, moves)]);
+    }
+
+    #[test]
+    fn only_pack_answers_and_indistinguishable_errors_need_reply_space() {
+        use nvf_play::coop_companions::{Answer, Msg as C, Why};
+        let reply = |msg: C| pack_reply(game::COMPANION, &msg.encode());
+        assert!(reply(C::InvRefused { id: 1, actor: 7, moves: vec![(8, 1, false)] }));
+        assert!(reply(C::InvList { id: 1, refused: vec![], actor: 7, open: false, items: vec![] }));
+        assert!(reply(C::Answer { actor: 7, info: 0, answer: Answer::Refused(Why::NotYours) }));
+        assert!(!reply(C::Answer { actor: 7, info: 0, answer: Answer::Done }));
+        assert!(!reply(C::Party { led: vec![], perks: vec![] }));
+        let page = C::InvMoves { id: 1, actor: 7, moves: vec![(8, 1, false)] }.encode();
+        let item = Action { game: game::COMPANION, from: ANYONE, table: 0, blob: page }.encode().unwrap();
+        assert!(nvf_coop::action::is_pack_page(&item));
+    }
+
+    #[test]
+    fn a_companion_reply_goes_to_one_guest_but_the_roster_goes_to_everyone() {
+        assert_eq!(action_target(true, game::COMPANION, 2), Some(2));
+        assert_eq!(action_target(true, game::COMPANION, game::EVERYONE), None);
+        assert_eq!(action_target(false, game::COMPANION, 0), None);
+    }
 
     #[test]
     fn repeated_restarts_retire_newly_queued_actions_but_need_one_reset_per_slot() {
@@ -1362,7 +1549,7 @@ mod tests {
             "a stimpak on a placed companion"
         );
         assert_eq!(
-            ask(0, C::InvOpen { actor: boone }),
+            ask(0, C::InvOpen { id: 1, actor: boone }),
             Verdict::Accept,
             "open the companion's inventory"
         );
@@ -1370,6 +1557,7 @@ mod tests {
             ask(
                 0,
                 C::InvMoves {
+                    id: 1,
                     actor: boone,
                     moves: vec![(0x150, 2, true), (0x151, 1, false)]
                 }
@@ -1386,6 +1574,7 @@ mod tests {
                 ask(
                     0,
                     C::InvMoves {
+                        id: 1,
                         actor: boone,
                         moves
                     }
@@ -1400,6 +1589,7 @@ mod tests {
         raw.extend(boone.to_le_bytes());
         raw.push((fnv_game::coop_companions::MOVES_MAX + 1) as u8);
         raw.extend(vec![0u8; (fnv_game::coop_companions::MOVES_MAX + 1) * 7]);
+        raw.extend([0; 4]); // request number
         assert_eq!(
             check_forms(&acts, 1, game::COMPANION, 0, raw, now + Duration::from_secs(900)),
             Verdict::Drop(Reason::Rule("companions: unreadable")),
@@ -1423,11 +1613,14 @@ mod tests {
                 item: 0x150,
             },
             C::InvList {
+                id: 1,
+                refused: vec![],
                 actor: boone,
                 open: true,
                 items: vec![],
             },
             C::InvRefused {
+                id: 1,
                 actor: boone,
                 moves: vec![],
             },

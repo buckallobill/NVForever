@@ -1342,6 +1342,7 @@ fn drain_start_backlog(r: &mut Repl, host_checks: &mut checks::HostChecks, now: 
 /// The host's side and the guest's, each frame (module notes).
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
 pub(super) fn replicate(
+    pack: Option<ResMut<nvf_play::coop_companions::GuestSide>>,
     mut commands: Commands,
     time: Res<Time>,
     mut coop: ResMut<Coop>,
@@ -1403,7 +1404,7 @@ pub(super) fn replicate(
         if std::mem::take(&mut coop.repl.held_for_solo) {
             info!("replication: this game is kept as the guest's own; the host's stream ({} messages waiting) is applied", coop.repl.inbox.len());
         }
-        guest_side(&mut commands, coop, sim, script.as_deref_mut(), residents.as_deref_mut(), (loc.as_deref(), player.as_deref(), phys.as_deref()), now)
+        guest_side(&mut commands, coop, sim, pack.map(|p| p.into_inner()), script.as_deref_mut(), residents.as_deref_mut(), (loc.as_deref(), player.as_deref(), phys.as_deref()), now)
     };
     // The guests the checks refused here are marked on the link.
     super::note_bad(coop);
@@ -2303,6 +2304,19 @@ fn note_attacks(seen: &mut HashMap<u32, (u8, f32)>, npcs: &[NpcState], now: f32)
     seen.retain(|r, _| here.contains(r));
 }
 
+/// A delayed appearance update must not put a just-taken unit back
+/// into the inventory picture before the companion exchange reads it.
+fn protect_inventory(sim: &nvf_play::sim::SimState, open: Option<FormId>, change: &mut Change) {
+    let actor = FormId(change.reference);
+    if open != Some(actor) {
+        return;
+    }
+    if let Value::Look { worn, .. } = &mut change.value {
+        let inv = sim.world.peek(actor).and_then(|s| s.inventory.as_ref());
+        worn.retain(|&id| inv.is_some_and(|i| i.count(FormId(id)) > 0));
+    }
+}
+
 /// A round's snapshot lag (ms) for the perf line: the (here - host) clock difference over
 /// the lowest seen (`floor`), which it lowers. A host started again resets `floor`
 /// (`Event::RelReset`).
@@ -2314,7 +2328,7 @@ fn snapshot_lag(floor: &mut Option<i64>, here_ms: u32, host_ms: u32) -> f32 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Option<&mut nvf_play::script::ScriptState>, mut residents: Option<&mut Residents>, (loc, player, phys): (Option<&Location>, Option<&Player>, Option<&nvf_play::phys::PhysState>), now: f32) -> Vec<u32> {
+fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut pack: Option<&mut nvf_play::coop_companions::GuestSide>, mut script: Option<&mut nvf_play::script::ScriptState>, mut residents: Option<&mut Residents>, (loc, player, phys): (Option<&Location>, Option<&Player>, Option<&nvf_play::phys::PhysState>), now: f32) -> Vec<u32> {
     // The references whose place changed here (their collision follows).
     let mut moved = Vec::new();
     let Some(link) = coop.link.as_ref() else { return moved };
@@ -2389,7 +2403,7 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
             }
             Event::Reliable { item, .. } => {
                 if let Some(changes) = repl::unpack_changes(&item) {
-                    for c in changes {
+                    for mut c in changes {
                         if matches!(&c.value, Value::Scene(_) | Value::SceneGone) {
                             if !link.supports_peer(0, nvf_coop::net::SCENE_CLONES_FEATURE) {
                                 continue;
@@ -2407,6 +2421,19 @@ fn guest_side(commands: &mut Commands, coop: &mut Coop, sim: &mut nvf_play::sim:
                                 scene_removed(r, &mut moved, id);
                             }
                             continue;
+                        }
+                        if let (Some(pack), Value::Look { worn, .. }) = (pack.as_deref_mut(), &mut c.value) {
+                            pack.protect_held(sim, FormId(c.reference), worn);
+                        }
+                        if let Value::Look { worn, .. } = &c.value {
+                            if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+                                let view = &mut rt.game.coop_view;
+                                if view.inventory_actor == Some(FormId(c.reference)) {
+                                    // A newer outfit replaces the opening marks, including a change to none.
+                                    view.inventory_worn = worn.iter().copied().map(FormId).filter(|&i| !is_clone_alias(i)).collect();
+                                    protect_inventory(sim, view.inventory_actor, &mut c);
+                                }
+                            }
                         }
                         if local_clone_ref(&sim.world, c.reference) && !takes_retired_number(&sim.world, &c) {
                             continue;
@@ -4734,7 +4761,7 @@ mod tests {
         };
         coop.repl.inbox.extend([pose(11), Event::RelReset { id: 0 }, pose(12)]);
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
-        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 2.0);
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, None, (None, None, None), 2.0);
         let heard: Vec<_> = coop.repl.poses_in.iter().map(|(&id, p)| (id, p.bones.clone())).collect();
         assert_eq!(heard, [(12, vec![Some(bone)])]);
     }
@@ -4754,11 +4781,11 @@ mod tests {
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
         let mut commands = Commands::new(&mut queue, &world);
         coop.repl.inbox.extend(says(id, &[THERE, THERE]).into_iter().map(|item| Event::Reliable { id: 0, item }));
-        guest_side(&mut commands, &mut coop, &mut sim, None, None, (None, None, None), 1.0);
+        guest_side(&mut commands, &mut coop, &mut sim, None, None, None, (None, None, None), 1.0);
         assert!(coop.npcs.is_empty() && coop.streamed_since.is_none() && coop.unheard.is_empty());
         assert!(!sim.world.present(id) && coop.hidden.contains(&id) && coop.repl.refreshed.is_empty(), "the old Look cannot identify it");
         coop.repl.inbox.extend(says(id, &[actor_look(PLAYER_BASE)]).into_iter().map(|item| Event::Reliable { id: 0, item }));
-        guest_side(&mut commands, &mut coop, &mut sim, None, None, (None, None, None), 1.1);
+        guest_side(&mut commands, &mut coop, &mut sim, None, None, None, (None, None, None), 1.1);
         assert!(sim.world.present(id) && coop.hidden.is_empty());
         assert_eq!(coop.repl.refreshed, [id.0]);
     }
@@ -4811,7 +4838,7 @@ mod tests {
         coop.hidden.insert(id);
         coop.repl.inbox.extend(says(id, &[THERE]).into_iter().map(|item| Event::Reliable { id: 0, item }));
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
-        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 1.0);
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, None, (None, None, None), 1.0);
         assert!(sim.world.present(id) && coop.hidden.is_empty());
         assert_eq!(coop.repl.refreshed, [id.0]);
     }
@@ -4868,7 +4895,7 @@ mod tests {
         coop.unheard.insert(absent.0, 9.0);
         coop.repl.inbox.push(Event::RelReset { id: 0 });
         let (mut queue, world) = (bevy::ecs::world::CommandQueue::default(), bevy::ecs::world::World::default());
-        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, (None, None, None), 10.0);
+        guest_side(&mut Commands::new(&mut queue, &world), &mut coop, &mut sim, None, None, None, (None, None, None), 10.0);
         assert_eq!(coop.host_place, Some((here, 0.0)));
         assert!(coop.unheard.is_empty());
 
@@ -5003,7 +5030,7 @@ mod tests {
         world.insert_resource(script);
         let refreshed = world
             .run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
-                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+                guest_side(&mut commands, &mut coop, &mut sim, None, Some(&mut script), None, (None, None, None), 1.0);
                 assert!(coop.repl.stages_in.is_empty() && coop.repl.piles_in.is_empty());
                 std::mem::take(&mut coop.repl.refreshed)
             })
@@ -5065,7 +5092,7 @@ mod tests {
         }
         world
             .run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
-                guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+                guest_side(&mut commands, &mut coop, &mut sim, None, Some(&mut script), None, (None, None, None), 1.0);
             })
             .unwrap();
     }
@@ -6205,7 +6232,7 @@ mod tests {
         let mut queue = bevy::ecs::world::CommandQueue::default();
         let bevy_world = bevy::ecs::world::World::new();
         let mut commands = Commands::new(&mut queue, &bevy_world);
-        guest_side(&mut commands, coop, sim, Some(script), None, (None, None, None), now)
+        guest_side(&mut commands, coop, sim, None, Some(script), None, (None, None, None), now)
     }
 
     /// The same through the guest's whole receive step ([`guest_side`]), joined to a real
@@ -9931,7 +9958,7 @@ mod tests {
         world.insert_resource(shared_world());
         world.insert_resource(nvf_play::script::ScriptState::over_plugins(&[]));
         world.run_system_once(|mut commands: Commands, mut coop: ResMut<Coop>, mut sim: ResMut<nvf_play::sim::SimState>, mut script: ResMut<nvf_play::script::ScriptState>| {
-            guest_side(&mut commands, &mut coop, &mut sim, Some(&mut script), None, (None, None, None), 1.0);
+            guest_side(&mut commands, &mut coop, &mut sim, None, Some(&mut script), None, (None, None, None), 1.0);
             assert_eq!(coop.repl.destruction_in, BTreeMap::from([(8, (1, false))]));
             assert!(script.rt.as_mut().unwrap().game.destroyed_refs().contains(&FormId(CRATE_REF)));
         }).unwrap();
@@ -10179,6 +10206,10 @@ mod tests {
         // A living actor's Look still adds and equips the worn item.
         assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0);
         let live_look = Change { reference: alive.0, value: Value::Look { base: bare_base.0, level: 5, all_levels: false, rolls: 1, worn: vec![armor.0] } };
+        let mut pending = live_look.clone();
+        super::protect_inventory(&guest, Some(alive), &mut pending);
+        super::apply(&mut guest, &mut slow, &pending, None, &mut commands, false, LockRule::Own);
+        assert_eq!(guest.world.item_count(alive, armor).unwrap(), 0, "a pending take stays visible to the exchange");
         assert!(super::apply(&mut guest, &mut slow, &live_look, None, &mut commands, false, LockRule::Own));
         assert_eq!(guest.world.item_count(alive, armor).unwrap(), 1);
         assert_eq!(guest.world.equipment(alive), Some(vec![armor]));

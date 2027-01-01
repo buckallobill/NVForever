@@ -122,6 +122,9 @@ fn scripts_open_teammate_containers(state: Res<State<PlayState>>, script: Option
         return;
     }
     for r in std::mem::take(&mut rt.game.teammate_containers) {
+        if rt.game.coop_view.inventory_actor == Some(r) && rt.game.is_dead(r) {
+            continue;
+        }
         info!("menu: a script opens {}'s inventory (OpenTeammateContainer)", rt.game.data.name(r));
         out.write(OpenContainer { container: r.0 });
     }
@@ -414,6 +417,137 @@ mod merchant_clear_tests {
         assert_eq!(merchant_stock(None, &mut sim, merchant), stock);
     }
 
+    #[test]
+    fn a_quest_item_cannot_be_given_away_by_confirming_a_pack_quantity() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let item = FormId(0x302);
+        let mut base = item_base(item.0);
+        base.name = Some("Parcel".into());
+        let mut sim = sim(vec![base], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item(FormId::PLAYER_REF, item, 8).unwrap();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        script.rt.as_mut().unwrap().game.coop_view.inventory_actor = Some(actor);
+        let mut menu = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        menu.companion_pack = true;
+        menu.focus = Side::Player;
+        apply_in_play(&mut menu, &mut sim, Some(&mut script), Command::One);
+        assert!(menu.quantity.is_some());
+        sim.world.set_quest_object(item, true);
+        assert!(!apply_in_play(&mut menu, &mut sim, Some(&mut script), Command::AmountOk).changed);
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, item).unwrap(), 8);
+    }
+
+    #[test]
+    fn take_all_leaves_a_row_that_became_a_quest_item() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let item = FormId(0x302);
+        let mut base = item_base(item.0);
+        base.name = Some("Parcel".into());
+        let mut sim = sim(vec![base], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item(actor, item, 1).unwrap();
+        let mut menu = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        menu.companion_pack = true;
+        assert_eq!(menu.selected_row(Side::Container).unwrap().item, item);
+        sim.world.set_quest_object(item, true);
+        assert!(!menu.apply(&mut sim.world, Command::TakeAll).changed);
+        assert_eq!(sim.world.item_count(actor, item).unwrap(), 1);
+    }
+
+    #[test]
+    fn a_pack_page_leaves_local_and_unsupported_forms_with_their_owner() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        use fnv_sim::forms::{BaseData, ItemKind};
+        let actor = FormId(0x301);
+        let player = FormId::PLAYER_REF;
+        let mut bases = Vec::new();
+        for (id, sig, kind) in [
+            (0x302, *b"CCRD", ItemKind::CaravanCard),
+            (0x303, *b"LIGH", ItemKind::Light),
+            (0x00FE_0018, *b"MISC", ItemKind::Misc),
+            (0x304, *b"MISC", ItemKind::Misc),
+        ] {
+            let mut base = item_base(id);
+            base.sig = sig;
+            base.name = Some(format!("Item {id:08X}"));
+            let BaseData::Item(item) = &mut base.data else { unreachable!() };
+            item.kind = kind;
+            bases.push(base);
+        }
+        let mut sim = sim(bases, vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        for id in [0x302, 0x303, 0x00FE_0018, 0x304] {
+            sim.world.add_item(player, FormId(id), 1).unwrap();
+        }
+        let mut m = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        m.companion_pack = true;
+        m.focus = Side::Player;
+        assert_eq!(m.selected_row(Side::Player).unwrap().item, FormId(0x302));
+        assert!(!m.apply(&mut sim.world, Command::Stack).changed);
+        assert_eq!(m.apply(&mut sim.world, Command::StoreAll).given, [(FormId(0x304), 1)]);
+        for id in [0x302, 0x303, 0x00FE_0018] {
+            assert_eq!(sim.world.item_count(player, FormId(id)).unwrap(), 1);
+        }
+    }
+
+    #[test]
+    fn a_full_destination_cannot_destroy_a_pack_transfer() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let player = FormId::PLAYER_REF;
+        let item = FormId(0x302);
+        for (from, to, side, all) in [
+            (actor, player, Side::Container, Command::TakeAll),
+            (player, actor, Side::Player, Command::StoreAll),
+        ] {
+            let mut base = item_base(item.0);
+            base.name = Some("Token".into());
+            let mut state = sim(vec![base], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+            state.world.add_item(from, item, 1).unwrap();
+            state.world.add_item(to, item, i32::MAX).unwrap();
+            let mut m = MenuModel::open_container(&mut state.world, actor).unwrap();
+            m.companion_pack = true;
+            m.focus = side;
+            assert!(!m.apply(&mut state.world, Command::One).changed);
+            assert!(!m.apply(&mut state.world, all).changed);
+            assert_eq!(state.world.item_count(from, item).unwrap(), 1);
+            assert_eq!(state.world.item_count(to, item).unwrap(), i32::MAX);
+        }
+    }
+
+    #[test]
+    fn a_guest_keeps_a_damaged_gift_even_on_store_all() {
+        use crate::sim::test_world::{item_base, placed, sim};
+        let actor = FormId(0x301);
+        let (item, plain) = (FormId(0x302), FormId(0x303));
+        let mut base = item_base(item.0);
+        base.name = Some("Damaged".into());
+        let mut other = item_base(plain.0);
+        other.name = Some("Plain".into());
+        let mut sim = sim(vec![base, other], vec![placed(actor.0, FormId::PLAYER_BASE.0)]);
+        sim.world.add_item_at_condition(FormId::PLAYER_REF, item, 1, Some(0.4)).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, plain, 1).unwrap();
+        let mut script = crate::script::ScriptState::over_no_plugins();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.coop_view.inventory_actor = Some(actor);
+        let mut m = MenuModel::open_container(&mut sim.world, actor).unwrap();
+        m.companion_pack = companion_pack(game, actor);
+        assert!(m.companion_pack);
+        assert!(!companion_pack(game, plain));
+        m.focus = Side::Player;
+        assert_eq!(m.selected_row(Side::Player).unwrap().item, item);
+        assert!(!apply_in_play(&mut m, &mut sim, Some(&mut script), Command::One).changed);
+        assert!(apply_in_play(&mut m, &mut sim, Some(&mut script), Command::StoreAll).changed);
+        assert_eq!(sim.world.item_count(actor, item).unwrap(), 0);
+        assert_eq!(sim.world.item_count(actor, plain).unwrap(), 1);
+        assert_eq!(sim.world.inventory_mut(FormId::PLAYER_REF).unwrap().groups().next().unwrap().1.condition, Some(0.4));
+        let game = &mut script.rt.as_mut().unwrap().game;
+        game.extra.entry(actor).or_default().dead = true;
+        assert!(!companion_pack(game, actor));
+        game.coop_view.inventory_actor = None;
+        assert!(!apply_in_play(&mut m, &mut sim, Some(&mut script), Command::TakeAll).changed);
+    }
+
     /// #7358: a container menu learns a Carry Weight only when it is a teammate's, so the
     /// companion's load shows while trading with it and no other container's does.
     #[test]
@@ -636,6 +770,7 @@ pub fn open_menus(
             MenuModel::open_container(&mut sim.world, FormId(c.container)).and_then(|mut m| {
                 m.respawn_warning = container_respawn_warning(&sim.world, FormId(c.container), game.map(|g| &g.mod_files));
                 m.teammate_capacity = capacity;
+                m.companion_pack = game.is_some_and(|g| companion_pack(g, FormId(c.container)));
                 if guest {
                     m.guest = true;
                     m.refresh(&mut sim.world)?;
@@ -828,6 +963,9 @@ fn command_moves_items(m: &MenuModel, cmd: Command) -> bool {
 /// A companion whose outfit was taken or who was given armour puts on the best he carries as
 /// his inventory closes (#6092).
 fn review_companion(m: &MenuModel, script: Option<&mut crate::script::ScriptState>, sim: &mut SimState) {
+    if m.companion_pack {
+        return;
+    }
     if let (Mode::Container(c), true, Some(rt)) = (m.mode, m.moved_items, script.and_then(|s| s.rt.as_mut())) {
         crate::script::with_world(rt, sim, |rt| fnv_game::functions::review_after_trade(&mut rt.game, c));
     }
@@ -1696,6 +1834,10 @@ fn publish_jip_menus(mut active: ResMut<ActiveMenu>, script: Option<ResMut<crate
     apply_jip_barter_overrides(&mut active, rt, &mut sim);
 }
 
+fn companion_pack(game: &fnv_game::Game<'_>, actor: FormId) -> bool {
+    game.coop_view.inventory_actor == Some(actor) && !game.is_dead(actor)
+}
+
 /// Apply a menu command with the same pre-pickup check as world activation.
 pub(crate) fn apply_in_play(
     model: &mut MenuModel,
@@ -1703,15 +1845,33 @@ pub(crate) fn apply_in_play(
     script: Option<&mut crate::script::ScriptState>,
     cmd: Command,
 ) -> model::Applied {
-    let Some(rt) = script.and_then(|s| s.rt.as_mut()) else { return model.apply(&mut sim.world, cmd) };
+    let rt = script.and_then(|s| s.rt.as_mut());
+    if model.companion_pack && command_moves_items(model, cmd)
+        && !rt.as_ref().is_some_and(|rt| matches!(model.mode, Mode::Container(a) if companion_pack(&rt.game, a)))
+    {
+        model.status = Some("Reopen the pack to trade again".into());
+        return model::Applied::default();
+    }
+    let Some(rt) = rt else { return model.apply(&mut sim.world, cmd) };
     // The model owns the live world during the command. Give it to the script
     // runtime for the callback, then continue with any changes the handler made.
-    model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
+    let applied = model.apply_with_pickup_guard(&mut sim.world, cmd, &mut |world, item, reference| {
         std::mem::swap(&mut rt.game.world, world);
         let allowed = rt.game.pre_pickup(FormId::PLAYER_REF, item, reference);
         std::mem::swap(&mut rt.game.world, world);
         allowed
-    })
+    });
+    if model.companion_pack {
+        rt.game.coop_view.inventory_closing |= applied.close;
+        let changes = &mut rt.game.coop_view.inventory_changes;
+        for &(item, n) in &applied.taken {
+            *changes.entry(item).or_default() += n;
+        }
+        for &(item, n) in &applied.given {
+            *changes.entry(item).or_default() -= n;
+        }
+    }
+    applied
 }
 
 /// Whether this command drops items and the loaded rounds of the weapon in hand go with it:

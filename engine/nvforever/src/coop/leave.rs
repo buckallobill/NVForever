@@ -56,6 +56,9 @@ pub const ENDED_ENV: &str = "NVF_COOP_ENDED";
 pub const NO_LOBBY_ENV: &str = "NVF_COOP_NO_LOBBY";
 /// The longest a leaving guest waits for its autosave (seconds, real time) [design].
 pub(crate) const SAVE_WAIT: f64 = 10.0;
+/// [design] Split screen allows two seconds beyond SAVE_WAIT on exit.
+/// Polling the quit signal can use one. Leave half a second for shutdown.
+const PACK_WAIT: f64 = 0.5;
 
 /// A guest's way out, while it saves.
 #[derive(Default)]
@@ -204,6 +207,7 @@ pub(super) fn guest_leaves(
     solo: Option<Res<nvf_play::save::SoloBase>>,
     (loading, mut loads, mut exit): (Option<Res<nvf_play::loading::Loading>>, ResMut<Messages<nvf_play::save::LoadRequest>>, MessageWriter<AppExit>),
     (menu, script): (Option<Res<nvf_play::main_menu::MainMenu>>, Option<Res<nvf_play::script::ScriptState>>),
+    pack: Option<ResMut<nvf_play::coop_companions::GuestSide>>,
     tables: Option<Res<nvf_play::coop_tables::Tables>>,
     blackjack: Option<Res<nvf_minigames::blackjack::BlackjackScreen>>,
 ) {
@@ -254,6 +258,11 @@ pub(super) fn guest_leaves(
         return;
     }
     if !*asked {
+        // Leaving saves this character before stopping the link. Settle its
+        // pack first, then give the save itself its usual wait.
+        if pack.is_some_and(|mut p| p.wait_for_pack(now - *since >= PACK_WAIT)) {
+            return;
+        }
         if staked && !late {
             return;
         }
@@ -355,6 +364,66 @@ pub(super) fn tell_ended(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unanswered_page_leaves_time_for_the_split_screen_exit_save() {
+        use crate::coop::loot::tests::{host_world, CAPS, NPC_BODY};
+        use fnv_game::coop_companions::Request;
+        use nvf_play::coop_companions::{CoopCompanionsPlugin, Msg};
+        use nvf_play::coop_tables::{game, Tables};
+        use nvf_play::save::{LoadRequest, SaveDone, SaveRequest};
+        use nvf_play::sim::SimState;
+        use std::time::Duration;
+
+        let actor = FormId(NPC_BODY);
+        let mut script = nvf_play::script::ScriptState::over_plugins(&[]);
+        script.rt.as_mut().unwrap().game.coop_view.out.push(Request::Inventory { actor });
+        let tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>()
+            .insert_resource(Coop::new(String::new()))
+            .init_resource::<HoldLeave>()
+            .insert_resource(tables)
+            .insert_resource(script)
+            .insert_resource(host_world())
+            .add_message::<nvf_play::pause::MainMenuRequest>()
+            .add_message::<SaveRequest>()
+            .add_message::<SaveDone>()
+            .add_message::<LoadRequest>()
+            .add_plugins(CoopCompanionsPlugin)
+            .add_systems(PostUpdate, guest_leaves);
+        app.update();
+        let list = Msg::InvList { id: 1, refused: vec![], actor: actor.0, open: true, items: vec![(CAPS, 2)] };
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        app.world_mut().resource_mut::<Tables>().actions_in.push((0, 1, game::COMPANION, list.encode()));
+        app.update();
+        // One take entered the stream. A second is still local when exit begins.
+        let take = |app: &mut App, id| {
+            let n = app.world_mut().resource_mut::<SimState>().world.transfer(actor, FormId::PLAYER_REF, FormId(CAPS), 1).unwrap();
+            assert_eq!(n, 1);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs(1));
+            app.update();
+            let page = Msg::InvMoves { id, actor: actor.0, moves: vec![(CAPS, 1, true)] };
+            assert_eq!(app.world().resource::<Tables>().actions_out, [(0, game::COMPANION, page.encode())]);
+        };
+        take(&mut app, 2);
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        take(&mut app, 3);
+        app.world_mut().resource_mut::<Coop>().leaving = Leaving::Exit { since: 2.0, asked: false };
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_millis(500));
+        app.update();
+        // Even if the first frame used the pack budget, rollback gets its turn.
+        assert!(app.world().resource::<Messages<SaveRequest>>().is_empty());
+        app.update();
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+        // An unanswered take must not enter the exit save.
+        assert_eq!(app.world_mut().resource_mut::<SimState>().world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap(), 0);
+        assert_eq!(app.world_mut().resource_mut::<SimState>().world.item_count(actor, FormId(CAPS)).unwrap(), 1);
+        assert_eq!(app.world().resource::<Messages<SaveRequest>>().len(), 1);
+        let Leaving::Exit { since, asked } = &app.world().resource::<Coop>().leaving else { panic!() };
+        assert!(*asked);
+        assert_eq!(*since, 2.5, "the save gets its own full wait");
+    }
 
     #[test]
     fn only_a_guest_with_its_own_game_kept_saves_before_a_quit_or_a_load() {

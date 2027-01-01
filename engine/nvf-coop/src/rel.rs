@@ -38,6 +38,8 @@ pub struct Reliable {
     /// it went more than once (no round trip is measured on it: Karn's rule [documented:
     /// RFC 6298 §3]).
     unacked: VecDeque<(u32, Vec<u8>, Option<Instant>, bool)>,
+    /// Pack replies waiting for a number on this stream.
+    replies: VecDeque<Vec<u8>>,
     /// The next item number this side waits for.
     expected: u32,
     /// Something came since the last acknowledgement went.
@@ -69,13 +71,32 @@ impl Reliable {
     /// acknowledging, and the layer above holds what it meant to send until the stream
     /// starts again.
     #[must_use = "a full stream refuses the item"]
-    pub fn push(&mut self, mut item: Vec<u8>) -> bool {
+    pub fn push(&mut self, item: Vec<u8>) -> bool {
         if self.unacked.len() >= MAX_UNACKED {
             return false;
         }
+        self.number(item);
+        true
+    }
+
+    fn number(&mut self, mut item: Vec<u8>) {
         item.truncate(ITEM_MAX);
         self.unacked.push_back((self.next_seq, item, None, false));
         self.next_seq = self.next_seq.wrapping_add(1);
+    }
+
+    /// Keep a refusal ahead of its list even when the stream fills.
+    pub(crate) fn push_reply(&mut self, item: Vec<u8>) -> bool {
+        if item.len() > ITEM_MAX {
+            return false;
+        }
+        if self.unacked.len() < MAX_UNACKED {
+            return self.push(item);
+        }
+        if self.replies.len() >= MAX_UNACKED {
+            return false;
+        }
+        self.replies.push_back(item);
         true
     }
 
@@ -103,6 +124,10 @@ impl Reliable {
                 sample = now.map(|n| n.saturating_duration_since(sent));
             }
         }
+        while self.unacked.len() < MAX_UNACKED {
+            let Some(reply) = self.replies.pop_front() else { break };
+            self.number(reply);
+        }
         if let Some(s) = sample {
             // Each new sample counts for an eighth [documented: RFC 6298 §2, alpha = 1/8].
             self.rtt = Some(match self.rtt {
@@ -120,6 +145,11 @@ impl Reliable {
     /// As [`Reliable::receive`], at `now`, measuring the round trip ([`Reliable::rtt`]).
     pub fn receive_at(&mut self, frame: Frame, now: Instant) -> Vec<Vec<u8>> {
         self.take(frame, Some(now))
+    }
+
+    /// Leave the unprocessed end of the last receive unacknowledged.
+    pub(crate) fn defer_tail(&mut self, count: usize) {
+        self.expected = self.expected.wrapping_sub(count as u32);
     }
 
     fn take(&mut self, frame: Frame, now: Option<Instant>) -> Vec<Vec<u8>> {
@@ -278,6 +308,23 @@ mod tests {
         let f = a.frames(Instant::now(), 8);
         assert_eq!(f.len(), 2);
         assert!(a.frames(Instant::now(), 8).is_empty());
+    }
+
+    #[test]
+    fn a_full_stream_numbers_the_refusal_before_the_list() {
+        let mut stream = Reliable::new();
+        for _ in 0..MAX_UNACKED {
+            assert!(stream.push(vec![1]));
+        }
+        assert!(stream.push_reply(vec![11]));
+        stream.acked(1);
+        assert!(!stream.push(vec![2]));
+        assert!(stream.push_reply(vec![10]));
+        stream.acked(MAX_UNACKED as u32);
+        assert_eq!(stream.pending(), 2);
+        let frames = stream.frames(Instant::now(), 1);
+        assert_eq!(frames[0].first, MAX_UNACKED as u32);
+        assert_eq!(frames[0].items, [vec![11], vec![10]]);
     }
 
     /// A peer that acknowledges nothing cannot grow the queue past [`MAX_UNACKED`]: the

@@ -119,6 +119,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
         10012 => Some("Guest Quest Tools"),
+        10346 => Some("Companion Packs"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
         QUEST_LOANS => Some("Quest Loans"),
@@ -413,6 +414,25 @@ mod tests {
         older.without(id);
         assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+    }
+
+    /// The companion pack messages carry page numbers and refusals (#10346): a build with
+    /// the old layout would lose or misread them.
+    #[test]
+    fn companion_packs_require_both_peers_at_one_revision() {
+        let current = Offer::default();
+        let id = 10346;
+        assert_eq!(feature_name(id), Some("Companion Packs"));
+        assert!(current.features.contains(&Feature { id, revision: 1, required: true }));
+        assert!(current.select(&current).unwrap().has(id));
+        let mut older = current.clone();
+        older.without(id);
+        let mut newer = current.clone();
+        newer.bump_revision(id);
+        for other in [&older, &newer] {
+            assert_eq!(current.select(other), Err(Mismatch::Required(id)));
+            assert_eq!(other.select(&current), Err(Mismatch::Required(id)));
+        }
     }
 
     #[test]

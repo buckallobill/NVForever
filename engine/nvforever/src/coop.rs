@@ -920,7 +920,7 @@ impl Plugin for CoopPlugin {
                         // (`checks::unlock`), so nothing comes of them. `share_npcs`,
                         // `share_doors` and the replication readers likewise.
                         take_events,
-                        (social::pump, voice::pump, matches::near, matches::mirror_extra).chain(),
+                        (social::pump.before(nvf_play::coop_companions::PackReplies), voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
                         social_mates,
                         areas::coop_areas,
@@ -1911,7 +1911,7 @@ impl HostForms {
 /// The records a player can carry, drop and pick up (`FormCheck::item`): the record
 /// types of inventory objects, with casino chips and caps (CHIP, CMNY) and weapon mods
 /// (IMOD) [design].
-const ITEM_SIGS: [[u8; 4]; 11] = [*b"ALCH", *b"AMMO", *b"ARMO", *b"BOOK", *b"KEYM", *b"MISC", *b"WEAP", *b"NOTE", *b"CHIP", *b"CMNY", *b"IMOD"];
+const ITEM_SIGS: [[u8; 4]; 11] = fnv_game::coop_companions::ITEM_SIGS;
 
 impl FormCheck for HostForms {
     fn carriable(&self, form: u32) -> bool {
@@ -3370,6 +3370,13 @@ pub(super) fn note_bad(coop: &mut Coop) {
     }
 }
 
+/// Drop pack replies the game has yet to send on the old stream.
+fn forget_pack_replies(id: u8, tables: &mut nvf_play::coop_tables::Tables) {
+    tables.actions_out.retain(|(table, kind, blob)| {
+        *table != u32::from(id) || !social::pack_reply(*kind, blob)
+    });
+}
+
 fn refresh_slots(host: bool, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_coop::action::{Action, ACTION};
     use nvf_minigames::coop_tables::slots::Tell;
@@ -3529,6 +3536,14 @@ fn take_events(
         coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
     }
     for e in events {
+        if !is_host && matches!(e, Event::HostRestarting | Event::RelReset { .. }) {
+            if let Some(t) = tables.as_deref_mut() {
+                t.reset_companion_pack = true;
+            }
+        }
+        if let (true, Event::Left(id) | Event::RelReset { id }, Some(t)) = (is_host, &e, tables.as_deref_mut()) {
+            forget_pack_replies(*id, t);
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
         }
@@ -7277,6 +7292,18 @@ mod tests {
         assert!(!seat_replaced(&mut vacant, &Event::Joined { id: 1, name: String::new() }));
         assert!(seat_replaced(&mut vacant, &joined));
         assert!(!seat_replaced(&mut vacant, &joined));
+    }
+
+    #[test]
+    fn a_new_stream_does_not_inherit_the_old_slots_refund() {
+        use nvf_play::{coop_companions::Msg, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        let refund = Msg::InvRefused { id: 1, actor: 7, moves: vec![(8, 1, false)] }.encode();
+        for id in [1, 2] {
+            tables.actions_out.push((id, game::COMPANION, refund.clone()));
+        }
+        forget_pack_replies(1, &mut tables);
+        assert_eq!(tables.actions_out, [(2, game::COMPANION, refund)]);
     }
 
     #[test]
