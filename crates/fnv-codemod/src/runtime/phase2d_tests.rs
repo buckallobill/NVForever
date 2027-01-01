@@ -7,6 +7,7 @@ use crate::modifiers::OwnerScope;
 use crate::owned_handles::HandleToken;
 use crate::phase2b::EventV02;
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost, VehicleState};
+use std::collections::VecDeque;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,6 +20,7 @@ const ID: &str = "p2d-parity";
 #[derive(Default)]
 struct RecordingPhase2dHost {
     actions: Mutex<Vec<Phase2dAction>>,
+    reads: Mutex<VecDeque<Result<VehicleState, String>>>,
 }
 
 impl RecordingPhase2dHost {
@@ -43,6 +45,9 @@ impl Phase2dHost for RecordingPhase2dHost {
         _owner: &OwnerScope,
         _token: HandleToken,
     ) -> Result<VehicleState, String> {
+        if let Some(result) = self.reads.lock().unwrap().pop_front() {
+            return result;
+        }
         Ok(VehicleState {
             pos: [100.0, 200.0, 50.0],
             rpm: 1200.0,
@@ -104,6 +109,13 @@ fn normalize_commands(actions: &[Phase2dAction]) -> Vec<String> {
                         spec.seats.len()
                     )
                 }
+                Phase2dCommand::SetModelTransform { transform, .. } => {
+                    format!("model:{transform:?}")
+                }
+                Phase2dCommand::SetUsePrompt { prompt, .. } => format!("prompt:{prompt:?}"),
+                Phase2dCommand::SetPowerLimit { limit, .. } => format!("power:{limit}"),
+                Phase2dCommand::SetPassThrough { refs, .. } => format!("through:{refs:?}"),
+                Phase2dCommand::SetShotBoxes { boxes, .. } => format!("boxes:{}", boxes.len()),
                 Phase2dCommand::SpawnVehicle { vehicle_key, pos, .. } => {
                     format!("spawn:{}:{:.0},{:.0},{:.0}", vehicle_key, pos[0], pos[1], pos[2])
                 }
@@ -392,6 +404,223 @@ function-prefix = "P2d_"
 }
 
 #[test]
+fn full_transaction_rejects_all_four_vehicle_settings() {
+    use super::tests::{fixture, MANIFEST};
+    use super::v02::vehicles;
+
+    let manifest = Manifest::parse(&format!(
+        "{}\npermissions = [\"vehicles.control\"]",
+        MANIFEST.replace("api = \"0.1\"", "api = \"0.2\"")
+    ))
+    .unwrap();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load(&manifest, &fixture("", "", "", "", "")).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let (_, car) = data.mint_handle(crate::owned_handles::HandleKind::Vehicle).unwrap();
+    data.scope.begin();
+    for _ in 0..4095 {
+        vehicles::Host::set_power_limit(data, car, 0.5).unwrap();
+    }
+    vehicles::Host::set_pass_through(data, car, vec![42]).unwrap();
+    for result in [
+        vehicles::Host::set_model_transform(
+            data,
+            "car".into(),
+            vehicles::ModelTransform {
+                model_scale: Some(1.0),
+                model_forward: None,
+            },
+        ),
+        vehicles::Host::set_use_prompt(data, car, vehicles::UsePrompt::Default),
+        vehicles::Host::set_pass_through(data, car, vec![]),
+        vehicles::Host::set_power_limit(data, car, 1.0),
+    ] {
+        assert_eq!(result.unwrap_err().code, ErrorCode::Failed);
+    }
+    data.scope.commit();
+    let commands = normalize_commands(&rec.snapshot());
+    assert_eq!(commands.len(), 4096);
+    assert_eq!(commands[4095], "through:[42]");
+
+    data.scope.begin();
+    vehicles::Host::set_pass_through(data, car, vec![]).unwrap();
+    data.scope.commit();
+    assert_eq!(normalize_commands(&rec.snapshot())[4096], "through:[]");
+}
+
+#[test]
+fn local_steering_and_surface_readings_in_luau_v04() {
+    use crate::phase2d::SURFACE_VOTES;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(path, ID, Guest::Luau, r#""vehicles.control", "events", "save""#);
+    let manifest = path.join("codemod.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
+    fs::write(path.join("main.luau"), r#"
+local a
+local plain_reads_done = false
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    assert(vehicles.set_model_transform("b", { scale = 70, forward = "+x" }))
+    a = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    events.subscribe("tick")
+end
+function on_event(kind, _)
+    if kind ~= "tick" then return end
+    if not plain_reads_done then
+        local plain = assert(vehicles.get_vehicle_state(a))
+        assert(plain.surface == nil and plain.wheels[1].surface == nil)
+        for _, flag in ipairs({false, 0, "false"}) do
+            local legacy = assert(vehicles.get_vehicle_state(a, flag))
+            assert(legacy.surface == nil and legacy.wheels[1].surface == nil)
+        end
+        plain_reads_done = true
+        return
+    end
+    local detailed = assert(vehicles.get_vehicle_state(a, true))
+    assert(detailed.surface == "dirt" and detailed.wheels[1].surface == "dirt")
+    local missing, err = vehicles.get_vehicle_state(a, true)
+    assert(missing == nil and err ~= nil)
+    assert(vehicles.get_steering(a) == 0)
+    assert(vehicles.get_power_limit(a) == 1)
+    assert(mod_scope.release_handle(a))
+    assert(vehicles.get_steering(a) == nil)
+    storage.set("reads_passed", "yes")
+end
+"#).unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, path, None, &mut game).unwrap();
+    let state = VehicleState {
+        wheels: vec![crate::phase2d::WheelState {
+            grounded: true,
+            material: Some(34),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    // Four plain reads, then two state/surface pairs. Fail the last surface query.
+    let mut reads = rec.reads.lock().unwrap();
+    reads.extend(vec![Ok(state); 7]);
+    reads.push_back(Err("surface unavailable".into()));
+    drop(reads);
+    SURFACE_VOTES.set(0);
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(rec.reads.lock().unwrap().len(), 4, "unexpected extra query");
+    assert_eq!(SURFACE_VOTES.get(), 0);
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(SURFACE_VOTES.get(), 1);
+    assert!(h.snapshot().get(ID).is_some_and(|r| r.storage.contains_key("reads_passed")));
+    let commands = normalize_commands(&rec.snapshot());
+    assert!(commands.iter().any(|c| c.starts_with("model:")));
+}
+
+#[test]
+fn full_callback_rejects_vehicle_subscription_changes_and_box_clears() {
+    use super::v02::events_v02::Host as _;
+    use super::v04::vehicle_shot_boxes::Host as _;
+    use crate::phase2b::{EventKindV02, RecordingPhase2bHost};
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(path, ID, Guest::Luau, r#""vehicles.control", "events""#);
+    let manifest = path.join("codemod.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
+    fs::write(path.join("main.luau"), "function on_init() end\n").unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let events = Arc::new(RecordingPhase2bHost::default());
+    let vehicles = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2b_host(events.clone()).unwrap();
+    h.set_phase2d_host(vehicles.clone()).unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut world.game()).unwrap();
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    let _ = events.take_actions();
+    let bit = EventKindV02::VehicleHit.bit();
+    for enabled in [true, false] {
+        data.scope.begin();
+        for _ in 0..4096 {
+            data.set_vehicle_hit_subscription(enabled).unwrap();
+        }
+        let mask = data.extensions.events_v02_mask;
+        assert_eq!(mask & bit != 0, enabled);
+        let error = data.set_vehicle_hit_subscription(!enabled).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Failed);
+        assert_eq!(data.extensions.events_v02_mask, mask);
+        let error = data.set_shot_boxes("b".into(), vec![]).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Failed);
+        data.scope.commit();
+        assert_eq!(events.take_actions().len(), 4096);
+        assert!(normalize_commands(&vehicles.snapshot()).is_empty());
+    }
+    data.scope.begin();
+    data.set_shot_boxes("b".into(), vec![]).unwrap();
+    data.scope.commit();
+    assert_eq!(normalize_commands(&vehicles.snapshot()), ["boxes:0"]);
+}
+
+#[test]
+fn shot_boxes_validate_before_commit_in_luau_v04() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(path, ID, Guest::Luau, "\"vehicles.control\"");
+    let manifest = path.join("codemod.toml");
+    let source = fs::read_to_string(&manifest).unwrap();
+    fs::write(manifest, source.replace("api = \"0.2\"", "api = \"0.4\"")).unwrap();
+    fs::write(path.join("main.luau"), r#"
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    local box = { center = { x=0, y=0, z=60 }, half_extents = { x=10, y=20, z=5 } }
+    assert(vehicles.set_shot_boxes("b", table.create(5, box)) == nil)
+    assert(vehicles.set_shot_boxes("b", {box}))
+    assert(vehicles.set_shot_boxes("b", {}))
+end
+"#).unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut world.game())
+        .unwrap();
+    let commands = normalize_commands(&rec.snapshot());
+    let boxes: Vec<_> = commands
+        .iter()
+        .filter(|c| c.starts_with("boxes:"))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(boxes, ["boxes:1", "boxes:0"]);
+}
+
+#[test]
 fn phase2d_teardown_calls_succeed_during_on_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let src = r#"local vh = nil
@@ -472,6 +701,160 @@ function-prefix = "P2dSd_"
         trace.iter().any(|e| e == "detach-joint"),
         "expected detach-joint recorded during on_shutdown, got {trace:?}"
     );
+}
+
+#[test]
+fn vehicle_settings_reject_oversize_lists_and_guest_writes() {
+    for guest in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let _ = p2d_package(path, ID, Guest::Luau, "\"vehicles.control\"");
+        let src = r#"
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    local a = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    assert(vehicles.get_steering == nil)
+    assert(vehicles.set_model_transform("b", { scale = 0 }) == nil)
+    assert(vehicles.set_use_prompt(a, { label = " " }) == nil)
+    assert(vehicles.set_use_prompt(a, { label = string.rep("x", 161) }) == nil)
+    assert(vehicles.set_use_prompt(a, "default"))
+    assert(vehicles.set_power_limit(a, 1.1) == nil)
+    assert(vehicles.set_pass_through(a, table.create(65, 42)) == nil)
+    assert((vehicles.set_pass_through(a, {42}) == nil) == GUEST)
+    assert((vehicles.set_pass_through(a, {}) == nil) == GUEST)
+    assert((vehicles.set_power_limit(a, 0.5) == nil) == GUEST)
+end
+"#;
+        fs::write(
+            path.join("main.luau"),
+            src.replace("GUEST", &guest.to_string()),
+        )
+        .unwrap();
+        let pkg = Package::open(path).unwrap();
+        let world = WorldFixture::new();
+        let mut h = host();
+        if guest {
+            h.set_phase3a_host(super::phase3a_tests::RecordingPhase3aHost::client_connected())
+                .unwrap();
+        }
+        let rec = Arc::new(RecordingPhase2dHost::default());
+        h.set_phase2d_host(rec.clone()).unwrap();
+        h.load_package_in_game(&pkg, path, None, &mut world.game())
+            .unwrap();
+        let commands = normalize_commands(&rec.snapshot());
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|c| c.starts_with("through:"))
+                .count(),
+            if guest { 0 } else { 2 }
+        );
+        assert_eq!(commands.iter().any(|c| c == "power:0.5"), !guest);
+    }
+}
+
+#[test]
+fn vehicle_hit_only_reaches_a_subscribed_live_owner_without_combat_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path();
+    let _ = p2d_package(
+        path,
+        ID,
+        Guest::Luau,
+        r#""vehicles.control", "events", "save""#,
+    );
+    let source = r#"
+local vehicle
+function on_init()
+    assert(vehicles.define_vehicle({
+        vehicle_key = "b",
+        name = "B",
+        asset = "assets/b.glb",
+        drive_kind = "wheeled",
+        mass = 900,
+        half_extents = { x = 40, y = 80, z = 20 },
+        wheels = {},
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 10 }, exit_offset = { x = -80, y = 0, z = 20 } } },
+    }))
+    vehicle = assert(vehicles.spawn_vehicle("b", { x = 0, y = 200, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    assert(events_v02.subscribe("vehicle-hit"))
+end
+function on_event_v02(kind, hit)
+    assert(kind == "vehicle-hit" and hit.damage == 17.5)
+    assert(hit.point.y == 2 and hit.normal.z == 1)
+    assert(hit.weapon == 10 and hit.projectile == 20 and hit.shooter == 30)
+    storage.set("received", hit.kind)
+    if unsubscribe_on_hit then
+        assert(events_v02.unsubscribe("vehicle-hit"))
+    end
+    if hit.kind == "projectile" then
+        assert(mod_scope.release_handle(vehicle))
+    end
+end
+"#;
+    fs::write(path.join("main.luau"), format!("local unsubscribe_on_hit = false\n{source}")).unwrap();
+    let pkg = Package::open(path).unwrap();
+    let world = WorldFixture::new();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase2dHost::default());
+    h.set_phase2d_host(rec.clone()).unwrap();
+    h.set_phase2b_host(Arc::new(crate::phase2b::RecordingPhase2bHost::default()))
+        .unwrap();
+    h.load_package_in_game(&pkg, path, None, &mut game).unwrap();
+    // A live vehicle belonging to another subscriber must also be rejected.
+    const OTHER: &str = "other-owner";
+    let other = tempfile::tempdir().unwrap();
+    let manifest = fs::read_to_string(path.join("codemod.toml")).unwrap();
+    fs::write(other.path().join("codemod.toml"), manifest.replace(ID, OTHER).replace("P2d_", "Other_")).unwrap();
+    fs::write(other.path().join("main.luau"), format!("local unsubscribe_on_hit = true\n{source}")).unwrap();
+    let other_pkg = Package::open(other.path()).unwrap();
+    h.load_package_in_game(&other_pkg, other.path(), None, &mut game).unwrap();
+    let tokens: Vec<_> = rec
+        .snapshot()
+        .iter()
+        .filter_map(|action| match action {
+            Phase2dAction::Command {
+                command: Phase2dCommand::SpawnVehicle { token, .. },
+                ..
+            } => Some(token.get()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tokens.len(), 2);
+    let token = tokens[0];
+    let hit = |vehicle, hitscan| EventV02::VehicleHit {
+        vehicle,
+        point: [1.0, 2.0, 3.0],
+        normal: [0.0, 0.0, 1.0],
+        damage: 17.5,
+        weapon: 10,
+        projectile: 20,
+        shooter: 30,
+        hitscan,
+    };
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1].wrapping_add(1), true));
+    assert!(!h.snapshot()[ID].storage.contains_key("received"));
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1], true));
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
+    h.dispatch_event_v02(Some(&mut game), hit(tokens[1], false));
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
+    assert!(!h.snapshot()[ID].storage.contains_key("received"));
+    h.dispatch_event_v02(Some(&mut game), hit(token, true));
+    assert_eq!(h.snapshot()[ID].storage["received"], b"hitscan");
+    h.dispatch_event_v02(Some(&mut game), hit(token, false));
+    h.dispatch_event_v02(Some(&mut game), hit(token, true));
+    assert_eq!(h.snapshot()[ID].storage["received"], b"projectile");
+    assert_eq!(h.snapshot()[OTHER].storage["received"], b"hitscan");
 }
 
 #[test]

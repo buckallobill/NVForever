@@ -15,6 +15,8 @@ expect = [
   { re = 'ai \[20:[2-5]\d\] VStripNCRTrooperCREF: package VStripFluff1HookerCheerC', count = 0, label = "trooper C keeps VStripSS2WallDrunk3 at the wall (no return to its list before 21:00)" },
   # The travellers' end scripts fade them to another port (the original: 6 in 2 game hours).
   { re = 'VStreetTravelerAREF: put at .* by a script \(MoveTo\)', min = 4, label = "traveller A sent on by its package's end script" },
+  # It ends once per trip, not in every frame of the 2 s fade (#11207: 55 to 119 choices each time).
+  { re = 'VStreetTravelerAREF: package VStripFluff', min = 2, max = 40, label = "traveller A's package is not chosen again in every frame of its fade" },
   # Victor's messenger, enabled when the player walks into its trigger by the gate.
   "VMQTopsSecMessengerREF: package VMQTopsSecuritronMsgDialog38",
   "ai summary",

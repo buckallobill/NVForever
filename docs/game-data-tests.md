@@ -58,6 +58,7 @@ command runs those too.
 | `crates/fnv-game/tests/camera_paths.rs` | `cargo test --release --locked -p fnv-game --test integration camera_paths::` |
 | `crates/fnv-game/tests/caravan_data.rs` | `cargo test --release --locked -p fnv-game --test integration caravan_data::` |
 | `crates/fnv-game/tests/combat_lines_data.rs` | `cargo test --release --locked -p fnv-game --test integration combat_lines_data::` |
+| `crates/fnv-game/tests/coop_bout.rs` | `cargo test --release --locked -p fnv-game --test integration coop_bout::` |
 | `crates/fnv-game/tests/coop_companion_offers_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_companion_offers_data::` |
 | `crates/fnv-game/tests/coop_disguises_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_disguises_data::` |
 | `crates/fnv-game/tests/coop_guest_doctor_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_guest_doctor_data::` |

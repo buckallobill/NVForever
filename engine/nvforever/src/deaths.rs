@@ -426,7 +426,8 @@ fn authored(ragdolls: &mut Ragdolls, script: Option<&ScriptState>, world: &World
             ragdolls.rest.insert(r, pose);
             ragdolls.designed.insert(r);
             ragdolls.authored += 1;
-            if !crate::authored_pose::held_as_stored(&p.sig, names.first().copied().flatten()) {
+            let fits = || ragdolls.rest.get(&r).is_some_and(|pose| crate::authored_pose::fits_joints(&c.data, pose, scale));
+            if !crate::authored_pose::held_as_stored(&p.sig, names.first().copied().flatten(), fits) {
                 ragdolls.settle_from_stored.insert(r);
             }
         }

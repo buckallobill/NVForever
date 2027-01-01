@@ -6,7 +6,7 @@ use crate::common;
 
 use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
-use fnv_game::combat::{CombatRequest, HitInfo};
+use fnv_game::combat::{CombatRequest, HitInfo, Stand};
 use fnv_game::functions::Ctx;
 use fnv_game::awareness::State;
 use fnv_game::game::{Game, GameConfig, GameSnapshot, InstKey};
@@ -21,6 +21,11 @@ const GUARD: u32 = 0x800;
 const RAIDER: u32 = 0x801;
 const GUARD_REF: FormId = FormId(0x300);
 const RAIDER_REF: FormId = FormId(0x301);
+/// A creature with bounds in its record and one without, both in [`CELL_B`].
+const TURRET: u32 = 0x802;
+const THROWER: u32 = 0x803;
+const TURRET_REF: FormId = FormId(0x302);
+const THROWER_REF: FormId = FormId(0x303);
 const CELL_A: u32 = 0x200;
 const CELL_B: u32 = 0x201;
 const RESPAWN: u32 = 0x8;
@@ -57,6 +62,11 @@ fn npc(fid: u32, edid: &str, flags: u32, script: Option<u32>) -> Vec<u8> {
     record(b"NPC_", 0, fid, &subs)
 }
 
+fn creature(fid: u32, edid: &str, bounds: [i16; 6]) -> Vec<u8> {
+    let bounds = bounds.iter().flat_map(|v| v.to_le_bytes()).collect();
+    record(b"CREA", 0, fid, &[sub(b"EDID", z(edid)), sub(b"OBND", bounds), acbs(0)])
+}
+
 fn glob(fid: u32, edid: &str, v: f32) -> Vec<u8> {
     record(b"GLOB", 0, fid, &[sub(b"EDID", z(edid)), sub(b"FNAM", vec![b'f']), sub(b"FLTV", v.to_le_bytes().to_vec())])
 }
@@ -90,12 +100,15 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     let refs = [placed(GUARD_REF, GUARD, 0.0), placed(RAIDER_REF, RAIDER, 300.0)].concat();
-    let cells = [cell(CELL_A, "TestCellA", &refs), cell(CELL_B, "TestCellB", &[])].concat();
+    let creatures = [creature(TURRET, "TestTurret", [-10, -10, -60, 10, 10, -20]), creature(THROWER, "TestThrower", [0; 6])].concat();
+    let hidden = [placed(TURRET_REF, TURRET, 50.0), placed(THROWER_REF, THROWER, 60.0)].concat();
+    let cells = [cell(CELL_A, "TestCellA", &refs), cell(CELL_B, "TestCellB", &hidden)].concat();
     [
         tes4(),
         top(b"GLOB", &globs),
         top(b"SCPT", &record(b"SCPT", 0, SCRIPT, &scpt)),
         top(b"NPC_", &npcs),
+        top(b"CREA", &creatures),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
     .concat()
@@ -348,7 +361,7 @@ fn knockouts_causes_of_death_armour_shots_and_styles() {
     assert_eq!(ask(&mut g, FormId::PLAYER_REF, GET_ARMOR_RATING, &[]), 0.0);
     // FireWeapon asks the engine for a shot.
     ask(&mut g, GUARD_REF, FIRE_WEAPON, &[form(FormId(0x123))]);
-    assert_eq!(g.combat_requests, vec![CombatRequest::Fire { from: GUARD_REF, weapon: FormId(0x123), muzzle: None, aim: None }]);
+    assert_eq!(g.combat_requests, vec![CombatRequest::Fire { from: GUARD_REF, weapon: FormId(0x123), stand: Stand::of(&g, GUARD_REF), muzzle: None, aim: None }]);
     // SetCombatStyle refuses a form that is not a combat style.
     ask(&mut g, RAIDER_REF, SET_COMBAT_STYLE, &[form(FormId(SCRIPT))]);
     assert!(g.extra.get(&RAIDER_REF).is_none_or(|e| e.combat_style.is_none()));
@@ -371,4 +384,42 @@ fn cause_of_death_distinguishes_blasts_from_direct_weapon_hits() {
         assert!(g.is_dead(RAIDER_REF));
         assert_eq!(ask(&mut g, RAIDER_REF, GET_CAUSE_OF_DEATH, &[]), expected);
     }
+}
+
+/// A script that fires and moves the shooter on in the same run (B42 Quickthrow, #9801,
+/// #5655): the shot keeps the place, the angles and the cell of the call.
+#[test]
+fn a_fired_shot_keeps_the_place_it_was_asked_from() {
+    let f = fixture();
+    let mut g = game(&f);
+    let before = Stand::of(&g, THROWER_REF).unwrap();
+    assert_eq!((before.pos, before.cell), ([60.0, 0.0, 0.0], Some(FormId(CELL_B))));
+    ask(&mut g, THROWER_REF, FIRE_WEAPON, &[form(FormId(0x123))]);
+    let st = g.world.get(THROWER_REF).unwrap();
+    (st.pos, st.rot, st.cell) = ([1.0, 2.0, -300.0], [0.5; 3], Some(FormId(CELL_A)));
+    let [CombatRequest::Fire { from: THROWER_REF, stand: Some(stand), .. }] = g.combat_requests[..] else { panic!("{:?}", g.combat_requests) };
+    assert_eq!(stand, before);
+    assert_ne!(Stand::of(&g, THROWER_REF), Some(before));
+    // The next one is asked from the new place.
+    g.combat_requests.clear();
+    ask(&mut g, THROWER_REF, FIRE_WEAPON, &[form(FormId(0x123))]);
+    let [CombatRequest::Fire { stand: Some(stand), .. }] = g.combat_requests[..] else { panic!("{:?}", g.combat_requests) };
+    assert_eq!((stand.pos, stand.cell), ([1.0, 2.0, -300.0], Some(FormId(CELL_A))));
+}
+
+/// The centre a shot leaves from: a person's, a creature's record bounds at its scale, and
+/// unknown for a creature whose record has none.
+#[test]
+fn the_middle_a_shot_leaves_from() {
+    let f = fixture();
+    let mut g = game(&f);
+    let middle = |g: &Game, r| Stand::of(g, r).unwrap().middle;
+    assert_eq!(middle(&g, GUARD_REF), Some(64.0));
+    g.world.get(FormId::PLAYER_REF).unwrap();
+    assert_eq!(middle(&g, FormId::PLAYER_REF), Some(64.0));
+    assert_eq!(middle(&g, TURRET_REF), Some(-40.0));
+    g.world.get(TURRET_REF).unwrap().scale = Some(2.0);
+    assert_eq!(middle(&g, TURRET_REF), Some(-80.0));
+    assert_eq!(middle(&g, THROWER_REF), None);
+    assert_eq!(Stand::of(&g, FormId(0xDEAD)), None);
 }

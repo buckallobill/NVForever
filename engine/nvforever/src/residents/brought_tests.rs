@@ -279,3 +279,49 @@ fn a_follower_with_no_navmesh_near_is_left_beside_the_player() {
     s.nav = NavGraph::assemble(&[]);
     assert_eq!(s.take(&mut phys(&[GROUND])), LEFT);
 }
+
+/// A code mod's rig let an actor stand up away from where it fell (`Residents::move_walker`):
+/// the game has it there too, and its package goes on, or begins afresh on another level.
+#[test]
+fn an_actor_stood_up_by_its_body_goes_on_from_there() {
+    for (z, afresh) in [(LEFT[2] - 20.0, false), (LEFT[2] - 200.0, true)] {
+        let mut s = scene(LEFT);
+        let to = [120.0, 200.0, z];
+        let a = s.core.ai.agents.get_mut(&s.follower).unwrap();
+        a.walker.feet = to;
+        a.activity = fnv_ai::Activity::Travelling;
+        s.core.stood_up.push(s.follower);
+        s.core.go_on_from_body(&mut s.game);
+        let state = s.game.world.peek(s.follower).unwrap();
+        assert_eq!((state.pos, state.cell), (to, Some(FormId(CELL))));
+        let a = &s.core.ai.agents[&s.follower];
+        assert_eq!((a.walker.feet, a.activity == fnv_ai::Activity::None), (to, afresh));
+        assert!(s.core.stood_up.is_empty());
+    }
+}
+
+/// #10995: a restrained one, which its AI does not walk, stays where it stood up too.
+#[test]
+fn a_restrained_actor_stays_where_it_stood_up() {
+    let mut s = scene(LEFT);
+    s.game.extra.entry(s.follower).or_default().restrained = true;
+    let to = [120.0, 200.0, LEFT[2]];
+    s.core.ai.agents.get_mut(&s.follower).unwrap().walker.feet = to;
+    s.core.stood_up.push(s.follower);
+    s.core.go_on_from_body(&mut s.game);
+    for _ in 0..60 {
+        s.core.ai.update(&mut s.game, &s.nav, 0.1);
+    }
+    assert_eq!(s.core.ai.agents[&s.follower].walker.feet, to);
+    assert_eq!(s.game.world.peek(s.follower).unwrap().pos, to);
+}
+
+/// One a code mod's rig has off its feet does not walk, whatever its AI wants; one held by
+/// a rig but on its feet does.
+#[test]
+fn only_a_limp_actor_stands_still_for_a_rig() {
+    let mut s = scene(LEFT);
+    assert!(!s.core.who_stands(&s.game).contains(&s.follower.0));
+    s.core.limp.insert(s.follower.0);
+    assert!(s.core.who_stands(&s.game).contains(&s.follower.0));
+}

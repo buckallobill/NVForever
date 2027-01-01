@@ -99,8 +99,13 @@ pub struct ActiveRagdollLayer {
     pub spec: ActiveRagdollSpec,
 }
 
+type BoneKey = (OwnerScope, u32, String);
+type BonePose = fnv_codemod::phase3e::BonePose;
+
 #[derive(Default)]
 struct Inner {
+    bone_requests: std::collections::BTreeSet<BoneKey>,
+    bone_samples: BTreeMap<BoneKey, BonePose>,
     rigs: BTreeMap<(OwnerScope, HandleToken), String>,
     ik_layers: BTreeMap<(OwnerScope, LayerName), IkTargetSpec>,
     ragdoll_layers: BTreeMap<(OwnerScope, LayerName), ActiveRagdollSpec>,
@@ -121,6 +126,23 @@ impl Phase3eBridge {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Only sample renewed requests. Never keep the bridge locked during scene lookup.
+    pub fn sample_actor_bones(&self, mut read: impl FnMut(u32, &str) -> Option<BonePose>) {
+        let requests = {
+            let mut inner = self.lock();
+            inner.bone_samples.clear();
+            if inner.bone_requests.is_empty() {
+                return;
+            }
+            std::mem::take(&mut inner.bone_requests)
+        };
+        let samples = requests
+            .into_iter()
+            .filter_map(|key| read(key.1, &key.2).map(|pose| (key, pose)))
+            .collect();
+        self.lock().bone_samples = samples;
     }
 
     /// Drain pending engine operations for `CodemodAnimIkPlugin`.
@@ -187,12 +209,74 @@ impl Phase3eBridge {
     }
 }
 
+#[test]
+fn actor_bone_samples_expire_and_stay_with_the_requesting_generation() {
+    use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+    let bridge = Phase3eBridge::new();
+    let owner = OwnerScope::new(
+        SessionEpoch(1),
+        "sample",
+        InstanceGeneration(1),
+        TierKind::Gameplay,
+    );
+    let mut next = owner.clone();
+    next.generation = InstanceGeneration(2);
+    let pose = BonePose {
+        pos: [1.0; 3],
+        rot: [0.0, 0.0, 0.0, 1.0],
+    };
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), None);
+    bridge.sample_actor_bones(|_, _| panic!("no committed request"));
+    let request = Phase3eAction::Command {
+        owner: owner.clone(),
+        command: Phase3eCommand::SampleBone {
+            actor: 20,
+            name: "Head".into(),
+        },
+    };
+    bridge.apply_actions(std::slice::from_ref(&request));
+    bridge.sample_actor_bones(|_, _| Some(pose));
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), Some(pose));
+    assert_eq!(bridge.actor_bone(&next, 20, "Head".into()), None);
+
+    bridge.sample_actor_bones(|_, _| panic!("request was not renewed"));
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), None);
+
+    bridge.apply_actions(std::slice::from_ref(&request));
+    bridge.sample_actor_bones(|_, _| Some(pose));
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), Some(pose));
+    bridge.apply_actions(&[request]);
+    bridge.sample_actor_bones(|_, _| None);
+    assert_eq!(bridge.actor_bone(&owner, 20, "Head".into()), None);
+}
+
 impl Phase3eHost for Phase3eBridge {
+    fn actor_bone(&self, owner: &OwnerScope, actor: u32, name: String) -> Option<BonePose> {
+        self.lock()
+            .bone_samples
+            .get(&(owner.clone(), actor, name))
+            .copied()
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         let mut inner = self.lock();
         for action in actions {
             match action {
                 Phase3eAction::Command { owner, command } => match command {
+                    Phase3eCommand::SampleBone { actor, name } => {
+                        if inner.bone_requests.len() < 128
+                            && inner
+                                .bone_requests
+                                .iter()
+                                .filter(|(scope, _, _)| scope == owner)
+                                .count()
+                                < 16
+                        {
+                            inner
+                                .bone_requests
+                                .insert((owner.clone(), *actor, name.clone()));
+                        }
+                    }
                     Phase3eCommand::SpawnSkinnedRig { token, spec } => {
                         inner
                             .rigs
@@ -372,6 +456,8 @@ impl Phase3eHost for Phase3eBridge {
                         }
                     }
                     ScopeEvent::OwnerRetired { owner, .. } => {
+                        inner.bone_requests.retain(|(scope, _, _)| scope != owner);
+                        inner.bone_samples.retain(|(scope, _, _), _| scope != owner);
                         let rig_tokens: Vec<HandleToken> = inner
                             .rigs
                             .keys()

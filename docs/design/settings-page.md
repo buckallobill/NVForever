@@ -252,7 +252,8 @@ row), #3569's `difficulty-player-damage`, `difficulty-npc-damage` and `difficult
 rows (Tweaks › Quality of Life › Flashlight), #3348's `hdr-output` (Display › Screen,
 after `resolution`: a list, so before the switch `borderless`), #3783's `occlusion-culling`
 (Detail and Distance, after `mesh-terrain-blend`; read at the next start), #3776's
-`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #3780's
+`decal-limit` (Graphics › Detail and Distance, after `smooth-terrain`), #9463's `near-dust`
+(Lighting and Effects, after `cloud-height`; a list, High by default), #3780's
 `texture-size` (Detail and Distance, before `anisotropic`; read at the next start),
 `texture-streaming` (right after `texture-size`; a switch, read at the next start, on by
 default since #8266; not a benchmark's), #3843's

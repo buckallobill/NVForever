@@ -109,6 +109,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
             "globals",
             "spatial-query",
             "spatial-query-ext",
+            "water",
             "forms-v04",
             "coop-revive-v04",
             "world-read-v04",
@@ -117,7 +118,18 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     v01(
         "game.write",
         "Change the game world",
-        &["refs", "actors", "inventory", "quests", "globals", "script", "coop-revive-v04", "actor-control-v04", "player-weapons"],
+        &[
+            "refs",
+            "actors",
+            "inventory",
+            "quests",
+            "globals",
+            "script",
+            "coop-revive-v04",
+            "actor-control-v04",
+            "player-weapons",
+            "container-rules",
+        ],
     ),
     v01(
         "events",
@@ -150,7 +162,11 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
         &["input-camera", "pad-input", "input-camera-ext", "render-ext", "second-action-v04", "game-controls"],
     ),
     v02("anim.play", "Play animations", &["animations", "render-ext", "viewmodel"]),
-    v02("ui.overlay", "Draw 2D HUD overlays", &["hud-overlay", "render-ext", "screen-v04"]),
+    v02(
+        "ui.overlay",
+        "Draw 2D HUD overlays",
+        &["hud-overlay", "crosshair", "render-ext", "screen-v04"],
+    ),
     v02(
         "combat.write",
         "Modify combat damage and spawn projectiles",
@@ -163,11 +179,15 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v02("ai.control", "Direct actors and companions", &["ai-patrols", "ai-pursuit"]),
     v02("dialogue.write", "Add dialogue", &["dialogue-audio"]),
-    v02("vehicles.control", "Spawn and drive vehicles", &["vehicles"]),
+    v02(
+        "vehicles.control",
+        "Spawn and drive vehicles",
+        &["vehicles", "vehicle-motion", "vehicle-shot-boxes"],
+    ),
     v03(
         "net.sync",
         "Sync code-mod messages and state in co-op",
-        &["coop-net"],
+        &["coop-net", "coop-players"],
     ),
     v03(
         "world.build",
@@ -252,7 +272,7 @@ pub const CAPABILITIES: &[CapabilityDescriptor] = &[
     ),
     v04(
         "audio.radio",
-        "Register Zero-ESP Pip-Boy radio stations, DJ hooks, and adaptive multi-stem music",
+        "Play spatial radio sources, register Pip-Boy stations, queue DJ lines and control music stems",
         &["radio-audio"],
     ),
     v04(
@@ -425,7 +445,10 @@ const V04_GATED: &[&str] = &[
     "anim-events",
     "physical-rig",
     "motion-debug",
+    "crosshair",
     "radio-audio",
+    "vehicle-motion",
+    "vehicle-shot-boxes",
     "combat-vats",
     "camera-cinematic",
     "world-destruct",
@@ -442,7 +465,10 @@ const V04_GATED: &[&str] = &[
     "world-read-v04",
     "split-premades-v04",
     "actor-control-v04",
+    "container-rules",
     "screen-v04",
+    "water",
+    "coop-players",
     "events-v04",
 ];
 
@@ -561,7 +587,7 @@ pub(crate) fn import_any_permissions(
         "animations" => &["anim.play"],
         "spatial-query" => &["game.read"],
         "events-v02" => &["events"],
-        "hud-overlay" => &["ui.overlay"],
+        "hud-overlay" | "crosshair" => &["ui.overlay"],
         "combat-pipeline" => &["combat.write"],
         "content" | "quests-world" | "rpg-economy" | "status-effects" => &["content.define"],
         "ai-patrols" => &["ai.control"],
@@ -624,6 +650,8 @@ pub(crate) fn import_any_permissions(
         "physical-rig" => &["physics.rig"],
         "motion-debug" => &["debug.draw"],
         "radio-audio" => &["audio.radio"],
+        "vehicle-motion" => &["vehicles.control"],
+        "vehicle-shot-boxes" => &["vehicles.control"],
         "combat-vats" => &["combat.vats"],
         "camera-cinematic" => &["camera.cinematic"],
         "world-destruct" => &["world.destruct"],
@@ -646,8 +674,10 @@ pub(crate) fn import_any_permissions(
         "forms-v04" => &["game.read"],
         "content-v04" | "split-premades-v04" => &["content.define"],
         "second-action-v04" => &["input.bind"],
-        "actor-control-v04" => &["game.write"],
+        "actor-control-v04" | "container-rules" => &["game.write"],
         "screen-v04" => &["ui.overlay"],
+        "water" => &["game.read"],
+        "coop-players" => &["net.sync"],
         "world-read-v04" => &["game.read"],
         "coop-revive-v04" => match function {
             Some("set-revive-item") => &["game.write"],
@@ -678,6 +708,18 @@ mod tests {
         assert_eq!(import_permission("visual-share", Some("publish")), Some("visual.bones"));
         assert_eq!(import_permission("visual-share", Some("latest")), Some("visual.bones"));
         assert!(V03_GATED.contains(&"visual-share"));
+    }
+
+    #[test]
+    fn water_and_related_reads_require_v04() {
+        for (interface, permission) in [("water", "game.read"), ("coop-players", "net.sync")] {
+            assert!(import_rule(ApiVersion::V031, (0, 4, 0), interface).is_err());
+            assert_eq!(
+                import_rule(ApiVersion::V04, (0, 4, 0), interface).unwrap(),
+                ImportRule::Gated
+            );
+            assert_eq!(import_permission(interface, None), Some(permission));
+        }
     }
 
     #[test]

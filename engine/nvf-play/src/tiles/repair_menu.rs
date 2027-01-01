@@ -414,6 +414,7 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     set(ui, REPAIR, "target", on(!s.choose));
     set(ui, CANCEL, "visible", on(true));
     set(ui, CANCEL, "target", on(true));
+    super::key_hints::show_key_at(ui, CANCEL);
     set(ui, CANCEL, "_PCButtonText", Value::Str(s.cancel_hint.clone()));
 }
 
@@ -1338,5 +1339,20 @@ mod tests {
         assert!(!tiles.pieces.is_empty());
         let line = describe(&ui, tiles.written.shown.as_ref().unwrap());
         assert!(line.starts_with("tiles: RepairMenu drawn from tiles: 3 rows; item \"Own item\"; highlight \"Part 2\"; choose false; skill 40;"), "{line}");
+    }
+
+    /// #11231.
+    #[test]
+    fn the_key_follows_the_device_whatever_is_connected() {
+        let (mut ui, mut tiles) = (fixture(|x| {
+            let (at, end) = (x.find(r#"<text name="PCShortcutLabel">"#).unwrap(), "</text>");
+            let old = &x[at..at + x[at..].find(end).unwrap() + end.len()];
+            x.replace(old, super::super::key_hints::FIXTURE)
+        }), RepairTiles::default());
+        super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(CANCEL).unwrap(), ["[E]", "[B]"], |ui, device| {
+            let mut s = shown(1, true);
+            s.cancel_hint = ["[E]", "[B]"][device].into();
+            run(ui, s, &mut tiles).unwrap();
+        });
     }
 }

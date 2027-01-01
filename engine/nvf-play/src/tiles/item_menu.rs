@@ -88,6 +88,8 @@ pub struct Snapshot {
     pub take_all: bool,
     /// The container adapter's Take All hint.
     pub take_all_hint: String,
+    /// The container adapter's Exit hint.
+    pub exit_hint: String,
     pub note: Option<String>,
     /// Whether `apply_row_icon` should instantiate `ySIImage` row tiles (`yUI.ini`
     /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`) [design:
@@ -146,6 +148,8 @@ pub struct MenuTiles {
     views: [ListView<RowKey>; 2],
     shown: Option<Snapshot>,
     written_in: Option<TileId>,
+    /// The device's names the hints were written in.
+    written_labels: Option<crate::pad::Labels>,
     pub sizes: SizesWritten,
     text_scale:f32,
     /// A press on a marker, held.
@@ -205,7 +209,7 @@ impl MenuTiles {
 
     pub fn new(paths: &'static Paths) -> Self {
         Self { paths, menu: None, rows: Default::default(), windows: Default::default(), virtualize: false, row_offsets: Default::default(), failed_measurements: Default::default(), last_key_focus: None, views: Default::default(), shown: None,
-            written_in: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2],
+            written_in: None, written_labels: None, sizes: Default::default(), text_scale:1.0, drag: None, drawn: [None; 2],
             written_rows: [(false, Vec::new()), (false, Vec::new())], written_titles: [None, None],
             written_filtered: [None, None], warned: false }
     }
@@ -636,6 +640,7 @@ impl MenuTiles {
 
     /// Whether what `s` shows differs from what was written in `menu`, and if so that it is now.
     pub fn is_new(&mut self, menu: TileId, s: &Snapshot) -> bool {
+        self.written_labels = Some(crate::pad::labels());
         if self.written_in != Some(menu) {
             self.written_in = Some(menu);
             self.shown = None;
@@ -661,9 +666,10 @@ impl MenuTiles {
         self.shown.as_ref()
     }
 
-    /// Whether a new snapshot is needed whatever changed in the model: none yet in `menu`.
+    /// Whether a new snapshot is needed whatever changed in the model: none yet in `menu`, or
+    /// the device in use names its buttons otherwise than the hints written do (#11231).
     pub fn needs_snapshot(&self, menu: TileId) -> bool {
-        self.written_in != Some(menu) || self.shown.is_none()
+        self.written_in != Some(menu) || self.shown.is_none() || self.written_labels != Some(crate::pad::labels())
     }
 
     /// The menu closed: nothing of it stays for the next (the warning does).
@@ -862,7 +868,7 @@ mod tests {
             card: None,
             icon: None,
             take_all: false,
-            take_all_hint: String::new(),
+            take_all_hint: String::new(), exit_hint: String::new(),
             note: None,
             ysi_icons: false,
         };

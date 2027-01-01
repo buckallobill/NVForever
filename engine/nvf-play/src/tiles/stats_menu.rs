@@ -125,7 +125,7 @@ const SUB_BUTTONS: [&str; 6] = ["stats_CND_button", "stats_RAD_button", "stats_E
 const HINT_BUTTONS: [&str; 4] = ["stats_stimpak_button", "stats_drbag_button", "stats_radaway_button", "stats_radx_button"];
 /// The settings of their keys' words, as Take All's.
 const HINT_SETTINGS: [&str; 4] = ["sPCMenuHintS", "sPCMenuHintE", "sPCMenuHintA", "sPCMenuHintX"];
-const HINT_KEY_LABEL: &str = "PCShortcutLabel";
+const HINT_KEY_LABEL: &str = super::key_hints::LABEL;
 /// The limbs, as `model::LIMB_NAMES`: `stats_player_<this>`, and each one's picture.
 const LIMB_TILES: [&str; 6] = ["head", "torso", "leftarm", "rightarm", "leftleg", "rightleg"];
 const LIMB_PICTURES: [&str; 6] = ["head", "torso", "left_arm", "right_arm", "left_leg", "right_leg"];
@@ -979,6 +979,7 @@ fn write_general(ui: &mut Ui, g: &GeneralPaths, s: &GeneralShown, reputation: bo
         ui.write_changed(tile, "filename", Value::Str(file.clone()));
         ui.write_changed(tile, "visible", flag(!file.is_empty()));
     }
+    super::key_hints::show_key(ui, g.button);
     ui.write_changed(g.button, "_PCButtonText", Value::Str(s.hint.clone()));
     if let Some(words) = g.button_text {
         ui.write_changed(words, "string", Value::Str(s.switch_word.clone()));
@@ -1012,6 +1013,7 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     for (h, line) in st.hints.iter().zip(&s.hints) {
         ui.write_changed(h.button, "visible", flag(line.shown));
         ui.write_changed(h.words, "string", Value::Str(line.words.clone()));
+        super::key_hints::show_key(ui, h.button);
         ui.write_changed(h.button, "_PCButtonText", Value::Str(line.key.clone()));
         // The file's alpha follows it; a dim hint lets the pointer through [observed: run07b].
         ui.write_changed(h.button, "target", flag(line.lit));
@@ -1036,6 +1038,7 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
         ui.write_changed(button, "visible", flag(s.limb_hint));
     }
     if let Some(button) = st.healing.filter(|_| !s.limb_key.is_empty()) {
+        super::key_hints::show_key(ui, button);
         ui.write_changed(button, "_PCButtonText", Value::Str(s.limb_key.clone()));
     }
     if let Some(words) = st.healing_text {
@@ -3680,6 +3683,33 @@ mod tests {
             TabPaths::Status(st) => st,
             _ => unreachable!(),
         }
+    }
+
+    /// #11231: the letters beside the aid items, the limb switch and General's switch.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let keys = |x: &str| {
+            let x = super::super::key_hints::with_keys(x)
+                .replace(r#"<hotrect name="stats_healing_mode"><visible>0</visible>"#, &format!(r#"<hotrect name="stats_healing_mode"><visible>0</visible>{}"#, super::super::key_hints::FIXTURE));
+            x.replace(r#"<width>60</width><height>30</height><text name="button_text"><string>&-sLeftOpen"#, &format!(r#"<width>60</width><height>30</height>{}<text name="button_text"><string>&-sLeftOpen"#, super::super::key_hints::FIXTURE))
+        };
+        let (mut ui, mut v, mut t) = (tree_changed(keys), view(), status_tiles());
+        let names = [["S)", "A)"], ["E)", "Cross)"], ["A)", "Y)"], ["X)", "B)"]];
+        for i in [0, 1] {
+            super::super::key_hints::assert_follows(&mut ui, |ui| status_paths(ui).hints[i].button, names[i], |ui, device| {
+                t.words.hint_keys = std::array::from_fn(|k| names[k][device].to_string());
+                run_tab(ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+            });
+        }
+        super::super::key_hints::assert_follows(&mut ui, |ui| status_paths(ui).healing.unwrap(), ["Q)", "X)"], |ui, device| {
+            t.words.controller = true;
+            t.words.limb_keys = [["Q)", "X)"][device].into(), "B)".into()];
+            run_tab(ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        });
+        super::super::key_hints::assert_follows(&mut ui, |ui| list_named(ui, "stats_genrep_button"), ["R)", "Y)"], |ui, device| {
+            t.words.switch_hint = ["R)", "Y)"][device].into();
+            run_tab(ui, &status_snap(), &mut v, 4, &mut t).unwrap();
+        });
     }
 
     #[test]

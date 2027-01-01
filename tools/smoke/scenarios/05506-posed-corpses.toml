@@ -1,0 +1,14 @@
+[[scenario]]
+name = "posed-corpses"
+kind = "tool"
+source = "#9511 (docs/spec-notes/dead-on-spawn.md §5): how the stored poses (XRGD) of placed corpses fit their skeletons' joints, which decides the creatures held in them (engine/nvforever/src/authored_pose.rs fits_joints)"
+areas = ["ragdoll", "deaths"]
+paths = ["crates/fnvtool/src/world_posed_corpses.rs", "crates/fnv-world/src/xrgd.rs", "crates/fnv-collide/src/ragdoll.rs"]
+commands = [["world", "posed-corpses", "--summary", "--schema", "schemas/fnv", "{data}", "FalloutNV.esm"]]
+# FalloutNV.esm alone. Deathclaws are not among the eight (#5765).
+expect = [
+  { json = "corpses", schema = "fnv.world.posed_corpses/1", equals = 387 },
+  { json = "by_skeleton.*.corpses", range = [1, 387], count = 19, label = "19 skeletons" },
+  { json = "by_skeleton.*.both", range = [1, 387], count = 8, label = "on 8 of them some corpse's pose fits" },
+  { json = "by_skeleton.*.both", equals = 0, count = 11, label = "on 11, the deathclaws among them, none does" },
+]

@@ -390,8 +390,9 @@ Nexus pages could not be reached from the session that built this.
   run them in the frame they are queued, after the script tick that caused them
   (`crate::corner_messages::note_notices`), not inside the AddItem call [design: those
   lines are made from the frame's events]. Quest notices (NVForever's quest display) are
-  not sent. The arguments are as observed: type 0, meta 0, an icon or sound that is none
-  `""` (ShowOff's `"<void>"`). One difference: NVForever's corner lines carry no sound,
+  not sent. The text has its codes replaced, the key codes too (`&sUActnVats;`,
+  ext-format.md §6) [design, #11134]. The other arguments are as observed: type 0, meta 0,
+  an icon or sound that is none `""` (ShowOff's `"<void>"`). One difference: NVForever's corner lines carry no sound,
   so an item notice passes `""` where the original passes a sound [design: which sound is
   not known].
 - [hypothesis] No calling reference.

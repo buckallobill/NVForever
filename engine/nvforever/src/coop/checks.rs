@@ -41,8 +41,11 @@ pub const MELEE_LUNGE: f32 = 300.0;
 /// What a hit may deal at most, over its weapon's base damage times its projectiles and
 /// its critical multiplier: skills, perks, sneak attacks, ammo, mods and difficulty
 /// raise it [design: generous, the guard's own bound `nvf_coop::world::HIT_DEALT_MAX`
-/// still caps it].
+/// still caps it]. A melee or unarmed hit's is [`blow_raise`] times this.
 pub const DAMAGE_BONUS: f32 = 12.0;
+/// The part of [`DAMAGE_BONUS`] that is a gun's sneak attack: fCombatDamageBonusSneakingMult's
+/// usual value [design].
+pub const SHOT_SNEAK: f32 = 2.0;
 /// How much farther than its record's radius an explosion may reach [design: Splash Damage
 /// and mods' perks like it widen a player's blasts; the guest's perks are not looked up].
 pub const RADIUS_BONUS: f32 = 1.5;
@@ -50,10 +53,11 @@ pub const RADIUS_BONUS: f32 = 1.5;
 /// blast reaches a thing by its collision, or a cloud by its volume; a bus, a lorry or a
 /// room of gas goes far past its own origin].
 pub const BLAST_TARGET_SIZE: f32 = 1_024.0;
-/// What an unarmed hit may deal at most [design: about a strong character's power
-/// attack with the unarmed perks, times a sneak critical].
+/// The least any weapon's limit is, and the limit of an unarmed hit, before [`blow_raise`]
+/// raises a melee or unarmed one's [design: what skill and perks add does not depend on the
+/// weapon's damage, so a weak weapon needs more than [`DAMAGE_BONUS`] times its own].
 pub const UNARMED_DEALT_MAX: f32 = 400.0;
-/// How far from its target's place in the host's world a hit may say it struck (units):
+/// Maximum distance from the target's place to a reported direct hit (units), covering
 /// the target's own size and how far it moved while the guest's copy of it lagged
 /// [design: a large creature's reach from its feet, and about a second of a fast one's
 /// run]. A point further off is not used; the hit still lands ([`hit_point`]).
@@ -219,6 +223,18 @@ pub trait HostWorld {
     fn weapon(&self, form: u32) -> Option<Weapon>;
     /// Whether weapon `weapon` loads the ammunition `ammo`, by the host's load order.
     fn fires(&self, weapon: u32, ammo: u32) -> bool;
+    /// [`blow_raise`] by the host's combat rules.
+    fn blow_raise(&self) -> f32;
+}
+
+/// How many times what a shot may deal a melee or unarmed hit may: a blow's sneak attack is
+/// worth more than a shot's ([`SHOT_SNEAK`], in [`DAMAGE_BONUS`]) and it can be a power attack
+/// too, and the damage formula multiplies the two (`fnv_combat::damage::hit`; 5 x 3 by the
+/// usual settings, so 7.5) [design]. Read from the rules, so a mod's settings count; never
+/// less than a shot's.
+pub fn blow_raise(r: &fnv_combat::Rules) -> f32 {
+    let power = fnv_combat::melee::PowerDir::ALL.iter().map(|d| d.damage(r)).fold(1.0, f32::max);
+    (r.sneak_mult_melee * power / SHOT_SNEAK).max(1.0)
 }
 
 /// A guest as the checks take it: where its newest accepted state put it.
@@ -241,7 +257,7 @@ fn near(g: &Guest, t: &Thing, reach: f32) -> bool {
 }
 
 /// A corpse can settle far from its reference. Measure an actor blast from
-/// the same part as the shove, including for the tighter hit point limit.
+/// the same part as the shove.
 fn hit_target(w: &dyn HostWorld, h: &HitView) -> Option<Thing> {
     let mut t = w.thing(h.target)?;
     if let Some(at) = h.at.filter(|_| h.blast != 0 && h.location != HitView::OBJECT && t.kind == ThingKind::Actor) {
@@ -300,7 +316,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     if h.dealt > hit_most(w, h, s) {
         return Err(why::HIT_DEALT);
     }
-    // (A weapon this world cannot resolve gives a hit no effects either way.)
+    // With an unresolved weapon the damage still lands. remote_hits drops the ammo.
     if h.ammo != 0 && weapon_of(w, h).is_some() && !w.fires(h.weapon, h.ammo) {
         return Err(why::HIT_AMMO);
     }
@@ -343,11 +359,12 @@ fn hit_most(w: &dyn HostWorld, h: &HitView, s: &Struck) -> f32 {
     if h.blast != 0 {
         return s.blast.map_or(0.0, |b| b.damage.max(0.0)) * DAMAGE_BONUS;
     }
-    match weapon_of(w, h) {
-        Some(wp) => (wp.damage.max(1.0) * wp.projectiles.max(1.0) * wp.crit_mult.max(1.0) * DAMAGE_BONUS).max(UNARMED_DEALT_MAX),
+    let (most, blow) = match weapon_of(w, h) {
+        Some(wp) => ((wp.damage.max(1.0) * wp.projectiles.max(1.0) * wp.crit_mult.max(1.0) * DAMAGE_BONUS).max(UNARMED_DEALT_MAX), wp.melee),
         // Unarmed, or a weapon with no numbers here: the unarmed bound.
-        None => UNARMED_DEALT_MAX,
-    }
+        None => (UNARMED_DEALT_MAX, true),
+    };
+    if blow { most * w.blow_raise() } else { most }
 }
 
 /// The numbers behind a refused hit, for its log line (#10437: the reason alone did not say
@@ -381,13 +398,12 @@ pub fn hit_numbers(w: &dyn HostWorld, guest: Option<&Guest>, h: &HitView, s: &St
     out.join("; ")
 }
 
-/// Where a guest's hit says it struck, when that is within [`HIT_POINT_REACH`] of its
-/// target in the host's world; None otherwise, and the hit goes on without its point
-/// (no push on the body, nothing for the scripts' `GetHit3DData`) rather than be refused:
-/// the guest's copy of a moving actor is a little behind the host's [design].
+/// Keep a blast centre already checked by [`hit`] against the explosion's reach.
+/// For a shot or blow, omit a distant point but still land the hit. A moving
+/// actor can lag behind the host on a guest's screen.
 pub fn hit_point(w: &dyn HostWorld, h: &HitView) -> Option<[f32; 3]> {
     let (at, t) = (h.at?, hit_target(w, h)?);
-    (dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
+    (h.blast != 0 || dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
 }
 
 /// The most limb damage a hit that `dealt` with `weapon` may carry: the damage times the
@@ -758,6 +774,10 @@ impl HostWorld for SimWorld<'_> {
         let Some(c) = self.combat else { return false };
         c.forms.weapons.get(&fnv_sim::FormId(weapon)).is_some_and(|w| c.forms.ammo_choices(w).contains(&fnv_sim::FormId(ammo)))
     }
+
+    fn blow_raise(&self) -> f32 {
+        self.combat.map_or_else(|| blow_raise(&fnv_combat::Rules::defaults()), |c| blow_raise(&c.rules))
+    }
 }
 
 #[cfg(test)]
@@ -791,6 +811,9 @@ mod tests {
         }
         fn fires(&self, weapon: u32, ammo: u32) -> bool {
             self.loads.get(&weapon).is_some_and(|a| a.contains(&ammo))
+        }
+        fn blow_raise(&self) -> f32 {
+            blow_raise(&fnv_combat::Rules::defaults())
         }
     }
 
@@ -850,6 +873,9 @@ mod tests {
         let mut near = world();
         near.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
         assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, KNIFE, 10.0) }), Err(why::HIT_AMMO));
+        for weapon in [0, 0x7777] {
+            assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, weapon, 10.0) }), Ok(()));
+        }
         // The damage bound stands whatever the ammunition.
         assert_eq!(hit(&w, &guest(), &HitView { ammo: ROUND, ..shot(NPC, PISTOL, 1.0e6) }), Err(why::HIT_DEALT));
     }
@@ -927,6 +953,10 @@ mod tests {
         let unknown = HitView { weapon: 0x7777, ammo: ROUND, ..h };
         assert_eq!(check(unknown), Ok(()));
         assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..unknown }), Err(why::HIT_DEALT));
+        let wide = Struck { blast: Some(BlastOf { damage: 2.0, radius: 1200.0 }), ..Struck::default() };
+        let distant = HitView { at: at(0.0), ..h };
+        assert_eq!(super::hit(&w, &guest(), &distant, &wide), Ok(()));
+        assert_eq!(hit_point(&w, &distant), Some([0.0; 3]));
     }
 
     #[test]
@@ -943,7 +973,7 @@ mod tests {
             assert_eq!(hit_point(&w, &HitView { blast: 0, ..h }), None, "direct hits still use the reference");
             let far = HitView { at: at(x - 800.0), ..h };
             assert_eq!(super::hit(&w, &guest(), &far, &s), Ok(()));
-            assert_eq!(hit_point(&w, &far), None, "the tighter point limit still applies");
+            assert_eq!(hit_point(&w, &far), Some([x - 800.0, 0.0, 0.0]), "an accepted blast keeps its centre");
             assert_eq!(super::hit(&w, &guest(), &HitView { at: at(x - 1300.0), ..h }, &s), Err(why::HIT_BLAST));
             let distant = Guest { feet: [x - HIT_RANGE_MAX - SLACK, 0.0, 0.0], ..guest() };
             assert_eq!(super::hit(&w, &distant, &h, &s), Err(why::HIT_RANGE));
@@ -1065,7 +1095,50 @@ mod tests {
         assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 900.0)), Err(why::HIT_DEALT));
         let mut w = w;
         w.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
-        assert_eq!(hit(&w, &guest(), &shot(NPC, 0, UNARMED_DEALT_MAX + 1.0)), Err(why::HIT_DEALT));
+        // 400 x 7.5 = 3000 at most unarmed.
+        assert_eq!(hit(&w, &guest(), &shot(NPC, 0, 3001.0)), Err(why::HIT_DEALT));
+    }
+
+    /// #10437: a sneak attack and a power attack multiply each other, and the part struck
+    /// counts on top, so an honest blow went past the limit a shot has.
+    #[test]
+    fn a_strong_sneaking_blow_is_within_its_weapons_limit() {
+        use fnv_combat::damage::{hit as worked_out, Attacker, HitInput, HitPart, NoPerks, Target};
+        const GLOVE: u32 = 0x203;
+        const CLUB: u32 = 0x204;
+        let rules = fnv_combat::Rules::defaults();
+        let mut w = world();
+        w.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
+        // A skilled guest's standing power attack from hiding, no perk, no armour: on the
+        // body, and on a part that takes twice the damage. What each may deal at most.
+        for (form, kind, damage, body, most) in [(GLOVE, "Hand to Hand", 25, 457.5_f32, 3000.0_f32), (CLUB, "Melee (2 Hand)", 50, 780.0, 4500.0)] {
+            w.weapons.insert(form, Weapon { damage: damage as f32, ..w.weapons[&KNIFE] });
+            let weapon = fnv_combat::data::WeaponStats { anim_type: Some(kind.into()), base_damage: damage, crit_mult: 1.0, ..Default::default() };
+            let from = Attacker { skill: 100.0, unarmed_skill: 100.0, sneaking: true, ..Attacker::default() };
+            for part in [1.0, 2.0] {
+                let blow = HitInput { weapon: &weapon, projectiles: 1, condition: 1.0, ammo_effects: &[], part: HitPart { damage_mult: part, head: part > 1.0 }, power: rules.power_attack_stand };
+                let dealt = worked_out(&rules, &fnv_combat::CombatTuning::default(), &blow, &from, &Target::default(), &NoPerks, &NoPerks, 1.0).dealt;
+                assert!((dealt - body * part).abs() < 0.1, "{kind}: {dealt}");
+                assert_eq!(hit(&w, &guest(), &shot(NPC, form, dealt)), Ok(()), "{kind}: {dealt}");
+            }
+            assert_eq!(hit(&w, &guest(), &shot(NPC, form, most)), Ok(()), "{kind}");
+            assert_eq!(hit(&w, &guest(), &shot(NPC, form, most + 1.0)), Err(why::HIT_DEALT), "{kind}");
+        }
+        // A gun's limit is its own, and so is the least one.
+        assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 481.0)), Err(why::HIT_DEALT));
+        w.weapons.insert(PISTOL, Weapon { damage: 1.0, ..w.weapons[&PISTOL] });
+        assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 400.0)), Ok(()));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, PISTOL, 401.0)), Err(why::HIT_DEALT));
+    }
+
+    #[test]
+    fn a_blows_limit_follows_the_combat_settings() {
+        let usual = fnv_combat::Rules::defaults();
+        assert_eq!(blow_raise(&usual), 7.5);
+        assert_eq!(blow_raise(&fnv_combat::Rules { sneak_mult_melee: 8.0, ..usual.clone() }), 12.0);
+        // The strongest way of a power attack, whichever a mod makes that.
+        assert_eq!(blow_raise(&fnv_combat::Rules { power_attack_forward: 4.0, ..usual.clone() }), 10.0);
+        assert_eq!(blow_raise(&fnv_combat::Rules { sneak_mult_melee: 0.0, ..usual }), 1.0, "never less than a shot's");
     }
 
     /// #10437: the refusal's line carries the numbers that tell a target standing elsewhere
@@ -1080,7 +1153,7 @@ mod tests {
         let line = numbers(Some(&guest()), &struck);
         assert!(line.contains("1000 units from the guest here, at most 696"), "{line}");
         assert!(line.contains("struck 880 units from the target's place here and 120 from the guest"), "{line}");
-        assert!(line.contains("damage at most 400.0"), "{line}");
+        assert!(line.contains("damage at most 3000.0"), "{line}");
         let away = numbers(Some(&Guest { space: 0x1234, ..guest() }), &struck);
         assert!(away.contains("the guest is in 00001234, the target in 000DA726"), "{away}");
         assert!(numbers(Some(&guest()), &shot(0x999, KNIFE, 1.0)).contains("not in the host's world"));
@@ -1123,7 +1196,7 @@ mod tests {
         w.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
         assert_eq!(hit(&w, &guest(), &shot(NPC, UNKNOWN, 15.0)), Ok(()));
         assert_eq!(hit(&w, &guest(), &shot(NPC, UNKNOWN, f32::MAX)), Err(why::HIT_DEALT));
-        assert_eq!(hit(&w, &guest(), &shot(NPC, UNKNOWN, UNARMED_DEALT_MAX + 1.0)), Err(why::HIT_DEALT));
+        assert_eq!(hit(&w, &guest(), &shot(NPC, UNKNOWN, 3001.0)), Err(why::HIT_DEALT));
     }
 
     #[test]

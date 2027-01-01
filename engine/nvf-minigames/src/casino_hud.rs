@@ -11,6 +11,7 @@ use fnv_util::words::{tr, trf};
 use nvf_assets::GameData;
 
 use nvf_play::interface::{amber, bc_supported, scaled_face, u, Face};
+use nvf_play::lockpick::help::Clear;
 use nvf_play::start_menu::{text, Faces};
 
 /// The faces, read once the game's files are there.
@@ -120,6 +121,17 @@ fn bracket_box(p: &mut ChildSpawnerCommands, w: f32, h: f32) {
 pub fn info_fit(width: f32, row_x: f32, value_x: f32, gap: f32, rows: &[(f32, f32)]) -> (f32, f32) {
     let column = rows.iter().map(|&(t, v)| row_x + t + gap + v).fold(value_x, f32::max);
     (column, width + column - value_x)
+}
+
+/// The gap the help box keeps from a casino menu's own words and buttons [design].
+pub const HELP_GAP: f32 = 40.0;
+
+/// The room the help box leaves the slots', roulette's and blackjack's own pieces, as on
+/// Caravan's bet screen (#1663): it ends above the information box, whose top is at
+/// `info_top`, and left of the buttons' labels, which start at `labels_left` (infinite:
+/// none drawn), both in the view's units [design].
+pub fn help_clear(info_top: f32, labels_left: f32) -> Clear {
+    Clear { bottom: info_top - HELP_GAP, right: labels_left - HELP_GAP }
 }
 
 /// One side's line on the score panel.
@@ -538,6 +550,84 @@ mod tests {
         // Every row's value starts after its title.
         for (t, v) in [(120.0f32, 40.0f32), (300.0, 140.0)] {
             assert!(column - v >= 20.0 + t + 16.0);
+        }
+    }
+
+    fn made_up_help() -> Option<nvf_play::lockpick::Help> {
+        Some(nvf_play::lockpick::Help {
+            title: "A game".into(),
+            text: "Made-up rules.".into(),
+            words: nvf_play::lockpick::help::BoxWords { manual: "Made-up guide".into(), close: "Close".into(), close_hint: "E".into() },
+        })
+    }
+
+    fn slots_with_help(app: &mut App) {
+        let mut screen = crate::slots::report_progress_fixture(0);
+        screen.0.as_mut().unwrap().help = made_up_help();
+        app.insert_resource(screen).add_systems(Update, crate::slots::screen::draw);
+    }
+
+    fn roulette_with_help(app: &mut App) {
+        let mut screen = crate::roulette::report_progress_fixture(0);
+        screen.0.as_mut().unwrap().help = made_up_help();
+        app.insert_resource(screen).add_systems(Update, crate::roulette::screen::draw);
+    }
+
+    fn blackjack_with_help(app: &mut App) {
+        let mut screen = crate::blackjack::report_progress_fixture(0);
+        screen.0.as_mut().unwrap().help = made_up_help();
+        app.insert_resource(screen).add_systems(Update, crate::blackjack::screen::draw);
+    }
+
+    /// The help box's background (left, top, width, height) in the interface's units, as the
+    /// menu `menu` adds draws it in a window `width` by 960.
+    fn help_box(menu: fn(&mut App), width: u32) -> (f32, f32, f32, f32) {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<Assets<Image>>()
+            .init_resource::<nvf_play::pad::PadGlyphs>();
+        app.world_mut().spawn((Window { resolution: bevy::window::WindowResolution::new(width, 960), ..default() }, bevy::window::PrimaryWindow));
+        menu(&mut app);
+        app.update();
+        let world = app.world_mut();
+        // The Close button stands straight in the box's background.
+        let mut buttons = world.query::<(&nvf_play::lockpick::screen::LockButton, &ChildOf)>();
+        let background = buttons.iter(world).find(|(b, _)| b.0 == nvf_play::lockpick::LockpickInput::CloseHelp).expect("the help box is drawn").1.parent();
+        let node = world.get::<Node>(background).unwrap();
+        let units = |v: Val| match v {
+            Val::Vh(v) => v * 9.6 / nvf_play::interface::unit_scale(),
+            other => panic!("not in the interface's units: {other:?}"),
+        };
+        (units(node.left), units(node.top), units(node.width), units(node.height))
+    }
+
+    #[test]
+    fn the_help_box_keeps_off_the_casino_menus_own_pieces() {
+        use nvf_play::lockpick::help::frame_lines;
+        use nvf_play::lockpick::screen::{Ctx, FontKind, Kit};
+        let mut images = Assets::<Image>::default();
+        let mut kit = Kit::load(None, &mut images, false);
+        let glyphs = nvf_play::pad::PadGlyphs::default();
+        let c = Ctx { kit: &mut kit, data: None, images: &mut images, bc: false, glyphs: &glyphs };
+        let label = c.text_width(FontKind::Menu, tr("Decrease Bet"));
+        // The symbol in the box's bottom line reaches half its height, 32, under it.
+        let foot: f32 = 32.0;
+        // The views: 4:3, 16:10, 16:9 and 21:9.
+        for width in [1280u32, 1536, 1707, 2240] {
+            // The labels end 30 and 50 in from the view's right.
+            let labels = width as f32 - 80.0 - label;
+            // The information box: 30 and 10 up from the view's foot, 175 high (roulette's 150).
+            for (name, menu, info_top) in [("slots", slots_with_help as fn(&mut App), 745.0), ("roulette", roulette_with_help as fn(&mut App), 770.0)] {
+                let (bottom, right) = frame_lines(help_box(menu, width));
+                assert!(bottom + foot <= info_top, "{name}, {width} wide: the box's foot at {bottom}, the information box from {info_top}");
+                assert!(right < labels, "{name}, {width} wide: the box's right line at {right}, the labels from {labels}");
+            }
+            // Blackjack draws no buttons under the help: its box keeps its width.
+            let rect = help_box(blackjack_with_help, width);
+            let (bottom, _) = frame_lines(rect);
+            assert!(bottom + foot <= 745.0, "blackjack, {width} wide: the box's foot at {bottom}");
+            assert!((rect.2 - width as f32 * 0.8).abs() < 0.01, "blackjack, {width} wide: the box is {} wide", rect.2);
         }
     }
 

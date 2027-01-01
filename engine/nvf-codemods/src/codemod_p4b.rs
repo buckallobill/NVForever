@@ -17,13 +17,15 @@ use fnv_codemod::phase4b::{
     MAX_ACTIVE_DEBRIS_GLOBAL,
 };
 use fnv_vfs::anchored::AnchoredDir;
+use nvf_play::codemod_hooks::RadioSourceView;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 pub const MAX_DJ_QUEUE_PER_STATION: usize = 32;
-pub const MAX_PHASE4B_ASSET_BYTES: usize = 16 * 1024 * 1024;
+pub use nvf_play::codemod_hooks::consts::MAX_PHASE4B_ASSET_BYTES;
 
 #[derive(Clone, Debug)]
 pub struct QueuedDjLine {
@@ -34,6 +36,7 @@ pub struct QueuedDjLine {
 #[derive(Clone, Debug)]
 pub struct ActiveRadioStation {
     pub owner: OwnerScope,
+    tune_pending: bool,
     pub spec: RadioStationSpec,
     pub current_track_index: usize,
     pub track_elapsed_secs: f32,
@@ -147,6 +150,10 @@ struct PendingEventV04 {
 #[derive(Default)]
 struct Phase4bState {
     stations: BTreeMap<HandleToken, ActiveRadioStation>,
+    sources: BTreeMap<(OwnerScope, String), RadioSourceView>,
+    next_source_id: u64,
+    source_lines: BTreeMap<(OwnerScope, String), fnv_codemod::phase4b::SourceLine>,
+    game_stations: Vec<(u32, String, bool)>,
     music_stems: BTreeMap<HandleToken, ActiveMusicStems>,
     vats_parts: BTreeMap<HandleToken, ActiveVatsPart>,
     cutscenes: BTreeMap<HandleToken, ActiveCutscene>,
@@ -164,6 +171,7 @@ struct Phase4bState {
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     vehicle_ref_by_token: BTreeMap<HandleToken, u32>,
     vehicle_token_by_ref: BTreeMap<u32, HandleToken>,
+    vehicle_ref_by_body: BTreeMap<u32, u32>,
     /// Bidirectional bindings between live spawned Rig `HandleToken`s and their
     /// world-reference `FormId`s (distinct identities; never `FormId == HandleToken`).
     rig_ref_by_token: BTreeMap<HandleToken, u32>,
@@ -185,6 +193,8 @@ pub struct ActiveStemDescriptor {
 /// Thread-safe engine bridge shared between Wasmtime `fnv-codemod` and Bevy systems.
 #[derive(Resource, Clone, Default)]
 pub struct Phase4bBridge {
+    sources_changed: Arc<AtomicBool>,
+    stations_requested: Arc<AtomicBool>,
     state: Arc<Mutex<Phase4bState>>,
     package_roots: Arc<RwLock<BTreeMap<String, PathBuf>>>,
     /// The mounted game VFS for `game:/...` reads (#8192).
@@ -283,6 +293,19 @@ impl Phase4bBridge {
             ));
         }
         Ok(buf)
+    }
+
+    pub(crate) fn note_radio_pick(&self, token: HandleToken) {
+        if let Some(station) = self.state.lock().unwrap().stations.get_mut(&token) {
+            station.tune_pending = true;
+        }
+    }
+
+    /// Discard unconsumed local selections without changing playback.
+    pub fn clear_radio_picks(&self) {
+        for station in self.state.lock().unwrap().stations.values_mut() {
+            station.tune_pending = false;
+        }
     }
 
     /// Snapshot of currently playing track/DJ asset for a tuned mod radio station:
@@ -537,21 +560,64 @@ impl Phase4bBridge {
         let mut s = self.state.lock().unwrap();
         if let Some(old_ref) = s.vehicle_ref_by_token.insert(token, ref_id) {
             if old_ref != ref_id {
+                s.vehicle_ref_by_body.retain(|_, r| *r != old_ref);
                 s.vehicle_token_by_ref.remove(&old_ref);
                 s.bound_object_poses.remove(&old_ref);
             }
         }
         if let Some(old_tok) = s.vehicle_token_by_ref.insert(ref_id, token) {
             if old_tok != token {
+                s.vehicle_ref_by_body.retain(|_, r| *r != ref_id);
                 s.vehicle_ref_by_token.remove(&old_tok);
             }
         }
+    }
+
+    pub fn bind_vehicle_body(&self, body: u32, reference: u32) {
+        self.state
+            .lock()
+            .unwrap()
+            .vehicle_ref_by_body
+            .insert(body, reference);
+    }
+
+    pub fn vehicle_token_for_hit(&self, object: u32) -> Option<HandleToken> {
+        self.vehicle_binding_for_hit(object).map(|(_, token)| token)
+    }
+
+    pub(crate) fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleToken)> {
+        let s = self.state.lock().unwrap();
+        let reference = *s.vehicle_ref_by_body.get(&object).unwrap_or(&object);
+        Some((reference, *s.vehicle_token_by_ref.get(&reference)?))
+    }
+
+    pub(crate) fn clear_vehicle_bindings(&self) {
+        let mut s = self.state.lock().unwrap();
+        for reference in std::mem::take(&mut s.vehicle_token_by_ref).into_keys() {
+            s.bound_object_poses.remove(&reference);
+        }
+        s.vehicle_ref_by_token.clear();
+        s.vehicle_ref_by_body.clear();
+    }
+
+    /// A fresh session can reuse the same token and asset between render ticks.
+    /// Only move the cached collider's pose if both bindings still match.
+    pub fn update_vehicle_pose(&self, token: HandleToken, body: u32, reference: u32, pos: [f32; 3]) -> bool {
+        let mut s = self.state.lock().unwrap();
+        if s.vehicle_ref_by_body.get(&body) != Some(&reference)
+            || s.vehicle_token_by_ref.get(&reference) != Some(&token)
+        {
+            return false;
+        }
+        s.bound_object_poses.insert(reference, pos);
+        true
     }
 
     /// Remove the world-reference binding for a despawned/retired Vehicle `HandleToken`.
     pub fn unbind_vehicle_ref(&self, token: HandleToken) {
         let mut s = self.state.lock().unwrap();
         if let Some(ref_id) = s.vehicle_ref_by_token.remove(&token) {
+            s.vehicle_ref_by_body.retain(|_, r| *r != ref_id);
             s.vehicle_token_by_ref.remove(&ref_id);
             s.bound_object_poses.remove(&ref_id);
         }
@@ -1010,6 +1076,48 @@ impl Phase4bBridge {
         std::mem::take(&mut self.state.lock().unwrap().pending_navmesh_invalidations)
     }
 
+    /// No lock or allocation on frames with no source changes.
+    pub(crate) fn radio_sources(&self) -> Option<Vec<RadioSourceView>> {
+        if !self.sources_changed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.sources_changed
+            .swap(false, Ordering::Relaxed)
+            .then(|| {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .sources
+                    .values()
+                    .cloned()
+                    .collect()
+            })
+    }
+
+    pub(crate) fn wants_stations(&self) -> bool {
+        self.stations_requested.load(Ordering::Relaxed)
+            && self.stations_requested.swap(false, Ordering::Relaxed)
+    }
+
+    pub(crate) fn set_game_stations(&self, stations: Vec<(u32, String, bool)>) {
+        self.state.lock().unwrap().game_stations = stations;
+    }
+
+    pub(crate) fn set_radio_report(
+        &self,
+        lines: BTreeMap<(OwnerScope, String), fnv_codemod::phase4b::SourceLine>,
+    ) {
+        self.state.lock().unwrap().source_lines = lines;
+    }
+
+    pub(crate) fn reset_radio_sources(&self) {
+        let mut s = self.state.lock().unwrap();
+        s.sources.clear();
+        s.source_lines.clear();
+        s.game_stations.clear();
+        self.sources_changed.store(false, Ordering::Relaxed);
+    }
+
     pub fn drain_retired_owners(&self) -> Vec<(String, u64)> {
         std::mem::take(&mut self.state.lock().unwrap().retired_owners)
     }
@@ -1023,6 +1131,49 @@ impl Phase4bHost for Phase4bBridge {
     fn execute(&self, command: Phase4bCommand) -> Result<(), String> {
         let mut s = self.state.lock().unwrap();
         match command {
+            Phase4bCommand::SetRadioSource { owner, key, spec } => {
+                let id = (owner.clone(), key.clone());
+                let Some(spec) = spec else {
+                    if s.sources.remove(&id).is_some() {
+                        s.source_lines.remove(&id);
+                        self.sources_changed.store(true, Ordering::Relaxed);
+                    }
+                    return Ok(());
+                };
+                fnv_codemod::phase4b::validate_radio_source(&key, &spec)?;
+                let (slot, instance) = match s.sources.get(&id) {
+                    Some(old) => (old.slot, old.instance),
+                    None => {
+                        let slot = (0..fnv_codemod::phase4b::MAX_RADIO_SOURCES)
+                            .find(|&n| s.sources.values().all(|v| v.slot != n))
+                            .ok_or("too many radio sources")?;
+                        s.next_source_id = s.next_source_id.wrapping_add(1);
+                        (slot, s.next_source_id)
+                    }
+                };
+                let line = spec.line.map(crate::hooks_impl::to_radio_line_view);
+                if s.sources.get(&id).is_some_and(|old| {
+                    old.station != spec.station || old.line != line
+                }) {
+                    s.source_lines.remove(&id);
+                }
+                s.sources.insert(
+                    id,
+                    RadioSourceView {
+                        owner: crate::hooks_impl::owner_scope_to_key(&owner),
+                        key,
+                        slot,
+                        instance,
+                        station: spec.station,
+                        pos: spec.pos,
+                        range: spec.range,
+                        volume: spec.volume,
+                        listener_inside: spec.listener_inside,
+                        line,
+                    },
+                );
+                self.sources_changed.store(true, Ordering::Relaxed);
+            }
             Phase4bCommand::RegisterRadioStation { owner, token, spec } => {
                 let signal_strength = if spec.transmitter.is_none() && spec.initial_enabled {
                     1.0
@@ -1033,6 +1184,7 @@ impl Phase4bHost for Phase4bBridge {
                     token,
                     ActiveRadioStation {
                         owner,
+                        tune_pending: false,
                         spec,
                         current_track_index: 0,
                         track_elapsed_secs: 0.0,
@@ -1259,6 +1411,12 @@ impl Phase4bHost for Phase4bBridge {
                 let owner_id = owner.mod_id.as_ref();
                 let owner_gen = owner.generation.0;
                 s.stations.retain(|_, v| v.owner != owner);
+                let before = s.sources.len();
+                s.sources.retain(|(o, _), _| o != &owner);
+                if before != s.sources.len() {
+                    s.source_lines.retain(|(o, _), _| o != &owner);
+                    self.sources_changed.store(true, Ordering::Relaxed);
+                }
                 s.music_stems.retain(|_, v| v.owner != owner);
                 s.vats_parts.retain(|_, v| v.owner != owner);
                 let active_cs = s.last_cutscene_frame.active_handle;
@@ -1304,6 +1462,45 @@ impl Phase4bHost for Phase4bBridge {
             }
         }
         Ok(())
+    }
+
+    fn restore_tune(&self, owner: &OwnerScope, token: HandleToken) {
+        let mut state = self.state.lock().unwrap();
+        if let Some(station) = state.stations.get_mut(&token).filter(|s| &s.owner == owner) {
+            station.tune_pending = true;
+        }
+    }
+
+    fn take_tune(&self, owner: &OwnerScope, token: HandleToken) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .stations
+            .get_mut(&token)
+            .filter(|station| &station.owner == owner)
+            .is_some_and(|station| std::mem::take(&mut station.tune_pending))
+    }
+
+    fn game_stations(&self) -> Vec<(u32, String, bool)> {
+        self.stations_requested.store(true, Ordering::Relaxed);
+        self.state.lock().unwrap().game_stations.clone()
+    }
+
+    fn radio_source_keys(&self) -> Vec<(OwnerScope, String)> {
+        self.state.lock().unwrap().sources.keys().cloned().collect()
+    }
+
+    fn radio_source_line(
+        &self,
+        owner: &OwnerScope,
+        key: &str,
+    ) -> Option<fnv_codemod::phase4b::SourceLine> {
+        self.state
+            .lock()
+            .unwrap()
+            .source_lines
+            .get(&(owner.clone(), key.to_owned()))
+            .cloned()
     }
 
     fn get_vats_part_hp(&self, owner: &OwnerScope, token: HandleToken) -> Option<f32> {
@@ -1483,16 +1680,33 @@ pub struct CodemodPhase4bPlugin;
 
 impl Plugin for CodemodPhase4bPlugin {
     fn build(&self, app: &mut App) {
+        nvf_play::ScriptStep::Run.configure(app);
         nvf_play::ScriptStep::CodeModPhase4b.configure(app);
         app.init_resource::<Phase4bBridge>()
             .init_resource::<CutsceneHudState>()
             .init_resource::<DispatchedCutsceneActorCues>()
             .add_systems(
                 Update,
+                clear_picks_on_travel
+                    .after(nvf_play::PlaySet::Input)
+                    .before(nvf_play::PlaySet::Physics)
+                    .before(nvf_play::ScriptStep::Run),
+            )
+            .add_systems(
+                Update,
                 (step_phase4b_runtime, sync_cutscene_hud_ui)
                     .chain()
                     .in_set(nvf_play::ScriptStep::CodeModPhase4b),
             );
+    }
+}
+
+fn clear_picks_on_travel(
+    travels: Option<MessageReader<nvf_play::Travel>>,
+    bridge: Res<Phase4bBridge>,
+) {
+    if travels.is_some_and(|mut r| r.read().count() > 0) {
+        bridge.clear_radio_picks();
     }
 }
 
@@ -1610,6 +1824,57 @@ mod tests {
     }
 
     #[test]
+    fn source_snapshots_are_opt_in_and_retire_by_generation() {
+        let bridge = Phase4bBridge::new();
+        assert!(bridge.radio_sources().is_none());
+        assert!(!bridge.wants_stations());
+        assert!(bridge.game_stations().is_empty());
+        assert!(bridge.wants_stations());
+        assert!(!bridge.wants_stations());
+        let a = owner("radio");
+        let b = OwnerScope {
+            generation: InstanceGeneration(2),
+            ..a.clone()
+        };
+        let start = |o: &OwnerScope| Phase4bCommand::SetRadioSource {
+            owner: o.clone(),
+            key: "speaker".into(),
+            spec: Some(fnv_codemod::phase4b::RadioSource {
+                station: 1,
+                pos: [0.0; 3],
+                range: 50.0,
+                volume: 0.5,
+                listener_inside: false,
+                line: None,
+            }),
+        };
+        bridge.execute(start(&a)).unwrap();
+        bridge.execute(start(&b)).unwrap();
+        let live = bridge.radio_sources().unwrap();
+        assert_eq!(live.len(), 2);
+        assert_ne!(live[0].slot, live[1].slot);
+        let line = fnv_codemod::phase4b::SourceLine {
+            file: "sound\\a.wav".into(),
+            flat_file: "sound\\b.wav".into(),
+            song: true,
+            into: 1.0,
+        };
+        bridge.set_radio_report(BTreeMap::from([(
+            (a.clone(), "speaker".into()),
+            line.clone(),
+        )]));
+        assert_eq!(bridge.radio_source_line(&a, "speaker"), Some(line));
+        assert!(bridge.radio_source_line(&b, "speaker").is_none());
+        bridge
+            .execute(Phase4bCommand::RetireOwner { owner: a.clone() })
+            .unwrap();
+        assert!(bridge.radio_source_line(&a, "speaker").is_none());
+        assert_eq!(bridge.radio_sources().unwrap()[0].owner, crate::hooks_impl::owner_scope_to_key(&b));
+        bridge.reset_radio_sources();
+        assert!(bridge.radio_source_keys().is_empty());
+    }
+
+    #[test]
     fn radio_falloff_track_finish_and_stem_crossfade() {
         let bridge = Phase4bBridge::new();
         let o = owner("mod.radio");
@@ -1648,6 +1913,7 @@ mod tests {
         let stations = bridge.active_radio_stations();
         assert_eq!(stations.len(), 1);
         assert!((stations[0].3 - 0.5).abs() < 1e-4);
+        assert!(!bridge.take_tune(&o, st_tok));
         let events = bridge.drain_events();
         assert!(matches!(
             events.first(),
@@ -2235,5 +2501,154 @@ mod tests {
         assert_ne!(p0, p1, "Rapier step should advance dynamic debris body");
         assert!(world.remove_debris_body(body_id));
         assert!(world.debris_pose(body_id).is_none());
+    }
+
+    fn register_test_station(bridge: &Phase4bBridge, owner: OwnerScope, token: HandleToken) {
+        bridge
+            .execute(Phase4bCommand::RegisterRadioStation {
+                owner,
+                token,
+                spec: RadioStationSpec {
+                    key: "vegas_alt".into(),
+                    name: "Vegas Alt".into(),
+                    transmitter: None,
+                    tracks: vec![RadioTrack {
+                        id: "t1".into(),
+                        asset: "audio/t1.ogg".into(),
+                        title: "T1".into(),
+                        artist: None,
+                        duration_secs: Some(60.0),
+                    }],
+                    shuffle: false,
+                    loop_playlist: true,
+                    initial_enabled: true,
+                },
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn take_tune_consumes_only_local_positive_picks_for_the_current_owner() {
+        let bridge = Phase4bBridge::new();
+        let mut radio = nvf_play::radio::Radio::default();
+        let hooks = crate::hooks_impl::combat_hooks_from_p4b(bridge.clone());
+        let o = owner("mod.radio");
+        let token = HandleToken::new(1).unwrap();
+        register_test_station(&bridge, o.clone(), token);
+        assert!(!bridge.take_tune(&o, token));
+        let handle = nvf_play::codemod_hooks::HandleId::new(token.get()).unwrap();
+        radio.toggle_codemod_row(handle, false, Some(&hooks));
+        assert_eq!(radio.tuned_codemod_station, Some(handle));
+        assert!(!bridge.take_tune(&owner("other"), token));
+        let stale = OwnerScope {
+            generation: InstanceGeneration(2),
+            ..o.clone()
+        };
+        assert!(!bridge.take_tune(&stale, token));
+        assert!(bridge.take_tune(&o, token));
+        assert!(!bridge.take_tune(&o, token));
+        bridge.restore_tune(&owner("foreign"), token);
+        assert!(!bridge.take_tune(&o, token));
+        bridge.restore_tune(&o, token);
+        assert!(bridge.take_tune(&o, token));
+        radio.toggle_codemod_row(handle, true, Some(&hooks));
+        assert_eq!(radio.tuned_codemod_station, None);
+        assert!(!bridge.take_tune(&o, token));
+
+        // No guest ticks between picks while the menu is open.
+        radio.toggle_codemod_row(handle, false, Some(&hooks));
+        radio.toggle_codemod_row(handle, true, Some(&hooks));
+        radio.toggle_codemod_row(handle, false, Some(&hooks));
+        assert!(bridge.take_tune(&o, token));
+        assert!(!bridge.take_tune(&o, token));
+        radio.toggle_codemod_row(handle, true, Some(&hooks));
+        radio.toggle_codemod_row(handle, false, Some(&hooks));
+        radio.toggle_codemod_row(handle, true, Some(&hooks));
+        assert!(bridge.take_tune(&o, token));
+    }
+
+    #[test]
+    fn travel_discards_a_pick_before_the_same_ticks_hooks() {
+        use nvf_play::ScriptStep::{CodeModHooks, CodeModPhase4b, Run};
+
+        #[derive(Resource, Default)]
+        struct Picks(Vec<bool>);
+
+        let mut app = App::new();
+        let token = HandleToken::new(1).unwrap();
+        let o = owner("mod.radio");
+        let bridge = Phase4bBridge::new();
+        register_test_station(&bridge, o.clone(), token);
+        let early_owner = o.clone();
+        let early = move |bridge: Res<Phase4bBridge>, picks: Res<Picks>| {
+            // Combat can run a mod's pre-damage callback before the script tick.
+            if picks.0.is_empty() {
+                assert!(!bridge.take_tune(&early_owner, token));
+            }
+        };
+        let read = move |bridge: Res<Phase4bBridge>, mut picks: ResMut<Picks>| {
+            picks.0.push(bridge.take_tune(&o, token));
+        };
+        app.insert_resource(bridge.clone())
+            .init_resource::<Time>()
+            .init_resource::<Picks>()
+            .add_message::<nvf_play::Travel>()
+            .add_plugins(CodemodPhase4bPlugin)
+            .configure_sets(
+                Update,
+                (nvf_play::PlaySet::Input, nvf_play::PlaySet::Physics, nvf_play::PlaySet::Activation,
+                    Run, CodeModHooks, CodeModPhase4b).chain(),
+            )
+            .add_systems(Update, early.in_set(nvf_play::PlaySet::Activation))
+            .add_systems(Update, read.in_set(CodeModHooks));
+
+        bridge.note_radio_pick(token);
+        app.world_mut().write_message(nvf_play::Travel {
+            world: None,
+            interior: Some(2),
+            feet: [0.0; 3],
+            heading_deg: 0.0,
+            pitch_deg: None,
+        });
+        app.update();
+        bridge.note_radio_pick(token);
+        app.update();
+        assert_eq!(app.world().resource::<Picks>().0, [false, true]);
+    }
+
+    #[test]
+    fn take_tune_drops_picks_on_load_unregister_and_retirement() {
+        let bridge = Phase4bBridge::new();
+        let o = owner("mod.radio");
+        let token = HandleToken::new(1).unwrap();
+        register_test_station(&bridge, o.clone(), token);
+        bridge.note_radio_pick(token);
+        let dir = tempfile::tempdir().unwrap();
+        let vfs = fnv_vfs::Vfs::open(dir.path(), &[]).unwrap();
+        let mut launch =
+            crate::codemods::Launch::discover_for_development(None, Arc::new(vfs), &[], None)
+                .unwrap();
+        launch.set_phase4b_bridge(bridge.clone());
+        let mut script = nvf_play::script::ScriptState::over_no_plugins();
+        let rt = script.rt.as_mut().unwrap();
+        rt.codemods = crate::codemods::Session::start(Some(&launch), Default::default(), &mut rt.game)
+            .map(|s| s as Box<dyn nvf_play::codemod_hooks::CodemodSession>);
+        assert!(!bridge.take_tune(&o, token));
+
+        bridge.note_radio_pick(token);
+        bridge
+            .execute(Phase4bCommand::UnregisterRadioStation {
+                owner: o.clone(),
+                token,
+            })
+            .unwrap();
+        assert!(!bridge.take_tune(&o, token));
+        register_test_station(&bridge, o.clone(), token);
+        assert!(!bridge.take_tune(&o, token));
+        bridge.note_radio_pick(token);
+        bridge
+            .execute(Phase4bCommand::RetireOwner { owner: o.clone() })
+            .unwrap();
+        assert!(!bridge.take_tune(&o, token));
     }
 }

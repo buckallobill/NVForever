@@ -503,12 +503,16 @@ pub(crate) fn sync(
                             let mut boards = nvf_assets::model::BakedBillboards::default();
                             let mut skins_posed = 0;
                             let mut shapes = 0;
+                            let mut spawned = Vec::new();
                             for (_, s) in model.shapes_at_rest() {
                                 shapes += 1;
                                 let (mesh, shape) = clutter_pose::shape_mesh(posed.as_ref(), s, &mut models.meshes);
                                 skins_posed += usize::from(mesh != s.mesh);
                                 let (parent, shape) = posed.is_none().then(|| boards.place(&mut commands, root, &model, Affine3A::IDENTITY, s, ())).flatten().unwrap_or((root, shape));
                                 let e = commands.spawn((Mesh3d(mesh), MeshMaterial3d(s.material.clone()), Transform::from_matrix(Mat4::from(shape)), RefVisual(id), ChildOf(parent))).id();
+                                if posed.is_some() {
+                                    spawned.push((e, s));
+                                }
                                 if let Some(x) = d.placement.emittance.filter(|_| s.external_emittance) {
                                     commands.entity(e).insert(WantsEmittance(x));
                                 }
@@ -518,6 +522,10 @@ pub(crate) fn sync(
                                 if let Some(l) = crate::mines::MineLight::of(s.name.as_deref(), &s.ancestors) {
                                     commands.entity(e).insert(l);
                                 }
+                            }
+                            // A clutter skeleton lies loose (#9288).
+                            if let Some((loose, &(e, _))) = posed.as_ref().and_then(|o| clutter_pose::loose_skeleton(&d.sig, &d.placement, &d.path, &model.nodes, o, Affine3A::IDENTITY, &spawned)).zip(spawned.first()) {
+                                commands.entity(e).insert(loose);
                             }
                             if skins_posed > 0 {
                                 info!("clutter pose: 0x{id:08X} {}: {skins_posed} skinned shape(s) drawn from the posed bones", d.path);
