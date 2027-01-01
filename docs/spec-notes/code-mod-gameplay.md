@@ -32,7 +32,18 @@ current root driver's live rig and pose claim qualify for extra updates.
 Losing the pose claim alone leaves distance measured at the physics root.
 If another handle keeps the rig alive after the driver leaves, return the
 root to animation and stand the actor up unless a new root command succeeds
-in the same step. A suspended distant root does not spend a slot. A death
+in the same step. If its last rig handle goes, stand a living actor up
+there too, and keep the rig until its bones have eased back into the pose.
+An NPC that cannot stand where its body lies stands at the nearest place
+beside it that it can walk to from there, never across a wall; only with none
+does it stand up where it fell [design, #10995].
+While its root is off animation an NPC's walk waits: it neither moves nor
+goes through doors, and it plays no idle but one a script asks for. It goes on from where it stood up, and takes up its
+package afresh if that is on another level, as after a knockout.
+Do not stand up the dead, the unconscious, an actor out of the world or a
+guest's copy of an NPC. If a travel or a script puts a limp actor elsewhere,
+drop the rig without moving the actor; build it again there if a mod still
+holds it. A suspended distant root does not spend a slot. A death
 hold still qualifies.
 Keep the walking transform for movement and displacement calculations.
 This state is transient and never enters saves.

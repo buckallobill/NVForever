@@ -38,7 +38,7 @@ use fnv_collide::Iso;
 use rapier3d::math::{Matrix, Pose, Rotation};
 use rapier3d::parry::query;
 use rapier3d::prelude::*;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 pub mod calm;
@@ -231,7 +231,11 @@ pub(crate) struct RagdollBodies {
     /// A placed object's jointed bodies (a swinging trap, [`PhysWorld::add_object_ragdoll`]),
     /// not an actor's: its colliders report the reference ([`Owner::Ref`]) and its
     /// keyframed and static bodies are fixed.
-    object: bool,
+    pub(crate) object: bool,
+    /// An object's bodies that lie loose ([`PhysWorld::lay_object_ragdoll`]): a shot moves
+    /// them ([`PhysWorld::push_ref`]), which it does not a trap's or a wreck's [design: only
+    /// the clutter skeletons were measured, #9288].
+    pub(crate) laid: bool,
     /// A living actor's rig for a code mod ([`PhysWorld::add_living_ragdoll`]), not a
     /// corpse's: the actor keeps its hit volume.
     pub(crate) living: bool,
@@ -276,6 +280,8 @@ pub(crate) struct RagdollHooks<'a> {
     pub of_body: &'a HashMap<RigidBodyHandle, (u32, u16)>,
     /// References that pass through one actor's ragdoll ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub passes: &'a HashMap<u32, u32>,
+    /// References a vehicle body drives through ([`PhysWorld::set_vehicle_pass_through`]).
+    pub through: &'a HashMap<RigidBodyHandle, BTreeSet<u32>>,
 }
 
 impl PhysicsHooks for RagdollHooks<'_> {
@@ -288,6 +294,14 @@ impl PhysicsHooks for RagdollHooks<'_> {
             let other = if PhysWorld::is_gore(o1) { o2 } else { o1 };
             let alive_or_corpse = matches!(other, Some(Owner::Character { .. } | Owner::Actor { .. })) && !PhysWorld::is_gore(other);
             return (!alive_or_corpse).then_some(SolverFlags::COMPUTE_RIGID_IMPULSES);
+        }
+        // Jointed objects also report Owner::Ref, but have entries in ragdoll_of.
+        let through = |body: Option<RigidBodyHandle>, other: Option<Owner>| {
+            matches!(other, Some(Owner::Ref { form_id, .. })
+                if body.and_then(|b| self.through.get(&b)).is_some_and(|s| s.contains(&form_id)))
+        };
+        if !self.through.is_empty() && (through(c.rigid_body1, o2) || through(c.rigid_body2, o1)) {
+            return None;
         }
         match (rag(c.rigid_body1), rag(c.rigid_body2)) {
             (Some((fa, ia)), Some((fb, ib))) if fa == fb => {
@@ -631,6 +645,34 @@ impl PhysWorld {
         self.build_ragdoll(s.form_id, s.ragdoll.clone(), s.scale, Vec::new(), Vec::new(), &nodes, s.velocity, s.asleep, true)
     }
 
+    /// Lay the jointed bodies of placed object `s.form_id` down asleep (a clutter skeleton,
+    /// docs/spec-notes/dead-on-spawn.md §5.1): as [`PhysWorld::add_object_ragdoll`], but
+    /// they stay where they are put, as placed clutter does ([`crate::PreparedRef::asleep`]),
+    /// until something touches or pushes them; then only the parts joined to what was
+    /// touched move.
+    pub fn lay_object_ragdoll(&mut self, s: &RagdollStart) -> RagdollReport {
+        let report = self.add_object_ragdoll(&RagdollStart { asleep: false, velocity: [0.0; 3], ..*s });
+        self.rest_object_ragdoll(s.form_id);
+        report
+    }
+
+    /// Put a placed object's moving bodies to sleep where they are, still loose: unlike one
+    /// held at rest ([`PhysWorld::set_ragdoll_at_rest`]) it gives way to a character. What
+    /// touches something awake stays awake. Returns false without such a ragdoll.
+    pub fn rest_object_ragdoll(&mut self, form_id: u32) -> bool {
+        let Some(r) = self.ragdolls.get_mut(&form_id).filter(|r| r.object && !r.at_rest) else { return false };
+        r.laid = true;
+        for &h in r.bodies.iter().flatten() {
+            let Some(b) = self.w.bodies.get_mut(h).filter(|b| b.is_dynamic()) else { continue };
+            // As placed clutter (`PhysWorld::insert_ref`).
+            b.activation_mut().normalized_linear_threshold = crate::world::PLACED_SLEEP_SPEED * self.k * 0.5;
+            b.sleep();
+            self.pending_sleep.push(h);
+        }
+        self.mark_dirty(crate::world::DirtyBy::Bodies);
+        true
+    }
+
     /// Build a ragdoll: dynamic bodies and joints, or fixed bodies alone when `at_rest`.
     /// The joints in `cut` are left out.
     #[allow(clippy::too_many_arguments)]
@@ -642,7 +684,7 @@ impl PhysWorld {
         let start_velocity = Some(vec3(velocity) * k).filter(|v| v.is_finite()).unwrap_or_default();
         let n = data.bodies.len();
         let joints = vec![Vec::new(); data.joints.len()];
-        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
+        let mut rag = RagdollBodies { bodies: vec![None; n], local: Vec::with_capacity(n), collide: vec![0; n], at_rest, data: data.clone(), scale, parts, joints, cut, small: false, object, laid: false, settle: None, living: false, through: Vec::new(), parted: Vec::new() };
         // The bodies' shapes in the bind pose, for the self-collision pairs.
         let mut rest: Vec<Vec<(Pose, SharedShape)>> = Vec::with_capacity(n);
         for (i, b) in data.bodies.iter().enumerate() {
@@ -682,7 +724,11 @@ impl PhysWorld {
                     .restitution(0.0)
                     .active_hooks(ActiveHooks::FILTER_CONTACT_PAIRS)
                     .user_data(owner);
-                self.w.insert_collider(c, Some(body));
+                let h = self.w.insert_collider(c, Some(body));
+                // What a shot at an object looks and sounds like (an actor's is its own).
+                if object {
+                    self.set_material(h, leaf.materials, o.material);
+                }
             }
             if !at_rest && !held {
                 self.set_mass(body, o.mass);
@@ -1360,10 +1406,15 @@ impl PhysWorld {
 
     /// Step with the ragdolls' contact filter.
     pub(crate) fn step_world(&mut self) {
-        if self.ragdolls.is_empty() && self.gore.is_empty() {
+        if self.ragdolls.is_empty() && self.gore.is_empty() && self.pass_through.is_empty() {
             self.w.step();
         } else {
-            let hooks = RagdollHooks { ragdolls: &self.ragdolls, of_body: &self.ragdoll_of, passes: &self.passes_ragdoll };
+            let hooks = RagdollHooks {
+                ragdolls: &self.ragdolls,
+                of_body: &self.ragdoll_of,
+                passes: &self.passes_ragdoll,
+                through: &self.pass_through,
+            };
             self.w.step_with_events(&hooks, &());
         }
     }

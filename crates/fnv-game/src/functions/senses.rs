@@ -65,10 +65,11 @@ pub struct Senses {
     /// crosshair's ray meets at any range (GetCrosshairRefEx), as the engine tells them.
     pub crosshair_ref: Option<FormId>,
     pub crosshair_far: Option<FormId>,
-    /// Whether the activation prompt is currently shown for `crosshair_ref` (`Some(bool)`
-    /// when supplied by the play loop, `None` falling back to `crosshair_ref.is_some()`
-    /// for headless callers) [design].
+    /// Whether the native target qualifies for an activation prompt. Headless callers
+    /// fall back to `crosshair_ref.is_some()` when the play loop supplies no answer [design].
     pub activation_prompt_shown: Option<bool>,
+    /// Prompt eligibility after mod targeting, before the HUD applies visibility rules.
+    pub any_prompt_shown: Option<bool>,
     /// The reference the player holds with the grab (`nvf-play` grab.rs), told by the
     /// engine ([`Game::set_player_grab`]); `None` while the player holds nothing. Not
     /// part of the saved state: a grab ends with the frame the game is saved in.
@@ -120,7 +121,27 @@ impl Reticle {
 
 impl Default for Senses {
     fn default() -> Senses {
-        Senses { motion: BTreeMap::new(), first_person: true, always_subtitles: BTreeSet::new(), looks: BTreeMap::new(), weapon_told: BTreeMap::new(), open_states: BTreeMap::new(), anim: BTreeMap::new(), reticle: None, crosshair_ref: None, crosshair_far: None, activation_prompt_shown: None, grabbed: None, radiation: Default::default(), rad_zones: Vec::new(), rad_serial: 0, activating: BTreeMap::new(), camera_sees: BTreeMap::new(), camera_movement: [0.0; 2] }
+        Senses {
+            motion: BTreeMap::new(),
+            first_person: true,
+            always_subtitles: BTreeSet::new(),
+            looks: BTreeMap::new(),
+            weapon_told: BTreeMap::new(),
+            open_states: BTreeMap::new(),
+            anim: BTreeMap::new(),
+            reticle: None,
+            crosshair_ref: None,
+            crosshair_far: None,
+            activation_prompt_shown: None,
+            any_prompt_shown: None,
+            grabbed: None,
+            radiation: Default::default(),
+            rad_zones: Vec::new(),
+            rad_serial: 0,
+            activating: BTreeMap::new(),
+            camera_sees: BTreeMap::new(),
+            camera_movement: [0.0; 2],
+        }
     }
 }
 

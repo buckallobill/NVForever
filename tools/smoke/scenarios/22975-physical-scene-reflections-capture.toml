@@ -19,7 +19,7 @@ expect = [
   { re = "scene cube: bound on the world camera \\S+ \\(refresh [1-9]\\d*\\), in place of the synthetic cube's specular", count = 1, label = "the first filtered capture takes the synthetic cube's specular place" },
   { re = 'environment light: world camera \S+: diffuse sky, specular captured, intensity [\d.]+ \(was diffuse sky, specular analytic\)', label = "the capture beside the sky's diffuse light, at the unit (environment_light.rs `table`, `intensity`)" },
   { re = 'scene cube summary: [1-9]\d* refreshes finished \([1-9]\d* first, ', count = 1, label = "the exit summary counts the captures" },
-  { re = 'environment light summary: pair changes by view: world camera [1-9]\d*, scope \d+, mod RTT 0, water mirror \d+, scene capture 1, room probe 0, own cube 0;', count = 1, label = "the capture camera is lit once (the sky's pair) and no room probe exists under Physical lighting" },
+  { re = 'environment light summary: pair changes by view: world camera [1-9]\d*, mod RTT 0, water mirror \d+, scene capture 1, room probe 0, own cube 0;', count = 1, label = "the capture camera is lit once (the sky's pair) and no room probe exists under Physical lighting" },
 ]
 order = [["lights: physical PBR reflection pairing installed", "scene cube: on (", "scene cube: bound on the world camera", "scene cube summary:"]]
 forbid = [

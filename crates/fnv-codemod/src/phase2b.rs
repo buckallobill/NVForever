@@ -243,6 +243,8 @@ pub enum EventKindV02 {
     VehicleImpact = 1 << 17,
     VehicleAiArrived = 1 << 18,
     VehicleJointBroken = 1 << 19,
+    VehicleHit = 1 << 20,
+    Explosion = 1 << 22,
 }
 
 impl EventKindV02 {
@@ -438,6 +440,25 @@ pub enum EventV02 {
         effect_key: String,
         reason: EffectEndReason,
     },
+    Explosion {
+        point: [f32; 3],
+        radius: f32,
+        damage: f32,
+        force: f32,
+        weapon: u32,
+        explosion: u32,
+        shooter: u32,
+    },
+    VehicleHit {
+        vehicle: u64,
+        point: [f32; 3],
+        normal: [f32; 3],
+        damage: f32,
+        weapon: u32,
+        projectile: u32,
+        shooter: u32,
+        hitscan: bool,
+    },
     VehicleImpact {
         /// Owning mod ID for the vehicle handle.
         owner_mod_id: Option<String>,
@@ -481,10 +502,72 @@ impl EventV02 {
             Self::TerminalChoice { .. } => EventKindV02::TerminalChoice,
             Self::EffectTick { .. } => EventKindV02::EffectTick,
             Self::EffectEnd { .. } => EventKindV02::EffectEnd,
+            Self::Explosion { .. } => EventKindV02::Explosion,
+            Self::VehicleHit { .. } => EventKindV02::VehicleHit,
             Self::VehicleImpact { .. } => EventKindV02::VehicleImpact,
             Self::VehicleAiArrived { .. } => EventKindV02::VehicleAiArrived,
             Self::VehicleJointBroken { .. } => EventKindV02::VehicleJointBroken,
         }
+    }
+}
+
+/// API 0.4 crosshair prompts share the per-frame control command queue.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct PromptSpec {
+    pub action: String,
+    pub name: String,
+    pub key: Option<String>,
+    pub form: Option<u32>,
+    pub weight: Option<f32>,
+    pub value: Option<f32>,
+    pub note: Option<String>,
+    pub grey: bool,
+    pub lines: Vec<PromptLine>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct PromptLine {
+    pub key: Option<String>,
+    pub hold: bool,
+    pub action: String,
+}
+
+impl PromptSpec {
+    pub fn validate(&self) -> Result<(), String> {
+        fn label(s: &str, min: usize, max: usize) -> Result<(), String> {
+            if !(min..=max).contains(&s.len()) || s.chars().any(char::is_control) {
+                return Err(format!(
+                    "prompt text must be {min}..={max} bytes without control characters"
+                ));
+            }
+            Ok(())
+        }
+        label(&self.action, 1, 64)?;
+        label(&self.name, 0, 96)?;
+        if let Some(note) = &self.note {
+            label(note, 0, 64)?;
+        }
+        if self.lines.len() > 4 {
+            return Err("prompt allows at most four extra lines".into());
+        }
+        if let Some(key) = &self.key {
+            validate_action_name(key)?;
+        }
+        for line in &self.lines {
+            label(&line.action, 1, 64)?;
+            if let Some(key) = &line.key {
+                validate_action_name(key)?;
+            }
+        }
+        if self.form == Some(0)
+            || [self.weight, self.value]
+                .into_iter()
+                .flatten()
+                .any(|n| !n.is_finite() || n < 0.0)
+        {
+            return Err("prompt needs a nonzero form and finite nonnegative figures".into());
+        }
+        Ok(())
     }
 }
 
@@ -611,6 +694,11 @@ pub enum Phase2bCommand {
         name: String,
         default_bind: String,
     },
+    Prompt {
+        owner: OwnerScope,
+        load_ordinal: u32,
+        spec: Box<PromptSpec>,
+    },
     ConsumeControl {
         owner: OwnerScope,
         control_name: String,
@@ -668,6 +756,9 @@ pub enum Phase2bAction {
     Command(Phase2bCommand),
     Scope(ScopeEvent),
 }
+
+/// Reference ID, base ID and live position of a loaded placement.
+pub type PlacedRefHit = (u32, u32, [f32; 3]);
 
 /// Engine bridge for Phase 2B (`physics-movement`, `input-camera`, `animations`,
 /// `spatial-query`, `events-v02`).
@@ -748,6 +839,16 @@ pub trait Phase2bHost: Send + Sync {
         Ok(Vec::new())
     }
 
+    fn find_refs(
+        &self,
+        _bases: &[u32],
+        _center: [f32; 3],
+        _radius: f32,
+        _max: u32,
+    ) -> Result<Vec<PlacedRefHit>, &'static str> {
+        Err("placement query unavailable")
+    }
+
     fn refs_in_radius(
         &self,
         _pos: [f32; 3],
@@ -770,6 +871,11 @@ pub trait Phase2bHost: Send + Sync {
         None
     }
 
+    /// The surface of the water a point is in or over.
+    fn water_surface_at(&self, _point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Err("water query unavailable")
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
     }
@@ -790,6 +896,12 @@ pub trait Phase2bHost: Send + Sync {
             out.push(self.raycast(r.from, r.to)?);
         }
         Ok(out)
+    }
+
+    /// Whether a prompt can still reach this frame's HUD. Adapters without a
+    /// frame schedule accept requests throughout a gameplay transaction.
+    fn accepts_prompts(&self) -> bool {
+        true
     }
 
     /// Apply a committed Phase 2B command or scope event in chronological order.
@@ -838,6 +950,7 @@ struct RecordingState {
     refs_in_radius: Vec<u32>,
     navmesh_path: Vec<[f32; 3]>,
     terrain_height: Option<f32>,
+    water_surface: Option<f32>,
     biome: Option<String>,
     ray_hit: Option<RayHit>,
     actions: Vec<Phase2bAction>,
@@ -915,6 +1028,13 @@ impl RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height = h;
+    }
+
+    pub fn set_water_surface(&self, h: Option<f32>) {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface = h;
     }
 
     pub fn set_biome(&self, biome: Option<String>) {
@@ -1081,6 +1201,16 @@ impl Phase2bHost for RecordingPhase2bHost {
         Ok(out)
     }
 
+    fn find_refs(
+        &self,
+        _bases: &[u32],
+        _center: [f32; 3],
+        _radius: f32,
+        _max: u32,
+    ) -> Result<Vec<PlacedRefHit>, &'static str> {
+        Ok(Vec::new())
+    }
+
     fn refs_in_radius(
         &self,
         _pos: [f32; 3],
@@ -1116,6 +1246,13 @@ impl Phase2bHost for RecordingPhase2bHost {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .terrain_height
+    }
+
+    fn water_surface_at(&self, _point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Ok(self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .water_surface)
     }
 
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
@@ -1427,6 +1564,38 @@ pub fn validate_ray_segment(from: [f32; 3], to: [f32; 3]) -> Result<(), String> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prompts_bound_utf8_labels_actions_and_figures() {
+        let mut spec = PromptSpec {
+            action: "é".repeat(32),
+            name: "n".repeat(96),
+            note: Some("x".repeat(64)),
+            lines: vec![
+                PromptLine {
+                    action: "Fly".into(),
+                    hold: true,
+                    key: Some("flight.fly".into())
+                };
+                4
+            ],
+            ..Default::default()
+        };
+        assert!(spec.validate().is_ok());
+        spec.action.push('a');
+        assert!(spec.validate().is_err());
+        spec.action.pop();
+        for n in [f32::NAN, f32::INFINITY, -1.0] {
+            spec.weight = Some(n);
+            assert!(spec.validate().is_err());
+        }
+        spec.weight = None;
+        spec.lines.push(spec.lines[0].clone());
+        assert!(spec.validate().is_err());
+        spec.lines.pop();
+        spec.lines[3].action.push('\u{85}');
+        assert!(spec.validate().is_err());
+    }
 
     #[test]
     fn phase2b_validation_rejects_bad_bounds_and_paths() {

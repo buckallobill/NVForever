@@ -106,8 +106,10 @@ pub fn award_part(g: &mut Game, source: Source, amount: f64, carry: f64) -> (f64
     };
     // The factors are 32-bit (1.3 is 1.2999999523): to thousandths first, so that
     // 100 × 1.3 is 130, not 129; the fraction is dropped towards 0 either way.
-    let v = ((v + carry) * 1000.0).round() / 1000.0;
-    let gained = v.trunc();
+    // Carry the exact remainder, including a small negative correction
+    // if rounding this part brought it up to the next whole point.
+    let part = v + carry;
+    let gained = ((part * 1000.0).round() / 1000.0).trunc();
     g.player.xp += gained;
     if by.is_empty() {
         tracing::info!("xp: {gained:+} XP from {}", source.name());
@@ -115,7 +117,7 @@ pub fn award_part(g: &mut Game, source: Source, amount: f64, carry: f64) -> (f64
         let perks: Vec<String> = by.iter().map(|a| g.data.name(a.perk)).collect();
         tracing::info!("xp: {gained:+} XP from {} ({amount} before {})", source.name(), perks.join(", "));
     }
-    (gained, v - gained)
+    (gained, part - gained)
 }
 
 /// `iMineDisarmExperience` when the load order lacks it [observed: 5 in FalloutNV.esm;

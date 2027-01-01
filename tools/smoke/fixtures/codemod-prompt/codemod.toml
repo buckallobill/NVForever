@@ -1,0 +1,11 @@
+id = "prompt-smoke"
+name = "Prompt smoke"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Show a replacement over a second action on the tile HUD."
+permissions = ["events", "ui.overlay", "input.bind"]
+function-prefix = "PromptSmoke_"

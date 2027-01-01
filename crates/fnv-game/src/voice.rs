@@ -226,7 +226,7 @@ impl Game<'_> {
         let player = (r == FormId::PLAYER_REF).then(|| self.player_voice_type()).flatten();
         player
             .or_else(|| crate::functions::base_of(self, r).and_then(|b| self.script_voice(b)))
-            .or_else(|| self.traits_def(r).and_then(|d| d.voice))
+            .or_else(|| self.class_and_voice_traits(r).and_then(|d| d.voice))
             .or_else(|| crate::functions::base_of(self, r).and_then(|b| self.data.talking_voices.get(&b).copied()))
     }
 

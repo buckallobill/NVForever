@@ -28,6 +28,9 @@ pub(super) const PARTY_BOX_VARS: u32 = 8621;
 pub(super) const REWARD_EARLY: u32 = 8652;
 /// Real-time V.A.T.S. and its co-op style lock (#5257).
 const VATS_STYLE_LOCK: u32 = 5257;
+/// A guest's terminal choice (#9684). Revision 4 names the item by its original TERM slot.
+/// Nested script XP stays with the host, and the choice carries no payment.
+pub(super) const TERMINAL_CHOICE: u32 = 9684;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
 /// What the host's quests lend and take back ([`crate::progress::Progress::Loan`],
@@ -121,6 +124,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        TERMINAL_CHOICE => Some("Guest Terminal Choices"),
         QUEST_LOANS => Some("Quest Loans"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
@@ -261,6 +265,12 @@ impl Offer {
 
     pub(crate) fn without_feature(&mut self, id: u32) {
         self.features.retain(|f| f.id != id);
+    }
+
+    pub(crate) fn terminal_revision(&mut self, revision: u16) {
+        let terminal = self.features.iter_mut().find(|f| f.id == TERMINAL_CHOICE).unwrap();
+        assert_eq!((terminal.id, terminal.revision, terminal.required), (9684, 4, false));
+        terminal.revision = revision;
     }
 
     pub(crate) fn bump_revision(&mut self, id: u32) {

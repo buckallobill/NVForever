@@ -13,6 +13,9 @@
 //!   the host answers a guest alone with [`Msg::Reply`] or [`Msg::MenuReply`]. The host's own
 //!   game applies them with `Game::party_open` and the others; every check is there, and the
 //!   host's guard only checks that a blob parses and is for the host.
+//! - **A guest's choice in a terminal** ([`Msg::TerminalChoice`], `fnv_game::coop_terminal`) goes the
+//!   same way with Party mode on or off, one way and unanswered, to a host that has the
+//!   optional feature for it ([`Tables::terminal_stream`]).
 //!
 //! Log: `party mode: ...`.
 
@@ -25,6 +28,7 @@ use bevy::prelude::*;
 use fnv_game::coop_joint::Source;
 use fnv_game::coop_party::{Notice, Refusal, Reply, Request, Then};
 use fnv_game::coop_party_menu::{MenuReply, MenuThen, BUTTONS_MAX, VARS_MAX};
+use fnv_game::coop_terminal::TerminalPick;
 use fnv_game::dialogue::{Challenge, Choice};
 use fnv_sim::FormId;
 use fnv_util::words::tr;
@@ -38,7 +42,7 @@ pub const KEY: &str = "party-mode";
 pub const ITEMS_PER_MSG: usize = 100;
 /// Item kinds a guest's snapshot holds at most ([`ITEMS_PER_MSG`] times 8) [design: more than
 /// a character carries kinds of].
-pub const ITEMS_MAX: usize = 800;
+pub const ITEMS_MAX: usize = fnv_game::coop_terminal::ITEMS_MAX;
 /// Real seconds between two blasts of one guest's quest weapon the host takes [design: such a
 /// weapon's procedure takes longer].
 const BLAST_EVERY: f64 = 2.0;
@@ -92,6 +96,10 @@ pub enum Msg {
     /// (`Game::party_refresh`); else the open, pick or other request follows. Only between
     /// games that both have Listen to Conversation ([`Tables::listen`]).
     Listeners { seq: u32, refresh: bool, lent: Vec<(u16, f32)> },
+    /// A guest chose item `item` of menu `menu` at terminal `reference`, and its own game ran it
+    /// (one the host runs in its place is a [`Msg::Terminal`]); `password`: it holds the
+    /// terminal's password note.
+    TerminalChoice { seq: u32, reference: u32, menu: u32, item: u8, password: bool },
     /// The host's answer to request `seq`.
     Reply { seq: u32, reply: Reply },
     /// What a result script changed in the guest's character (#8660), sent after the reply it
@@ -124,6 +132,25 @@ const T_BLAST: u8 = 10;
 /// Listen to Conversation (5218): never sent to a host without it, and one from a guest
 /// without it is not taken [design: the numbers below it are other party messages'].
 const T_LISTENERS: u8 = 13;
+/// A guest's choice in a terminal, only to a host with the feature ([`Tables::terminal_stream`]).
+const T_TERMINAL_CHOICE: u8 = nvf_coop::action::TERMINAL_CHOICE;
+
+/// A terminal snapshot is contiguous in the outgoing actions. Keep ordinary
+/// Party requests on their existing path even when sent in the same frame.
+pub fn terminal_batch_len(actions: &[(u32, u8, Vec<u8>)]) -> Option<usize> {
+    let tag = |i: usize| {
+        let (0, game::PARTY, blob) = actions.get(i)? else { return None };
+        blob.first().copied()
+    };
+    if tag(0) != Some(T_STATS) {
+        return None;
+    }
+    let mut i = 1;
+    while tag(i) == Some(T_ITEMS) {
+        i += 1;
+    }
+    (i > 1 && tag(i) == Some(T_TERMINAL_CHOICE)).then_some(i + 1)
+}
 /// Values a [`Msg::Stats`] or a [`Msg::Listeners`] carries at most [design: S.P.E.C.I.A.L., karma,
 /// the skills and the guest's body (`fnv_game::coop_party::body_codes`) are fewer, so this leaves
 /// room for more].
@@ -275,6 +302,9 @@ impl Msg {
                 for (code, v) in lent {
                     w.u16(*code).f32(*v);
                 }
+            }
+            Msg::TerminalChoice { seq, reference, menu, item, password } => {
+                w.u8(T_TERMINAL_CHOICE).u32(*seq).u32(*reference).u32(*menu).u8(*item).u8(u8::from(*password));
             }
             Msg::MenuReply { seq, reply } => {
                 w.u8(T_MENU_REPLY).u32(*seq);
@@ -438,6 +468,10 @@ impl Msg {
                 }
                 Msg::Listeners { seq, refresh, lent }
             }
+            T_TERMINAL_CHOICE => Msg::TerminalChoice {
+                seq: r.u32()?, reference: r.u32()?, menu: r.u32()?, item: r.u8()?,
+                password: match r.u8()? { 0 => false, 1 => true, _ => return None },
+            },
             T_MENU_REPLY => {
                 let seq = r.u32()?;
                 let then = match r.u8()? {
@@ -568,6 +602,21 @@ struct Held {
     last_mechanism: Option<u32>,
     /// The host: its rule that listeners' skills count (`crate::coop_listen::SKILLS_ROW`) is off.
     skills_off: bool,
+    /// The host: the guests' terminal choices to run, once it is not loading ([`host_terminals`]).
+    terminals: Vec<TerminalAsk>,
+    // Stats precede Items on the ordered stream. Bind them to just that snapshot.
+    terminal_stats: HashMap<u8, Option<u32>>,
+    last_terminal: HashMap<u8, u32>,
+    /// The guest's agreement when the game queued its requests.
+    terminal_stream: Option<u64>,
+}
+
+/// A guest's choice in a terminal, with what it carried then.
+struct TerminalAsk {
+    from: u8,
+    items: std::collections::BTreeMap<FormId, i32>,
+    traits: fnv_game::coop_party::Traits,
+    pick: TerminalPick,
 }
 
 // Other Party requests can use the high bit for host-initiated replies.
@@ -601,6 +650,10 @@ fn talks(
         g.party_menu_clear();
         g.party = Default::default();
         held.items.clear();
+        held.terminals.clear();
+        held.terminal_stats.clear();
+        held.last_terminal.clear();
+        held.terminal_stream = None;
         held.mechanisms.clear();
         if let Some(tables) = tables.as_deref_mut() {
             tables.quest_blasts.clear();
@@ -665,10 +718,22 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     } else {
         g.party.menu.boxes.retain(|id, _| tables.names.contains_key(id));
     }
+    held.last_terminal.retain(|id, _| tables.names.contains_key(id));
+    held.terminal_stats.retain(|id, _| tables.terminal_peers.contains(id));
+    let mut children = std::mem::take(&mut g.party.terminal_child);
+    children.retain(|id, (reference, _)| {
+        use fnv_game::coop_party::{within, TALK_REACH};
+        tables.terminal_peers.contains(id) && within(g.party.spots.get(id).copied(), g.space_pos(*reference), TALK_REACH)
+    });
+    g.party.terminal_child = children;
     held.items.retain(|id, _| tables.names.contains_key(id));
+    held.terminals.retain(|t| tables.names.contains_key(&t.from) && tables.terminal_peers.contains(&t.from));
     // A restart keeps the slot in names and can reuse the last snapshot's
     // sequence. Forget the old run before taking any new request fragments.
-    for id in std::mem::take(&mut tables.started_over) {
+    // [design] The link says it at once (`party_resets`), the social pump again (`started_over`).
+    let mut started_over = std::mem::take(&mut tables.party_resets);
+    started_over.extend(std::mem::take(&mut tables.started_over));
+    for id in started_over {
         held.mechanisms.remove(&id);
         tables.quest_blasts.remove(&id);
         held.items.remove(&id);
@@ -678,6 +743,11 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
         g.party_menu_forget(id);
         g.party.traits.remove(&id);
         g.party.echo.remove(&id);
+        g.party.changed.retain(|(guest, _)| *guest != id);
+        g.party.terminal_child.remove(&id);
+        held.terminal_stats.remove(&id);
+        held.last_terminal.remove(&id);
+        held.terminals.retain(|t| t.from != id);
     }
     // A departed guest is already absent from names. Let party_leave finish
     // the speaker's Dialogue package before pruning any remaining talks.
@@ -685,6 +755,8 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
     held.mechanisms.retain(|id, _| tables.mechanism_peers.contains(id));
     g.party.traits.retain(|id, _| tables.names.contains_key(id));
     g.party.echo.retain(|id, _| tables.names.contains_key(id));
+    // Older choices must take effect before any new Party request is checked.
+    host_terminals(g, tables, held);
     // The lines of the guests' talks, heard in this world (`Game::party_echo_tick`).
     g.party_echo_tick();
     for (from, table, blob) in tables.take_actions(game::PARTY) {
@@ -698,23 +770,45 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
             if !tables.listen_peers.contains(&from) {
                 continue;
             }
+            // A refresh or a listener report belongs to a conversation, never a terminal choice.
+            held.terminal_stats.remove(&from);
             g.party_set_listeners(from, if held.skills_off { &[] } else { lent });
         }
         // A guest without optional feature 8621 gets a box without its numbers, which it
         // shows as written, as before #8621.
         let vars_ok = tables.box_vars_peers.contains(&from);
         let menu_reply = |seq: u32, reply: MenuReply| Msg::MenuReply { seq, reply: for_guest(reply, vars_ok) }.encode();
+        // The report belongs to one request. A dialogue or menu request
+        // has spent it even when that request was refused.
+        if matches!(msg, Msg::Open { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Activate { .. } | Msg::Button { .. } | Msg::Terminal { .. }) {
+            held.terminal_stats.remove(&from);
+        }
         match msg {
             Msg::Items { seq, last, entries } => {
+                // One report covers one uninterrupted list, through its last chunk.
+                if held.items.get(&from).is_some_and(|(s, _, whole)| *s != seq || *whole) {
+                    held.terminal_stats.remove(&from);
+                }
+                if let Some(snapshot) = held.terminal_stats.get_mut(&from) {
+                    snapshot.get_or_insert(seq);
+                }
                 let e = held.items.entry(from).or_insert((seq, Vec::new(), false));
                 if e.0 != seq {
                     *e = (seq, Vec::new(), false);
                 }
                 let room = ITEMS_MAX.saturating_sub(e.1.len());
+                if entries.len() > room {
+                    held.terminal_stats.remove(&from);
+                }
                 e.1.extend(entries.into_iter().take(room).map(|(i, n)| (FormId(i), n)));
                 e.2 = last;
             }
             Msg::Stats { stats, perks, reps } => {
+                if tables.terminal_peers.contains(&from) {
+                    // Do not append a new report to an abandoned list with the same sequence.
+                    held.items.remove(&from);
+                    held.terminal_stats.insert(from, None);
+                }
                 let perks = perks.into_iter().map(|(p, r)| (FormId(p), r)).collect();
                 let reps = reps.into_iter().map(|(r, i, f)| (FormId(r), [i, f])).collect();
                 g.party_set_traits(from, &fnv_game::coop_party::Told { stats, perks, reps });
@@ -804,6 +898,33 @@ fn host_talks(g: &mut fnv_game::Game, tables: &mut Tables, party: bool, held: &m
                 info!("party mode: {} asks for its choices again: {}", tables.name(from), outcome(&r));
                 tables.send(u32::from(from), game::PARTY, reply(seq, r));
             }
+            // The items that came with it are used up: the same message again finds none.
+            Msg::TerminalChoice { seq, reference, menu, item, password } => {
+                // A late choice cannot consume the next request's items.
+                if tables.terminal_peers.contains(&from) && held.terminal_stats.get(&from) == Some(&Some(seq))
+                    && held.items.get(&from).is_some_and(|(s, _, whole)| *s == seq && *whole)
+                {
+                    held.terminal_stats.remove(&from);
+                    let Some((_, items, _)) = held.items.remove(&from) else { continue };
+                    let Some(traits) = g.party.traits.get(&from) else { continue };
+                    // The reliable stream is ordered. A replay can include the items too.
+                    if held.last_terminal.get(&from).is_some_and(|&last| seq.wrapping_sub(last) as i32 <= 0) {
+                        continue;
+                    }
+                    held.last_terminal.insert(from, seq);
+                    // [design] Keep the first four in order per guest during a load.
+                    // Consume later sequences too, so a replay cannot run them after it.
+                    if (g.loading || !g.coop_rewards.on) && held.terminals.iter().filter(|t| t.from == from).count() >= 4 {
+                        continue;
+                    }
+                    let traits = traits.clone();
+                    let pick = TerminalPick { reference: FormId(reference), menu: FormId(menu), item: usize::from(item), password };
+                    held.terminals.push(TerminalAsk { from, traits, items: items.into_iter().collect(), pick });
+                    host_terminals(g, tables, held);
+                } else {
+                    info!("co-op terminal: choice {seq} missing its snapshot or feature, or repeated: not run");
+                }
+            }
             Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. } => {}
         }
         // Keep each request's changes immediately after its reply on the reliable
@@ -821,6 +942,24 @@ fn send_traits(g: &mut fnv_game::Game, tables: &mut Tables) {
         for m in traits_msgs(&c) {
             tables.send(u32::from(guest), game::PARTY, m.encode());
         }
+    }
+}
+
+/// Run the guests' terminal choices in the played world, which `g` holds
+/// (`Game::coop_terminal_choose`).
+fn host_terminals(g: &mut fnv_game::Game, tables: &Tables, held: &mut Held) {
+    // The first frame after a host load may precede reward collection.
+    // Do not run a paying choice until the new ledger has its award seed.
+    if g.loading || !g.coop_rewards.on {
+        return;
+    }
+    for TerminalAsk { from, items, traits, pick } in std::mem::take(&mut held.terminals) {
+        let at = tables.actors.get(&from).copied().map(FormId);
+        let Some(current) = g.party.traits.get_mut(&from) else { continue };
+        let latest = std::mem::replace(current, traits);
+        let ran = g.coop_terminal_choose(from, at, &items, pick);
+        g.party.traits.insert(from, latest);
+        info!("co-op terminal: {} chose item {} of {} at {}: {ran:?}", tables.name(from), pick.item, g.data.name(pick.menu), pick.reference);
     }
 }
 
@@ -959,6 +1098,9 @@ fn guest_talks(
             c.push(line.to_string().into());
         }
     }
+    let same_stream = tables.terminal_stream.is_some() && held.terminal_stream == tables.terminal_stream;
+    held.terminal_stream = tables.terminal_stream;
+    g.party.terminals_shared = tables.terminal_stream.is_some();
     for req in std::mem::take(&mut g.party.out) {
         if matches!(req, Request::Mechanism { .. }) && !g.party.mechanisms {
             continue;
@@ -975,23 +1117,25 @@ fn guest_talks(
         if !tables.listen && matches!(req, Request::Refresh) {
             continue;
         }
+        // An older host does not know the message: the choice stays this game's, as before.
+        if !same_stream && matches!(req, Request::TerminalChoice { .. }) {
+            continue;
+        }
         held.seq = held.seq.wrapping_add(1);
         let seq = held.seq;
+        if let Request::TerminalChoice { pick, items, told } = req {
+            let Ok(item) = u8::try_from(pick.item) else { continue };
+            send_guest(tables, seq, &items, told, Vec::new());
+            tables.send(0, game::PARTY, Msg::TerminalChoice { seq, reference: pick.reference.0, menu: pick.menu.0, item, password: pick.password }.encode());
+            continue;
+        }
         if !matches!(req, Request::Leave | Request::Mechanism { .. }) {
             let mut items: Vec<(FormId, i32)> = g.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()).map(|i| i.iter().filter(|(_, n)| *n > 0).collect()).unwrap_or_default();
             items.sort_by_key(|(i, _)| i.0);
             let told = g.party_my_traits();
-            let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
-            tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
-            // The host takes the stats as nobody listening, so the listeners are told after
-            // them, and only while there are some; a refresh tells them itself.
-            let lent = g.party_my_listeners();
-            if tables.listen && !lent.is_empty() && !matches!(req, Request::Refresh) {
-                tables.send(0, game::PARTY, Msg::Listeners { seq, refresh: false, lent }.encode());
-            }
-            for m in items_msgs(seq, &items) {
-                tables.send(0, game::PARTY, m.encode());
-            }
+            // A refresh carries the listeners itself.
+            let lent = if matches!(req, Request::Refresh) { Vec::new() } else { g.party_my_listeners() };
+            send_guest(tables, seq, &items, told, lent);
         }
         let m = match req {
             Request::Open { actor, topic } => Msg::Open { seq, actor: actor.0, topic: topic.map_or(0, |t| t.0) },
@@ -1001,8 +1145,9 @@ fn guest_talks(
             Request::Mechanism { reference } => Msg::Mechanism { seq, reference: reference.0 },
             Request::Button { index } => Msg::Button { seq, index: index.min(255) as u8 },
             Request::Terminal { reference, base, item } => Msg::Terminal { seq, reference: reference.0, base: base.0, item: item.min(255) as u8 },
-            Request::Blast { .. } => continue,
             Request::Refresh => Msg::Listeners { seq, refresh: true, lent: g.party_my_listeners() },
+            // Sent above.
+            Request::Blast { .. } | Request::TerminalChoice { .. } => continue,
         };
         // The answer waited for; a Leave has none, and drops what was waited for.
         match req {
@@ -1012,11 +1157,28 @@ fn guest_talks(
             Request::Activate { .. } | Request::Button { .. } | Request::Terminal { .. } => held.menu_pending = Some(seq),
             // Its answer carries no items or box. Never hold up another press.
             Request::Mechanism { .. } => held.last_mechanism = Some(seq),
-            Request::Blast { .. } => {}
+            Request::Blast { .. } | Request::TerminalChoice { .. } => {}
         }
         tables.send(0, game::PARTY, m.encode());
     }
 }
+
+/// What the host puts in the player's place for request `seq`: the guest's character and items.
+fn send_guest(tables: &mut Tables, seq: u32, items: &[(FormId, i32)], told: fnv_game::coop_party::Told, lent: Vec<(u16, f32)>) {
+    let (perks, reps) = (told.perks.iter().map(|(p, r)| (p.0, *r)).collect(), told.reps.iter().map(|(r, [i, f])| (r.0, *i, *f)).collect());
+    tables.send(0, game::PARTY, Msg::Stats { stats: told.stats, perks, reps }.encode());
+    // Stats clear any previous listeners on the host.
+    if tables.listen && !lent.is_empty() {
+        tables.send(0, game::PARTY, Msg::Listeners { seq, refresh: false, lent }.encode());
+    }
+    for m in items_msgs(seq, items) {
+        tables.send(0, game::PARTY, m.encode());
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../crates/fnv-game/tests/common/mod.rs"]
+mod plugin;
 
 #[cfg(test)]
 mod tests {
@@ -1059,6 +1221,7 @@ mod tests {
             Msg::Blast { explosion: 0x0012_0003, at: [10.5, -20.0, 300.0] },
             Msg::Listeners { seq: 13, refresh: false, lent: vec![(43, 80.0), (9, 7.0)] },
             Msg::Listeners { seq: 14, refresh: true, lent: vec![] },
+            Msg::TerminalChoice { seq: 13, reference: 0xB10, menu: 0x911, item: 4, password: true },
             Msg::MenuReply { seq: 12, reply: MenuReply { then: MenuThen::Done, items: vec![(FormId(0x0F), -5)] } },
             Msg::MenuReply { seq: 12, reply: MenuReply::refused(Refusal::OutOfReach) },
             Msg::Reply { seq: 8, reply: Reply { lines: vec![(FormId(1), FormId(2)), (FormId(3), FormId(4))], then: Then::Choices { choices: vec![choice(5, 6), challenge], topic_list: true }, items: vec![(FormId(0x0F), -30), (FormId(0x22), 1)] } },
@@ -1305,6 +1468,283 @@ mod tests {
 
         host_talks(&mut g, &mut tables, false, &mut held);
         assert!(!g.party.on);
+
+        // 4. A terminal choice (Party mode off): kept to run once, with its items; the same
+        // message again, or one without its items, does nothing. It has no answer.
+        let choice = Msg::TerminalChoice { seq: 4, reference: 0xB00, menu: 0x910, item: 2, password: true }.encode();
+        tables.actions_out.clear();
+        let stats = |value| Msg::Stats { stats: vec![(fnv_game::actor_values::KARMA, value)], perks: vec![], reps: vec![] }.encode();
+        tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty(), "no agreement");
+        tables.terminal_peers.push(1);
+        g.party.terminal_child.insert(1, (FormId(0xB00), [FormId(0x910), FormId(0x911)].into()));
+        tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![(0xF, 10)] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        tables.actions_in.push((1, 0, game::PARTY, stats(30.0)));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(held.terminals.len(), 1);
+        assert!(g.party.terminal_child.is_empty(), "no pose left at this terminal");
+        let ask = &held.terminals[0];
+        assert_eq!(ask.pick, TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: true });
+        assert_eq!(ask.items.get(&FormId(0xF)), Some(&10));
+        assert_eq!(ask.traits.stats[&fnv_game::actor_values::KARMA], 20.0);
+        host_terminals(&mut g, &tables, &mut held);
+        assert_eq!(held.terminals.len(), 1, "the host has no reward ledger yet");
+        g.coop_rewards.on = true;
+        host_terminals(&mut g, &tables, &mut held);
+        assert_eq!(g.party.traits[&1].stats[&fnv_game::actor_values::KARMA], 30.0);
+        // Keep the next requests inspectable while waiting for the seed.
+        g.coop_rewards.on = false;
+        // A stale pick must leave a newer request's snapshot intact.
+        let next = Msg::TerminalChoice { seq: 5, reference: 0xB00, menu: 0x910, item: 1, password: false }.encode();
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 5, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+        tables.actions_in.push((1, 0, game::PARTY, next));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(held.terminals.len(), 1);
+        assert_eq!(held.terminals[0].pick.item, 1);
+        held.terminals.clear();
+        // No new character report. The previous guest values must not stand in again.
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 6, last: true, entries: vec![] }.encode()));
+        tables.actions_in.push((1, 0, game::PARTY, Msg::TerminalChoice { seq: 6, reference: 0xB00, menu: 0x910, item: 2, password: false }.encode()));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty());
+        for reset in [false, true] {
+            if reset {
+                tables.party_resets.insert(1);
+            }
+            tables.actions_in.push((1, 0, game::PARTY, stats(20.0)));
+            tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 4, last: true, entries: vec![] }.encode()));
+            tables.actions_in.push((1, 0, game::PARTY, choice.clone()));
+            host_talks(&mut g, &mut tables, true, &mut held);
+            assert_eq!(!held.terminals.is_empty(), reset, "only a new run may reuse the sequence");
+        }
+        tables.party_resets.insert(1);
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty());
+        tables.actions_in.push((1, 0, game::PARTY, choice));
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty(), "the same message a second time");
+        assert!(tables.actions_out.is_empty());
+
+        // During a load the queue survives frames. Each guest gets its own allowance.
+        g.loading = true;
+        tables.names.insert(2, String::new());
+        tables.terminal_peers.push(2);
+        for from in [1, 2] {
+            for seq in 5..=10 {
+                tables.actions_in.push((from, 0, game::PARTY, stats(20.0)));
+                tables.actions_in.push((from, 0, game::PARTY, Msg::Items { seq, last: true, entries: vec![] }.encode()));
+                let pick = Msg::TerminalChoice { seq, reference: 0xB00, menu: 0x910, item: seq as u8, password: false };
+                tables.actions_in.push((from, 0, game::PARTY, pick.encode()));
+                host_talks(&mut g, &mut tables, false, &mut held);
+            }
+            let kept: Vec<_> = held.terminals.iter().filter(|t| t.from == from).map(|t| t.pick.item).collect();
+            assert_eq!(kept, [5, 6, 7, 8]);
+            assert_eq!(held.last_terminal[&from], 10);
+        }
+        tables.terminal_peers.retain(|&id| id != 1);
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert_eq!(held.terminals.len(), 4);
+        assert!(held.terminals.iter().all(|t| t.from == 2));
+        g.loading = false;
+        g.coop_rewards.on = true;
+        host_talks(&mut g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty());
+
+        // 5. The guest sends its choice with its items to a host that takes it, else nothing.
+        let mut guest_tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut guest_held = Held::default();
+        let mut corner = None;
+        let ask = Request::TerminalChoice {
+            pick: TerminalPick { reference: FormId(0xB00), menu: FormId(0x910), item: 2, password: false },
+            items: vec![(FormId(0xF), 10)],
+            told: Default::default(),
+        };
+        g.party.out = vec![ask.clone()];
+        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        assert!(guest_tables.actions_out.is_empty() && g.party.out.is_empty(), "an older host");
+        guest_tables.terminal_stream = Some(7);
+        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        guest_tables.listen = true;
+        g.coop_listen_boost.insert(SPEECH, 80.0);
+        g.party.out = vec![ask];
+        guest_talks(&mut g, &mut guest_tables, false, &mut guest_held, &mut corner);
+        let sent: Vec<Msg> = guest_tables.actions_out.iter().filter_map(|(_, _, blob)| Msg::decode(blob)).collect();
+        assert!(matches!(sent[0], Msg::Stats { .. }));
+        assert_eq!(sent[1], Msg::Items { seq: 1, last: true, entries: vec![(0xF, 10)] });
+        assert_eq!(sent[2], Msg::TerminalChoice { seq: 1, reference: 0xB00, menu: 0x910, item: 2, password: false });
+        assert_eq!(sent.len(), 3);
+        assert_eq!(terminal_batch_len(&guest_tables.actions_out), Some(3));
+        assert!(guest_held.pending.is_none() && guest_held.menu_pending.is_none(), "nothing to wait for");
+
+        // Neither a short read nor the old XP tail is a valid choice.
+        let blob = &guest_tables.actions_out[2].2;
+        assert_eq!(blob[0], 14);
+        assert_eq!(blob.len(), 15);
+        for xp in [0_u32, 17, u32::MAX] {
+            let mut old = blob.clone();
+            old.extend_from_slice(&xp.to_le_bytes());
+            assert!(Msg::decode(&old).is_none());
+        }
+        assert!(Msg::decode(&blob[..blob.len() - 1]).is_none());
+        let mut host = Tables { on: true, host: true, terminal_peers: vec![1], ..default() };
+        let mut held = Held::default();
+        g.loading = true;
+        for from in [1, 2, 1] {
+            host.names.insert(from, String::new());
+            host.actions_in.extend(guest_tables.actions_out.iter().map(|(table, kind, bytes)| (from, *table, *kind, bytes.clone())));
+            host_talks(&mut g, &mut host, false, &mut held);
+        }
+        assert_eq!(held.terminals.len(), 1, "no repeated snapshot or unnegotiated sender");
+        assert_eq!(held.terminals[0].from, 1);
+        host.party_resets.insert(1);
+        host_talks(&mut g, &mut host, false, &mut held);
+        assert!(held.terminals.is_empty(), "a replacement cannot inherit the choice");
+    }
+
+    #[test]
+    fn a_party_pick_sees_the_preceding_unlock_even_across_a_load() {
+        use super::plugin::{group, le16, record, st, sub, tes4, top, u32s, unit, z};
+        use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+
+        let (cell, term, door, quest, panel, gate) = (0x210_u32, 0x811, 0x812, 0x813, 0x814, 0x815);
+        let unlock = [le16(0x1C), le16(1), st(0x1073, &le16(0))].concat();
+        let stage = st(0x1039, &[le16(2), vec![b'r'], le16(1), vec![b'n'], 10_i32.to_le_bytes().to_vec()].concat());
+        let mut menu = vec![sub(b"EDID", z("OrderPanel")), sub(b"DNAM", vec![1, 0, 0, 0])];
+        for (label, script, target) in [("Unlock", unlock, gate), ("Advance", stage, quest)] {
+            menu.extend([sub(b"ITXT", z(label)), sub(b"RNAM", z("")), sub(b"ANAM", vec![0])]);
+            menu.extend(unit(0, &script, &[], &[target]));
+        }
+        let placed = |id, base| record(b"REFR", 0, id, &[sub(b"NAME", u32s(&[base])), sub(b"DATA", vec![0; 24])]);
+        let refs = [placed(panel, term), placed(gate, door)].concat();
+        let cells = [record(b"CELL", 0, cell, &[sub(b"EDID", z("OrderCell"))]), group(cell.to_le_bytes(), 6, &group(cell.to_le_bytes(), 9, &refs))].concat();
+        let bytes = [
+            tes4(),
+            top(b"NPC_", &record(b"NPC_", 0, 7, &[sub(b"EDID", z("Player"))])),
+            top(b"DOOR", &record(b"DOOR", 0, door, &[sub(b"EDID", z("OrderGate"))])),
+            top(b"TERM", &record(b"TERM", 0, term, &menu)),
+            top(b"QUST", &record(b"QUST", 0, quest, &[sub(b"EDID", z("OrderQuest")), sub(b"DATA", vec![0; 8]), sub(b"INDX", le16(10)), sub(b"QSDT", vec![0])])),
+            top(b"CELL", &group(0_i32.to_le_bytes(), 2, &group(0_i32.to_le_bytes(), 3, &cells))),
+        ].concat();
+        let plugins = [fnv_esm::Plugin::parse(&bytes, "Order.esm".into()).unwrap()];
+        for (loading, seeded) in [(false, true), (true, true), (false, false)] {
+            let mut script = ScriptState::over_plugins_with(&plugins, |data| {
+                data.terminals.get_mut(&FormId(term)).unwrap().items[1].conditions.push(Condition {
+                    cmp: Cmp::Eq, or: false, run_on: RunOn::Reference(Some(gate)), function: 5, params: vec![], rhs: Operand::Value(0.0),
+                });
+            });
+            let g = &mut script.rt.as_mut().unwrap().game;
+            g.new_game();
+            g.story_plugins = vec![0];
+            g.player_entered(Some(FormId(cell)));
+            g.world.lock(FormId(gate), Some(50)).unwrap();
+            g.terminals.access.insert(FormId(panel), fnv_game::terminal::Access::Hacked);
+            assert!(!fnv_game::terminal::items(g, FormId(panel), FormId(term)).contains(&1));
+            let (space, feet) = g.space_pos(FormId(panel)).unwrap();
+            let mut tables = Tables { on: true, host: true, terminal_peers: vec![1], ..default() };
+            tables.names.insert(1, String::new());
+            tables.spots.insert(1, (space.0, feet));
+            let mut held = Held::default();
+            let request = |tables: &mut Tables, seq, msg| {
+                for m in [Msg::Stats { stats: vec![], perks: vec![], reps: vec![] }, Msg::Items { seq, last: true, entries: vec![] }, msg] {
+                    tables.actions_in.push((1, 0, game::PARTY, m.encode()));
+                }
+            };
+            request(&mut tables, 1, Msg::TerminalChoice { seq: 1, reference: panel, menu: term, item: 0, password: false });
+            if loading || !seeded {
+                g.loading = loading;
+                g.coop_rewards.on = seeded;
+                host_talks(g, &mut tables, true, &mut held);
+                assert_eq!(held.terminals.len(), 1);
+            }
+            g.loading = false;
+            g.coop_rewards.on = true;
+            request(&mut tables, 2, Msg::Terminal { seq: 2, reference: panel, base: term, item: 1 });
+            host_talks(g, &mut tables, true, &mut held);
+            assert!(held.terminals.is_empty());
+            assert!(g.quests[&FormId(quest)].stages_done.contains(&10));
+        }
+    }
+
+    #[test]
+    fn a_terminal_cannot_reuse_a_party_request_or_an_abandoned_item_list() {
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let mut tables = Tables { on: true, host: true, terminal_peers: vec![1], ..default() };
+        tables.names.insert(1, String::new());
+        let mut held = Held::default();
+        let stats = Msg::Stats { stats: vec![], perks: vec![], reps: vec![] };
+        let items = Msg::Items { seq: 1, last: true, entries: vec![] };
+        let pick = Msg::TerminalChoice { seq: 1, reference: 1, menu: 2, item: 0, password: false };
+        tables.listen_peers.push(1);
+        for refresh in [false, true] {
+            let listeners = Msg::Listeners { seq: 1, refresh, lent: vec![(SPEECH, 80.0)] };
+            let pair = if refresh { [items.clone(), listeners] } else { [listeners, items.clone()] };
+            for msg in [stats.clone()].into_iter().chain(pair).chain([pick.clone()]) {
+                tables.actions_in.push((1, 0, game::PARTY, msg.encode()));
+            }
+            host_talks(g, &mut tables, false, &mut held);
+            assert!(held.terminals.is_empty(), "a conversation snapshot with refresh={refresh}");
+        }
+        for msg in [stats.clone(), items.clone(), Msg::Pick { seq: 1, index: 0, info: 42 }, pick.clone()] {
+            tables.actions_in.push((1, 0, game::PARTY, msg.encode()));
+        }
+        host_talks(g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty());
+        for msg in [stats.clone(), items.clone(), Msg::Items { seq: 2, last: true, entries: vec![] }, items.clone(), pick.clone()] {
+            tables.actions_in.push((1, 0, game::PARTY, msg.encode()));
+        }
+        host_talks(g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty());
+        tables.actions_in.push((1, 0, game::PARTY, stats.encode()));
+        for chunk in 0..=ITEMS_MAX / ITEMS_PER_MSG {
+            let last = chunk == ITEMS_MAX / ITEMS_PER_MSG;
+            let entries = vec![(7, 1); if last { 1 } else { ITEMS_PER_MSG }];
+            tables.actions_in.push((1, 0, game::PARTY, Msg::Items { seq: 1, last, entries }.encode()));
+        }
+        tables.actions_in.push((1, 0, game::PARTY, pick.encode()));
+        host_talks(g, &mut tables, false, &mut held);
+        assert!(held.terminals.is_empty(), "an oversized snapshot cannot be complete");
+        for msg in [stats.clone(), Msg::Items { seq: 1, last: false, entries: vec![(7, 1)] }, stats, items, pick] {
+            tables.actions_in.push((1, 0, game::PARTY, msg.encode()));
+        }
+        host_talks(g, &mut tables, false, &mut held);
+        assert_eq!(held.terminals.len(), 1);
+        assert!(held.terminals[0].items.is_empty());
+    }
+
+    #[test]
+    fn a_replaced_stream_drops_the_queued_pick_and_all_its_chunks() {
+        let mut script = ScriptState::over_no_plugins();
+        let g = &mut script.rt.as_mut().unwrap().game;
+        let mut tables = Tables { on: true, me: Some(1), terminal_stream: Some(7), ..default() };
+        let mut held = Held::default();
+        guest_talks(g, &mut tables, false, &mut held, &mut None);
+        let ask = Request::TerminalChoice {
+            pick: TerminalPick { reference: FormId(1), menu: FormId(2), item: 0, password: false },
+            items: vec![(FormId(3), 1); ITEMS_PER_MSG + 1],
+            told: default(),
+        };
+        g.party.out.push(ask.clone());
+        tables.terminal_stream = Some(8);
+        guest_talks(g, &mut tables, false, &mut held, &mut None);
+        assert!(tables.actions_out.is_empty());
+        g.party.out.push(ask);
+        guest_talks(g, &mut tables, false, &mut held, &mut None);
+        assert_eq!(terminal_batch_len(&tables.actions_out), Some(4));
+    }
+
+    #[test]
+    fn a_bad_password_flag_cannot_claim_a_terminal_note() {
+        let mut bytes = Msg::TerminalChoice { seq: 1, reference: 1, menu: 2, item: 0, password: false }.encode();
+        *bytes.last_mut().unwrap() = 2;
+        assert!(Msg::decode(&bytes).is_none());
     }
 
     #[test]
@@ -1321,7 +1761,7 @@ mod tests {
         assert_eq!(Msg::Activate { seq: 1, reference: 10 }.encode()[0], T_ACTIVATE);
         assert_eq!(Msg::Button { seq: 1, index: 2 }.encode()[0], T_BUTTON);
         assert_eq!(Msg::Listeners { seq: 1, refresh: true, lent: vec![] }.encode()[0], T_LISTENERS);
-        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_MECHANISM, T_LISTENERS, T_REPLY, T_MENU_REPLY];
+        let tags = [T_ITEMS, T_OPEN, T_PICK, T_LEAVE, T_STATS, T_GREET, T_ACTIVATE, T_BUTTON, T_TRAITS, T_TERMINAL, T_BLAST, T_MECHANISM, T_LISTENERS, T_TERMINAL_CHOICE, T_REPLY, T_MENU_REPLY];
         assert_eq!(tags.iter().collect::<std::collections::BTreeSet<_>>().len(), tags.len());
 
         // Over-limit MenuReply bounds and unknown MenuThen tags are rejected.
@@ -1724,6 +2164,24 @@ mod tests {
         assert_eq!(deliver_messages(&mut host, 0, &mut guest), asked);
         assert_eq!(play(&mut guest, |g| std::mem::take(&mut g.combat_requests)), [fnv_game::combat::CombatRequest::ShowBlast { explosion: FormId(STRIKE), at: [100.0, 0.0, 0.0] }]);
         assert!(guest.world().resource::<Tables>().actions_out.is_empty());
+    }
+
+    #[test]
+    fn a_reused_slot_starts_without_the_old_talk_or_trait_change() {
+        let (mut host, mut guest) = (player_app(true), player_app(false));
+        open_talk(&mut guest, &mut host);
+        play(&mut host, |g| {
+            assert!(g.party.talks.contains_key(&1));
+            g.party.changed.push((1, fnv_game::coop_party::TraitChange { karma: 7.0, ..Default::default() }));
+        });
+        // Leave and rejoin between UI ticks. The replacement starts at sequence one.
+        let mut tables = host.world_mut().resource_mut::<Tables>();
+        tables.party_resets.insert(1);
+        tables.actions_in.push((1, 0, game::PARTY, Msg::Pick { seq: 1, index: 0, info: 42 }.encode()));
+        host.update();
+        let sent = &host.world().resource::<Tables>().actions_out;
+        assert_eq!(sent, &[(1, game::PARTY, Msg::Reply { seq: 1, reply: Reply::refused(Refusal::Busy) }.encode())]);
+        play(&mut host, |g| assert!(!g.party.talks.contains_key(&1)));
     }
 
     #[test]

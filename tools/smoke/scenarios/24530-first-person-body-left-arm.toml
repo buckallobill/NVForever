@@ -1,0 +1,15 @@
+[[scenario]]
+name = "first-person-body-left-arm"
+source = "issue #8581 (player report: with a gun drawn in first person the second arm disappears; owner 2027-01-01): beside a one-handed gun at the hip the body in first person keeps its left arm, and hides it while the arms rig's left hand is in use or in the picture (#5863; docs/design/player-body.md §1.5)"
+note = "the 10mm pistol (0000434F) drawn at 9 s looking 70 degrees down, aimed 12-15 s; screenshots at 8 s (away), 11 s (hip), 14 s (aimed) and 17 s (hip again)"
+areas = ["camera", "animation"]
+paths = ["engine/nvforever/src/player_body.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_CONTROL = "9:weapon,12:aim,15:aim", NVF_PLAY_TEST_SHOTS = "8:left_arm_away.png,11:left_arm_hip.png,14:left_arm_aimed.png,17:left_arm_hip_again.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12", "--first-person-body", "--pitch=-70"]
+run_seconds = 20
+manual = "left_arm_hip*.png: the body's left arm at its side and no second left hand; left_arm_aimed.png: the two hands on the gun and no other"
+order = [[
+  { re = "player body: first person, a weapon up: the body's left arm is drawn", label = "the gun at the hip: the body keeps its left arm" },
+  { re = "player body: first person, a weapon up: the body's left arm is hidden", label = "aimed: it is hidden" },
+  { re = "player body: first person, a weapon up: the body's left arm is drawn", label = "the gun lowered: it is back" },
+]]

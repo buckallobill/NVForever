@@ -2554,7 +2554,7 @@ removeformfromleveledlist	nvse_leveled	implemented	ShowOff spelling of the share
 removehighlightedref	nvse_jg10	review	Clears stored highlight only when caller matches the highlighted actor. Semantics are [hypothesis] (wiki page is empty, inferred from name) and body_part_highlight() has no VATS rendering consumer.
 removeinikey	mod_files	review	Removes Section:Key from the Data\Config file in NVForever's layer (documented, tested for a present key). Writing nothing when the key is absent is [hypothesis] and untested.
 removeinisection	mod_files	implemented	Removes the named section and its keys (case-insensitive) from the Data\Config file in NVForever's layer while preserving retained bytes and line endings verbatim, returning 1 whenever the file exists (present or absent section) and 0 only when the file is absent without creating it (live-verified by tools/capture/probes/remove_ini_section/).
-removeitemtarget	nvse_jip	partial	Transfers quantities of one item but does not expand form lists, preserve stack state or honor clearOwnership.
+removeitemtarget	nvse_jip	partial	Moves quantities of one item with condition, mods and, unless clearOwnership is set, owner. Does not expand form lists.
 removelight	nvse_unlisted	implemented	Removes the light recorded for that node from the mirror and the engine scene and answers 0 whether or not one was there. Tested present and absent.
 removemeir	nvse_items	partial	Removes the inventory reference's whole stack of its item from its container into the optional target (or deletes it with no target) and returns 1 on success, but a transfer recreates the items by base form without the stack's condition, mods or owner.
 removemeiralt	nvse_jip3	partial	Removes or transfers a quantity by base item count. Ignores clearOwnership and does not preserve individual stack data.
@@ -3003,7 +3003,7 @@ setmatrpropval	script	partial	Alias of SetMaterialPropertyValue (canonical parti
 setmaxrange	script	partial	Alias of SetWeaponMaxRange. Stores the DNAM maximum range read by the getter, but live weapon range uses the authored maximum range in weapon traits.
 setmcmfloat	ui_functions	implemented	Writes a number to an existing MCM start menu trait.
 setmcmfloatmass	ui_functions	partial	Sets a numeric setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
-setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
+setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23, and the name on the page title of that row. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
 setmcmstring	ui_functions	implemented	Writes formatted text to an existing MCM start menu trait.
 setmcmstringmass	ui_functions	partial	Sets a string setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
 setmedialocationcontrolleroverride	nvse_unlisted2	stub	Always returns 1 without reading arguments or changing state.

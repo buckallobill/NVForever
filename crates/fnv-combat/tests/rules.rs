@@ -415,9 +415,28 @@ fn knockdown_knockback_explosion_falloff() {
     assert!(close(damage::knockback_force(&r, 10.0, 5.0), 90.0));
     let t = CombatTuning::default();
     assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 0.0), 100.0));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 62.5));
-    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 25.0));
+    assert!(close(damage::explosion_damage(&t, 100.0, 400.0, 200.0), 75.0));
+    assert_eq!(damage::explosion_damage(&t, 100.0, 400.0, 400.0), 0.0);
     assert_eq!(damage::explosion_damage(&t, 100.0, 400.0, 401.0), 0.0);
+}
+
+/// The original's Health lost at a distance from where the target stands, no armor, Normal
+/// (#11176, combat-rules.md §11): (damage, radius), then distance and loss.
+#[test]
+fn a_blast_falls_off_as_measured_in_the_original() {
+    let t = CombatTuning::default();
+    type Readings = [(f32, f32)];
+    let measured: [(f32, f32, &Readings); 2] = [
+        (125.0, 900.0, &[(64.0, 124.37), (136.0, 122.14), (233.9, 116.56), (306.8, 110.48), (454.5, 93.12), (603.4, 68.81), (752.7, 37.56), (852.4, 12.87), (892.3, 2.13), (922.2, 0.0)]),
+        (100.0, 192.0, &[(5.0, 99.93), (64.0, 88.89), (96.3, 74.83), (115.4, 63.89), (128.0, 55.56), (150.1, 38.90), (179.8, 12.33), (190.0, 2.07), (197.2, 0.0)]),
+    ];
+    for (full, radius, points) in measured {
+        for &(distance, lost) in points {
+            let ours = damage::explosion_damage(&t, full, radius, distance);
+            // The distances are rounded to 0.1.
+            assert!((ours - lost).abs() < 0.12, "{full} over {radius} at {distance}: {ours}, measured {lost}");
+        }
+    }
 }
 
 fn ops(point: u8, op: damage::PerkOp) -> damage::EntryOps {
@@ -1416,9 +1435,8 @@ fn a_swing_reaches_a_low_creature_whose_bounds_centre_is_in_the_air() {
 }
 
 /// A grenade beside a giant radscorpion: the centre of its bounds high over its back and
-/// past the radius, its body (an aim point) close by. It is caught, at its body's
-/// distance; one whose body only reaches into the radius takes the edge's damage; a wall
-/// still shields it.
+/// past the radius, its body (an aim point) close by. It is caught; one with every part
+/// beyond the radius is not; a wall still shields it.
 #[test]
 fn a_blast_catches_a_big_creature_by_its_body() {
     let t = CombatTuning::default();
@@ -1428,9 +1446,39 @@ fn a_blast_catches_a_big_creature_by_its_body() {
     assert_eq!(b.len(), 1);
     assert!(b[0].damage > 50.0, "{b:?}");
     let edge = blast(&world(false, None), &t, &e, [40.0, 0.0, 0.0], None);
-    assert_eq!(edge.len(), 1);
-    assert!(close(edge[0].damage, 25.0), "{edge:?}");
+    assert!(edge.is_empty(), "{edge:?}");
     assert!(blast(&world(true, Some(80.0)), &t, &e, [40.0, 0.0, 0.0], None).is_empty());
+}
+
+/// Two actors that stand 100 units from the blast: one small, one whose body reaches over it.
+struct Standing(Toy);
+
+impl CombatWorld for Standing {
+    fn ray(&self, from: V3, to: V3, ignore: &[ActorId]) -> Option<WorldHit> {
+        self.0.ray(from, to, ignore)
+    }
+
+    fn actors_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)> {
+        self.0.actors_near(point, radius)
+    }
+
+    fn stands_at(&self, actor: ActorId) -> Option<V3> {
+        Some(if actor == 7 { [100.0, 0.0, 0.0] } else { [-100.0, 0.0, 0.0] })
+    }
+}
+
+/// A blast's distance is to where a living actor stands, whatever its size (#11176).
+#[test]
+fn a_blast_is_measured_to_where_the_target_stands() {
+    let t = CombatTuning::default();
+    let world = Standing(Toy { actors: vec![(7, [100.0, 0.0, 60.0], 20.0), (8, [-30.0, 0.0, 60.0], 90.0)], fence: false, wall: None });
+    let e = ExplosionStats { damage: 100.0, radius: 200.0, ..ExplosionStats::default() };
+    let hits = blast(&world, &t, &e, [0.0; 3], None);
+    assert_eq!(hits.len(), 2);
+    assert!(hits.iter().all(|h| close(h.distance, 100.0) && close(h.damage, 75.0)), "{hits:?}");
+    // Its body reaches in, it stands outside: nothing.
+    let short = ExplosionStats { radius: 95.0, ..e };
+    assert!(blast(&world, &t, &short, [0.0; 3], None).is_empty());
 }
 
 /// A living actor and a corpse that has no hit volume (a ragdoll's, #2346): the corpse is
@@ -1565,12 +1613,12 @@ fn cleared_blasts_keep_cover_ceiling_and_radius_checks() {
     let ceiling_contact = BlastSurfaces { planes: vec![([0.0, 0.0, -1.0], 0.0)], ..ground };
     assert!(blast(&ceiling_contact, &t, &e, [0.0, 0.0, 0.01], Some([0.0, 0.0, -1.0])).is_empty(), "no visibility from above a contacted ceiling");
     // Moving the LOS origin must neither admit an actor outside the physical radius
-    // nor change the edge damage for one exactly on it.
+    // nor change the damage of one near the edge.
     let at = [0.0, 0.0, 0.01];
-    let edge = BlastSurfaces { actor: [300.0, 0.0, 0.01], ..ground.clone() };
+    let edge = BlastSurfaces { actor: [285.0, 0.0, 0.01], ..ground.clone() };
     let hits = blast(&edge, &t, &e, at, Some(up));
     assert_eq!(hits.len(), 1);
-    assert!(close(hits[0].damage, 25.0));
+    assert!(close(hits[0].damage, 9.75), "{hits:?}");
     let outside = BlastSurfaces { actor: [300.01, 0.0, 0.01], ..edge };
     assert!(blast(&outside, &t, &e, at, Some(up)).is_empty());
     for invalid in [None, Some([0.0; 3]), Some([f32::NAN, 0.0, 1.0]), Some([0.0, f32::INFINITY, 1.0]), Some([f32::MAX; 3])] {
@@ -2067,7 +2115,7 @@ fn melee_swing_and_blast() {
     let open = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: None };
     let b = blast(&open, &t, &e, [0.0, 0.0, 30.0], None);
     assert_eq!(b.len(), 1);
-    assert!(close(b[0].damage, 62.5) && close(b[0].push[0], 1.0));
+    assert!(close(b[0].damage, 75.0) && close(b[0].push[0], 1.0));
     // A wall between the blast and the actor shields it, unless the EXPL ignores LOS.
     let walled = Toy { actors: vec![(7, [200.0, 0.0, 30.0], 30.0)], fence: false, wall: Some(100.0) };
     assert!(blast(&walled, &t, &e, [0.0, 0.0, 30.0], None).is_empty());
@@ -2369,7 +2417,11 @@ fn the_radius_buff_keeps_the_inner_part_whole() {
     let t = CombatTuning { explosion_inner: 0.3, explosion_inner_edge: 0.2, ..CombatTuning::default() };
     assert_eq!(fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 20.0), 100.0);
     assert!((fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, 100.0) - 20.0).abs() < 1e-3);
-    assert!((fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, 100.0) - 25.0).abs() < 1e-3);
+    // Never weaker than without it.
+    for d in 0..=100 {
+        let d = d as f32;
+        assert!(fnv_combat::damage::explosion_damage(&t, 100.0, 100.0, d) >= fnv_combat::damage::explosion_damage(&CombatTuning::default(), 100.0, 100.0, d) - 1e-3, "{d}");
+    }
 }
 
 /// #3023: a weapon whose Ammo Use is 0 (the Laser Detonator: automatic, a clip of one, Fire

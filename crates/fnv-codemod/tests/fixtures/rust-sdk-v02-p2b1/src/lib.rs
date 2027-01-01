@@ -148,6 +148,7 @@ impl CodeModV02 for P2b1Fixture {
         .map_err(|e| e.message)?;
 
         events_v02::subscribe(EventKindV02::RadialSelect).map_err(|e| e.message)?;
+        assert!(combat_pipeline::get_damage_origins().is_none());
         combat_pipeline::subscribe_pre_damage().map_err(|e| e.message)?;
 
         let _proj = combat_pipeline::spawn_projectile(&ProjectileSpec {
@@ -182,7 +183,11 @@ impl CodeModV02 for P2b1Fixture {
     }
 
     fn on_pre_damage(event: PreDamageEvent) -> DamageDecision {
+        let origins = combat_pipeline::get_damage_origins().expect("in pre-damage");
         if event.is_headshot {
+            assert_eq!(origins.blast_center.unwrap().x, 1.0);
+            assert_eq!(origins.source_pos.unwrap().y, 5.0);
+            assert_eq!(origins.victim_pos.unwrap().z, 9.0);
             DamageDecision {
                 scale: 1.0,
                 flat_delta: 0.0,

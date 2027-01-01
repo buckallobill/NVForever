@@ -511,3 +511,24 @@ fn perk_level_and_flag_overrides_reach_consumers_and_session() {
     assert!(fnv_game::chargen::TraitSheet::of_player(&same_run).traits.contains(&FormId(PERK)));
     assert!(!fnv_game::levelup::PerkSheet::of_player(&mut same_run, 10).perks.contains(&FormId(PERK)));
 }
+
+/// RemoveItemTarget moves the items themselves: condition and owner go along, the owner unless
+/// the script clears it.
+#[test]
+fn remove_item_target_moves_items_with_their_state() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut g = game(&f);
+    let owned = Extra { condition: Some(0.5), owner: Some(FormId(NPC_A)), ..Extra::default() };
+    g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 2, owned).unwrap();
+    let held = |g: &Game, of: FormId| -> Vec<_> {
+        g.world.peek(of).unwrap().inventory.as_ref().unwrap().groups().filter(|(i, ..)| *i == FormId(MISC)).map(|(_, e, n)| (e, n)).collect()
+    };
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1");
+    assert_eq!(held(&g, FormId(NPC_REF)), [(owned, 1)]);
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1 1");
+    let mut both = held(&g, FormId(NPC_REF));
+    both.sort_by_key(|(e, _)| e.owner.is_some());
+    assert_eq!(both, [(Extra { owner: None, ..owned }, 1), (owned, 1)]);
+    assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(MISC)).unwrap(), 0);
+}

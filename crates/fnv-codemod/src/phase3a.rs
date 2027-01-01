@@ -408,6 +408,15 @@ pub struct PeerPose {
     pub actor_ref: Option<u32>,
 }
 
+/// A live co-op session can know the rule before a game is created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FriendlyFirePolicy {
+    #[default]
+    FromGame,
+    WaitingForHost,
+    Known(bool),
+}
+
 /// Engine bridge trait implemented by `nvf_codemods::codemod_p3a::Phase3aBridge`
 /// (and test doubles in `fnv-codemod` unit tests).
 pub trait Phase3aHost: Send + Sync {
@@ -415,6 +424,10 @@ pub trait Phase3aHost: Send + Sync {
 
     fn peer_poses(&self) -> Vec<PeerPose> {
         Vec::new()
+    }
+
+    fn friendly_fire_policy(&self) -> FriendlyFirePolicy {
+        FriendlyFirePolicy::FromGame
     }
 
     fn lobby_status(&self) -> LobbyStatus {

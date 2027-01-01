@@ -139,7 +139,7 @@ impl Game<'_> {
         }
         if !self.coop_rewards.running() {
             // Its own game's script took it: not owed any more.
-            if self.party.acting.is_none() {
+            if self.party.acting.is_none() && !self.party.terminal_staging {
                 settle(&mut self.player.coop_loans.lent, Loan { item, count: removed, quest: None }, true);
             }
             return;
@@ -161,7 +161,10 @@ impl Game<'_> {
             if count > 0 {
                 self.coop_rewards.tell_loan(run.after, Loan { count, ..loan }, false, by.unwrap_or(0));
             }
+            // A terminal stage ran on a guest's inventory. The host's own
+            // items and its record of what it owes are unchanged.
             match by {
+                None if self.party.terminal_staging => {}
                 None => {
                     settle(&mut self.player.coop_loans.lent, loan, any);
                 }
@@ -178,7 +181,9 @@ impl Game<'_> {
         for loan in run.shared {
             if self.coop_lendable(loan.item) {
                 lend(&mut self.player.coop_lent, loan);
-                lend(&mut self.player.coop_loans.lent, loan);
+                if !self.party.terminal_staging {
+                    lend(&mut self.player.coop_loans.lent, loan);
+                }
             }
         }
     }

@@ -50,6 +50,54 @@ newest sample has already crossed into a loaded cell.
 host's sent pose and the guest's horizontal drift from its newest host sample,
 with the sample's age. Each new line is limited to once per second per reference.
 
+## Limb damage on a relayed hit
+
+[design] For a guest's direct hit on an NPC, use the host's posed body data
+when available. For an undrawn target, resolve leveled lists and the
+Model/Animation template as for the drawn creature. Look up that form's
+body data before falling back to the human skeleton. Players use human body data.
+Require a matching location and limb condition, use the host's pool and cap
+the share by the hit and the weapon's limb multiplier. For a matched shot,
+divide health damage by the part's positive damage multiplier before applying
+the weapon cap, as in `Damage::through_armour` (`crates/fnv-combat/src/damage.rs`).
+For blows and missing or nonpositive multipliers use health damage as received.
+
+[design] If the host has no body record for an NPC, keep the reported
+whole pool percentage and require a limb condition. In either case require
+a known weapon (or known fists) and keep both the receipt and weapon caps.
+A mismatch in a known body record drops the share. Reduce
+the share by damage stopped here. Drop raw points and direct limbs on
+blasts in all cases. The host calculates blast shares separately.
+
+[design] A leg crippled this way slows the NPC and makes it limp on every
+guest's screen whether the host draws it or not
+([co-op animation](../design/coop-anim-sync.md)).
+[observed: two-player run, 2026-12-31] Before that rule, a leg crippled far from
+the host counted there and the NPC did not limp on the guest's screen.
+
+[design] For [direct NPC hits](coop-npc-hits.md) the guest applies DR,
+subtracts DT, enforces the damage floor and then applies the part multiplier,
+as in `fnv-combat` `damage::hit`. Respect the weapon's armour bypass and
+apply named resistance after the floor. Account for DR and DT the round
+already applied on the bare stand-in, undoing the DT first. Reverse damage modifiers for the
+floor when possible, otherwise estimate it from the amount received.
+Armour wear uses the amount before the part multiplier. Melee wears body
+armour even when the head supplied localized protection. The host sends
+blows without the multiplier. The guest applies its melee setting once,
+to health only. A torso share distinguishes location zero from a hit
+with no part.
+
+[design] For a blow from another guest use the defending guest's reported
+guard, including its facing and the recovery time after a power attack.
+A successful block counts once for that guest. Only a blast confirmed by
+the host bypasses the guard. Keep recovery while the player lowers the
+guard and forget it when the stand-in leaves.
+
+[design] Each receiver scales a direct limb share only by the fraction of
+damage left here. On a friendly hit passed through a stand-in the host can
+block the blow and the receiving player can absorb more with armour. The
+second calculation starts from the damage that survived the first.
+
 ## Companion defense while a leader is down
 
 [design] In co-op, while the host or a companion's leader is down, the companion
@@ -66,3 +114,10 @@ even while the enemy still has it in its combat targets.
 [Party membership](../../crates/fnv-game/src/companion_wheel.rs),
 [world presence](../../crates/fnv-game/src/game.rs),
 [loading case](../../crates/fnv-game/tests/coop_companion_downed_leader.rs).
+
+[design] Who fights a downed player lets go of it, but why it fought (it was provoked, or a
+script ordered it) is kept while the player is down (`Provocations::downed`, not saved) and
+holds again once the player is up, if the actor is still there and alive: after a revive, and
+after a respawn too. A guest who leaves takes it along. StopCombat or an
+essential actor's knockout ends it for good, and so does restraining the actor or switching its
+combat off, even if that is undone before the revive. The original has no revive.

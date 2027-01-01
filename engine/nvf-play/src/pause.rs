@@ -4243,6 +4243,8 @@ type PauseOpenBlocks<'w> = (
     Option<Res<'w, crate::camera_hooks::PhotoModeState>>,
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_hooks::CodemodModalHooks>>,
+    Option<ResMut<'w, crate::codemod_hooks::ControlConsumeState>>,
+    Option<Res<'w, Time<Real>>>,
 );
 
 /// The play state and the menu a pause menu opens over ([`OverMenu`]).
@@ -4261,7 +4263,7 @@ fn open(
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
     form: Option<Res<FormOver>>,
-    (photo, live_tool, modals): PauseOpenBlocks<'_>,
+    (photo, live_tool, modals, consumed, real): PauseOpenBlocks<'_>,
     (state, under, over): PauseOpenUnder<'_>,
 ) {
     let keys = keys.snapshot();
@@ -4300,6 +4302,18 @@ fn open(
         || modals.is_some_and(|b| b.any_open()))
         && !by_aid
         && by_script.is_none()
+    {
+        return;
+    }
+    // Only count a press the game would take, outside its own menus.
+    if !by_aid
+        && by_script.is_none()
+        && state
+            .as_ref()
+            .is_some_and(|s| *s.get() == PlayState::Playing)
+        && under.over(false) == OverMenu::No
+        && consumed
+            .is_some_and(|mut c| c.takes_pause_press(real.map_or(0.0, |t| t.elapsed_secs_f64())))
     {
         return;
     }
@@ -8112,6 +8126,21 @@ mod tests {
         keys.release(KeyCode::Escape);
         keys.clear();
         keys.press(KeyCode::Escape);
+    }
+
+    #[test]
+    fn a_mod_menu_can_take_two_escapes_but_the_third_opens_pause() {
+        let mut app = pause_open_app();
+        let mut held = crate::codemod_hooks::ControlConsumeState::default();
+        held.consume_control("menu", "pause");
+        held.clear_frame();
+        app.insert_resource(held);
+        app.insert_resource(State::new(PlayState::Playing));
+        for expected in [false, false, true] {
+            esc(&mut app);
+            app.update();
+            assert_eq!(app.world().resource::<Paused>().0, expected);
+        }
     }
 
     #[test]

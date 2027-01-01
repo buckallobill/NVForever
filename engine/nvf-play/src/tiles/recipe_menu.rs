@@ -475,6 +475,7 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut RecipeTiles) {
     set(ui, EXIT, "visible", on(true));
     set(ui, ACCEPT, "target", on(s.ready()));
     for (button, hint) in [ACCEPT, EXIT].into_iter().zip(&s.hints) {
+        super::key_hints::show_key_at(ui, button);
         set(ui, button, "_PCButtonText", Value::Str(hint.clone()));
     }
     set(ui, ICON, "visible", on(s.card.is_some() && s.icon.is_some()));
@@ -966,6 +967,19 @@ pub(crate) mod tests {
         assert_eq!(ui.tile(r1_img).get("filename").map(Value::text).as_deref(), Some("icons\\blank.dds"));
         assert_eq!(ui.tile(i0_img).get("filename").map(Value::text).as_deref(), Some("icons\\broc.dds"));
         assert_eq!(st.clicked(&ui, r0_img), Some(RecipeTile::Row(0)));
+    }
+
+    /// #11231.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let (mut ui, mut st) = (fixture(|x| super::super::key_hints::with_keys(&x)), RecipeTiles::default());
+        for (i, button) in [ACCEPT, EXIT].into_iter().enumerate() {
+            super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(button).unwrap(), ["[A]", "[Y]"], |ui, device| {
+                let mut s = snapshot();
+                s.hints[i] = ["[A]", "[Y]"][device].into();
+                frame(ui, &s, &mut st);
+            });
+        }
     }
 }
 
