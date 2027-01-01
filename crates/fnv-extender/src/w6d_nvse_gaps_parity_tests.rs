@@ -197,6 +197,34 @@ fn calc_weapon_damage_reads_gmsts_unclones_and_applies_weapon_damage_perks() {
 }
 
 #[test]
+fn code_mods_can_read_but_not_set_whole_shot_damage_and_pellets() {
+    let f = calc_weapon_fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetWeaponNumProjectiles 7 CalcGun");
+    let gun = [XVal::Ref(0xA19)];
+    let mut ask =
+        |name: &str, on, args: &[XVal]| crate::nvse::gameplay_call(&mut g, name, on, args);
+    for on in [None, Some(FormId::PLAYER_REF)] {
+        assert_eq!(ask("getattackdamage", on, &gun), Some(Ok(XVal::Num(20.0))));
+        assert_eq!(
+            ask("getweaponnumprojectiles", on, &gun),
+            Some(Ok(XVal::Num(7.0)))
+        );
+    }
+    assert_eq!(
+        ask("getattackdamage", None, &[XVal::Ref(7)]),
+        Some(Ok(XVal::Num(0.0)))
+    );
+    assert!(matches!(ask("getattackdamage", None, &[]), Some(Err(_))));
+    for setter in ["setattackdamage", "setweaponnumprojectiles"] {
+        assert_eq!(
+            ask(setter, None, &[XVal::Num(99.0), XVal::Ref(0xA19)]),
+            None
+        );
+    }
+}
+
+#[test]
 fn calc_weapon_dps_divides_crit_mult_by_fire_rate_for_automatic_weapons() {
     let f = calc_weapon_fixture();
     let mut g = game(&f);

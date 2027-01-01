@@ -54,6 +54,14 @@ impl std::fmt::Debug for KeyLayoutQuery {
     }
 }
 
+/// Keep each source separate so a blocked button cannot mask another device.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PlayedControls {
+    pub keys: u32,
+    pub mouse: u32,
+    pub pad: u32,
+}
+
 /// The engine's words for the key codes in a shown text (`&sUActnVats;`, ext-format.md §2),
 /// by the keys bound now. The engine gives it because [`ScriptInput::bindings`] and
 /// [`key_name`] are not enough for them: the words on screen are not GetKeyName's, are
@@ -90,6 +98,9 @@ pub struct ScriptInput {
     /// Selected-device control snapshot for event edges (control-input-events.md).
     /// None lets headless runtimes derive it from held keys and their bindings.
     pub event_controls: Option<u32>,
+    /// Selected-device holds during gameplay, before scripts inject taps or holds.
+    /// Headless callers can still derive them from the event snapshot.
+    pub played_controls: Option<PlayedControls>,
     /// The controls the controller holds this frame, a bit each, while it is the selected
     /// device and no menu has the button for its own (IsControlPressed reads them;
     /// ext-input.md §2, #9280). The key and button functions do not.
@@ -174,6 +185,35 @@ impl ScriptInput {
                 let (k, m) = self.binding(i64::from(c));
                 k == Some(code) || m == Some(code)
             })
+    }
+
+    /// Code mods see physical gameplay input even when they consume the action.
+    pub fn control_played(&self, control: usize) -> bool {
+        if control >= CONTROLS || self.disabled_controls.contains(&(control as u8)) {
+            return false;
+        }
+        let bit = 1 << control;
+        if let Some(played) = self.played_controls {
+            let (key, mouse) = self.binding(control as i64);
+            return played.pad & bit & !self.pad_closed != 0
+                || (played.keys & bit != 0 && key.is_some_and(|k| !self.key_disabled(k)))
+                || (played.mouse & bit != 0 && mouse.is_some_and(|m| !self.key_disabled(m)));
+        }
+        let mask = self.controls_for_events();
+        if mask & bit == 0 {
+            return false;
+        }
+        if self.pad_controls & bit != 0 {
+            return self.pad_closed & bit == 0;
+        }
+        if self.disabled_keys.is_empty() && self.disabled_controls.is_empty() {
+            return true;
+        }
+        let (key, mouse) = self.binding(control as i64);
+        [key, mouse]
+            .into_iter()
+            .flatten()
+            .any(|code| self.held.contains(&code) && !self.key_disabled(code))
     }
 
     /// Whether a game control uses the key or button.

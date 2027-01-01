@@ -243,6 +243,11 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
   is dropped; a point that is too far off is dropped and the hit still lands.
   [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds.
+  [design] A hit may deal 12 times its weapon's damage (times its projectiles and critical
+  multiplier), and no weapon's limit is below 400. A melee or unarmed hit may deal more by what
+  a sneak attack and the strongest power attack multiply it by in the combat rules, over the 2
+  the 12 holds for a gun's sneak attack: 7.5 times with the usual settings, so 90 times its
+  weapon's damage and at least 3000 (`checks::blow_raise`, #10437).
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).

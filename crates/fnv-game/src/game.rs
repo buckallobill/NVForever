@@ -663,6 +663,10 @@ pub struct RefExtra {
     /// after a load a finished script package goes at the next choice.
     #[serde(skip)]
     pub package_goal_met_at: Option<f64>,
+    /// [`Game::time`] when the "at location" door flags of a package last applied
+    /// (`Game::package_location_doors`); not saved, as the time above.
+    #[serde(skip)]
+    pub location_doors_at: Option<f64>,
     /// The AI finished an invalidated errand. If reevaluation selects the same package,
     /// take it up afresh.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]

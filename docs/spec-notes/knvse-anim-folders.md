@@ -93,12 +93,24 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
   without a folder, and one whose folder is missing or empty are logged and skipped
   (the broken-files rule). An entry naming a plugin and no form is for that plugin's
   forms (below, #8613). The start-up line `AnimGroupOverride: N entries from M files`
-  says what was read. Only loose files are read [hypothesis: mods ship them loose; none
-  was seen in an archive]. The read runs on a thread of its own from when the scripts are
+  says what was read. The read runs on a thread of its own from when the scripts are
   ready and the Data folder's roots are set, under the loading screen
   (`Game::prefetch_anim_folders`); the first use takes it, or reads the folders itself
   when the roots changed since [design: read at the first use, the first play frame's
   RefreshAnimData, it took 0.61-0.74 s of that frame with a 250-plugin list, #9440].
+- **Sets in an archive:** a set's `.kf` files and `chances.txt` are read from the loaded
+  archives as from disk, and a loose file hides the archived one of the same path
+  (`mod_files::files_under_with_archives`). So are the folders by plugin and form, and a
+  folder a script names (`nvse_anim::kf_files`). A folder that is in the archives only is
+  not looked for on disk [design: looking for a missing one cost 26 ms each through Mod
+  Organizer 2's virtual folder, `folder_may_exist`]. [observed: a public mod list ships an
+  archive with 4,745 files under `meshes\AnimGroupOverride` (4,735 `.kf`, 10 `chances.txt`)
+  in 449 folders, and its JSON files loose; 315 of the 415 folders those name have their
+  animations only there: the archive's file table and the mods' loose files, read with a
+  script of our own, 2027-01-01. hypothesis: kNVSE reads archived files; the list is made
+  for the original game with kNVSE, but nobody has tested it there.] JSON files are read
+  loose only [hypothesis: none was seen in an archive]. A file an archive holds by its
+  hashes only, without a name, cannot be listed.
 - **Folders by plugin and form (§1.1, #7670):** after the JSON files are parsed, each
   folder directly under `AnimGroupOverride` named as a loaded plugin (`.esm`, `.esp`,
   `.esl`, any case) is listed, and each folder in it whose name is one to eight hex
@@ -253,6 +265,8 @@ A file is a list of entries, or one entry; 59 files are empty. An entry's keys:
 - Files with `_order_` or `_partial` in their name (#9842): they seem to go by a rule of
   their own [hypothesis], which no source reachable describes. They are taken for a clip of
   exactly their name only, and the log says so once for each.
+- Whether the original's kNVSE reads `.kf` files, `chances.txt` and JSON files from an
+  archive (§3) has not been checked in the original.
 - An observer check in the original: which of two holding entries wins at equal and at
   different priorities, whether a script's SetActorAnimationPath beats a folder, and exact
   tie-breaking across simultaneous `Mod1`/`Mod2`/`Mod3` subfolders.

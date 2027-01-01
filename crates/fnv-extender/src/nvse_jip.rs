@@ -149,17 +149,25 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
             XVal::Num(0.0)
         }
-        // [documented: RemoveItemTarget] `item target [quantity, ≤0 all]`: the items move
-        // to the target with their state [observed: 2 stimpaks moved, Doc 2 to 4].
+        // [documented: RemoveItemTarget] `item target [quantity, ≤0 all] [clearOwnership]`:
+        // the items move to the target [observed: 2 stimpaks moved, Doc 2 to 4] with their
+        // condition and mods, and their owner unless it is cleared [hypothesis].
         "removeitemtarget" => {
             let (Some(from), Some(item), Some(to)) = (subject, form(args, 0), form(args, 1)) else { return Some(Ok(XVal::Num(0.0))) };
             let have = g.world.inventory_mut(from).map(|inv| inv.count(item)).unwrap_or(0);
             let q = num(args, 2, 0.0) as i32;
             let n = if q <= 0 { have } else { q.min(have) };
-            if n > 0 {
-                let moved = g.world.remove_item(from, item, n).unwrap_or(0);
-                if moved > 0 {
-                    let _ = g.world.add_item(to, item, moved);
+            let clear_owner = num(args, 3, 0.0) != 0.0;
+            if n > 0 && g.world.inventory_mut(to).is_ok() {
+                let units = g.world.inventory_mut(from).map(|inv| inv.take(item, n)).unwrap_or_default();
+                g.world.prune_equip_locks(from);
+                if let Ok(inv) = g.world.inventory_mut(to) {
+                    for (mut extra, count) in fnv_sim::inventory::unequipped(units) {
+                        if clear_owner {
+                            extra.owner = None;
+                        }
+                        inv.add_extra(item, count, extra);
+                    }
                 }
             }
             XVal::Num(0.0)

@@ -1905,6 +1905,10 @@ plugin's source text), their effects measured in the original with job `mcm976e`
   `22 1 6 5 caps`: "Bottle Cap", 1, 6, 5; `22 2 7 9`: 2, 7, 9 (still Mod22); `21 0 0 0`:
   the name and zeros. `3 2 7 9` left SubMenu3 as it was. MCM calls it with the row, 1,
   the mod's load index and its form's value.
+  The page's title for the row (`MCM_ModTitle/Title<row>`, shown while the row is the chosen
+  one) gets the name here too [hypothesis: MCM's file leaves it empty and none of its scripts
+  writes it, and the original shows the chosen page's title (§10.1); whether this call fills it
+  was not read].
 - **GetMCMListWidth list row**: the `width` of a mod-list row's text: list 1 Mod`row`
   (`1 1` 117, Mod1's "Just Mods"; 14 for an empty row), list 2 SubMenu`row` (`2 1` 14,
   empty); `1 0` and `3 1` give 0. Read in the frame a string was set, it gave the width

@@ -1,0 +1,15 @@
+[[scenario]]
+name = "near-dust-low"
+source = "issue #9463 (two player reports of low frame rates in near dust; owner 2027-01-01): the near-dust row at Low draws puffs near the camera smaller (docs/design/frame-rate-audit.md §16); dust-whirlwind-cover with the row at Low: the dust devil 0010707A west of Goodsprings (dust-whirlwind-close's) from about 70 units south of it, where its puffs fill the picture; the profile's line counts the layers they lay over it, at most 4.9 at High, 2.8 at Medium and 1.5 at Low in one run each (2027-01-01)"
+areas = ["particles", "effects", "profiling"]
+paths = ["engine/nvforever/src/particles.rs", "engine/nvforever/src/profile.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PROFILE = "2", NVF_PLAY_TEST_PAUSE = "0.5:2.5", NVF_PLAY_TEST_SETTINGS = "1.6:near-dust=Low", NVF_PLAY_TEST_SHOTS = "5:near_dust_low_0.png,7:near_dust_low_1.png,9:near_dust_low_2.png,11:near_dust_low_3.png" }
+args = ["--play", "--world", "WastelandNV", "--pos=-70560,4130,8650", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 16
+manual = "near_dust_low_*.png: the brown dust passes close by, in smaller puffs than in whirl_cover_*.png, without popping or hard edges"
+expect = [
+  { re = 'particles: dust and smoke near the camera: Low', label = "the row is at Low" },
+  { re = 'particles: born in \S*fxdustwhirlwind01\.nif: .*pTornadoWisps [1-9]', label = "the wisps are born" },
+  { re = 'profile particle cover: .*regular squares over (?P<n>[\d.]+) screens', range = [0.7, 2.2], after = 'particles: dust and smoke near the camera: Low', label = "the dust fills the picture about once" },
+  { re = 'profile particle cover: .*regular squares over (?P<n>[\d.]+) screens', range = [0, 2.2], all = true, after = 'particles: dust and smoke near the camera: Low', label = "never as much as at High or Medium" },
+]
