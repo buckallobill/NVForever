@@ -3126,6 +3126,14 @@ impl PhysState {
         self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way(c, from, s).ok()?))))
     }
 
+    /// [`PhysState::npc_reach`] from a place `from` where the body itself may not fit
+    /// ([`PhysWorld::character_way_out`]): the ground under one that lies against a wall.
+    pub fn npc_way_out(&mut self, id: u32, from: [f32; 3], spots: &[[f32; 3]]) -> Option<(usize, [f32; 3])> {
+        let spots: Vec<(usize, [f32; 3])> = spots.iter().copied().enumerate().filter(|(_, s)| self.ready_near(*s, NPC_SPOT_MARGIN)).collect();
+        let &(_, first) = spots.first()?;
+        self.with_npc_character(id, first, |world, c| spots.iter().find_map(|&(i, s)| Some((i, world.character_way_out(c, from, s)?))))
+    }
+
     /// [`PhysWorld::character_way`] for actor `id`'s character; `Err` with nothing in the way
     /// where the collision is not loaded or it has no character.
     pub fn npc_way(&mut self, id: u32, from: [f32; 3], to: [f32; 3]) -> Result<[f32; 3], Vec<fnv_phys::world::Owner>> {

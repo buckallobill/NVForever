@@ -757,7 +757,8 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   (`globe01.nif`) and the gory spine pieces (`gorycorpseparts.nif`, `…02`). Held, TTW's
   Jury Street bucket (0x0A0CC329, `zJuryStreetGrocer`, stacked on a pot on a milk crate)
   stayed in the air once the pot was gone and the trap's balls could not knock it over
-  (player report). Moveable statics of three or more (skeletons, gore) stay held below
+  (player report). Moveable statics of three or more (gore) stay held below, and the clutter
+  skeletons lie loose by their joints (dead-on-spawn.md §5.1, #9288)
   [observed: `fnvtool collide objects` over `Fallout - Meshes.bsa` and
   `Fallout3 - Meshes.bsa`, matched with every placed MSTT of FalloutNV.esm and of TTW's
   interiors whose model is only dynamic bodies, 2026-12-20].

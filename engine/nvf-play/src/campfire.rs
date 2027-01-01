@@ -94,12 +94,18 @@ pub(crate) fn light(
     state: Res<State<PlayState>>,
     campfires: Res<Campfires>,
     target: Option<Res<Target>>,
+    replacement: Option<Res<crate::reticle::ShownModPrompt>>,
     mut took: ResMut<SecondAction>,
     mut sim: ResMut<SimState>,
     script: Option<ResMut<ScriptState>>,
     (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
 ) {
     took.took = false;
+    // Input precedes this frame's draw. Leave Ready Item alone if the last draw
+    // replaced the campfire's actions with a display-only prompt.
+    if replacement.is_some_and(|shown| shown.0) {
+        return;
+    }
     if *state.get() != PlayState::Playing || campfires.cold.is_none() || !input.just_pressed(SECOND) || crate::quick_loot::holds_input() {
         return;
     }
@@ -149,6 +155,43 @@ impl Plugin for CampfirePlugin {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_visible_replacement_keeps_a_cold_campfire_from_taking_ready_item() {
+        use crate::activate::{outcome::Action, pick::Source, Targeted};
+        use crate::reticle::ShownModPrompt;
+
+        let mut app = App::new();
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .insert_state(PlayState::Playing)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<Bindings>()
+            .init_resource::<SecondAction>()
+            .insert_resource(crate::sim::test_world::sim(vec![], vec![]))
+            .insert_resource(Campfires { on: true, cold: Some(42) })
+            .insert_resource(Target(Some(Targeted {
+                form_id: 42,
+                name: String::new(),
+                action: Action::Activate,
+                distance: 1.0,
+                source: Source::Bounds,
+                crime: false,
+                empty: false,
+                through: None,
+            })))
+            .add_systems(Update, light);
+
+        // The same press goes to the campfire again once the replacement expires.
+        for shown in [false, true, false] {
+            app.insert_resource(ShownModPrompt(shown));
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::KeyR);
+            app.update();
+            assert_eq!(app.world().resource::<SecondAction>().took, !shown);
+        }
+    }
 
     #[test]
     fn only_a_cold_campfire_with_the_switch_on_takes_a_second_action() {

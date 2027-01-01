@@ -305,7 +305,10 @@ saves load, and the frame's sync sets them from the settings again.
 
 The plugin's hotkeys are controls on the Controls page, not rows of the Tweaks tab:
 eight new `Control`s after Lower Weapon (`bindings::TWEAK_CONTROLS` on), none bound
-unless the player binds them, so nothing changes until then.
+unless the player binds them, so nothing changes until then. A key that switches what a row
+of the settings page also sets (Show/Hide Sneak Label: No Sneak Label; True Iron Sights) does
+so for the run: `NVForever.ini` keeps the row as the page left it
+(`settings::keep_saved`) [design].
 
 | Control | INI key | Where |
 |---|---|---|

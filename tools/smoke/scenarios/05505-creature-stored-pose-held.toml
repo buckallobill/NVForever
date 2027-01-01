@@ -1,0 +1,13 @@
+[[scenario]]
+name = "creature-stored-pose-held"
+source = "#9511: a creature corpse whose stored pose (XRGD) fits its skeleton's joints, on a skeleton with the human root body, lies as it was placed (engine/nvforever/src/authored_pose.rs fits_joints, deaths.rs; dead-on-spawn.md §5)"
+note = "the base game alone: a broken bottling robot, ACRE 0x00104716. The counterpart, a pose that does not fit, is qj-dead-deathclaws-settle; another root body, creature-stored-pose-settles"
+areas = ["ragdoll", "deaths"]
+paths = ["engine/nvforever/src/authored_pose.rs", "engine/nvforever/src/deaths.rs", "engine/nvforever/src/ragdoll.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05" }
+args = ["--play", "--cell", "0x000FF7D1", "--pos=-1619,-6866,6684", "--heading", "45", "--no-voice", "--no-messages"]
+run_seconds = 12
+expect = [
+  { re = 'ragdoll: actor 00104716 at rest at .* after 0\.0 s of physics', label = "the robot is held in its stored pose" },
+]
+forbid = [{ re = 'ragdoll: actor 00104716 starts awake', label = "it does not settle" }]

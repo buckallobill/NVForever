@@ -267,7 +267,7 @@ fn requests_and_switches() {
         g.combat_requests,
         vec![
             CombatRequest::Dismember { actor: FormId(NPC_REF), location: 7, by: None, explode: Some(true), dressing: false },
-            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), muzzle: None, aim: None },
+            CombatRequest::Fire { from: FormId(NPC_REF), weapon: FormId(WEAP), stand: fnv_game::combat::Stand::of(&g, FormId(NPC_REF)), muzzle: None, aim: None },
         ]
     );
     q(&mut g, "NpcRef.PlaySound3DNode TestSound \"Bip01 Head\"");

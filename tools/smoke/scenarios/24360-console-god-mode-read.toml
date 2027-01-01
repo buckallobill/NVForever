@@ -1,0 +1,13 @@
+[[scenario]]
+name = "console-god-mode-read"
+source = "player report 2026-12-30, the second half: the next start (a load is one too) reads the INI console-god-mode-write left, with god mode off and grass on; tgm there turns god mode on, so it was off"
+areas = ["console", "settings"]
+paths = ["engine/nvf-play/src/console.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/console_toggles.rs"]
+env = { NVFOREVER_HOME = "console-god-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:tgm;8.5:tg;9:close" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 12
+expect = [
+  { re = 'settings: \d+ of \d+ switch\(es\) read from ', label = "the INI is read at the start" },
+  "console: God mode on",
+  "console: Grass off",
+]

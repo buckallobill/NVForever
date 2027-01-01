@@ -331,6 +331,11 @@ impl GuestLoot {
         self.submitted.insert(reference);
     }
 
+    /// The request [`Self::submitted_pickup`] noted could not be sent after all.
+    pub fn unsent_pickup(&mut self, reference: u32) {
+        self.submitted.remove(&reference);
+    }
+
     /// Only takes the guest handled privately before this frame's lobby update.
     pub fn closing_pickups(&mut self, ids: impl Iterator<Item = u32>) {
         self.closing.extend(ids);

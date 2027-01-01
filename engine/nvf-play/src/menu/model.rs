@@ -74,9 +74,11 @@ use super::barter::{self, Prices};
 use fnv_sim::forms::{BaseData, FormStore, Item, ItemKind};
 use fnv_sim::refs::PlacedRef;
 use fnv_sim::world::{Encumbrance, SimError};
+use crate::codemod_hooks::{ContainerRulesView, HandleId};
 use fnv_game::xnvse_sell_event::Sale;
 use fnv_sim::{FormId, Pick, RefTable, World};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 mod search;
 pub mod vendor;
@@ -1145,6 +1147,11 @@ pub struct MenuModel {
     /// every command that moves items, whatever the tweaks): what the player gives it stops
     /// at that weight, with its name and the load order's `sTeammateOverencumbered` (#7067).
     pub teammate_capacity: Option<f32>,
+    /// Once ruled, keep checking the same live definition even after a clear.
+    pub(super) ruled_container: Option<(FormId, HandleId)>,
+    /// Refreshed before each transfer, including a quantity confirmation.
+    pub(super) container_rules: Option<Arc<ContainerRulesView>>,
+    pub(super) refusal: Option<String>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
     /// closing a container menu on a living actor then has him review his equipment
     /// (`fnv_game::functions::review_after_trade`, #6092).
@@ -1290,6 +1297,8 @@ pub struct Applied {
     /// Power armour the player has no training for was refused: the runtime shows the
     /// game's message (`fnv_game::functions::refuse_power_armor`).
     pub power_armor_refused: bool,
+    /// A deposit rule kept some or all of the items with the player.
+    pub refused: bool,
     /// Items put into a pocket or a guest's companion pack.
     pub given: Vec<(FormId, i32)>,
     /// Pickpocketing: the roll for this item failed, the victim noticed (the menu closes).
@@ -1811,6 +1820,9 @@ impl MenuModel {
             sort: SortBy::Name,
             companion_carry: None,
             teammate_capacity: None,
+            ruled_container: None,
+            container_rules: None,
+            refusal: None,
             moved_items: false,
             take_all_stays: false,
             take_all_confirm: None,
@@ -2635,6 +2647,9 @@ impl MenuModel {
     }
 
     pub(super) fn apply_with_pickup_guard<'w>(&mut self, world: &mut World<'w>, cmd: Command, allow_take: &mut PickupGuard<'_, 'w>) -> Applied {
+        if !matches!(cmd, Command::Hover(..)) {
+            self.refusal = None;
+        }
         let mut out = Applied::default();
         if self.vendor_request().is_some() {
             return out;
@@ -2864,6 +2879,82 @@ impl MenuModel {
         ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
     }
 
+    /// How many units may be deposited now, and what to say about the rest.
+    fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
+        let Some(rules) = self.container_rules.as_deref() else {
+            return (want, None);
+        };
+        let line = |text: Option<&str>| {
+            Some(
+                text.or(rules.text.as_deref())
+                    .unwrap_or("That does not go in here.")
+                    .to_owned(),
+            )
+        };
+        if world.is_quest_item(r.item) && (self.guest || rules.quest_text.is_some()) {
+            return (0, line(rules.quest_text.as_deref()));
+        }
+        // An item hidden on the other side could never be taken back.
+        if !shown(world.forms, r.item, false) {
+            return (0, line(None));
+        }
+        let Ok(inv) = world.inspect_inventory(c) else {
+            return (0, line(None));
+        };
+        let row = if let Some(only) = &rules.only {
+            let Some(row) = only.iter().find(|row| row.item == r.item.0) else {
+                return (0, line(None));
+            };
+            Some(row)
+        } else {
+            None
+        };
+        // The simulation stores totals as i32. Don't remove units the destination
+        // cannot represent, even if the mod supplied a larger unsigned limit.
+        let most = row
+            .and_then(|row| row.most)
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(i32::MAX);
+        let mut fits = want.min(most.saturating_sub(inv.count(r.item)).max(0));
+        let mut why = if fits < want {
+            line(row.and_then(|row| row.text.as_deref()))
+        } else {
+            None
+        };
+        if let Some(cap) = rules.max_weight {
+            // Match inventory totals, including live weight changes and weapon mods.
+            let weight = world.effective_weight(r.item).unwrap_or_default();
+            let unit = world.resolve_item(r.item).map_or(weight, |item| {
+                let base = item.weight.unwrap_or(weight);
+                let delta = base - item.weight_with_mods(r.mods).unwrap_or(base);
+                world.weight_rules(c).counted_unit(
+                    (weight - delta).max(0.0),
+                    item.kind,
+                    false,
+                    false,
+                    world.config().hardcore,
+                )
+            });
+            if unit > 0.0 {
+                let carried = world.inspect_carried_weight(c).unwrap_or(f64::INFINITY);
+                let room = ((f64::from(cap) - carried) / f64::from(unit))
+                    .floor()
+                    .max(0.0) as i32;
+                if room < fits {
+                    fits = room;
+                    why = line(rules.weight_text.as_deref());
+                }
+            }
+        }
+        (fits, why)
+    }
+
+    fn refuse(&mut self, line: String, out: &mut Applied) -> String {
+        out.refused = true;
+        self.refusal = Some(line.clone());
+        line
+    }
+
     /// The line shown when a teammate cannot take what it is given: its name and the load
     /// order's `sTeammateOverencumbered` (#7067), our own words without it.
     fn teammate_full_line(&self, world: &World<'_>) -> String {
@@ -2891,6 +2982,16 @@ impl MenuModel {
             && matches!((self.mode, self.focus, cmd), (Mode::Container(_), Side::Container, Command::One))
             && Self::row_is_weightless(world, r)
             && r.count > 1;
+        let max = match (self.mode, self.focus) {
+            (Mode::Container(c), Side::Player) if self.container_rules.is_some() => {
+                let (fits, _) = self.rules_fit(world, c, r, max);
+                if fits <= 1 {
+                    return None;
+                }
+                fits
+            }
+            _ => max,
+        };
         let threshold_met = r.count > ASK_QUANTITY_ABOVE || weightless_container_pickup;
         (asks && self.amount.is_none() && threshold_met && r.folder.is_none() && !r.live && r.kind != Some(ItemKind::CaravanCard)).then_some(Quantity {
             cmd,
@@ -3045,6 +3146,7 @@ impl MenuModel {
                 // [hypothesis] (#7067).
                 let mut left = false;
                 let mut skipped = false;
+                let mut refused = None;
                 for r in &rows {
                     if self.companion_pack && (!fnv_game::coop_companions::pack_item(world.forms, r.item)
                         || world.is_quest_item(r.item) || world.effective_non_playable(r.item)
@@ -3052,8 +3154,10 @@ impl MenuModel {
                         skipped = true;
                         continue;
                     }
-                    let fits = self.teammate_fits(world, c, r, r.count);
-                    left |= fits < r.count;
+                    let (ruled, line) = self.rules_fit(world, c, r, r.count);
+                    refused = refused.or(line);
+                    let fits = self.teammate_fits(world, c, r, ruled);
+                    left |= fits < ruled;
                     if fits > 0 {
                         if self.companion_pack && world.item_count(c, r.item)?.checked_add(fits).is_none() {
                             skipped = true;
@@ -3067,7 +3171,9 @@ impl MenuModel {
                     }
                 }
                 out.changed = n > 0;
-                Ok(if skipped {
+                Ok(if let Some(line) = refused {
+                    self.refuse(line, out)
+                } else if skipped {
                     format!("Stored {n} items. Items this exchange cannot return stayed with you")
                 } else if left {
                     self.teammate_full_line(world)
@@ -3113,8 +3219,16 @@ impl MenuModel {
                 // One and OneSingle (the prompt's amount too) are refused whole when they do
                 // not fit, the whole stack gives what fits [hypothesis].
                 let mut left = false;
+                let mut refused = None;
                 let want = match self.focus {
                     Side::Player => {
+                        let (want, line) = self.rules_fit(world, c, &r, want);
+                        if let Some(line) = line {
+                            if cmd != Command::Stack || want == 0 {
+                                return Ok(self.refuse(line, out));
+                            }
+                            refused = Some(line);
+                        }
                         let fits = self.teammate_fits(world, c, &r, want);
                         if fits < want && (cmd != Command::Stack || fits == 0) {
                             return Ok(self.teammate_full_line(world));
@@ -3150,6 +3264,9 @@ impl MenuModel {
                 }
                 if self.focus == Side::Player && n > 0 && (self.steal.is_some() || self.companion_pack) {
                     out.given.push((r.item, n));
+                }
+                if let Some(line) = refused {
+                    return Ok(self.refuse(line, out));
                 }
                 if left {
                     return Ok(self.teammate_full_line(world));

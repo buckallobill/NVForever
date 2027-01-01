@@ -156,7 +156,7 @@ struct State {
     impulses: Vec<(OwnerScope, WaterImpulse)>,
     grid: Grid,
 }
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Pending {
     layers: Option<Layers>,
     impulses: Vec<WaterImpulse>,

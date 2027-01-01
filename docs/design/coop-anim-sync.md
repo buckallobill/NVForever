@@ -67,7 +67,7 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   in the air plays the jump clips (`nav::Who::air`), with the take-off and landing sounds.
 - The copy is drawn a little behind the newest pose, so it takes the change at the moment it
   is drawn at: it leaves the ground as its pose does.
-- An NPC near a guest and not drawn on the host is told as walking.
+- An NPC near a guest and not drawn on the host is told as walking (its limp is told, below).
 - The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
   `flag::AIR`).
 
@@ -87,13 +87,19 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
   game's own limb conditions for those actors; one nothing was told of is left to them, as
   before the lane.
-- A copy is not slowed by its leg here: it moves as fast as its pose does.
+- [design] The host tells it by the game's rule (`limping::limps`: alive, a crippled leg, no
+  Ignore Crippled Limbs) and not by what its drawn copy plays, so an NPC near a guest and not
+  drawn on the host limps there too, and the limp does not change as the host starts or stops
+  drawing it. The legs are read five times a second.
+- A copy is not slowed by its leg here: it moves as fast as its pose does. The host slows the
+  NPC itself, drawn or not [design].
 
 ## A killed NPC (#6406)
 
 | Tag | Act | What it says |
 |---|---|---|
 | 6 | dies | A blow killed it: its hit location, and the shove its body took (point and change of velocity, whole game units) |
+| 9 | dies with a blast shove | The same fields as tag 6 when the shove includes a guest's blast |
 
 - That it is dead goes on the reliable stream as before. This says of what: the copy's death is
   given the blow's hit location, and its body the shove once it falls as a ragdoll, waiting up
@@ -103,6 +109,11 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - The two games' ragdolls still fall by their own physics from slightly different poses, so
   the body lands about the same way and not in the same spot; where it comes to rest is told
   as before (`corpses_out`).
+- A guest's blast can push a dying NPC on the host. Its death report uses tag 9
+  so older guests skip a shove their own blast may already have applied. Both
+  tags use the same death count. If several pushes combine in that frame,
+  the whole report uses tag 9. The reliable death and resting pose still reach
+  older guests. A death with neither a shove nor a hit location needs no act.
 - A guest moves a body that died in sight to the host's place only while nobody there sees it
   (`replication::corpses_in`): where it lies and where it goes both out of every camera's view
   for half a second, and the body not being looted. One the guest carried stays where it was
@@ -116,10 +127,11 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - [design] The host's rest already includes the fall and its blow. The guest puts it back
   asleep without lifting or dropping it to fit local ground. A later hit, grab or scripted
   move can move it again. A new destination starts its own half second out of view.
-- A death with no blow on the body (a script's, a poison's, a blast's) is told nothing more
-  of. A blast strikes no one part of the body, and this engine does not throw somebody the
-  blast itself kills, on the host either, so the body drops where it stood in both games. An
-  NPC that a blast knocks down and does not kill is #9904.
+- A death with no blow on the body (a script's, a poison's) is told nothing more of. Nor is one
+  by a blast of the host's own: it strikes no one part of the body, and this engine does not
+  throw somebody it kills, in single player either, so the body drops where it stood in both
+  games. Only a guest's blast throws somebody it kills on the host. An NPC that a blast knocks
+  down and does not kill is #9904.
 
 - [design] A part that comes off is told once, as it happens (`Effect::Dismember`), with its
   gore. For a guest that joins, comes back or walks up later the parts an actor has lost are
@@ -154,8 +166,8 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   there was a throw to tell. Lost, or told by nobody (a host without
   the tag), the copy falls where it stands and gets up at the host's place, as before. The two
   falls may differ a little even so; the next section brings them together.
-- This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
-  is none to tell.
+- Somebody killed by a blast of the host's own is not thrown, so there is none to tell. A
+  guest's lethal blast uses the death report above. Tag 7 is for knockdowns.
 
 ## Where it lies (#9971)
 

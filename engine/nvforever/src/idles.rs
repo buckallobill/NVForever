@@ -435,6 +435,10 @@ pub struct IdleHolds {
     /// somewhere else since its last update. A package's end idle is not played out there
     /// (`end_idles.rs`).
     pub moved: HashSet<u32>,
+    /// Written by `residents.rs`: the NPCs a code mod's rig has off their feet
+    /// (`codemod_rig.rs`). What they play stops and nothing starts, but for an idle a
+    /// script asked for ([`stops_when_fallen`]) [design, #10995].
+    pub limp: HashSet<u32>,
 }
 
 /// How far (units, across the ground) an idle's `Bip01 NonAccum` must take the body from
@@ -1521,7 +1525,7 @@ pub fn drive(
         // Shown dead, or knocked out until it has got up: what it was playing stops, but
         // for an idle a script asked for (`stops_when_fallen`). Before, a corpse went on
         // with its marker's or package's idle (#7043).
-        if let Some(c) = idle.0.cur.as_mut().filter(|c| fallen.contains(e) && stops_when_fallen(c.source)) {
+        if let Some(c) = idle.0.cur.as_mut().filter(|c| (fallen.contains(e) || holds.limp.contains(&v.0)) && stops_when_fallen(c.source)) {
             c.play.stop();
         }
         // Out cold (set unconscious too): its fidget stops ([`stops_when_out_cold`]).
@@ -1687,6 +1691,8 @@ pub fn drive(
     for (r, _) in &st.waiting {
         busy.insert(r.actor.0, true);
     }
+    // Nor does one limp in a code mod's rig choose any.
+    busy.extend(holds.limp.iter().map(|&a| (a, true)));
 
     // Collections: the standing residents', the seated ones of Find and Use Item At packages
     // (`seated_idlers`), and the player's under a script package.
@@ -2090,6 +2096,7 @@ pub fn drive(
     let fresh = std::mem::take(&mut game.idle_requests);
     let mut requests: Vec<(IdleRequest, Option<std::time::Instant>)> = std::mem::take(&mut st.waiting).into_iter().map(|(r, t)| (r, Some(t))).collect();
     requests.extend(fresh.into_iter().map(|r| (r, None)));
+    requests.retain(|(r, _)| !holds.limp.contains(&r.actor.0) || !stops_when_fallen(r.source));
     if !requests.is_empty() {
         let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
         let drawn: HashMap<u32, Entity> = actors.iter().map(|(e, v, ..)| (v.0, e)).collect();
@@ -3689,6 +3696,56 @@ mod tests {
 
     fn game_of(app: &mut App) -> &mut fnv_game::Game<'static> {
         &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
+    }
+
+    #[test]
+    fn mod_stop_idle_drops_an_earlier_pick_but_drive_starts_a_later_request() {
+        use fnv_game::data::IdleDef;
+        use fnv_game::functions::{Args, Ctx};
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        let (root, picked, later) = (FormId(900), FormId(901), FormId(902));
+        let script = ScriptState::over_plugins_with(&[], |data| {
+            for (id, model) in [(root, PEOPLE_FOLDER), (picked, "mtidle.kf"), (later, "mtidle.kf")] {
+                data.idles.insert(id, IdleDef {
+                    model: Some(model.into()),
+                    conditions: Some(Vec::new()),
+                    ..Default::default()
+                });
+            }
+            data.idle_children.insert(None, vec![root]);
+            data.idle_children.insert(Some(root), vec![picked]);
+        });
+        // Warm the synthetic clip synchronously so the result never depends on a worker.
+        let warm = |mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+            let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+            ctx.clip(&meshes_path("mtidle.kf")).unwrap();
+        };
+        app.insert_resource(script)
+            .init_resource::<Time>()
+            .init_resource::<Idles>()
+            .init_resource::<PlayerIdles>()
+            .init_resource::<IdleHolds>()
+            .add_systems(Startup, warm)
+            .add_systems(Update, drive);
+
+        let actor = FormId::PLAYER_REF;
+        let ctx = Ctx {
+            unit: "mod".into(), opcode: 0, on: Some(actor), self_ref: None,
+            action_ref: None, quest: None, inst: None, in_condition: false,
+        };
+        let game = game_of(&mut app);
+        fnv_game::idles::pick_idle(game, &ctx, &Args(&[])).unwrap();
+        game.invoke_gameplay_extender("StopIdle", &ctx, &[]).unwrap().unwrap();
+        assert!(game.ask_idle(actor, later, IdleSource::PackageIdles));
+        app.update();
+        assert_eq!(game_of(&mut app).idle_playing(actor), Some(later));
+        assert_eq!(app.world().resource::<Idles>().stats.script, 0);
+
+        // The same pick made after the stop really does resolve and play.
+        fnv_game::idles::pick_idle(game_of(&mut app), &ctx, &Args(&[])).unwrap();
+        app.update();
+        assert_eq!(game_of(&mut app).idle_playing(actor), Some(picked));
     }
 
     /// #9523: Cannibal's act from first person shows the player in third person, unarmed and

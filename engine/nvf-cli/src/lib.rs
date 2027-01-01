@@ -755,6 +755,11 @@ pub struct Args {
     /// this run's governor to start at (quality_governor.rs, handoff.rs; #8572).
     #[arg(long, requires = "play", hide = true, value_parser = clap::value_parser!(u8).range(0..=2))]
     pub adaptive_quality_step: Option<u8>,
+    /// With --play: the console toggles in force in the run before, by their console words
+    /// (`tgm,tcl`), switched again once the save is restored or a new game begins (nvf-play's
+    /// console_carry.rs, handoff.rs).
+    #[arg(long, requires = "play", hide = true)]
+    pub console_toggles: Option<String>,
     /// With --play: close message boxes that ask nothing (an OK button only, such as the
     /// add-on packs' start-up boxes) as soon as a script shows them; boxes with a choice
     /// stay open. For testing; the box's text is still logged.

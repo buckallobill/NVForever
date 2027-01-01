@@ -213,14 +213,19 @@ fn take_world_picks(r: &mut replication::Repl, sim: &mut nvf_play::sim::SimState
     for &k in picks {
         let rf = FormId(k);
         let Some((base, extra, count, player_drop)) = sim.world.peek(rf).map(|s| (s.base, s.extra, s.count, s.player_drop)) else { continue };
-        if player_drop || is_clone_alias(base) || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) {
+        if player_drop || r.item_conflicts.contains(&k) || is_clone_alias(base) || sim.forms.item(base).is_none() || r.shared.contains_key(&k) || r.held.contains_key(&k) || r.awaiting_take.contains(&k) {
             continue;
+        }
+        // A stale Enabled can arrive between activation and this notice.
+        if r.enabled_heard.get(&k) == Some(&now) && sim.world.peek(rf).is_some_and(|s| !s.deleted()) {
+            let _ = sim.world.set_deleted(rf, true);
         }
         r.loose += 1;
         if let Some(held) = replication::hold_pickup(sim, base, &extra, count, now) {
             r.held.insert(k, held);
         }
         info!("replication: this player took {} {k:#010X} from the world: asked of the host (shared loot)", sim.ref_name(None, k).as_deref().unwrap_or("?"));
+        r.awaiting_take.insert(k);
         ask.push(k);
     }
     ask
@@ -231,8 +236,12 @@ fn ask_for_pickups(link: &Link, r: &mut replication::Repl, sim: &mut nvf_play::s
         if let Some(loot) = history.as_deref_mut() {
             loot.submitted_pickup(k);
         }
-        // A full stream refuses it; the stream starts again and resends the whole state.
-        let _ = link.send_reliable(None, nvf_coop::repl::pack_loose(&nvf_coop::repl::Loose::Took { reference: k }));
+        // Full, it asks nothing: no request of ours then claims this pickup.
+        if !r.send_take(link, k) {
+            if let Some(loot) = history.as_deref_mut() {
+                loot.unsent_pickup(k);
+            }
+        }
     }
 }
 
@@ -916,11 +925,44 @@ pub(super) mod tests {
         sim.world.activate(FormId::PLAYER_REF, FormId(PLAYER_DROP)).unwrap();
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap_or(0), 4);
         let mut r = replication::Repl::default();
+        let saved = sim.world.place(FormId(CAPS), None, [0.0; 3], [0.0; 3], 1).unwrap();
+        sim.world.set_deleted(saved, true).unwrap();
+        r.item_conflicts.insert(saved.0);
+        assert!(take_world_picks(&mut r, &mut sim, &[saved.0], 1.0).is_empty());
+        assert!(r.held.is_empty() && r.awaiting_take.is_empty());
         let asked = take_world_picks(&mut r, &mut sim, &[WORLD_CAPS, PLAYER_DROP], 2.0);
         assert_eq!(asked, vec![WORLD_CAPS], "only the placed world item, not the player drop");
+        assert!(r.awaiting_take.contains(&WORLD_CAPS));
         assert!(r.held.contains_key(&WORLD_CAPS));
         assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap_or(0), 1, "picked world units held out of pockets");
         // Re-running with the same reference already held is a no-op.
         assert!(take_world_picks(&mut r, &mut sim, &[WORLD_CAPS], 2.0).is_empty());
+        r.held.clear();
+        assert!(take_world_picks(&mut r, &mut sim, &[WORLD_CAPS], 3.0).is_empty(), "still waiting after timeout");
+
+        let transport = Box::new(crate::coop::tests::NoTransport);
+        let admission = Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap());
+        let link = Link::new(net::Session::join_on(transport, admission, &[], 0, "", 1)).unwrap();
+        for _ in 0..nvf_coop::rel::MAX_UNACKED {
+            assert!(link.send_reliable(None, vec![0]));
+        }
+        r.awaiting_take.clear();
+        sim.world.set_deleted(FormId(WORLD_CAPS), false).unwrap();
+        sim.world.activate(FormId::PLAYER_REF, FormId(WORLD_CAPS)).unwrap();
+        sim.world.set_deleted(FormId(WORLD_CAPS), false).unwrap(); // stale Enabled
+        r.enabled_heard.insert(WORLD_CAPS, 4.0);
+        ask_for_pickups(&link, &mut r, &mut sim, &[WORLD_CAPS], 4.0, None);
+        assert!(sim.world.peek(FormId(WORLD_CAPS)).unwrap().deleted());
+        assert!(r.held.contains_key(&WORLD_CAPS));
+        // Lose the link before any retry. Run the normal cleanup system.
+        let mut coop = Coop::new(String::new());
+        coop.repl = r;
+        let mut app = App::new();
+        app.init_resource::<Time>().add_message::<nvf_play::RefRepose>().add_message::<nvf_play::RefChanged>();
+        app.insert_resource(coop).insert_resource(sim).add_systems(Update, replication::replicate);
+        app.update();
+        assert!(app.world().resource::<Coop>().repl.awaiting_take.is_empty());
+        let mut sim = app.world_mut().resource_mut::<nvf_play::sim::SimState>();
+        assert_eq!(sim.world.item_count(FormId::PLAYER_REF, FormId(CAPS)).unwrap(), 1);
     }
 }

@@ -28,6 +28,11 @@ pub type Reader = Arc<dyn Fn(&str) -> Option<Vec<u8>> + Send + Sync>;
 /// files a Mod Organizer 2 merge holds there, which no read root has on disk.
 pub type Lister = Arc<dyn Fn(&str) -> Vec<String> + Send + Sync>;
 
+/// The host's paths in its archives (lower case, `\`-separated whole paths) that the given
+/// test holds for, in any order; its loose files' paths may be among them
+/// (`fnv_vfs::Vfs::paths`). Asked once for each kind of file ([`set_archive_paths`]).
+pub type ArchivePaths = Arc<dyn Fn(&dyn Fn(&str) -> bool) -> Vec<String> + Send + Sync>;
+
 /// Where the files are: `read` in order (NVForever's layer first, then the game's Data),
 /// `write` the layer, and `lookup` the host's answer for a path in the archives too
 /// (0 none, 1 a loose file, 2 inside an archive).
@@ -457,7 +462,7 @@ fn find_dir(base: &Path, rel: &str) -> Option<PathBuf> {
 /// The loose files under a Data folder, as paths relative to it (`\` between parts),
 /// walked through every read root: a path in an earlier root (NVForever's layer) hides
 /// the same path, compared without regard to case, in a later one. Sorted without
-/// regard to case. kNVSE's AnimGroupOverride folders (`crate::nvse_anim_folders`).
+/// regard to case. Archives are not looked in ([`files_under_with_archives`] does).
 pub fn files_under(rel: &str) -> Vec<String> {
     list_files(rel, true)
 }
@@ -494,6 +499,103 @@ pub fn entries_in(rel: &str) -> Vec<String> {
 /// The loose files directly in a Data folder (no subfolders), as [`files_under`].
 pub fn files_in(rel: &str) -> Vec<String> {
     list_files(rel, false)
+}
+
+/// What the host's archives hold, for the listings that take them in.
+struct Archived {
+    paths: ArchivePaths,
+    /// The paths of one kind of file (its ending, lower case, without the dot), sorted: made
+    /// at the first listing that asks for the kind, so that a folder is a range of it and not
+    /// a pass over every archived path [engineering choice: one read of kNVSE's sets lists
+    /// hundreds of folders].
+    by_kind: HashMap<String, Arc<Vec<String>>>,
+}
+
+/// [`set_archive_paths`]' answer. Apart from [`Roots`] [design]: the archives stay as they
+/// were opened, while the roots are changed and copied.
+static ARCHIVED: Mutex<Option<Archived>> = Mutex::new(None);
+
+/// Give the listings that take in archives ([`files_under_with_archives`] and its like) the
+/// host's archived paths; without them (`None`) they list loose files only. The memos that
+/// stand on the roots are dropped, as when the roots change.
+pub fn set_archive_paths(paths: Option<ArchivePaths>) {
+    let mut g = ARCHIVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    *g = paths.map(|paths| Archived { paths, by_kind: HashMap::new() });
+    ROOTS_GEN.fetch_add(1, Ordering::Release);
+}
+
+/// The archived paths of one kind of file ([`Archived::by_kind`]); none without a host.
+fn archived_of_kind(kind: &str) -> Arc<Vec<String>> {
+    // Held while the list is made: a second thread asking waits for it and makes none.
+    let mut g = ARCHIVED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some(a) = g.as_mut() else { return Arc::default() };
+    if let Some(list) = a.by_kind.get(kind) {
+        return list.clone();
+    }
+    let ending = format!(".{kind}");
+    let mut list = (a.paths)(&|p: &str| p.ends_with(ending.as_str()));
+    list.sort_unstable();
+    let list = Arc::new(list);
+    a.by_kind.insert(kind.to_string(), list.clone());
+    list
+}
+
+/// The paths of `sorted` under the Data folder `rel` (any case, either separator), relative
+/// to it.
+fn under_folder(sorted: &[String], rel: &str) -> Vec<String> {
+    let mut pre = fnv_vfs::normalize(rel);
+    if !pre.is_empty() && !pre.ends_with('\\') {
+        pre.push('\\');
+    }
+    let start = sorted.partition_point(|p| p.as_str() < pre.as_str());
+    sorted[start..].iter().map_while(|p| p.strip_prefix(pre.as_str())).filter(|p| !p.is_empty()).map(str::to_string).collect()
+}
+
+/// The archived files of the `kinds` under `rel`, relative to it, each kind's sorted; the
+/// host's loose ones may be among them ([`ArchivePaths`]).
+pub fn archived_under(rel: &str, kinds: &[&str]) -> Vec<String> {
+    kinds.iter().flat_map(|kind| under_folder(&archived_of_kind(kind), rel)).collect()
+}
+
+/// `out` with those of `more` it does not have yet, compared without regard to case: a loose
+/// file (`out`) hides the archived one of its path, as it does when read. Sorted without
+/// regard to case, as [`files_under`].
+fn with_more(mut out: Vec<String>, more: Vec<String>) -> Vec<String> {
+    if more.is_empty() {
+        return out;
+    }
+    let mut seen: std::collections::HashSet<String> = out.iter().map(|n| n.to_ascii_lowercase()).collect();
+    out.extend(more.into_iter().filter(|n| seen.insert(n.to_ascii_lowercase())));
+    out.sort_by_key(|n| n.to_ascii_lowercase());
+    out
+}
+
+/// [`files_under`] and the archived files of the `kinds` (endings in lower case without the
+/// dot, `kf`) there: a path once, the loose file's spelling before the archive's (lower
+/// case). Which archive's copy a path stands for is the host's to say when it is read
+/// ([`read_data`]). A file an archive holds without its name cannot be listed.
+pub fn files_under_with_archives(rel: &str, kinds: &[&str]) -> Vec<String> {
+    with_more(files_under(rel), archived_under(rel, kinds))
+}
+
+/// [`files_in`] and the archived files of the `kinds` directly in the folder, as
+/// [`files_under_with_archives`].
+pub fn files_in_with_archives(rel: &str, kinds: &[&str]) -> Vec<String> {
+    let mut more = archived_under(rel, kinds);
+    more.retain(|p| !p.contains('\\'));
+    with_more(files_in(rel), more)
+}
+
+/// [`entries_in`] and what the archives have directly in the folder: their files of the
+/// `kinds`, and the folders that hold one at any depth.
+pub fn entries_in_with_archives(rel: &str, kinds: &[&str]) -> Vec<String> {
+    let mut more = archived_under(rel, kinds);
+    for p in &mut more {
+        if let Some(i) = p.find('\\') {
+            p.truncate(i);
+        }
+    }
+    with_more(entries_in(rel), more)
 }
 
 /// The files under `dir` added to `out` as paths relative to it (`\` between parts), a
@@ -2902,6 +3004,30 @@ mod fileexists_tests {
         assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 0));
         assert!(!fileexists_known(&files, &r, "meshes\\b.nif", false, 2));
         assert!(!fileexists_loose(&files, &r, "meshes\\b.nif", false, 0));
+    }
+}
+
+#[cfg(test)]
+mod archived_listing_tests {
+    use super::{under_folder, with_more};
+
+    #[test]
+    fn a_folder_is_a_range_of_the_sorted_paths_in_any_spelling() {
+        let mut sorted: Vec<String> = ["meshes\\gun\\b.kf", "meshes\\gun\\_male\\a.kf", "meshes\\gun2\\c.kf", "meshes\\gun-a\\d.kf", "meshes\\a.kf", "sound\\x.kf"].map(String::from).to_vec();
+        sorted.sort_unstable();
+        let want = ["_male\\a.kf".to_string(), "b.kf".into()];
+        // Neither `gun2` nor `gun-a` (sorted before `gun\`) is in `gun`.
+        for rel in ["meshes\\gun", "Meshes/GUN/", "\\meshes\\\\Gun\\"] {
+            assert_eq!(under_folder(&sorted, rel), want, "{rel}");
+        }
+        assert!(under_folder(&sorted, "meshes\\none").is_empty());
+        assert_eq!(under_folder(&sorted, "").len(), sorted.len());
+    }
+
+    #[test]
+    fn a_loose_file_is_listed_once_and_keeps_its_spelling() {
+        let got = with_more(vec!["B.kf".into(), "z.KF".into()], vec!["a.kf".into(), "b.kf".into(), "a.kf".into()]);
+        assert_eq!(got, ["a.kf", "B.kf", "z.KF"]);
     }
 }
 

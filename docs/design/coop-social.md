@@ -94,10 +94,55 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
     pickup puts it in the guest's inventory, the guest takes it out again and holds it, and
     the host's answer (`Loose::Granted` to the one that was first, `Loose::Refused` to any
     other) puts it back or drops it, so two players grabbing one item leave it with exactly
-    one. The units held go back in when the host does not answer in 30 s or the link goes;
-    a refusal for nothing held takes exactly the units it names, none if there are none; a
-    pickup in the frame the host's word that it took the item arrives is asked of the host
-    like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+    one. If the link accepted the request, return the held units after 30 seconds without
+    an answer or on disconnect. If a refusal arrives with no hold, remove only the matching
+    units still available. A pickup in the same frame as the host's deletion goes to the
+    host like any other. Negotiated games require feature 7761 revision 1 (see coop-net-core.md).
+  - [design] Shared placed items and drops use the same pickup queue. On a stream restart
+    or disconnect, discard unsent pickup requests and their held units. Cancel an expired
+    hold before retrying its request. If the queue fills, defer new drops and cancel new
+    pickups. The host still controls whether the item is available. A lost host or a
+    stream change blocks pickups and carries until the guest receives the reset.
+  - [design] Disabling a drop transfers nothing. A guest asks for a pickup
+    on deletion. Taking back a drop still in the local queue cancels the drop.
+    Once the link accepts the drop, hold the pickup under its local number
+    until `Made` supplies the host number for the request. A departure waits
+    for this hold too. If the wait ends before `Made`, no pickup request
+    entered the link and the held units stay out of the save.
+    The host does not answer a drop it refused. After 30 seconds without
+    `Made`, return the units. If `Made` still comes, ask for the pickup with
+    nothing held, so a refusal takes back only matching units still there.
+    Older item and enable messages cannot restore the drop while the guest
+    waits. Even after a timeout returns the held units for a request the link accepted,
+    the guest waits for an answer or a stream restart before showing the item again.
+    This includes a placed item with shared loot on. A repeated
+    answer has no effect until another request uses that number.
+  - [design] Before a guest's departure autosave, wait up to 30 seconds for outstanding
+    holds to settle. When the host has gone or the wait ends, settle them as on disconnect
+    before saving the inventory.
+  - [design] The host repeats its drop assignments (`Made`) before the fresh
+    sweep on a reconnect by the same guest run. A new run or a change of
+    player in that slot starts without the previous assignments. Only a guest
+    that agreed to the optional feature 10368 gets the repeat (see
+    coop-net-core.md). An older guest would answer it with a pickup and the
+    item could be lost, so it is told nothing again, as before.
+  - [design] A guest's old player drops and NPC death drops stay in its solo
+    save. Hide them while visiting so the player cannot take them into the
+    inventory that goes back into that same save. On disconnect re-enable
+    only drops hidden here that still match the saved reference and base.
+  - [design] A guest sends new drops from its saved counter or the start of
+    the guest range, whichever is higher. Local drops and placements skip
+    occupied numbers. A host drop can reuse a deleted dynamic entry once
+    no pickup, pending send or copy needs it. A live saved item keeps its
+    number even if the drop has the same base. The guest uses its sent copy
+    or makes a fresh local copy and uses the host's number on the wire.
+    On disconnect the guest removes every copy of a host drop, mapped or not.
+    This protection covers drops only. A host-made mine or activator can
+    still change a saved item at the same number. After a load the host
+    can reuse a drop number in either range. Until the new stream confirms
+    a drop, its old copy stays hidden. A change of base retires the known
+    host copy and its collision. No new message is needed, only feature 10368
+    for the repeated `Made`.
 
 ## One conversation per NPC (`nvf_play::coop_talk`)
 
@@ -135,6 +180,27 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   character (at most 12 s), wrapped and at most 6 lines, ending in "..."; the name tag
   stands above it while it shows. The sender has no stand-in on their own screen, so
   their copy appears above the crosshair once the host returns the accepted text [design].
+- [design] **Whisper** (X) on the Social tab addresses the selected player. The host sends
+  the whisper to both participants. Other chat peers overhear it once if the host places them
+  within 210 units (about 3 m) of either participant in the same cell or worldspace.
+- [design] Optional feature 6648 adds addresses for whispers over chat actions. The host
+  reliably sends a roster (tag 255, one-byte count, then a slot byte, nonzero random
+  little-endian u64 address and byte-length-prefixed wire name per chat player).
+  Rotate the address on slot reuse or a new game run and resend on stream reset.
+  A guest prefixes every whisper part with 254 and the selected address. The host
+  checks both slot and address. Public deliveries to updated guests carry 253, the
+  author's address (zero for a retired sender), and the same name format before
+  the part. A delayed goodbye keeps its author. Links with 8124 alone retain public
+  chat and host deliveries in their original format. Guest requests for whispers
+  require both features. On Social, X and left click belong to the page even when
+  rebound to Chat. The public Chat button remains clickable.
+- [design] Each game logs every message its player receives, including whispers and overheard
+  lines, under `logs/chat-YYYY-MM-DD.txt` in its own home, by local date. Controls and line
+  separators cannot start another entry. Append each line with its newline, without a file
+  size limit or a lock. Keep earlier days. Only the in-memory history stops at 1,000 lines.
+- [design] The reliable stream delivers parts once and in order. A sender can reuse a number
+  after a message is complete. When a player leaves, keep queued public lines and discard
+  unfinished or queued whispers and overheard copies involving that slot.
 - Negotiated per link as optional feature `8124` (`engine/nvf-coop/features/coop-chat.wire`):
   unpatched peers still join and play normally; `game::CHAT` is gated per peer on agreement.
 
@@ -214,10 +280,10 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
 
 - [design] A guest's game decides its player's hits and sends each to the host, which applies
   it to the one world's actor. A hit carries what it was beyond its damage (required
-  feature 7765 revision 1): a flag byte (a sneak attack; with
-  required feature 5574, a gas cloud and whether it is set alight), the ammunition of a shot, the
-  explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
-  it was going. Nothing is carried that the host can read from its own records.
+  feature 7765 revision 1). The flag byte marks a sneak attack and, with required feature
+  5574, a gas cloud and whether it is set alight. The hit also names the ammunition of a
+  shot or its blast on an actor, the explosion, the weapon poison the hit gave, and where
+  it struck with the way it was going. The host reads the rest from its own records.
 - [design] The host rolls [Knockdown Chance](../spec-notes/coop-guest-knockdown.md)
   for a guest's qualifying direct hits on surviving NPCs, using the guest's
   reported perks at rank one and the weapon that made the hit.
@@ -227,22 +293,38 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   fatigue), the effects' areas, the push on the body part struck (a kill's ragdoll falls
   the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
   `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
-  player carry their effects.
+  player carry their effects, including a spent weapon poison. The host locates
+  [NPC blows and shots without a posed part](../spec-notes/coop-npc-hits.md)
+  on the guest's hit volume [design].
 - [design] A blast's knockdown and its limb damage (the torso and the legs) are decided by
   the game that applies the hit, as for a blast of its own: by its own EXPL record's flags,
   the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
   guest's blast has them only with a weapon that can set that explosion off. A blast's hit
   fills the message's place with the blast's centre and its way with the push on that target,
-  for the way the body is thrown. The message's layout is the same, and a game from before
-  this drops both for a blast; without them the body is thrown level away from the shooter.
+  for the way the body is thrown. The layout is unchanged. A game that lacks the push
+  direction throws a living target away from the shooter.
+- [design] For blast effects on an actor, the host checks that the named round produces
+  the explosion. Without a round any possible load counts. A kill or corpse gets
+  [one shove](../spec-notes/coop-blast-shove.md) from an accepted centre within the
+  host's explosion radius, with the force falling to zero at the edge.
 - As before, the scripts' hit blocks read no place for a blast.
 - The host's checks (guard rules): the ammunition must be one the weapon loads; the blast
   form must be an explosion and the poison form an item a player can carry; a point must lie within
-  `BLAST_REACH` (30000 units) of the guest's feet, and is only used within `HIT_POINT_REACH`
+  `BLAST_REACH` (30000 units) of the guest's feet, and a direct hit's is only used within `HIT_POINT_REACH`
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
-  target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
-  is dropped; a point that is too far off is dropped and the hit still lands.
-  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds.
+  target, as the guest's copy of a moving actor is a little behind. The host first checks
+  a blast's damage and centre against its explosion record, allowing for perks and target
+  size. A missing centre or a failed check drops the blast hit. An accepted blast
+  keeps its centre beyond `HIT_POINT_REACH`, so a wide one still shoves the body.
+  For an actor blast, both distance checks use the host's
+  ragdoll part nearest the centre when available. A direct hit with an unresolved
+  weapon uses unarmed reach and damage bounds, and a blast the explosion's bounds. Both
+  lose the ammunition effects [design].
+  [design] A hit may deal 12 times its weapon's damage (times its projectiles and critical
+  multiplier), and no weapon's limit is below 400. A melee or unarmed hit may deal more by what
+  a sneak attack and the strongest power attack multiply it by in the combat rules, over the 2
+  the 12 holds for a gun's sneak attack: 7.5 times with the usual settings, so 90 times its
+  weapon's damage and at least 3000 (`checks::blow_raise`, #10437).
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).

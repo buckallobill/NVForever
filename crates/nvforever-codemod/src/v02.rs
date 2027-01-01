@@ -57,12 +57,13 @@ pub use vfx_render::{
 pub use audio_3d::{MusicLayerSpec, SoundSource};
 pub use physics_movement::{FalloffMode, GroundState, LedgeHit, SweepHit, SwingMode};
 pub use input_camera::{AxisKind, CameraLayerPatch};
-pub use spatial_query::RayHit;
+pub use spatial_query::{PlacedRef, RayHit};
 pub use events_v02::{
     CraftInfo, CraftOutput, CrosshairTargetInfo, CustomActivateInfo, EffectEndInfo,
-    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, FootstepInfo, HackInfo,
+    EffectEndReason, EffectTickInfo, EventKindV02, EventV02, ExplosionInfo, FootstepInfo, HackInfo,
     InputActionInfo, JumpInfo, LockpickInfo, MovementTickInfo, ProjectileHitInfo,
     RadialSelectInfo, ReloadInfo, TerminalChoiceInfo, VehicleAiArrivedInfo, VehicleImpactInfo,
+    VehicleHitInfo,
     VehicleJointBrokenInfo, WeaponFireInfo, WeatherTickInfo,
 };
 pub use hud_overlay::{
@@ -70,11 +71,11 @@ pub use hud_overlay::{
     ScreenPoint, TextAlign,
 };
 pub use combat_pipeline::{
-    DamageDecision, DamageKind, PreDamageEvent, ProjectileSpec, ProjectileVisual,
+    DamageDecision, DamageKind, DamageOrigins, PreDamageEvent, ProjectileSpec, ProjectileVisual,
 };
 pub use content::{
     AmmoDef, ArmorDef, ConsumableDef, FactionDef, FactionDisposition, FactionRelation,
-    FormLayerPatch, MiscDef, NpcDef, NpcFactionRank, NpcItem, PerkDef, RuntimeFormResult,
+    FormLayerPatch, MiscDef, NpcDef, NpcFaceDef, NpcFactionRank, NpcItem, PerkDef, RuntimeFormResult,
     SpawnRefSpec, SpawnedRefResult, WeaponDef, WorldObjectDef, WorldObjectKind,
 };
 pub use ai_patrols::{EncounterSpawnerSpec, MoveSpeed};
@@ -89,9 +90,9 @@ pub use rpg_economy::{
 };
 pub use status_effects::{EffectAvMod, EffectCategory, StatusEffectSpec};
 pub use vehicles::{
-    AiDriveSpec, DriveKind, Quat, SeatRole, SeatSpec, VehicleControls, VehicleJointKind,
-    VehicleJointSpec, VehicleJointTarget, VehicleSpec, VehicleState, VehicleTuning, WheelSpec,
-    WheelState,
+    AiDriveSpec, DriveKind, ModelForward, ModelTransform, Quat, SeatRole, SeatSpec, UsePrompt,
+    VehicleControls, VehicleJointKind, VehicleJointSpec, VehicleJointTarget, VehicleSpec,
+    VehicleState, VehicleTuning, WheelSpec, WheelState,
 };
 
 use crate::{types, CallCtx, Event, HookInput, HookOutput, Value};
@@ -460,6 +461,8 @@ pub trait CodeModV02 {
     fn on_event(_event: Event) {}
 
     fn on_event_v02(_event: EventV02) {}
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
 
     fn on_pre_damage(_event: PreDamageEvent) -> DamageDecision {
         DamageDecision {
@@ -511,8 +514,14 @@ macro_rules! export_codemod_v02 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v02::CodeModV02>::on_event(event);
             }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v02::CodeModV02>::on_explosion(blast);
+            }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v02::CodeModV02>::on_event_v02(event);
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v02::CodeModV02>::on_vehicle_hit(hit);
             }
             fn on_pre_damage(
                 event: $crate::v02::PreDamageEvent,

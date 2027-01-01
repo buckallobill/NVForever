@@ -149,6 +149,9 @@ const JOIN: f64 = 0.25;
 /// last line or song stopped being heard: the gaps between lines (`GAP`), a file still
 /// being read, a station asking again (`RETRY`) [design: #3311].
 pub const MUSIC_HOLD: f64 = 8.0;
+mod mod_sources;
+use mod_sources::ModSource;
+
 /// The keys of the Pip-Boy and its static among the receivers.
 const PIPBOY: u32 = u32::MAX;
 const PIPBOY_STATIC: u32 = u32::MAX - 1;
@@ -490,9 +493,21 @@ fn conversation_stops(enabled: bool, heard: bool) -> Option<&'static str> {
 /// What something plays.
 #[derive(Debug, Clone, PartialEq)]
 enum Track {
+    Given(String, bool),
     Line { info: FormId, part: usize },
     Loop(String),
     Injected { seq: u64, path: String },
+}
+
+impl Track {
+    fn start_offset(&self, into: f64) -> f64 {
+        // A supplied line hands off an explicit position, even just after it started.
+        if matches!(self, Self::Given(..)) || into > JOIN {
+            into.max(0.0)
+        } else {
+            0.0
+        }
+    }
 }
 
 /// An ITR-injected audio file currently playing on the Pip-Boy radio (`PlayRadioFile` /
@@ -573,6 +588,10 @@ pub struct CodemodPipboyStation {
 
 #[derive(Resource, Default)]
 pub struct Radio {
+    mod_sources: Vec<ModSource>,
+    /// Supplied files live only as long as a source names them.
+    given_files: crate::file_bytes::FileBytes,
+    source_context: Option<(u64, Space)>,
     /// Seconds the programmes have run (stands still while held, but for the Pip-Boy's
     /// line behind a travel's loading screen: [`Radio::run_through_travel`]).
     clock: f64,
@@ -1173,13 +1192,48 @@ fn play(
     data: Option<Res<nvf_assets::GameData>>,
     (mut assets, mut panned): (ResMut<Assets<RadioSound>>, ResMut<Assets<Panned<RadioSound>>>),
     // The sinks held with the radios: not those fading out after a stop (audio_out).
-    (sinks, mut placed): (Query<(Entity, &AudioSink), (With<RadioEntity>, Without<Retiring>)>, Query<&mut SoundAt, With<RadioEntity>>),
-    (tweaks, second, music): (Option<Res<crate::tweaks::TweakSettings>>, Option<Res<SecondListener>>, Option<Res<crate::music::MusicSettings>>),
-    (mut shared, mates, mut pipeline): (Option<ResMut<crate::coop_audio::SharedAudio>>, Option<Res<crate::coop_mates::SocialMates>>, Option<ResMut<crate::audio_decide::AudioPipeline>>),
+    (sinks, mut placed): (
+        Query<(Entity, &AudioSink), (With<RadioEntity>, Without<Retiring>)>,
+        Query<&mut SoundAt, With<RadioEntity>>,
+    ),
+    (tweaks, second, music): (
+        Option<Res<crate::tweaks::TweakSettings>>,
+        Option<Res<SecondListener>>,
+        Option<Res<crate::music::MusicSettings>>,
+    ),
+    (phase4b, travels, mut shared, mates, mut pipeline): (
+        Option<Res<crate::codemod_hooks::CodemodCombatHooks>>,
+        Option<MessageReader<crate::Travel>>,
+        Option<ResMut<crate::coop_audio::SharedAudio>>,
+        Option<Res<crate::coop_mates::SocialMates>>,
+        Option<ResMut<crate::audio_decide::AudioPipeline>>,
+    ),
 ) {
     let second = second.as_deref();
     // The player's tweak turns the radio down in a conversation [design: docs/design/tweaks.md].
     let talk = if *state.get() == PlayState::Dialogue { tweaks.as_ref().map_or(1.0, |t| t.dialogue_radio_volume) } else { 1.0 };
+    let space = Space::of(&loc);
+    let context = (sim.world.instance_id(), space);
+    let moved = travels.is_some_and(|mut events| events.read().count() > 0);
+    let reset = moved
+        || *state.get() == PlayState::Loading
+        || radio.source_context.is_some_and(|old| old != context);
+    let bridge = phase4b.as_deref().map(|hooks| hooks.0.as_ref());
+    if let Some(bridge) = bridge {
+        let changes = bridge.radio_sources();
+        if reset {
+            if changes.is_some() || radio.source_context.is_some() {
+                bridge.reset_radio_sources();
+                radio.replace_sources(&mut commands, Vec::new());
+                radio.source_context = None;
+            }
+        } else if let Some(sources) = changes {
+            radio.source_context = Some(context);
+            radio.replace_sources(&mut commands, sources);
+        }
+    } else if radio.source_context.take().is_some() {
+        radio.replace_sources(&mut commands, Vec::new());
+    }
     let (Some(places), Some(sfx), Some(player), Some(data)) = (places, sfx, player, data) else { return };
     let Some(bank) = voice.bank.clone() else { return };
     let Some(rt) = script.rt.as_mut() else { return };
@@ -1195,7 +1249,6 @@ fn play(
     // Held by a travel's loading screen alone: the Pip-Boy's own sounds go on.
     let travelling = held && !menu_held && loading.as_ref().is_some_and(|l| l.moves_player());
     let eye = player.eye();
-    let space = Space::of(&loc);
     if radio.space != Some(space) {
         // The Pip-Boy goes with the player.
         for (_, p) in radio.playing.extract_if(|&k, _| k != PIPBOY && k != PIPBOY_STATIC) {
@@ -1274,6 +1327,10 @@ fn play(
         sh.stations_out = Some(places.transmitters.values().flatten().copied().filter(|&r| enabled(&sim, &places, None, r)).collect());
     }
     let received_now = pipboy_list(&sim, &places, host_enabled, &listener, None);
+    if let Some(bridge) = bridge.filter(|b| !reset && b.wants_stations()) {
+        radio.source_context = Some(context);
+        bridge.set_game_stations(mod_sources::stations(&places, &received_now));
+    }
     radio.received_once.extend(received_now.iter().copied());
     // Turned on without a station: the first received here (not one only kept on the list).
     let first_received = received_now.first().copied();
@@ -1339,6 +1396,13 @@ fn play(
     let mut heard: Vec<(u32, u32, f32, bool, Option<[f32; 3]>)> = Vec::new();
     // At the poker table only its station is heard.
     let table = table.0.filter(|_| settings.play);
+    let inside_source = settings.play
+        && table.is_none()
+        && radio
+            .mod_sources
+            .iter()
+            .any(|s| s.spec.listener_inside && s.spec.volume > 0.0 && s.available(&places));
+    let own = shared_pipboy(pip_station.map(|(_, b)| b), pip_share.is_some() && !inside_source);
     if let Some(base) = table {
         if places.transmitters.contains_key(&base) {
             heard.push((TABLE, base, 1.0, false, None));
@@ -1398,12 +1462,24 @@ fn play(
             }
             heard.push((actor.0, base, heard_gain(&t, eye, second, s.pos), false, Some(s.pos)));
         }
-        if let (Some((_, base)), Some(share)) = (pip_station, pip_share) {
+        if let (Some((_, base)), Some(share), false) = (pip_station, pip_share, inside_source) {
             heard.push((PIPBOY, base, 1.0 - share, true, None));
+        }
+        for source in &radio.mod_sources {
+            if source.spec.line.is_none() && source.available(&places) {
+                if let Some((gain, at)) = source.heard(eye, second).filter(|(gain, _)| *gain > 0.0) {
+                    heard.push((
+                        source.want_key(),
+                        source.spec.station,
+                        gain,
+                        at.is_none(),
+                        at,
+                    ));
+                }
+            }
         }
         // The other co-op players' Pip-Boys, from their bodies (`crate::coop_audio`); not
         // one tuned to the station this Pip-Boy plays.
-        let own = pip_station.filter(|_| pip_share.is_some()).map(|(_, b)| b);
         if let (Some(sh), Some(m)) = (shared.as_deref(), mates.as_deref()) {
             for mate in m.mates.iter().filter(|m| m.here && !m.lost) {
                 let Some(&base) = sh.pipboys.get(&mate.id) else { continue };
@@ -1425,12 +1501,18 @@ fn play(
         }
     }
     if let Some(sh) = shared.as_deref_mut() {
-        sh.heard = heard.iter().map(|h| h.1).collect();
-        sh.pipboy = shared_pipboy(pip_station.map(|(_, b)| b), pip_share.is_some());
+        sh.pipboy = own;
     }
     // Heard at all: on, tuned to a station received here, sound on, not at the poker table.
-    let pip_heard = settings.play && settings.volume > 0.0 && table.is_none() && pip_station.is_some() && pip_share.is_some();
-    let radio_volume = volumes.as_ref().map_or(1.0, |v| v.get(SoundCategory::Radio));
+    let pip_heard = settings.play
+        && !inside_source
+        && settings.volume > 0.0
+        && table.is_none()
+        && pip_station.is_some()
+        && pip_share.is_some();
+    let radio_volume = volumes
+        .as_ref()
+        .map_or(1.0, |v| v.get(SoundCategory::Radio));
 
     // The Skip Radio Song key: the Pip-Boy's station, received, ends its line now, so the
     // line's end script runs and the station's own order picks the next. Not a
@@ -1474,6 +1556,19 @@ fn play(
     // The programmes move on: of the stations heard, of every station heard before, and
     // of those a script started a conversation on.
     let mut stations: BTreeSet<u32> = heard.iter().map(|h| h.1).collect();
+    // Only ordinary receivers can ask the host to start a programme.
+    if let Some(sh) = shared.as_deref_mut() {
+        if sh.host || radio.mod_sources.is_empty() {
+            sh.heard.clone_from(&stations);
+        } else {
+            sh.heard.clear();
+            sh.heard.extend(heard.iter().filter(|h| !mod_sources::is_key(h.0)).map(|h| h.1));
+            if follows {
+                // A waiting mod receiver must not leave a programme behind on disconnect.
+                stations.clone_from(&sh.heard);
+            }
+        }
+    }
     stations.extend(radio.programmes.keys().copied());
     if let Some(sh) = shared.as_deref().filter(|s| s.on && s.host) {
         stations.extend(sh.asked.keys().copied().filter(|b| places.transmitters.contains_key(b)));
@@ -1662,6 +1757,10 @@ fn play(
         }
     }
 
+    if let Some(bridge) = bridge.filter(|_| !radio.mod_sources.is_empty()) {
+        bridge.set_radio_report(radio.report_sources(&places, follows));
+    }
+
     // What each plays: the station's part, joining it where it has got to, else the
     // station's loop (the Pip-Boy: static).
     let mut wants: Vec<Want> = Vec::new();
@@ -1672,7 +1771,7 @@ fn play(
         if carried == Some(st) && !pipboy {
             continue;
         }
-        if pipboy {
+        if key == PIPBOY {
             if let Some(inj) = radio.itr_injected.as_ref().filter(|inj| inj.station == st) {
                 wants.push(Want {
                     key,
@@ -1688,7 +1787,16 @@ fn play(
             }
         }
         let p = radio.programmes.get(&st);
+        let guest_source = follows && mod_sources::is_key(key);
+        // The host can announce a quiet station before its first line.
+        let quiet = if guest_source {
+            shared.as_deref().is_some_and(|sh| sh.quiet.contains(&st))
+        } else {
+            p.is_some_and(|p| p.quiet)
+        };
         match p.and_then(|p| p.on_air.as_ref()) {
+            // The guest may still have its solo line while waiting for the host's clock.
+            Some(_) if guest_source && !radio.adopted.contains_key(&st) => continue,
             Some(on) => {
                 let part = &on.parts[on.part];
                 // The Pip-Boy and the table play the song's own (stereo) file.
@@ -1705,7 +1813,7 @@ fn play(
                     at,
                 });
             }
-            None if p.is_some_and(|p| p.quiet) => {
+            None if quiet => {
                 let s = if pipboy { static_sound.clone() } else { loop_of(st) };
                 let Some(s) = s else { continue };
                 let Some(path) = sound_path(&s) else { continue };
@@ -1715,7 +1823,44 @@ fn play(
             None => {}
         }
     }
-    if let (Some((_, base)), Some(share), Some(s)) = (pip_station, pip_share.filter(|&x| x > 0.0 && settings.play && table.is_none()), static_sound.as_ref()) {
+    if settings.play && table.is_none() {
+        for s in &radio.mod_sources {
+            if !s.available(&places) {
+                continue;
+            }
+            let (Some(line), Some((level, at))) = (s.spec.line.as_ref(), s.heard(eye, second))
+            else {
+                continue;
+            };
+            let path = if at.is_none() {
+                line.flat_file.clone()
+            } else {
+                line.file.clone()
+            };
+            wants.push(Want {
+                key: s.want_key(),
+                station: s.spec.station,
+                track: Track::Given(path.clone(), line.song),
+                path,
+                level: level
+                    * tweaks.as_ref().map_or(1.0, |t| {
+                        if line.song {
+                            t.radio_music_volume
+                        } else {
+                            t.radio_talk_volume
+                        }
+                    }),
+                into: (now - s.started).max(0.0),
+                response: None,
+                at,
+            });
+        }
+    }
+    if let (Some((_, base)), Some(share), Some(s)) = (
+        pip_station,
+        pip_share.filter(|&x| x > 0.0 && settings.play && table.is_none() && !inside_source),
+        static_sound.as_ref(),
+    ) {
         if let Some(path) = sound_path(s) {
             wants.push(Want { key: PIPBOY_STATIC, station: base, track: Track::Loop(path.clone()), path, level: static_gain(s) * share, into: 0.0, response: None, at: None });
         }
@@ -1725,18 +1870,23 @@ fn play(
     let mut sounding: HashSet<u32> = HashSet::new();
     let cover_now = std::time::Instant::now();
     for w in &mut wants {
+        let given = matches!(w.track, Track::Given(..));
         let injected = matches!(w.track, Track::Injected { .. });
-        let song = w.response.is_some_and(|(_, _, song)| song) || injected;
+        let song = matches!(w.track, Track::Given(_, true))
+            || w.response.is_some_and(|(_, _, song)| song)
+            || injected;
         let gain = w.level * volume * heard_part(song, music_on);
         sounding.insert(w.key);
         // A radio at a place, heard at the listener (`crate::sound_cover`).
-        if let (Some(at), Some(cover), true) = (w.at, cover.as_deref_mut(), settings.play) {
+        if let (Some(at), Some(cover), true) =
+            (w.at, cover.as_deref_mut(), settings.play && !mod_sources::is_key(w.key))
+        {
             let eye = player.eye();
             let d = ((at[0] - eye[0]).powi(2) + (at[1] - eye[1]).powi(2) + (at[2] - eye[2]).powi(2)).sqrt();
             cover.note(Some(crate::sound_cover::SoundCover::key(crate::sound_cover::RADIO_KIND, u64::from(w.key))), w.level, d, crate::sound_cover::LOOP_HOLD, cover_now);
         }
         if let Some(p) = radio.playing.get(&w.key) {
-            if p.track == w.track && !reseek.contains(&w.station) {
+            if p.track == w.track && (given || !reseek.contains(&w.station)) {
                 p.level.store(gain.to_bits(), Ordering::Relaxed);
                 // An actor playing a station moves.
                 if let (Some(at), Ok(mut s)) = (w.at, placed.get_mut(p.entity)) {
@@ -1754,10 +1904,22 @@ fn play(
         }
         let looping = matches!(w.track, Track::Loop(_));
         // Tried again next frame while the file is being read.
-        let crate::file_bytes::Got::Ready(Some(bytes)) = radio.fetch(&data.vfs, &w.path) else { continue };
-        let from = if w.into > JOIN { w.into } else { 0.0 };
+        let got = if given {
+            radio.given_files.fetch_with_limit(
+                &w.path,
+                &data.vfs,
+                "radio",
+                Some(crate::codemod_hooks::consts::MAX_PHASE4B_ASSET_BYTES),
+            )
+        } else {
+            radio.fetch(&data.vfs, &w.path)
+        };
+        let crate::file_bytes::Got::Ready(Some(bytes)) = got else { continue };
+        let from = w.track.start_offset(w.into);
         let Some((sound, level)) = RadioSound::new(bytes, from, looping) else {
-            if radio.reported.insert(w.path.clone()) {
+            if given {
+                radio.given_files.mark_broken(w.path.clone());
+            } else if radio.reported.insert(w.path.clone()) {
                 warn!("radio: {}: not decoded", w.path);
             }
             continue;
@@ -1819,6 +1981,7 @@ fn play(
         };
         let what = match (&w.track, w.response) {
             (Track::Line { .. }, Some((_, r, _))) => format!("response {r}"),
+            (Track::Given(..), _) => "supplied line".to_string(),
             _ => "loop".to_string(),
         };
         info!(
@@ -1831,6 +1994,7 @@ fn play(
             PIPBOY => radio.pipboy_parts += 1,
             PIPBOY_STATIC | TABLE => {}
             k if k <= MATE_PIPBOY && k > MATE_PIPBOY - 256 => {}
+            k if mod_sources::is_key(k) => {}
             k if rt.game.radio.npc_radios.contains_key(&FormId(k)) => {}
             k => {
                 radio.heard.insert(k);
@@ -1895,9 +2059,32 @@ fn play(
             rt.game.report_itr_radio_track(track);
         });
     }
-    radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
+    radio.pipboy_line_at = pipboy_line_seen(
+        radio.pipboy_line_at,
+        tuned.map(|(s, _)| s),
+        line_gain,
+        muted,
+        now,
+    );
     let covered = *state.get() == PlayState::Loading && carried.is_none();
-    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), covered, radio_volume, radio.pipboy_line_at, now);
+    // A mod's source heard from inside it counts as the Pip-Boy does, the Esc menu included.
+    radio.pipboy_playing = pipboy_holds_music(
+        tuned.map(|(s, _)| s),
+        covered,
+        radio_volume,
+        radio.pipboy_line_at,
+        now,
+    ) || (inside_source
+        && !covered
+        && radio_volume > 0.0
+        && radio.mod_sources.iter().any(|s| {
+            s.spec.listener_inside
+                && radio.playing.get(&s.want_key()).is_some_and(|p| {
+                    !matches!(p.track, Track::Loop(_))
+                        && f32::from_bits(p.level.load(Ordering::Relaxed)) > 0.0
+                        && sinks.contains(p.entity)
+                })
+        }));
     for (e, sink) in &sinks {
         match (held && !(travelling && radio.is_pipboys(e)), sink.is_paused()) {
             (true, false) => sink.pause(),
@@ -2308,6 +2495,23 @@ impl Radio {
             .then_some(handle)
     }
 
+    /// Only an explicit local row selection can leave a pick for the station owner.
+    pub fn toggle_codemod_row(
+        &mut self,
+        handle: crate::codemod_hooks::HandleId,
+        playing: bool,
+        bridge: Option<&crate::codemod_hooks::CodemodCombatHooks>,
+    ) {
+        if playing {
+            self.tune_codemod_station(None);
+            return;
+        }
+        self.tune_codemod_station(Some(handle));
+        if let Some(bridge) = bridge {
+            bridge.0.note_radio_pick(handle);
+        }
+    }
+
     /// Tune the Pip-Boy to a Zero-ESP Code Mods 0.4 radio station (or `None` to untune).
     pub fn tune_codemod_station(
         &mut self,
@@ -2377,6 +2581,13 @@ pub fn sync_codemod_radio_stations(
 
     let desired = radio
         .tuned_codemod_station
+        .filter(|_| {
+            !radio.mod_sources.iter().any(|s| {
+                s.spec.listener_inside
+                    && s.spec.volume > 0.0
+                    && places.as_deref().is_some_and(|p| s.available(p))
+            })
+        })
         .and_then(|tok| bridge.0.active_radio_playback(tok).map(|pb| (tok, pb)));
 
     let Some((tok, (owner_mod_id, asset, signal))) = desired else {
@@ -2487,13 +2698,31 @@ pub const RECEIVED_SAVE_HOOK: crate::save::SaveHook = crate::save::SaveHook {
     }),
 };
 
+#[cfg(any(test, feature = "test-support"))]
+#[path = "radio/tests/travel_tests.rs"]
+mod travel_tests;
+
+#[cfg(feature = "test-support")]
+pub use travel_tests::codemod_test_support;
+
 #[cfg(test)]
 mod tests {
     mod itr_track_tests;
     mod transmitter_tests;
-    mod travel_tests;
 
     use super::*;
+
+    #[test]
+    fn supplied_lines_seek_even_within_the_normal_join_threshold() {
+        let given = Track::Given("sample.wav".into(), false);
+        let ordinary = Track::Line { info: FormId(1), part: 0 };
+        for into in [0.2, JOIN] {
+            assert_eq!(given.start_offset(into), into);
+            assert_eq!(ordinary.start_offset(into), 0.0);
+        }
+        assert_eq!(given.start_offset(-0.1), 0.0);
+        assert_eq!(ordinary.start_offset(JOIN + 0.1), JOIN + 0.1);
+    }
 
     /// The first line of a station heard for the first time plays from its beginning; a
     /// later one starts where the pause before it ended.

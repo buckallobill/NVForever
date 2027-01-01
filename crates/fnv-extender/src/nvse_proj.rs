@@ -22,6 +22,7 @@ pub use fnv_game::ext_state::nvse_proj::{ProjState, Shot};
 /// What this module adds to `Game`.
 pub trait NvseProjGame {
     fn projectile_fired(&mut self, proj: FormId, source: FormId, weapon: FormId, damage: f32, at: [f32; 3]) -> Option<FormId>;
+    fn projectile_fired_in(&mut self, proj: FormId, source: FormId, weapon: FormId, damage: f32, at: [f32; 3], cell: Option<FormId>) -> Option<FormId>;
     fn projectile_moved(&mut self, r: FormId, at: [f32; 3], age: f32, travelled: f32);
     fn projectile_flies_on(&mut self, r: FormId, seconds: f32);
     fn projectile_impact(&mut self, r: FormId, what: FormId, material: Option<u32>) -> Option<Shot>;
@@ -32,9 +33,15 @@ impl NvseProjGame for Game<'_> {
     /// A shot was fired: its temporary reference of the PROJ base `proj` at `at`, in the
     /// shooter's cell; `None` when none could be placed.
     fn projectile_fired(&mut self, proj: FormId, source: FormId, weapon: FormId, damage: f32, at: [f32; 3]) -> Option<FormId> {
+        self.projectile_fired_in(proj, source, weapon, damage, at, None)
+    }
+
+    /// [`Self::projectile_fired`] in `cell` when given: a script's shot is in the cell its
+    /// shooter was in at the call (`fnv_game::combat::Stand`), wherever that one is now.
+    fn projectile_fired_in(&mut self, proj: FormId, source: FormId, weapon: FormId, damage: f32, at: [f32; 3], cell: Option<FormId>) -> Option<FormId> {
         // Whom it is fired at, for an NPC's shot (`fnv_game::under_fire`).
         self.note_shot(source);
-        let cell = self.cell_of(source).or_else(|| self.cell_of(FormId::PLAYER_REF));
+        let cell = cell.or_else(|| self.cell_of(source)).or_else(|| self.cell_of(FormId::PLAYER_REF));
         let r = self.world.place(proj, cell, at, [0.0; 3], 1).ok()?;
         // Not drawn or collided as a dropped item: the shot's flying model is the engine's
         // (`RefState::shot`, #2186).
