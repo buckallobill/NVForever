@@ -1120,6 +1120,17 @@ and "Body in first person" on the settings page (key `first-person-body`).
   (3–6), even where a named `Arms…` shape already draws that arm, and of an outfit with no
   `Arms…` shape every arm partition (`first_person::hidden_arm_partitions`, #5863); and
   its weapon while it is in the hand. With
+  a one-handed gun (the `1hp` animations) the body's **left** arm is the exception (owner
+  2027-01-01, #8581): at the hip the arms rig shows the right hand alone [observed in
+  NVForever, 2026-12-30: 9mm Pistol], so with both hidden the left arm was missing looking
+  down. It stays drawn and is hidden as soon as the arms rig's left hand is in use or in the
+  picture, so that no second pair shows (#5863): while aiming or going to or from the sights,
+  reloading, with the Pip-Boy up, and whenever a bone of that hand or the middle of its forearm
+  is within 3 units of the picture's edge (`in_picture`), whatever clip brought it there. It comes back 0.25 s after
+  (`LEFT_ARM_BACK`). Every other weapon hides both arms as before. For it the body's arm
+  shapes of both sides are split by their triangles' weights on the left and right bones
+  (`split_left_arms`), only with the switch on. Log: `player body: first person, a weapon up:
+  the body's left arm is drawn` / `hidden`. With
   the weapon away the body's arms hang at its sides and its weapon is in its holster.
 - On furniture the seated body is drawn without its head and the view is its eye, as
   before, and (owner decision 2026-10-10: "limited to a real person's head movement")

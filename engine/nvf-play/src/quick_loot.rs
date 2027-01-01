@@ -1451,6 +1451,39 @@ impl Plugin for QuickLootPlugin {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_container_listed_by_quick_loot_still_qualifies_for_the_mod_prompt_query() {
+        use crate::activate::test_support::{scene, CHEST_REF, STIMPAK};
+        use crate::activate::{activate, find_target};
+        use crate::script::ScriptState;
+        use fnv_script::vm::XVal;
+
+        let mut app = scene(&[(CHEST_REF, 100.0)]);
+        // An empty container has no list.
+        app.world_mut().resource_mut::<SimState>().world.add_item(FormId(CHEST_REF), FormId(STIMPAK), 1).unwrap();
+        // Open the list between targeting and activation without changing global input flags.
+        let list = |target: Res<Target>, mut sim: ResMut<SimState>, mut script: ResMut<ScriptState>, mut loot: ResMut<QuickLoot>| {
+            let t = target.0.as_ref().unwrap();
+            let rt = script.rt.as_mut().unwrap();
+            let kind = crate::script::with_world(rt, &mut sim, |rt| wanted(t, true, &mut rt.game));
+            assert_eq!(kind, Some(Kind::Container));
+            loot.shown = open(t, Kind::Container, &mut sim, rt);
+        };
+        app.insert_resource(ScriptState::over_no_plugins())
+            .init_resource::<QuickLoot>()
+            .add_systems(Update, list.after(find_target).before(activate));
+        app.update();
+        assert_eq!(app.world().resource::<QuickLoot>().shown.as_ref().unwrap().target, CHEST_REF);
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let ctx = fnv_game::functions::Ctx {
+            unit: "mod".into(), opcode: 0, on: None, self_ref: None,
+            action_ref: None, quest: None, inst: None, in_condition: false,
+        };
+        assert_eq!(game.senses.any_prompt_shown, Some(true));
+        assert_eq!(game.invoke_gameplay_extender("GetIsActivationPromptShown", &ctx, &[]), Some(Ok(XVal::Num(1.0))));
+    }
+
     /// #5498: a take through the box raises no "X added" corner message, so the take path
     /// (`follow`) neither reads nor writes the corner messages at all.
     #[test]

@@ -1495,40 +1495,44 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
     })
 }
 
-/// Per-frame requests clear before scripts run. Persistent control blocks last until
-/// explicitly released or their owner retires.
+/// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
+/// Scripts run after input and before the HUD and pause menu. A prompt request
+/// applies to this draw. A pause request applies to the next input sample.
+/// Persistent control blocks last until explicitly released or their owner retires.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
     gunfire: Vec<String>,
     crosshair: Vec<String>,
-    /// Controls a mod holds shut until it lets them go or ends (`game-controls.set-blocked`,
-    /// #8669): not cleared each frame.
+    /// Persistent game-controls.set-blocked requests survive frame and menu changes.
     blocked: Vec<(String, Control)>,
+    prompt: Vec<String>,
+    pause: PauseHold,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PauseHold {
+    asked: Vec<String>,
+    held: Vec<String>,
+    presses: u8,
+    last: f64,
 }
 
 impl ControlConsumeState {
-    /// Whether there is any per-frame state to clear. Persistent blocks survive the clear.
+    /// Whether there are no frame requests to advance. Persistent blocks are separate.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+            && !self.wheel.contains(&true)
             && self.gunfire.is_empty()
             && self.crosshair.is_empty()
-            && !self.wheel.contains(&true)
+            && self.prompt.is_empty()
+            && self.pause.asked.is_empty()
+            && self.pause.held.is_empty()
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
-    }
-
-    fn hold_named(&mut self, name: &str) -> Option<&mut Vec<String>> {
-        if name.eq_ignore_ascii_case("gunfire") {
-            Some(&mut self.gunfire)
-        } else if name.eq_ignore_ascii_case("crosshair") {
-            Some(&mut self.crosshair)
-        } else {
-            None
-        }
     }
 
     pub fn holds_gunfire(&self) -> bool {
@@ -1539,21 +1543,61 @@ impl ControlConsumeState {
         !self.crosshair.is_empty()
     }
 
-    /// Suppress a named vanilla [`Control`] for the current frame only.
-    pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
-        if let Some(owners) = self.hold_named(control_name.trim()) {
-            if owner.is_empty() {
-                return false;
-            }
-            if !owners.iter().any(|o| o == owner) {
-                owners.push(owner.to_owned());
-            }
-            return true;
-        }
-        let Some(control) = parse_control_name(control_name) else {
+    pub fn holds_prompt_off(&self) -> bool {
+        !self.prompt.is_empty()
+    }
+
+    /// Release the previous draw's prompt before the next tile snapshot.
+    pub fn clear_prompt(&mut self) {
+        self.prompt.clear();
+    }
+
+    /// Travel and leaving play end both requests, including the pause press count.
+    pub fn clear_menu_requests(&mut self) {
+        self.clear_prompt();
+        self.pause = PauseHold::default();
+    }
+
+    /// Count only presses that would otherwise open pause. The third gets through
+    /// if consecutive presses are at most three real seconds apart [design].
+    pub fn takes_pause_press(&mut self, now: f64) -> bool {
+        let pause = &mut self.pause;
+        if pause.held.is_empty() {
             return false;
+        }
+        if now - pause.last > 3.0 {
+            pause.presses = 0;
+        }
+        pause.last = now;
+        if pause.presses >= 2 {
+            pause.presses = 0;
+            return false;
+        }
+        pause.presses += 1;
+        true
+    }
+
+    /// Request a one-shot control, gunfire, crosshair, prompt or pause suppression.
+    pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        if owner.is_empty() {
+            return false;
+        }
+        let name = control_name.trim();
+        let holders = if name.eq_ignore_ascii_case("gunfire") {
+            &mut self.gunfire
+        } else if name.eq_ignore_ascii_case("crosshair") {
+            &mut self.crosshair
+        } else if name.eq_ignore_ascii_case("prompt") {
+            &mut self.prompt
+        } else if name.eq_ignore_ascii_case("pause") {
+            &mut self.pause.asked
+        } else {
+            return parse_control_name(name).is_some_and(|control| self.consume(owner, control));
         };
-        self.consume(owner, control)
+        if !holders.iter().any(|o| o == owner) {
+            holders.push(owner.to_owned());
+        }
+        true
     }
 
     /// Suppress `control` for the current frame only.
@@ -1586,28 +1630,50 @@ impl ControlConsumeState {
         }
     }
 
-    /// Clear all per-frame suppressions.
+    /// After activation, keep last frame's pause request through the UI pass,
+    /// even when the mod closes its menu on this press and stops asking.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
         self.entries.clear();
         self.gunfire.clear();
         self.crosshair.clear();
+        self.prompt.clear();
+        std::mem::swap(&mut self.pause.held, &mut self.pause.asked);
+        self.pause.asked.clear();
     }
 
     /// Retire all suppressions owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
-        let before =
-            self.entries.len() + self.blocked.len() + self.gunfire.len() + self.crosshair.len();
+        let before = self.entries.len() + self.blocked.len();
         self.entries.retain(|(o, _)| o != owner);
-        self.gunfire.retain(|o| o != owner);
-        self.crosshair.retain(|o| o != owner);
         self.blocked.retain(|(o, _)| o != owner);
-        before - self.entries.len() - self.blocked.len() - self.gunfire.len() - self.crosshair.len()
+        let mut removed = before - self.entries.len() - self.blocked.len();
+        for holders in [
+            &mut self.gunfire,
+            &mut self.crosshair,
+            &mut self.prompt,
+            &mut self.pause.asked,
+            &mut self.pause.held,
+        ] {
+            let before = holders.len();
+            holders.retain(|o| o != owner);
+            removed += before - holders.len();
+        }
+        removed
     }
 }
 
-pub fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+pub fn clear_consumed_controls(
+    mut consumed: ResMut<ControlConsumeState>,
+    script: Option<Res<crate::script::ScriptState>>,
+) {
+    if consumed.is_empty() && consumed.blocked.is_empty() {
+        return;
+    }
+    if !super::host_active_or_standalone(script) {
+        // The last host went away before it could publish owner retirements.
+        *consumed = ControlConsumeState::default();
+    } else if !consumed.is_empty() {
         consumed.clear_frame();
     }
 }

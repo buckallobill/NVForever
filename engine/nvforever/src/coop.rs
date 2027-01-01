@@ -10881,12 +10881,13 @@ mod tests {
         assert!(!sneaks(state, true, false));
     }
 
-    fn far_fight_app() -> (App, FormId, FormId) {
+    /// A walker beside a guest away from the host; `disabled`: the plugins place it disabled.
+    fn far_fight_app(disabled: bool) -> (App, FormId, FormId) {
         use nvf_play::{script::ScriptState, sim::SimState};
 
         let (actor, target, cell) = (FormId(0x721), FormId(0xFF00_0042), FormId(0x720));
         let mut table = fnv_sim::RefTable::default();
-        let mut p = placed(actor.0, false);
+        let mut p = placed(actor.0, disabled);
         p.sig = *b"ACHR";
         p.cell = Some(cell);
         p.pos = [20.0; 3];
@@ -10924,7 +10925,7 @@ mod tests {
             ("SetFunctionValue 0", false, 0),
             ("actor.SetUnconscious 1\nSetFunctionValue 1", true, 0),
         ] {
-            let (mut app, actor, target) = far_fight_app();
+            let (mut app, actor, target) = far_fight_app(false);
             {
                 let mut script = app.world_mut().resource_mut::<ScriptState>();
                 let game = &mut script.rt.as_mut().unwrap().game;
@@ -10950,11 +10951,42 @@ End)"#), default()).unwrap();
         }
     }
 
+    /// The step reads and changes the world that is played (`SimState::world`), not the stand-in
+    /// the game holds between script runs: an enemy placed disabled that a script enabled
+    /// attacks a guest away from the host, and what a pre-start handler changes stays.
+    #[test]
+    fn a_far_fight_is_judged_in_the_played_world() {
+        use nvf_play::{script::ScriptState, sim::SimState};
+
+        for disabled in [true, false] {
+            let (mut app, actor, target) = far_fight_app(disabled);
+            app.world_mut().resource_mut::<SimState>().world.set_enabled(actor, true).unwrap();
+            {
+                let mut script = app.world_mut().resource_mut::<ScriptState>();
+                let game = &mut script.rt.as_mut().unwrap().game;
+                game.coop_actors.insert(target, "Guest".into());
+                assert!(game.start_combat(actor, FormId::PLAYER_REF));
+                game.run_source(r#"SetEventHandler "ITR:OnPreStartCombat" (Begin Function {ref actor, ref target}
+actor.SetScale 2
+End)"#, default()).unwrap();
+            }
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(2));
+            app.update();
+            assert_eq!(app.world().resource::<CombatStats>().coop_hits.len(), 1, "it attacks the guest (placed disabled: {disabled})");
+            let scale = app.world().resource::<SimState>().world.peek(actor).unwrap().scale;
+            assert_eq!(scale, Some(2.0), "the handler's change is in the played world");
+            // The worlds are back in their places.
+            let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert_eq!(game.world.is_enabled(actor).unwrap(), !disabled);
+            assert!(game.world.peek(actor).is_none_or(|s| s.scale.is_none()));
+        }
+    }
+
     #[test]
     fn a_far_fighter_with_a_target_cannot_hit_while_down() {
         use nvf_play::script::ScriptState;
 
-        let (mut app, actor, target) = far_fight_app();
+        let (mut app, actor, target) = far_fight_app(false);
         {
             let mut script = app.world_mut().resource_mut::<ScriptState>();
             assert!(script.rt.as_mut().unwrap().game.start_combat(actor, target));

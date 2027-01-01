@@ -122,6 +122,10 @@ declare config: {
 declare script: {
     register_function: (name: string, params: { ScriptParam }, returns: ParamKind) -> number,
     -- API 0.2 and newer. Calling gameplay functions requires game.write.
+    -- Local player: GetDebugModeState (mode 0), IsAiming, GetIsActivationPromptShown,
+    -- GetControl (control, optional device), GetKeyName (code), IsControlPressed (0..27).
+    -- Actor: GetIsRagdolled, StopIdle. Host only: IsToldToWait, GetCoopLeader.
+    -- Weapon: GetAttackDamage and GetWeaponNumProjectiles take { { form = weapon } }.
     call: (name: string, on_ref: FormId?, args: { ScriptValue }?) -> ScriptValue,
 }
 
@@ -577,6 +581,7 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- input.bind: Escape and Esc both name the Escape key.
     -- input.bind. "control:Activate" follows keyboard and mouse remaps. Bind pads separately.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
@@ -590,6 +595,9 @@ declare input: {
     pad_active: () -> boolean,
     -- Dead-zoned sticks (up positive) and analog triggers (0..1).
     pad_axis: (name: "left-x" | "left-y" | "right-x" | "right-y" | "left-trigger" | "right-trigger") -> number,
+    -- input.bind: "prompt" hides this frame's prompt without taking Activate.
+    -- "pause" holds the next frame's pause key (Escape or controller Start).
+    -- The third press gets through when each gap is at most three real seconds.
     consume_control: (control_name: string) -> (boolean?, HostError?),
     -- With input.bind, call before the trigger press and renew each tick to block ordinary
     -- shots and throws in the next combat update. Earlier shots, melee and VATS are unaffected.
