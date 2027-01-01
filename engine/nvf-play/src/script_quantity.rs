@@ -2,13 +2,14 @@
 //! many?" prompt (`menus\quantity_menu.xml`, drawn by `menu::look::spawn_quantity`) on its
 //! own, from 1 up to the script's most, starting at its initial amount [documented:
 //! ShowQuantityMenu]. The keys are the item menus' (`crate::menu`, `crate::crafting`): the
-//! right arrow or D one more, the left one less, Page Up and Page Down ten, Enter or A Ok,
+//! right arrow or D one more, the left one less, Page Up and Page Down ten, a controller's
+//! triggers and bumpers a share of the most (`crate::menu::quantity_jump`), Enter or A Ok,
 //! Escape or E Cancel; the buttons and the meter take the pointer. Ok gives the script's
 //! callback the amount, Cancel -1.
 
 use fnv_extender::traits::*;
 use crate::interface::bc_supported;
-use crate::menu::model::{amount_at, Command, Quantity, Side, QUANTITY_JUMP};
+use crate::menu::model::{amount_at, Command, Quantity, Side};
 use crate::script::ScriptState;
 use crate::sim::SimState;
 use crate::ui_pointer::PointerState;
@@ -60,7 +61,7 @@ type AmountPress = (&'static PointerState, &'static bevy::ui::RelativeCursorPosi
 
 #[allow(clippy::too_many_arguments)]
 fn keys(
-    keys: crate::pad::ActionButtons<KeyCode>,
+    (keys, pad): (crate::pad::ActionButtons<KeyCode>, Option<Res<crate::pad::MenuKeys>>),
     mut st: ResMut<ScriptQuantity>,
     script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
@@ -106,12 +107,7 @@ fn keys(
     if keys.just_pressed(KeyCode::ArrowLeft) {
         to -= 1;
     }
-    if keys.just_pressed(KeyCode::PageUp) {
-        to += QUANTITY_JUMP;
-    }
-    if keys.just_pressed(KeyCode::PageDown) {
-        to -= QUANTITY_JUMP;
-    }
+    let to = to.saturating_add(crate::menu::quantity_jump(&keys, pad.as_deref(), most));
     let to = to.clamp(1, most.max(1));
     st.open = Some((to, most));
     let done = if keys.any_just_pressed([KeyCode::KeyE, KeyCode::Escape]) || cancel {
@@ -181,6 +177,31 @@ mod tests {
         let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
         keys.release(key);
         keys.clear();
+    }
+
+    /// #10070: in a script's box too the controller's triggers and bumpers move the amount by
+    /// their share of the most, and the Page Up or Page Down they hold down adds no ten.
+    #[test]
+    fn a_controllers_triggers_and_bumpers_move_the_scripts_amount_by_a_share() {
+        let mut app = app();
+        {
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.run_source("ShowQuantityMenu (Begin Function {int i}\nPlayerREF.AuxVarSetFlt \"*q\" i\nEnd) 40 20", Default::default()).unwrap();
+        }
+        app.update();
+        let amount = |app: &App| app.world().resource::<ScriptQuantity>().progress().unwrap().0;
+        for (key, percent, want) in [(KeyCode::PageDown, 25, 30), (KeyCode::PageUp, -10, 26), (KeyCode::PageUp, -25, 16), (KeyCode::PageDown, 10, 20)] {
+            app.insert_resource(crate::pad::MenuKeys::with_amount(&[key], percent));
+            press(&mut app, key);
+            assert_eq!(amount(&app), want, "{percent} percent");
+        }
+        // The keyboard's own keys: ten.
+        app.insert_resource(crate::pad::MenuKeys::default());
+        press(&mut app, KeyCode::PageUp);
+        assert_eq!(amount(&app), 30);
+        press(&mut app, KeyCode::PageDown);
+        assert_eq!(amount(&app), 20);
     }
 
     fn drawn(app: &mut App) -> usize {

@@ -1,0 +1,13 @@
+[[scenario]]
+name = "physics-rate-120-floor-jumps"
+source = "issue #7152 (player report: jumps at 120 Hz felt like heavy gravity), docs/spec-notes/physics.md §5.4: in the player's room, the Atomic Wrangler, whose floor is a static object, two standing jumps at 120 Hz fall the whole way down. Before the fix the last 32 units went in a step or two and they landed at 201 and 207 units/s; 281 at 60 Hz"
+areas = ["physics"]
+paths = ["crates/fnv-phys/src/air.rs", "crates/fnv-phys/src/character.rs", "engine/nvf-play/src/player.rs", "engine/nvf-base/src/player.rs", "engine/nvf-play/src/phys_rate.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_CONTROL = "6:jump,8:jump" }
+args = ["--cell", "0x00110F2B", "--pos=2397,2021,13600", "--play", "--no-voice", "--no-messages", "--hour", "14", "--physics-hz", "120", "--log-frame-times", "5", "--frame-cap", "120"]
+run_seconds = 11
+note = "The view logs the fastest fall it saw at the end of a frame's steps (nvforever player_body.rs): below the touchdown's 291 units/s by the last frame's gravity, 11 units/s for each 12 ms. Down to 240 passes, a frame of about 50 ms"
+expect = [
+  { re = 'phys: physics rate 120 Hz \(--physics-hz 120\)', count = 1, label = "at 120 Hz" },
+  { re = 'player view: landed at (2[4-9]\d|30\d) units/s', min = 2, label = "both jumps fall the whole way down (201 and 207 units/s before the fix)" },
+]

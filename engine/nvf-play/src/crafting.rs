@@ -24,11 +24,12 @@
 //! Making several at once (2026-10-19): when the player has what it takes to make the
 //! recipe, Accept opens the "How many?" prompt, even when only one can be made (owner
 //! 2026-10-26: Sunny's healing powder asked nothing) of the other menus
-//! (`menus\quantity_menu.xml`, drawn by `menu::look::spawn_quantity`), from 1 up to the
-//! most the ingredients allow ([`times_possible`]); Left/Right (or the wheel, the arrows,
-//! a press on the meter) set the amount, Enter or A makes that many, E or Esc goes back
-//! [documented: the prompt's file; hypothesis: the original's recipe menu asks so]. Log
-//! `recipe menu: how many? 1 of <n>`, `recipe menu: made <n> x "<name>" (...)`.
+//! (`menus\quantity_menu.xml`, drawn by `menu::look::spawn_quantity`), opening at the most
+//! the ingredients allow ([`times_possible`]), down to 1 [observed: #10070, the reporter's
+//! play of the original]; Left/Right (or the wheel, the arrows, a press on the meter) step
+//! the amount, Page Up/Down and a controller's triggers and bumpers jump it
+//! (`crate::menu::quantity_jump`), Enter or A makes that many, E or Esc goes back
+//! [documented: the prompt's file]. Log `recipe menu: how many? <n> of <n>`, `recipe menu: made <n> x "<name>" (...)`.
 //!
 //! The output's picture and its effects (2026-10-19) [documented: `RM_ItemIcon` at the
 //! list box's left plus 22, 472 down, 256 square; the item stats display's EffectsInfo
@@ -700,7 +701,7 @@ fn filter_step(open:&mut Open,filters:usize,by:i32) {
 
 #[allow(clippy::too_many_arguments)]
 fn keys(
-    keys: crate::pad::ActionButtons<KeyCode>,
+    (keys, pad): (crate::pad::ActionButtons<KeyCode>, Option<Res<crate::pad::MenuKeys>>),
     time: AidTime,
     mut aid: ResMut<RecipeAid>,
     mut menu: ResMut<RecipeMenu>,
@@ -769,6 +770,7 @@ fn keys(
         if keys.any_just_pressed(less_keys.iter().copied()) || wheel < 0.0 || act("less") {
             to -= 1;
         }
+        to = to.saturating_add(crate::menu::quantity_jump(&keys, pad.as_deref(), most));
         let other_changed=to!=amount || make || back;
         let mut normal_confirmed=false;
         for &token in &normal_tokens {
@@ -925,8 +927,10 @@ fn keys(
             times_possible(&recipe, |i| counts.iter().find(|c| c.0 == i).map_or(0, |c| c.1))
         });
         if should_prompt_quantity(rt.game.improved_recipe_menu(), most) {
-            info!("recipe menu: how many? 1 of {most} ({:?})", recipe.name);
-            open.quantity = Some((1, most.min(i32::MAX as u32) as i32));
+            info!("recipe menu: how many? {most} of {most} ({:?})", recipe.name);
+            // It opens at the most that can be made [observed: #10070].
+            let most = most.min(i32::MAX as u32) as i32;
+            open.quantity = Some((most.max(1), most));
             sounds.write(UiSound { menu: UiMenu::Recipe, event: UiEvent::Opened });
             return;
         }
@@ -2523,11 +2527,11 @@ End
         app.update();
         assert!(app.world().resource::<RecipeMenu>().is_open());
 
-        // Frame 2: Enter on RecipeMenu opens the "How many?" prompt (1 of 2).
+        // Frame 2: Enter on RecipeMenu opens the "How many?" prompt (2 of 2).
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
         app.update();
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
-        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((1, 2)));
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((2, 2)));
 
         // Frame 3: Cancel with Escape must NOT fire QM_OKButton OnMenuClick.
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
@@ -2544,10 +2548,19 @@ End
             );
         }
 
-        // Frame 4: Re-open QuantityMenu with Enter (1 of 2).
+        // Frame 4: Re-open QuantityMenu with Enter (2 of 2).
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Enter);
         app.update();
         app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((2, 2)));
+
+        // A controller's left bumper, a tenth of the most: one less; the Page Up it holds down
+        // adds no ten of its own (#10070).
+        app.insert_resource(crate::pad::MenuKeys::with_amount(&[KeyCode::PageUp], -10));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::PageUp);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        app.insert_resource(crate::pad::MenuKeys::default());
         assert_eq!(app.world().resource::<RecipeMenu>().0.as_ref().and_then(|o| o.quantity), Some((1, 2)));
 
         // Frame 5: Confirm QuantityMenu with Enter -> crafts 1 of 2 and fires QM_OKButton OnMenuClick!

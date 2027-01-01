@@ -1,0 +1,21 @@
+[[scenario]]
+name = "casino-speed"
+source = "docs/design/tweaks.md #9105. Choose 3x on the settings page, then play all three solo games. Exit each spin while a 1x spin would still be running."
+areas = ["roulette", "slots", "blackjack", "menus"]
+paths = ["engine/nvf-play/src/casino_speed.rs", "engine/nvf-play/src/tweaks.rs", "engine/nvf-minigames/src/roulette.rs", "engine/nvf-minigames/src/slots.rs", "engine/nvf-minigames/src/blackjack.rs"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "9:12", NVF_PLAY_TEST_SETTINGS = "10:tweak-casino-speed=3x", NVF_PLAY_TEST_ROULETTE = "13:chips:500,14:open,16:help,17:bet:25,17.2:at:D12,17.4:place,17.6:pocket:17,18:spin,24:exit", NVF_PLAY_TEST_SLOTS = "27:open,29:help,30:bet:5,30.5:reels:1-2-3,31:spin,34:exit", NVF_PLAY_TEST_BLACKJACK = "36:chips:140521:500,37:open:140521,39:help,39.3:stack:Ah-9c-Kd-7s,39.5:bet:25,40:deal,42.5:exit" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice"]
+run_seconds = 46
+order = [[
+  "settings: tweak-casino-speed 3x",
+  "casino speed 3x, the spin takes 3.28s",
+  "roulette: the ball stops in 17 Black: 1 of 1 bets win, 900 chips back of 25, net 875",
+  "roulette: closed (the player left",
+  { re = 'slots: open The Tops .*casino speed 3x', label = "slots opened at the selected speed" },
+  "slots: spin: bet 5,",
+  "slots: the reels stop on Bell BAR Seven: nothing, net -5",
+  "slots: closed (the player left)",
+  "blackjack: round 1 over: blackjack (dealer 16); paid 63, net 38",
+  "blackjack: round 1 presented at 3x: 1.33s",
+  "blackjack: closed (the player left)",
+]]

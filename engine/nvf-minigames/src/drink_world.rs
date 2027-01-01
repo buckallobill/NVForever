@@ -20,9 +20,8 @@
 //!   by a ray as the win shot is; drawn by nvforever `drink_stage`) until the win shot or
 //!   the contest's end [design: the game camera is not on
 //!   the drinkers' backs but faces them, so everyone drinking is seen].
-//! - **A drink at each shrink**: this player's `Shrink` sends [`ContestDrink`] (the whiskey,
-//!   on the body only: nothing used up and no effect). [stub: this tree has no consume
-//!   animation for a body to play it, so nothing reads the message yet.]
+//! - **A drink at each shrink**: nvforever `drink_stage` reads the same [`DrinkEvent`]
+//!   for every slot and plays the sip on its body. Nothing is used up.
 //! - **Passing out**: this player's `PassedOut` lays the body down where it stands as a
 //!   knockdown does (`fnv_game::Game::knock_down`, nvforever `player_knockdown`: the
 //!   ragdoll, the controls held), tipped backwards away from the counter, and holds it down
@@ -31,7 +30,7 @@
 //!   its own game.
 //! - **The winner dances** ([`WIN_DANCE`], the tap dance) from its `Winner` until the
 //!   contest's end, then stands as before. A drink still playing ends first
-//!   ([`ContestDrinkStop`]), so the dance is not under its last seconds. A player who wins
+//!   so the dance is not under its last seconds. A player who wins
 //!   steps off its mark onto the bar's stage (`fnv_game::drink_table::stage`: open floor
 //!   in front of the counter, facing the camera) and dances there; its puppet goes there on the
 //!   others' screens as it goes anywhere.
@@ -79,18 +78,6 @@ use fnv_util::words::tr;
 
 /// E on a drinking contest's bottle (`nvf_play::activate`).
 pub use nvf_play::minigame_hooks::BottleUsed;
-
-/// This player takes a drink of `item` in the contest: the body plays the drink of that
-/// item used from the inventory, nothing is used up (no clip plays it yet).
-#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContestDrink {
-    pub item: u32,
-}
-
-/// This player's contest drink still playing ends now: the
-/// winner's dance starts at once instead of under the end of the last drink.
-#[derive(Message, Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ContestDrinkStop;
 
 /// The test aid's strongest steering ([`NVF_PLAY_TEST_DRINK_TABLE`](self)'s skill): 1 is
 /// the screen's bot pull, which loses to some seeds against a strong drinker; up to this
@@ -164,8 +151,6 @@ pub struct DrinkWorldPlugin;
 impl Plugin for DrinkWorldPlugin {
     fn build(&self, app: &mut App) {
         app.add_message::<BottleUsed>()
-            .add_message::<ContestDrink>()
-            .add_message::<ContestDrinkStop>()
             .init_resource::<DrinkWorld>()
             // After the menus, where the contest's screen writes the events and the end this reads,
             // so after the scripts too (#7899).
@@ -313,7 +298,6 @@ fn started(
 fn events(
     mut events: MessageReader<DrinkEvent>,
     mut world: ResMut<DrinkWorld>,
-    (mut drinks, mut stop): (MessageWriter<ContestDrink>, MessageWriter<ContestDrinkStop>),
     mut emotes: MessageWriter<nvf_play::emotes::EmoteAsk>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: ResMut<SimState>,
@@ -326,8 +310,6 @@ fn events(
         let Some(at) = w.at.as_mut().filter(|a| a.bottle == e.bottle && !a.over) else { continue };
         match e.event {
             Event::Shrink { slot, step, .. } if slot == at.slot && !at.held => {
-                let Some(item) = sim.forms.by_edid(dt::BOTTLE_EDID) else { continue };
-                drinks.write(ContestDrink { item: item.0 });
                 w.drinks += 1;
                 info!("drink world: {}: drink {step}: this player drinks", at.bar.key);
             }
@@ -366,7 +348,6 @@ fn events(
                     warn!("drink world: no emote {WIN_DANCE}: the winner does not dance");
                     continue;
                 };
-                stop.write(ContestDrinkStop);
                 // Off the mark onto the stage, facing the camera.
                 let st = dt::stage(at.bar);
                 if let Some(p) = phys.as_deref_mut() {
@@ -546,7 +527,7 @@ fn test_aid(time: nvf_play::pause::AidTime, mut done: Local<bool>, mut script: O
     let mut drinkers = vec![crate::drink_contest::player_drinker(rt, &mut sim, 0, tr("You"))];
     if npcs > 0 {
         let me = sim.world.peek(FormId::PLAYER_REF).map_or([0.0; 3], |s| s.pos);
-        // Only people drink (no creature, child, dead, out cold or fighting actor).
+        // Only people drink (no creature, child, dead, out cold, fighting or disabled actor).
         let near = with_world(rt, &mut sim, |rt| crate::drink_contest::near_with_fit(&rt.game));
         for r in crate::drink_contest::nearest_drinkers(near, me, npcs.min(dt::MARKS - 1)) {
             drinkers.push(crate::drink_contest::npc_drinker(rt, &mut sim, r));

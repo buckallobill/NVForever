@@ -41,6 +41,8 @@ struct Yard {
     wandering: HashSet<u32>,
     wander_ends: HashMap<u32, [f32; 3]>,
     now: f32,
+    /// Seconds a frame, and a physics step.
+    dt: f32,
 }
 
 /// What a walk did.
@@ -104,7 +106,7 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
     let way = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
     let mut walker = Walker::new(SPACE, points[0], fnv_nav::follow::heading_of(way), 100.0);
     walker.follower = Some(Follower::new(Path { legs: vec![leg], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 }));
-    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), wander_ends: HashMap::new(), now: 0.0 }
+    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), wander_ends: HashMap::new(), now: 0.0, dt: DT }
 }
 
 impl Yard {
@@ -132,8 +134,8 @@ impl Yard {
             wandering: &self.wandering,
             wander_ends: &mut self.wander_ends,
         };
-        let event = mover.walk(NPC, &mut self.walker, &self.nav, DT);
-        self.now += DT;
+        let event = mover.walk(NPC, &mut self.walker, &self.nav, self.dt);
+        self.now += self.dt;
         if let Some(mut b) = self.phys.npcs.remove(&NPC.0) {
             b.prev_feet = b.ch.feet;
             self.phys.world.move_character(&mut b.ch, fnv_phys::CharacterInput { velocity: b.velocity, jump: std::mem::take(&mut b.jump), ..Default::default() });
@@ -455,6 +457,33 @@ fn an_actor_climbs_to_an_item_out_of_reach_without_coming_off_sideways() {
                 // edge is called grounded for some frames).
                 assert!((y.walker.feet[2] - 116.0).abs() < 2.0 && y.walker.follower.is_none(), "{case}");
             }
+        }
+    }
+}
+
+/// #7152: a walk that ends where a jump comes down ends with the feet on the ground, at every
+/// physics rate. A fall counts as landed up to about 3.4 units over it, and the actor stood
+/// there, 2.4 units up at 60 Hz and 3.6 at 120, when its walk ended on the landing itself.
+#[test]
+fn a_walk_that_ends_on_a_landing_leaves_the_feet_on_the_ground() {
+    let rock: [Box3; 2] = [([0.0, -60.0, 29.0], [70.0, 60.0, 29.0]), ([0.0, -80.0, 58.0], [70.0, 40.0, 58.0])];
+    for hz in [60.0f32, 120.0] {
+        for start in [120.0, 121.3, 122.6, 123.9, 125.2] {
+            let mut y = yard(&rock, None, &[[0.0, start, 0.0], [0.0, -80.0, 0.0]], None);
+            y.dt = 1.0 / hz;
+            y.phys.world.params.dt = 1.0 / hz;
+            y.walker.speed = 300.0;
+            y.walker.reach_for = Some([0.0, -80.0, 140.0]);
+            // Some hops fall short: up within 8 s, not on the first try.
+            for _ in 0..(8.0 * hz) as usize {
+                y.frame();
+                if y.walker.follower.is_none() {
+                    break;
+                }
+            }
+            let case = format!("{hz} Hz, from {start}: at {:?}", y.walker.feet);
+            assert!(y.walker.follower.is_none(), "{case}: still on its way");
+            assert!((y.walker.feet[2] - 116.0).abs() < 1.0, "{case}");
         }
     }
 }

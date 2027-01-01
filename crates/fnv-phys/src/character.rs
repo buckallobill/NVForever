@@ -2028,8 +2028,11 @@ impl PhysWorld {
             c.air_time = 0.0;
             // A launch (a mod's upward velocity or impulse) is not a walk off: taken for
             // one, its fall back was pulled onto the ground it left once within
-            // `step_height` of it, the arc's last third lost in one step (#8100).
-            if !launched_up {
+            // `step_height` of it, the arc's last third lost in one step (#8100). Nor is a
+            // jump still rising: rapier calls a character within 3.4 units of a static floor
+            // grounded, and a jump's first step rises 2.4 at 120 Hz (4.8 at 60), so there it
+            // left the ground a step after the jump, not on it (#7152).
+            if !launched_up && c.vertical_speed <= 0.0 {
                 c.walked_off_z = Some(c.feet[2]);
             }
         }

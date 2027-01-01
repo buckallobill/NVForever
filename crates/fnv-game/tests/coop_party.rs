@@ -51,6 +51,18 @@ const T_HIRE: u32 = 0x93A;
 const I_HIRE: u32 = 0xA0B;
 const I_INTRO: u32 = 0xA0C;
 const I_WELCOME: u32 = 0xA0D;
+const T_MOVE: u32 = 0x93D;
+const I_MOVE: u32 = 0xA10;
+const T_CHARGE: u32 = 0x93E;
+const I_CHARGE: u32 = 0xA11;
+const T_PRIZE: u32 = 0x93F;
+const I_PRIZE: u32 = 0xA12;
+const MOVE_PERK: u32 = 0x703;
+const CHARGE_PERK: u32 = 0x704;
+const T_MODDED: u32 = 0x93F + 0x20;
+const I_MODDED: u32 = 0xA13;
+const MODDED_PERK: u32 = 0x705;
+const S_QUEST: u32 = 0x954;
 const S_BOX: u32 = 0x950;
 const BOX_BASE: u32 = 0x951;
 const BOX_REF: u32 = 0x351;
@@ -60,14 +72,18 @@ const OTHER_BASE: u32 = 0x953;
 const OTHER_REF: u32 = 0x353;
 
 const ADD_ITEM: u16 = 0x1002;
+const REWARD_XP: u16 = 0x1177;
 const REMOVE_ITEM: u16 = 0x1052;
 const SET_STAGE: u16 = 0x1039;
 const SHOW_REPAIR_MENU: u16 = 0x117A;
 const SHOW_BARTER_MENU: u16 = 0x1173;
 const SET_PLAYER_TEAMMATE: u16 = 0x11C5;
+const KILL_ACTOR: u16 = 0x108B;
 const GET_ITEM_COUNT: u16 = 47;
 const GET_ACTOR_VALUE: u16 = 14;
 const GET_STAGE: u16 = 58;
+const GET_QUEST_VARIABLE: u16 = 79;
+const ADD_PERK: u16 = 0x1176;
 const GET_IN_SAME_CELL: u16 = 32;
 const SPEECH: u32 = 43;
 
@@ -175,7 +191,7 @@ struct Opts {
     /// No repair topic. A guest may use a repairer's line on its own game (`Game::guest_lines`),
     /// so a fixture with one always has a line for the guest.
     no_repair: bool,
-    /// A top-level farewell of the clerk's own: flagged Goodbye, no script, no choices.
+    /// A top-level farewell of the clerk's own: flagged Goodbye, no choices.
     farewell: bool,
     /// The clerk is a companion: a hire line whose result is `ClerkREF.SetPlayerTeammate 1`.
     companion: bool,
@@ -202,6 +218,11 @@ struct Opts {
     /// script names the clerk), one whatever the clerk does.
     boxes: bool,
     delivery_rewards: bool,
+    /// The greeting's result kills the clerk (`ClerkREF.KillActor`).
+    hello_kills: bool,
+    /// Two lessons, each a perk no level-up offers: one said once, one until the
+    /// quest variable its script sets; and a said-once prize, a perk with caps.
+    lessons: bool,
 }
 
 /// A script compiled from its source at load (it declares a string variable, which makes
@@ -212,15 +233,41 @@ fn source_script(fid: u32, edid: &str, source: &str) -> Vec<u8> {
     record(b"SCPT", 0, fid, &[vec![sub(b"EDID", z(edid))], subs].concat())
 }
 
-fn plugin_bytes(o: Opts) -> Vec<u8> {
-    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, boxes, delivery_rewards, speech_in_cell } = o;
+fn plugin_bytes(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>) -> Vec<u8> {
+    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, boxes, delivery_rewards, speech_in_cell, hello_kills, lessons } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let reward = |value: i32| st(0x1204, &[le16(1), vec![b'n'], value.to_le_bytes().to_vec()].concat());
     let mut quest = vec![sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
     if delivery_rewards {
         quest.extend(unit(0, &reward(-10), &[], &[]));
     }
+    if lessons {
+        quest.push(sub(b"SCRI", u32b(S_QUEST)));
+    }
     let qust = record(b"QUST", 0, QC, &quest);
+    // `player.AddPerk <perk>` (SCRO 1, 2), then `set QClerk.bTaught to 1` (SCRO 3).
+    let teach = |perk: u32, more: Vec<u8>| {
+        let add = [le16(0x1C), le16(1), st(ADD_PERK, &[le16(1), vec![b'r'], le16(2)].concat())].concat();
+        let taught = set([vec![b'r'], le16(3), var(b's', 1)].concat(), ex(&[a("1")]));
+        unit(0, &[add, taught, more].concat(), &[], &[FormId::PLAYER_REF.0, perk, QC, CASH])
+    };
+    let untaught = || {
+        let mut d = vec![0u8; 4];
+        d.extend([0f32.to_le_bytes().to_vec(), le16(GET_QUEST_VARIABLE), le16(0), u32b(QC), u32b(1), u32b(0), u32b(0)].concat());
+        sub(b"CTDA", d)
+    };
+    let lesson_topics = if lessons {
+        [
+            topic(T_MOVE, "TestMove", topic_type::TOPIC, 2, info(I_MOVE, info_flag::SAY_ONCE, "Teach me", vec![], teach(MOVE_PERK, vec![]))),
+            topic(T_CHARGE, "TestCharge", topic_type::TOPIC, 2, info(I_CHARGE, 0, "Teach me too", vec![untaught(), carries(KEY)], teach(CHARGE_PERK, vec![]))),
+            // As two mods make Ranger Andy's: held back by the variable it sets, and with XP.
+            topic(T_MODDED, "TestModded", topic_type::TOPIC, 2, info(I_MODDED, info_flag::SAY_ONCE, "Teach me more", vec![untaught()], teach(MODDED_PERK, st(REWARD_XP, &[le16(1), vec![b'n'], 30i32.to_le_bytes().to_vec()].concat())))),
+            topic(T_PRIZE, "TestPrize", topic_type::TOPIC, 2, info(I_PRIZE, info_flag::SAY_ONCE, "My prize", vec![], teach(MOVE_PERK, item_call(ADD_ITEM, 4, 50)))),
+        ]
+        .concat()
+    } else {
+        Vec::new()
+    };
     let npc = [record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]), record(b"NPC_", 0, CLERK, &[sub(b"EDID", z("Clerk"))])].concat();
     // Delivering the key: it is taken from the player, caps are paid, the quest moves on.
     let body = [item_call(REMOVE_ITEM, 2, 1), item_call(ADD_ITEM, 3, 50), set_stage(4, 10)].concat();
@@ -272,14 +319,15 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
     } else {
         Vec::new()
     };
+    let hello_result = if hello_kills { unit(0, &[le16(0x1C), le16(1), st(KILL_ACTOR, &le16(0))].concat(), &[], &[CLERK_REF]) } else { hello_end };
     let top_level = 2u8;
-    let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], unit(0, &[], &[], &[]))) } else { Vec::new() };
+    let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], farewell_end)) } else { Vec::new() };
     let mut speech_conds = vec![speaks_well()];
     if speech_in_cell {
         speech_conds.push(on_speaker(0x00, 1.0, GET_IN_SAME_CELL, FormId::PLAYER_REF.0));
     }
     let dial = [
-        topic(GREETING, "GREETING", topic_type::TOPIC, 0, [intro, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), unit(0, &[], &[], &[]))].concat()),
+        topic(GREETING, "GREETING", topic_type::TOPIC, 0, [intro, info(I_HELLO, hello_flags, "Welcome", hello_conds(hello_needs_key, hello_story), hello_result)].concat()),
         topic(GOODBYE, "GOODBYE", topic_type::CONVERSATION, 0, goodbye_line),
         topic(T_DELIVER, "TestDeliver", topic_type::TOPIC, top_level, info(I_DELIVER, 0, "Here is the key", vec![carries(KEY)], deliver)),
         topic(T_CHAT, "TestChat", topic_type::TOPIC, top_level, info(I_CHAT, 0, "Nice weather", vec![], unit(0, &[], &[], &[]))),
@@ -289,6 +337,7 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         ask,
         farewell,
         hire_topic,
+        lesson_topics,
     ]
     .concat();
     let placed = record(b"ACHR", 0, CLERK_REF, &[sub(b"EDID", z("ClerkREF")), sub(b"NAME", u32b(CLERK)), sub(b"DATA", vec![0; 24])]);
@@ -312,6 +361,13 @@ fn plugin_bytes(o: Opts) -> Vec<u8> {
         tes4(),
         top(b"MISC", &[misc(KEY, "TestKey"), misc(CASH, "TestCash")].concat()),
         if delivery_rewards { top(b"PERK", &record(b"PERK", 0, DELIVERY_PERK, &[sub(b"EDID", z("DeliveryPerk")), sub(b"DATA", vec![0, 1, 1, 1, 0])])) } else { Vec::new() },
+        if lessons {
+            let perk = |id: u32, edid: &str| record(b"PERK", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", vec![0, 0, 1, 0, 0])]);
+            let quest_script = record(b"SCPT", 0, S_QUEST, &[vec![sub(b"EDID", z("QClerkScript"))], unit(1, &script(&[]), &[(1, "bTaught", 1)], &[])].concat());
+            [top(b"SCPT", &quest_script), top(b"PERK", &[perk(MOVE_PERK, "TestMovePerk"), perk(CHARGE_PERK, "TestChargePerk"), perk(MODDED_PERK, "TestModdedPerk")].concat())].concat()
+        } else {
+            Vec::new()
+        },
         top(b"NPC_", &npc),
         top(b"QUST", &qust),
         tact,
@@ -337,7 +393,11 @@ fn fixture_with(hello_flags: u16, trade: bool) -> Fixture {
 }
 
 fn fixture_opts(o: Opts) -> Fixture {
-    let plugins = vec![Plugin::parse(&plugin_bytes(o), "Party.esm".into()).unwrap()];
+    fixture_with_ends(o, unit(0, &[], &[], &[]), unit(0, &[], &[], &[]))
+}
+
+fn fixture_with_ends(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>) -> Fixture {
+    let plugins = vec![Plugin::parse(&plugin_bytes(o, hello_end, farewell_end), "Party.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -419,6 +479,243 @@ fn shown(g: &Game) -> Vec<FormId> {
 }
 
 #[test]
+fn interrupted_guest_delivery_cannot_run_a_new_line() {
+    let f = fixture();
+    for dead in [true, false] {
+        let (mut host, guest) = host_with_guest(&f, 100.0);
+        host.coop_game = true;
+        let carried = [(KEY, 1)];
+        let r = open(&mut host, guest, &carried);
+        let at = choices(&r).iter().position(|&i| i == FormId(I_DELIVER)).unwrap();
+        if dead {
+            host.extra.entry(clerk()).or_default().dead = true;
+        } else {
+            host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        }
+        let r = host.party_pick(1, Some(guest), &items(&carried), at, FormId(I_DELIVER));
+        assert_eq!(r.then, Then::Refused(Refusal::NoTalk));
+        assert!(r.items.is_empty() && r.lines.is_empty());
+        assert!(!host.party.talks.contains_key(&1));
+        assert!(!host.party.echo.contains_key(&1));
+        assert_eq!(host.quests.get(&FormId(QC)).map(|q| q.stage()).unwrap_or(0), 0);
+    }
+}
+
+/// The guest's pick of the trade as the engine carries it: the host is asked, and answers.
+fn ask_to_trade(host: &mut Game, guest: &mut Game, stand_in: FormId) -> Reply {
+    let at = shown(guest).iter().position(|i| *i == FormId(I_TRADE)).expect("the trade is offered");
+    assert_eq!(guest.choose(at), Ok(FormId(I_TRADE)));
+    assert!(guest.dialogue.as_ref().unwrap().line.is_none(), "nothing is said before the host answers");
+    assert_eq!(std::mem::take(&mut guest.party.out), [Request::Refresh], "the host is asked");
+    let reply = host.party_refresh(1, Some(stand_in), &items(&[]));
+    guest.party_refresh_reply(reply.clone());
+    reply
+}
+
+fn trade_opened(g: &Game) -> bool {
+    g.events.iter().any(|e| matches!(e.kind, EventKind::MenuOpened { menu } if menu == menus::BARTER))
+}
+
+#[test]
+fn a_guests_trade_is_refused_when_the_speaker_died_or_fights() {
+    use fnv_game::awareness::State;
+    // #10630: the guest's own game says the trade line, so the host's check of a pick never ran.
+    let f = fixture_opts(Opts { trade: true, no_repair: true, ..Opts::default() });
+    // Fighting whoever it is: the host's check reads the speaker's state, not its target.
+    for state in [None, Some(State::Combat), Some(State::Alert), Some(State::Lost)] {
+        let (mut host, stand_in) = host_with_guest(&f, 100.0);
+        host.coop_game = true;
+        let mut guest = talking(&f, &mut host, stand_in);
+        guest.party.asks_first = true;
+        match state {
+            Some(s) => host.awareness.actors.entry(clerk()).or_default().state = s,
+            None => host.extra.entry(clerk()).or_default().dead = true,
+        }
+        let reply = ask_to_trade(&mut host, &mut guest, stand_in);
+        assert_eq!(reply.then, Then::Refused(Refusal::NoTalk), "{state:?}");
+        assert!(host.party.talks.is_empty());
+        assert!(guest.dialogue.is_none() && !trade_opened(&guest), "{state:?}: the talk closes and no barter opens");
+        assert_eq!(guest.party.notice, Some(Notice::PickRefused(Refusal::NoTalk)));
+        assert!(guest.party.out.is_empty(), "the host closed it: no Leave goes back");
+    }
+}
+
+#[test]
+fn a_guests_peaceful_trade_opens_once_the_host_answers() {
+    for hello_flags in [0, info_flag::GOODBYE] {
+        let f = fixture_opts(Opts { trade: true, no_repair: true, hello_flags, ..Opts::default() });
+        for busy in [false, true] {
+            let (mut host, stand_in) = host_with_guest(&f, 100.0);
+            host.coop_game = true;
+            let mut guest = talking(&f, &mut host, stand_in);
+            guest.party.asks_first = true;
+            let list = shown(&guest);
+            // A host in a menu of its own never held a trade.
+            host.menu = busy.then_some(menus::BARTER);
+            let reply = ask_to_trade(&mut host, &mut guest, stand_in);
+            assert_eq!(reply.then == Then::Refused(Refusal::HostBusy), busy);
+            assert_eq!(guest.dialogue.as_ref().and_then(|c| c.line.as_ref()).map(|l| l.info), Some(FormId(I_TRADE)));
+            for _ in 0..8 {
+                if guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+                    guest.skip_response();
+                }
+            }
+            assert!(trade_opened(&guest) && !trade_opened(&host), "the barter opens on the guest's screen alone");
+            assert_eq!(shown(&guest), list, "the choices are back");
+            assert!(host.party.talks.contains_key(&1), "the talk goes on");
+            assert!(guest.party.notice.is_none() && guest.party.out.is_empty());
+        }
+    }
+}
+
+#[test]
+fn a_refresh_keeps_the_trade_added_beside_a_greetings_own_choices() {
+    // Said once, the greeting is spent: a default guest's list is the topics, with the trade.
+    let mut f = fixture_opts(Opts { trade: true, no_repair: true, hello_flags: info_flag::SAY_ONCE, ..Opts::default() });
+    f.data.infos.get_mut(&FormId(I_HELLO)).unwrap().choices = vec![FormId(T_CHAT)];
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let offered = choices(&open(&mut host, stand_in, &[]));
+    assert!(offered.contains(&FormId(I_CHAT)) && offered.contains(&FormId(I_TRADE)), "{offered:?}");
+    assert_eq!(choices(&host.party_refresh(1, Some(stand_in), &items(&[]))), offered);
+}
+
+#[test]
+fn a_trade_through_an_activator_or_with_an_older_host_is_said_at_once() {
+    let f = fixture_opts(Opts { trade: true, no_repair: true, intercom: true, ..Opts::default() });
+    for asks_first in [true, false] {
+        let (mut host, stand_in) = host_with_guest(&f, 100.0);
+        let mut guest = talking(&f, &mut host, stand_in);
+        guest.party.asks_first = asks_first;
+        if asks_first {
+            guest.dialogue.as_mut().unwrap().through = Some(FormId(TACT_REF));
+        }
+        let at = shown(&guest).iter().position(|i| *i == FormId(I_TRADE)).unwrap();
+        guest.choose(at).unwrap();
+        assert!(guest.party.out.is_empty(), "nothing is asked: {:?}", guest.party.out);
+        assert!(guest.dialogue.as_ref().is_some_and(|c| c.line.as_ref().is_some_and(|l| l.info == FormId(I_TRADE))));
+    }
+}
+
+#[test]
+fn combat_restores_only_the_guests_unanswered_say_once_offer() {
+    // The greeting itself takes a key and pays. Enough keys remain to do both again.
+    let exchange = [item_call(REMOVE_ITEM, 2, 1), item_call(ADD_ITEM, 3, 5)].concat();
+    let hello = unit(0, &exchange, &[], &[FormId::PLAYER_REF.0, KEY, CASH]);
+    let opts = Opts { hello_flags: info_flag::SAY_ONCE, no_repair: true, ..Opts::default() };
+    let mut f = fixture_with_ends(opts, hello, unit(0, &[], &[], &[]));
+    f.data.infos.get_mut(&FormId(I_HELLO)).unwrap().choices = vec![FormId(T_DELIVER)];
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    let first = open(&mut host, guest, &[(KEY, 3)]);
+    assert_eq!(choices(&first), [FormId(I_DELIVER)]);
+    assert_eq!(first.items, [(FormId(KEY), -1), (FormId(CASH), 5)]);
+    let carried = [(KEY, 2), (CASH, 5)];
+    assert!(host.said_once(FormId(I_HELLO)));
+    host.party_echo_tick();
+    assert!(host.speech.iter().any(|s| s.info == FormId(I_HELLO)));
+
+    // Another speaker has since changed the game's last line.
+    let other = host.world.place(FormId(CLERK), Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+    assert_eq!(host.start_script_dialogue(other, Some(FormId(T_CHAT))), Ok(FormId(I_CHAT)));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    let refused = host.party_pick(1, Some(guest), &items(&carried), 0, FormId(I_DELIVER));
+    assert_eq!(refused.then, Then::Refused(Refusal::NoTalk));
+    assert_eq!(host.dialogue.as_ref().unwrap().actor, other);
+    assert!(!host.speech.iter().any(|s| s.speaker == clerk()));
+    assert_eq!(stage(&host), 0);
+    host.stop_combat(clerk());
+    let resumed = open(&mut host, guest, &carried);
+    assert_eq!(choices(&resumed), [FormId(I_DELIVER)]);
+    assert_eq!([first.items, refused.items, resumed.items].concat(), [(FormId(KEY), -1), (FormId(CASH), 5)]);
+    assert!(resumed.lines.is_empty(), "only the unanswered choices come back");
+
+    // A second interruption leaves the question recoverable, but a missing key
+    // must still hide the answer. A voluntary Leave ends the offer for good.
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    assert!(host.party_leave(1));
+    assert!(host.said_once(FormId(I_HELLO)), "the completed line stays spent");
+    host.stop_combat(clerk());
+    assert_eq!(open(&mut host, guest, &[(CASH, 5)]).then, Then::Refused(Refusal::NothingToSay));
+    assert_eq!(choices(&open(&mut host, guest, &carried)), [FormId(I_DELIVER)]);
+    assert!(host.party_leave(1));
+    assert_eq!(open(&mut host, guest, &carried).then, Then::Refused(Refusal::NothingToSay));
+}
+
+#[test]
+fn a_scripted_handoff_checks_the_actor_now_offering_the_choices() {
+    // player.StartConversation ClerkREF, from the first speaker's closing line.
+    let call = [le16(0x1C), le16(1), st(0x1056, &[le16(1), vec![b'r'], le16(2)].concat())].concat();
+    let handoff = unit(0, &call, &[], &[FormId::PLAYER_REF.0, CLERK_REF]);
+    let opts = Opts { farewell: true, companion: true, ..Opts::default() };
+    let mut f = fixture_with_ends(opts, unit(0, &[], &[], &[]), handoff);
+    let delivery = f.data.infos.get_mut(&FormId(I_DELIVER)).unwrap();
+    delivery.begin = delivery.end.take();
+    for clerk_fights in [true, false] {
+        let (mut host, guest, _) = host_with_two_guests(&f);
+        host.coop_game = true;
+        let first = host.world.place(FormId(CLERK), Some(FormId(CELL)), [0.0; 3], [0.0; 3], 1).unwrap();
+        let carried = items(&[(KEY, 1)]);
+        let r = host.party_open_topic(1, Some(guest), &carried, first, Some(FormId(T_FAREWELL)));
+        let at = choices(&r).iter().position(|&i| i == FormId(I_DELIVER)).unwrap();
+        assert_eq!(host.party.talks[&1].conv.actor, clerk());
+        let hire = FormId(I_HIRE);
+        let lead = host.party_led_to(HIRER, clerk(), hire);
+        let fighting = if clerk_fights { clerk() } else { first };
+        host.awareness.actors.entry(fighting).or_default().state = fnv_game::awareness::State::Combat;
+        let reply = host.party_pick(1, Some(guest), &carried, at, FormId(I_DELIVER));
+        if clerk_fights {
+            assert_eq!(reply.then, Then::Refused(Refusal::NoTalk));
+            assert!(reply.items.is_empty() && reply.lines.is_empty());
+            assert_eq!(stage(&host), 0);
+            host.stop_combat(clerk());
+            assert!(host.coop_companion_line(HIRER, clerk(), hire).is_err(), "the late hire is refused too");
+        } else {
+            assert_eq!(reply.lines, [(FormId(T_DELIVER), FormId(I_DELIVER))]);
+            assert_eq!(stage(&host), 10);
+        }
+        assert_eq!(lead, Some(hire), "the new speaker owns the hire offer");
+    }
+}
+
+#[test]
+fn a_refused_pick_keeps_only_a_still_valid_player_greeting_pending() {
+    use fnv_game::package::{PackageCheck, PackageDef, PackageType, Target, TargetKind};
+    let package = FormId(0xB01);
+    for invalidated in [false, true] {
+        let mut f = fixture();
+        let target = Target { kind: TargetKind::Reference(Some(FormId::PLAYER_REF)), count_distance: 100 };
+        let conditions = stage_zero();
+        f.data.package_defs.insert(package, PackageDef { ty: PackageType::Dialogue, target: Some(target), conditions, ..Default::default() });
+        f.data.actors.get_mut(&FormId(CLERK)).unwrap().packages = vec![package];
+        let (mut host, guest) = host_with_guest(&f, 100.0);
+        host.coop_game = true;
+        host.cfg.package_interval = Some(10.0);
+        assert_eq!(host.evaluate_package(clerk()), Some(package));
+        let r = open(&mut host, guest, &[]);
+        if invalidated {
+            assert!(host.set_stage(FormId(QC), 10));
+        }
+        host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        assert_eq!(pick_chat(&mut host, guest, &r).then, Then::Refused(Refusal::NoTalk));
+        let e = &host.extra[&clerk()];
+        if invalidated {
+            assert_eq!(e.current_package, None, "the story has moved on");
+            assert!(!host.talk_just_cut(clerk()));
+        } else {
+            assert_eq!((e.current_package, e.talked_package, e.package_goal_met), (Some(package), None, false));
+            assert!(host.talk_just_cut(clerk()));
+            assert!(host.cut_talk_waits(clerk()));
+            assert_eq!(host.check_package(clerk(), package), PackageCheck::Valid);
+            host.stop_combat(clerk());
+            assert!(choices(&open(&mut host, guest, &[])).contains(&FormId(I_CHAT)));
+            assert!(host.party_leave(1));
+            assert!(!host.talk_just_cut(clerk()));
+            assert_eq!(host.check_package(clerk(), package), PackageCheck::Talked);
+        }
+    }
+}
+
+#[test]
 fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let f = fixture();
     let (mut host, guest) = host_with_guest(&f, 100.0);
@@ -440,6 +737,134 @@ fn a_guest_talks_to_an_npc_the_host_runs_and_picks_what_the_host_offers() {
     let r = host.party_pick(1, Some(guest), &items(&[]), bye, FormId(I_BYE));
     assert_eq!(r.then, Then::Ended);
     assert!(host.party.talks.is_empty() && host.dialogue.is_none());
+}
+
+/// A perk taught by a line belongs to whoever asked: the other player of the co-op game can
+/// learn it too, and each of them once. In a game alone a lesson given is over.
+#[test]
+fn each_player_can_have_a_lesson_the_other_had_first() {
+    use fnv_game::coop_party::Traits;
+    let f = fixture_opts(Opts { lessons: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    host.party.traits.insert(1, Traits::default());
+    let lessons = [(I_MOVE, MOVE_PERK), (I_CHARGE, CHARGE_PERK)];
+    let offers = |g: &mut Game, i: u32| g.can_say(clerk(), Some(FormId::PLAYER_REF), FormId(i));
+    let carried = [(KEY, 1)];
+    for (line, perk) in lessons {
+        let r = open(&mut host, guest, &carried);
+        let at = choices(&r).iter().position(|i| *i == FormId(line)).expect("the guest is offered the lesson");
+        let r = host.party_pick(1, Some(guest), &items(&carried), at, FormId(line));
+        assert!(host.party.traits[&1].perks.contains_key(&FormId(perk)) && !host.player.perks.contains_key(&FormId(perk)));
+        assert!(!choices(&r).contains(&FormId(line)), "the guest has learned it");
+        host.party.talks.clear();
+    }
+    // The host's own turn: its other conditions still hold (the second asks for the key).
+    assert!(offers(&mut host, I_MOVE) && !offers(&mut host, I_CHARGE));
+    host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    assert!(offers(&mut host, I_CHARGE));
+    // Not in a game alone: the line said, and the variable set, hold it back as in the original.
+    host.coop_game = false;
+    assert!(!offers(&mut host, I_MOVE) && !offers(&mut host, I_CHARGE));
+    host.coop_game = true;
+    for (line, perk) in lessons {
+        host.player.perks.insert(FormId(perk), 1);
+        assert!(!offers(&mut host, line), "learned: the line is over, as in a game alone");
+    }
+}
+
+/// Mods put experience and a condition on a lesson (Ranger Andy's in YUPTTW and Brave New
+/// World): it is one all the same. Script XP is every player's, so it comes once.
+#[test]
+fn a_lesson_with_experience_is_open_to_each_and_pays_once() {
+    let f = fixture_opts(Opts { lessons: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    host.party.traits.insert(1, fnv_game::coop_party::Traits::default());
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_MODDED)).expect("the guest is offered the lesson");
+    let before = host.player.xp;
+    host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_MODDED));
+    host.party.talks.clear();
+    assert!(host.party.traits[&1].perks.contains_key(&FormId(MODDED_PERK)));
+    assert!(!host.player.perks.contains_key(&FormId(MODDED_PERK)), "each asks for it");
+    let xp = host.player.xp;
+    assert_eq!(xp - before, 30.0, "the first lesson pays");
+    // The host picks it in a talk of its own.
+    let said = |g: &mut Game| {
+        for _ in 0..8 {
+            if g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+                g.skip_response();
+            }
+        }
+    };
+    host.start_dialogue(clerk(), None).unwrap();
+    said(&mut host);
+    let at = shown(&host).iter().position(|i| *i == FormId(I_MODDED)).expect("and the host after it");
+    host.choose(at).unwrap();
+    // Somebody else speaks before the lesson's end script runs.
+    host.run_info(FormId(I_CHAT), None, true).unwrap();
+    said(&mut host);
+    assert!(host.player.perks.contains_key(&FormId(MODDED_PERK)));
+    assert_eq!(host.player.xp, xp, "the XP came with the first lesson");
+    assert!(!shown(&host).contains(&FormId(I_MODDED)), "learned: the line is over");
+}
+
+/// The world cuts the first lesson off before its end script: nobody was paid or taught, so
+/// the next one pays.
+#[test]
+fn a_lesson_cut_short_pays_the_next_time() {
+    let f = fixture_opts(Opts { lessons: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    host.party.traits.insert(1, fnv_game::coop_party::Traits::default());
+    let ask = |g: &mut Game| {
+        g.start_dialogue(clerk(), None).unwrap();
+        for _ in 0..8 {
+            if g.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+                g.skip_response();
+            }
+        }
+        let at = shown(g).iter().position(|i| *i == FormId(I_MODDED)).expect("the lesson is offered");
+        g.choose(at).unwrap();
+    };
+    let before = host.player.xp;
+    ask(&mut host);
+    assert!(host.break_off_dialogue());
+    assert_eq!((host.player.xp, host.player.perks.contains_key(&FormId(MODDED_PERK))), (before, false));
+    ask(&mut host);
+    host.skip_response();
+    assert!(host.player.perks.contains_key(&FormId(MODDED_PERK)));
+    assert_eq!(host.player.xp - before, 30.0);
+    host.end_dialogue();
+    // The guest's own lesson after it, cut or not, pays nothing more.
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_MODDED)).unwrap();
+    host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_MODDED));
+    assert!(host.party.traits[&1].perks.contains_key(&FormId(MODDED_PERK)));
+    assert_eq!(host.player.xp - before, 30.0);
+}
+
+/// A said-once line that also pays is a reward, not a lesson: it stays one for the world.
+#[test]
+fn a_prize_with_a_perk_is_still_given_once() {
+    let f = fixture_opts(Opts { lessons: true, no_repair: true, ..Opts::default() });
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_game = true;
+    host.party.traits.insert(1, fnv_game::coop_party::Traits::default());
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_PRIZE)).unwrap();
+    host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_PRIZE));
+    assert!(!host.player.perks.contains_key(&FormId(MOVE_PERK)));
+    host.start_dialogue(clerk(), None).unwrap();
+    for _ in 0..8 {
+        if host.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
+            host.skip_response();
+        }
+    }
+    let offered = shown(&host);
+    assert!(offered.contains(&FormId(I_CHAT)) && !offered.contains(&FormId(I_PRIZE)), "{offered:?}");
+    assert!(offered.contains(&FormId(I_MOVE)), "the lesson next to it stays open: {offered:?}");
 }
 
 #[test]
@@ -508,6 +933,48 @@ fn a_key_item_is_taken_from_the_guest_that_holds_it_and_the_host_keeps_its_own()
     assert!(host.coop_rewards.due(u64::MAX).is_empty(), "no caps held for a quest's completion");
     assert!(!host.events.iter().any(|e| matches!(e.kind, EventKind::ItemAdded { to: FormId::PLAYER_REF, .. } | EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. })), "the host's HUD shows none of it");
     assert!(host.events.iter().any(|e| matches!(e.kind, EventKind::StageSet { stage: 10, .. })), "the stage is told as any stage is");
+}
+
+/// A guest gives a lent item back in its talk: the host's copy goes too, with the ordinary
+/// line, and the other guests are asked for theirs. What the talk gives for it is lent to
+/// that guest alone.
+#[test]
+fn a_lent_item_a_guest_gives_back_goes_from_the_host_too() {
+    use fnv_game::coop_loans::{Loan, LoanNote};
+    use fnv_game::coop_rewards::Outgoing;
+    let f = fixture();
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    host.coop_rewards.on = true;
+    let key = Loan { item: FormId(KEY), count: 1, quest: Some(FormId(QC)) };
+    // The host's own key beside the lent one.
+    host.world.add_item(FormId::PLAYER_REF, FormId(KEY), 2).unwrap();
+    host.player.coop_loans.lent = vec![key];
+    host.player.coop_lent = vec![key];
+    let r = open(&mut host, guest, &[(KEY, 1)]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_DELIVER)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[(KEY, 1)]), at, FormId(I_DELIVER));
+    let mut change = r.items.clone();
+    change.sort();
+    assert_eq!(change, vec![(FormId(KEY), -1), (FormId(CASH), 50)], "the guest's own change comes with its answer");
+    assert_eq!(count(&mut host, FormId::PLAYER_REF, KEY), 1, "the lent key goes, the host's own stays");
+    assert!(host.events.iter().any(|e| matches!(e.kind, EventKind::ItemRemoved { from: FormId::PLAYER_REF, item: FormId(KEY), count: 1, silent: false })));
+    assert!(host.player.coop_loans.lent.is_empty());
+    let cash = Loan { item: FormId(CASH), count: 50, quest: Some(FormId(QC)) };
+    assert_eq!(host.player.coop_lent, vec![cash]);
+    let told: Vec<LoanNote> = host.coop_rewards.outgoing().into_iter().map(|o| if let Outgoing::Loan(l) = o { l } else { panic!("no hand-out: {o:?}") }).collect();
+    assert_eq!(told.iter().map(|l| (l.loan, l.lent, l.who)).collect::<Vec<_>>(), vec![(key, false, 1), (cash, true, 1)]);
+    assert!(told[0].id != 0 && told[0].id != told[1].id);
+
+    // The guest: its change settles its own loan, and the note is taken once.
+    let mut mine = game(&f, true);
+    mine.world.add_item(FormId::PLAYER_REF, FormId(KEY), 1).unwrap();
+    mine.player.coop_loans.lent = vec![key];
+    mine.party_reply_late(&r);
+    assert!(mine.player.coop_loans.lent.is_empty());
+    assert_eq!(mine.player.coop_loans.back, vec![key], "its own world's replay leaves that one out");
+    assert!(mine.coop_note_loan(told[1].id, cash) && !mine.coop_note_loan(told[1].id, cash));
+    assert_eq!(mine.player.coop_loans.lent, vec![cash]);
+    assert_eq!(mine.coop_take_back(900, Loan { count: 60, ..cash }), Ok(50));
 }
 
 #[test]
@@ -700,6 +1167,68 @@ fn the_guests_game_says_the_hosts_lines_asks_for_its_picks_and_takes_the_items()
     assert_eq!(guest.party.out, vec![Request::Leave]);
 }
 
+/// Issue #10854: someone kills the NPC while this guest's game says the host's line. The rest
+/// of the line and the host's choices are not shown, and the host is told the talk is over.
+#[test]
+fn a_guests_talk_closes_when_its_speaker_is_killed_mid_line() {
+    let f = fixture();
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = game(&f, true);
+    guest.coop_game = true;
+    guest.party.remote = true;
+    guest.start_dialogue(clerk(), None).unwrap();
+    guest.party_reply(open(&mut host, stand_in, &[]));
+    guest.party.out.clear();
+    assert!(guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()));
+    guest.extra.entry(clerk()).or_default().dead = true;
+    guest.tick();
+    assert!(guest.dialogue.is_none(), "closed at once");
+    assert_eq!(guest.party.out, vec![Request::Leave]);
+    assert!(!guest.events.iter().any(|e| matches!(e.kind, EventKind::ChoicesOffered { .. })), "nothing offered by a dead speaker");
+    assert!(!guest.events.iter().any(|e| matches!(e.kind, EventKind::ResultScript { on: Some(a), .. } if a == clerk())), "the host ran the line's scripts");
+}
+
+/// A line of this guest's own game (a trade) in such a talk: its end script runs once and the
+/// host's choices do not come back.
+#[test]
+fn a_guests_own_trade_line_ends_once_when_its_speaker_is_killed() {
+    let f = fixture_with(0, true);
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = talking(&f, &mut host, stand_in);
+    guest.coop_game = true;
+    let at = shown(&guest).iter().position(|i| *i == FormId(I_TRADE)).unwrap();
+    guest.choose(at).unwrap();
+    assert!(guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()));
+    let ends = |g: &Game| g.barter_requests.len();
+    assert_eq!(ends(&guest), 0);
+    guest.extra.entry(clerk()).or_default().dead = true;
+    guest.tick();
+    assert!(guest.dialogue.is_none());
+    guest.frames(60);
+    assert_eq!(ends(&guest), 1, "the end script ran once");
+}
+
+/// The host runs a talk's scripts before the guest hears its lines: one whose script killed
+/// the speaker is still said here to its end.
+#[test]
+fn a_guest_hears_out_a_line_whose_script_killed_the_speaker_on_the_host() {
+    let f = fixture_opts(Opts { hello_kills: true, no_repair: true, ..Opts::default() });
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    let mut guest = game(&f, true);
+    guest.coop_game = true;
+    guest.party.remote = true;
+    guest.start_dialogue(clerk(), None).unwrap();
+    let r = open(&mut host, stand_in, &[]);
+    assert!(host.is_dead(clerk()));
+    assert_eq!(r.lines, vec![(FormId(GREETING), FormId(I_HELLO))]);
+    guest.party_reply(r);
+    guest.extra.entry(clerk()).or_default().dead = true;
+    guest.tick();
+    assert!(guest.dialogue.as_ref().is_some_and(|c| c.line.is_some()), "the line goes on");
+    guest.skip_response();
+    assert!(guest.dialogue.is_none());
+}
+
 #[test]
 fn without_party_mode_a_guest_gets_no_talk_where_only_a_way_out_is_left() {
     // A clerk with nothing for a guest: no Talk, and no conversation opens.
@@ -776,19 +1305,37 @@ fn a_pick_the_host_refuses_leaves_the_guests_choices_as_they_were() {
     assert!(guest.dialogue.is_some());
 }
 
+/// A repair line is offered to a Party mode guest, as without Party mode, and opens the menu on
+/// the guest's screen: its own game says it, the host is not asked, and refuses if it is.
 #[test]
-fn a_service_that_would_act_on_the_host_is_not_offered_to_a_guest() {
+fn a_repair_line_is_offered_to_a_guest_and_opens_on_its_own_screen() {
     let f = fixture();
-    let (mut host, guest) = host_with_guest(&f, 100.0);
-    assert!(host.party_host_only().contains(&FormId(I_REPAIR)), "its result opens the repair menu");
-    assert!(!host.party_host_only().contains(&FormId(I_CHAT)));
-    let r = open(&mut host, guest, &[]);
+    let (mut host, stand_in) = host_with_guest(&f, 100.0);
+    assert!(!host.party_host_only().contains(&FormId(I_REPAIR)) && !host.party_host_only().contains(&FormId(I_CHAT)));
+    let r = open(&mut host, stand_in, &[]);
     let offered = choices(&r);
-    assert!(offered.contains(&FormId(I_CHAT)) && !offered.contains(&FormId(I_REPAIR)), "{offered:?}");
-    // Asked for anyway, it is refused and nothing opens on the host's screen.
-    let r = host.party_pick(1, Some(guest), &items(&[]), offered.len(), FormId(I_REPAIR));
-    assert_eq!(r.then, Then::Refused(Refusal::NotAvailable));
+    assert!(offered.contains(&FormId(I_CHAT)), "{offered:?}");
+    let at = offered.iter().position(|i| *i == FormId(I_REPAIR)).unwrap_or_else(|| panic!("no repair in {offered:?}"));
+    // Asked of the host anyway, it is refused and nothing opens on the host's screen.
+    let refused = host.party_pick(1, Some(stand_in), &items(&[]), at, FormId(I_REPAIR));
+    assert_eq!(refused.then, Then::Refused(Refusal::NotAvailable));
     assert!(host.repair_requests.is_empty());
+    let mut guest = game(&f, true);
+    guest.party.remote = true;
+    guest.start_dialogue(clerk(), None).unwrap();
+    guest.party_reply(r);
+    for _ in 0..8 {
+        guest.skip_response();
+    }
+    later(&mut guest);
+    guest.party.out.clear();
+    let at = guest.dialogue_choices().iter().position(|c| c.info == FormId(I_REPAIR)).expect("shown to the guest");
+    guest.choose(at).unwrap();
+    for _ in 0..8 {
+        guest.skip_response();
+    }
+    assert_eq!(guest.repair_requests.len(), 1, "the guest's own repair menu");
+    assert!(guest.party.out.iter().all(|r| !matches!(r, Request::Pick { .. })), "{:?}", guest.party.out);
 }
 
 #[test]
@@ -1506,6 +2053,88 @@ fn a_party_guest_sends_a_companions_hire_line_over_the_companions_wire() {
     // The host runs it as the companions' wire does: the guest leads the clerk.
     assert_eq!(host.coop_companion_line(HIRER, clerk(), FormId(I_HIRE)), Ok(true));
     assert_eq!(host.coop_party.leader_of(clerk()), Some(HIRER));
+}
+
+#[test]
+fn combat_blocks_the_companion_line_in_either_message_order() {
+    let f = companion_fixture();
+    for leave_first in [false, true] {
+        let (mut host, hirer, _) = host_with_two_guests(&f);
+        host.coop_game = true;
+        let mut guest = talking(&f, &mut host, hirer);
+        let hire = FormId(I_HIRE);
+        let at = shown(&guest).iter().position(|&i| i == hire).unwrap();
+        guest.coop_view.offers.insert(clerk(), host.coop_offers_for(HIRER, clerk()));
+        guest.choose(at).unwrap();
+        assert_eq!(guest.coop_view.out, [fnv_game::coop_companions::Request::Line { actor: clerk(), info: hire }]);
+        assert!(guest.party.out.contains(&Request::Leave));
+        assert_eq!(host.party_led_to(HIRER, clerk(), hire), Some(hire));
+        host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+        let before = host.events.len();
+        if leave_first {
+            assert!(host.party_leave(1));
+            host.stop_combat(clerk());
+        }
+        assert!(host.coop_companion_line(HIRER, clerk(), hire).is_err());
+        assert!(!host.party_leave(1));
+        assert!(!host.events[before..].iter().any(|e| matches!(e.kind, EventKind::ResultScript { .. })));
+        assert_eq!(host.coop_party.leader_of(clerk()), None);
+        assert!(!host.is_teammate(clerk()));
+        assert_eq!(host.party_led_to(HIRER, clerk(), hire), None);
+        host.stop_combat(clerk());
+        assert!(host.coop_companion_line(HIRER, clerk(), hire).is_err());
+        assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+        assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
+    }
+}
+
+#[test]
+fn a_pose_without_a_stand_in_still_identifies_the_interrupted_talk() {
+    let f = companion_fixture();
+    let mut host = game(&f, false);
+    host.coop_game = true;
+    let spot = (FormId(CELL), [100.0, 0.0, 0.0]);
+    host.party.spots.insert(1, spot);
+    host.coop_party.set_spots(BTreeMap::from([(HIRER, spot)]));
+    let hire = FormId(I_HIRE);
+    assert!(choices(&host.party_open(1, None, &items(&[]), clerk())).contains(&hire));
+    assert!(host.coop_offers_for(HIRER, clerk()).contains(&hire));
+    assert!(host.party_leave(1));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Alert;
+    assert!(host.coop_companion_line_from(Some(1), HIRER, clerk(), hire).is_err());
+    assert!(!host.is_teammate(clerk()));
+    host.party.retain_talks(|_| false);
+    host.stop_combat(clerk());
+    assert_eq!(host.coop_companion_line_from(Some(1), HIRER, clerk(), hire), Ok(true));
+}
+
+#[test]
+fn combat_after_a_successful_companion_answer_does_not_restore_the_introduction() {
+    let f = intro_fixture(false);
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    host.coop_game = true;
+    let hire = FormId(I_HIRE);
+    assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    assert!(host.party_leave(1));
+    assert!(host.said_once(FormId(I_INTRO)));
+}
+
+#[test]
+fn a_companion_offer_through_an_intercom_keeps_its_own_rules() {
+    let f = fixture_opts(Opts { companion: true, intercom: true, ..Opts::default() });
+    let (mut host, hirer, _) = host_with_two_guests(&f);
+    host.coop_game = true;
+    wire_intercom(&mut host);
+    let hire = FormId(I_HIRE);
+    assert!(choices(&open(&mut host, hirer, &[])).contains(&hire));
+    assert_eq!(host.party.talks[&1].conv.through, Some(FormId(TACT_REF)));
+    // The companion request still has its own reach check, measured to the actor.
+    host.world.get(clerk()).unwrap().pos = [0.0; 3];
+    host.awareness.actors.entry(clerk()).or_default().state = fnv_game::awareness::State::Combat;
+    assert!(host.party_leave(1));
+    assert_eq!(host.coop_companion_line(HIRER, clerk(), hire), Ok(true));
 }
 
 // ---- Listen to Conversation in Party mode (#5218) -------------------------------------

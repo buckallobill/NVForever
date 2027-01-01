@@ -88,15 +88,20 @@ mod native {
             if context.is_null() || sample.is_null() {
                 return;
             }
-            // The C poll owns the string and sample until this synchronous callback returns.
+            // SAFETY: `nvf_apple_poll_pads` passes back `&raw mut current` from `poll`, which
+            // remains uniquely borrowed on this thread for the duration of this synchronous callback.
             let snapshot = unsafe { &mut *context.cast::<Snapshot>() };
             let name = if name.is_null() {
                 String::new()
             } else {
+                // SAFETY: `name` is non-null and points to a NUL-terminated C string owned by
+                // the C poll routine until this callback returns.
                 unsafe { CStr::from_ptr(name) }
                     .to_string_lossy()
                     .into_owned()
             };
+            // SAFETY: `sample` was checked non-null above and points to an initialized `Sample`
+            // owned by the C poll routine for the duration of this callback.
             snapshot.insert(id, (name, unsafe { *sample }));
         }));
     }
@@ -127,6 +132,8 @@ mod native {
         _main: NonSendMarker,
     ) {
         let mut current = Snapshot::new();
+        // SAFETY: `current` stays pinned on this stack frame for the synchronous FFI call and
+        // `receive` only mutates it while `nvf_apple_poll_pads` executes.
         let active = unsafe { nvf_apple_poll_pads((&raw mut current).cast(), receive) };
         pads.retain(|id, (entity, previous)| {
             if active && current.contains_key(id) {

@@ -1,0 +1,22 @@
+[[scenario]]
+name = "radio-conversation-heard-only"
+source = "#10955: a conversation a script starts on a station goes on only if somebody listens, and while the station is enabled [observed: the original, tools/capture/radio_conversations, 2026-12-31] (docs/spec-notes/radio.md section 5)"
+note = "Beside the speaker (0x0015867F) in Camp Golf that plays Hanlon's station (0x0015867C). At 5 s the NCR Emergency Radio, which nothing here plays, is asked, says its first line and drops its conversation, so its quest's own call ten seconds after its start is taken too; at 7 s Hanlon's is asked: his first line lasts 10.7 s and the second begins; at 22 s the station is disabled in the second line, so the third never comes"
+areas = ["radio"]
+paths = ["engine/nvf-play/src/radio.rs", "crates/fnv-game/src/radio.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "2:start:vNCREmergencyRadio,3:enable:vNCREmergencyRadioTARef,5:call:vNCREmergencyRadioTARef:StartRadioConversation,7:call:0x0015867C:StartRadioConversation,22:call:0x0015867C:Disable" }
+args = ["--cell", "2CCampGolfResort", "--pos=1680,1560,8048", "--play", "--no-messages"]
+run_seconds = 40
+order = [[
+  { re = 'radio: vNCREmergencyRadioTA starts a conversation \(StartRadioConversation\)', label = "the unheard call is taken" },
+  { re = 'radio: vNCREmergencyRadioTA says RadioHello ', label = "its first line begins unheard" },
+  { text = "radio: vNCREmergencyRadioTA drops its conversation: nobody listens" },
+  { re = 'radio: vNCREmergencyRadioTA starts a conversation \(StartRadioConversation\)', label = "the quest's next call is taken" },
+], [
+  { re = 'radio: HanlonSuicideRadio says RadioHello 0x0015866F', label = "Hanlon's first line, heard on the speaker" },
+  { re = 'radio: HanlonSuicideRadio says RadioHello 0x00158670', label = "and the second: the conversation goes on" },
+  { text = "radio: HanlonSuicideRadio drops its conversation: the station is disabled" },
+]]
+expect = [
+  { re = 'radio: HanlonSuicideRadio says ', count = 2, label = "no line after the cut" },
+]

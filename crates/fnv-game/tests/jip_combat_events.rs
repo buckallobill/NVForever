@@ -864,3 +864,21 @@ fn cripple_limb_fires_event_on_transition_only() {
     assert_eq!(aux_size(&mut g, "*cl_rm"), 1.0);
     assert_eq!(q(&mut g, r#"SetFunctionValue (PlayerREF.AuxVarGetFlt "*cl_rm" 0)"#), XVal::Num(4.0));
 }
+
+/// A hit handler runs before the damage, yet reads that the hit cripples a limb.
+#[test]
+fn a_hit_handler_reads_that_the_hit_cripples_the_limb() {
+    use fnv_game::combat::LimbHit;
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "SetOnHitEventHandler (Begin Function { }\nPlayerREF.AuxVarSetFlt \"*crip\" (GetHitExtendedFlag 5) -1\nEnd) 1 GuardRef");
+    let arm = *fnv_game::actor_values::LIMB_CONDITIONS.start() + 2;
+    let mut hit = |points: f64| {
+        let limb = LimbHit { condition: arm, health_percent: 0.0, damage: points, points: true };
+        g.hit(GUARD_REF, 1.0, HitInfo { attacker: Some(FormId::PLAYER_REF), limb: Some(limb), ..HitInfo::default() }).crippled
+    };
+    // Hurt, crippled, then hit again while crippled.
+    let crippled = [hit(40.0), hit(70.0), hit(10.0)];
+    assert_eq!(crippled, [false, true, false]);
+    assert_eq!([0, 1, 2].map(|i| aux_flt(&mut g, "*crip", i)), [0.0, 1.0, 0.0], "the handler reads the same");
+}

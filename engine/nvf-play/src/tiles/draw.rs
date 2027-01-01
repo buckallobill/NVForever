@@ -196,6 +196,7 @@ struct ModTextMeasurement {
     string: String,
     font: f64,
     wrap: f64,
+    scale: f64,
     width_write: Option<fnv_ui::TraitWriteSerial>,
     height_write: Option<fnv_ui::TraitWriteSerial>,
     height_dirty: bool,
@@ -474,6 +475,7 @@ impl FontKit<'_> {
             let Some(string) = t.get("string").map(Value::text) else { continue };
             let font = t.get("font").map_or(0.0, Value::num);
             let wrap = t.get("wrapwidth").map_or(0.0, Value::num);
+            let scale = ui.text_zoom_scale(tile);
             // A clipped template row or direct child of a clipped mod container (such as
             // a quick-loot weight line read by its parent's layout) reads its label's
             // height. A wrapped heading under a clipped ancestor (parent_clips == false,
@@ -502,7 +504,7 @@ impl FontKit<'_> {
                 .filter(|serial| ui.trait_write_serial(tile, "width") == Some(*serial));
             let mut height_write = previous.and_then(|m| m.height_write)
                 .filter(|serial| ui.trait_write_serial(tile, "height") == Some(*serial));
-            let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap);
+            let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap || m.scale != scale);
             let write_width = t.get("width").is_none() || (width_write.is_some() && inputs_changed);
             let height_dirty = previous.is_some_and(|m| m.height_dirty) || inputs_changed;
             let write_height = measures_height && (t.get("height").is_none() || (height_write.is_some() && height_dirty));
@@ -521,7 +523,8 @@ impl FontKit<'_> {
             } else {
                 self.load(font);
                 let Some(face) = self.face(font).filter(|f| f.image.is_some()) else { continue };
-                measure(&face.font, self.font_number(font), &string, Some(wrap).filter(|w| *w > 0.0))
+                let (w, h) = measure(&face.font, self.font_number(font), &string, Some(wrap / scale).filter(|w| *w > 0.0));
+                (w * scale, h * scale)
             };
             let width_write = if write_width {
                 ui.set_trait(tile, "width", Value::Num(width));
@@ -543,6 +546,7 @@ impl FontKit<'_> {
                 string,
                 font,
                 wrap,
+                scale,
                 width_write,
                 height_write,
                 height_dirty: !write_height && height_write.is_some() && height_dirty,

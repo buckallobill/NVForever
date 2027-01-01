@@ -603,6 +603,8 @@ impl TargetPicker<'_,'_,'_>{
             let (mut name, mut action) = describe(sim, play.index, id.0)?;
             if action == Action::Activate && is_bed(&rt.game, sim, id.0) {
                 action = Action::Sleep;
+            } else if action == Action::Activate && is_seat(&rt.game, sim, id.0) {
+                action = Action::Sit;
             }
             if matches!(action, Action::Talk) {
                 if let Some(shown) = sim.ref_shown_name(Some(&rt.game), id.0) {
@@ -622,16 +624,10 @@ impl TargetPicker<'_,'_,'_>{
                 through: None,
             };
             let prompt = crate::reticle::Prompt::bound(&targeted, sim, self.bindings);
-            let locked = matches!(action, Action::Locked { .. } | Action::UsePassword);
-            let lock_text = match action {
-                Action::Locked { level } => format!("[Locked - {}]", outcome::lock_text(level)),
-                Action::UsePassword => "[Locked - Use Password]".into(),
-                _ => "Locked".into(),
-            };
-            let verb = if locked { "Open".into() } else { prompt.action.clone() };
+            let lock_text = outcome::lock_line(&action).unwrap_or_else(|| "Locked".into());
             Some(fnv_game::ui_hud::CrosshairPromptPreview {
                 name: prompt.name.clone(),
-                verb,
+                verb: prompt.action.clone(),
                 key: prompt.key_text().to_string(),
                 lock_text,
                 figures: prompt.figures,
@@ -704,6 +700,7 @@ impl TargetPicker<'_,'_,'_>{
                     // An ash or goo pile is searched as the body was (ash-piles.md §3).
                     Action::Activate if pile => (n, Action::Search),
                     Action::Activate if rt.as_deref().is_some_and(|rt| is_bed(&rt.game, sim, id)) => (n, Action::Sleep),
+                    Action::Activate if rt.as_deref().is_some_and(|rt| is_seat(&rt.game, sim, id)) => (n, Action::Sit),
                     Action::Activate if rt.as_deref().is_some_and(|rt| rt.game.drink_water(FormId(id)).is_some()) => {
                         // The player's tweak: the prompt says the H2O a drink takes off [design: docs/design/tweaks.md].
                         let h2o = rt.as_deref_mut().filter(|rt| rt.game.tweaks.water_shows_h2o).and_then(|rt| {
@@ -821,13 +818,15 @@ impl TargetPicker<'_,'_,'_>{
         let empty = holds_nothing(game, sim, form_id, &action);
         Targeted { form_id, name, action, distance, source, crime, empty, through }
     });
-    // Open water met before anything solid, and nearer than the target picked, is drunk
-    // from (#8372): what floats above the surface or stands in front of it keeps the
-    // crosshair [hypothesis: the original's crosshair can be on cell water, GECK wiki
-    // GetCrosshairRefEx; that something sunk under the surface yields to the water is
-    // ours]. GetCrosshairRef stays the collision hit above.
+    // Open water met before anything solid is drunk from (#8372) when nothing the player
+    // can use is under the crosshair: what floats above the surface or stands in front of
+    // it keeps the crosshair, and so does something usable sunk under it, a bear trap in a
+    // river (#10996) [observed: the original, 2026-12-31, two traps and a bottle 5 to 59 units
+    // under Zion's river, activators.md §9.1; hypothesis: a body or a container too, observer
+    // check 10996-body-and-large-activator-in-water]. A name alone or a hostile actor under the surface
+    // yields to the water. GetCrosshairRef stays the collision hit above.
     let chosen = match (water, script.as_deref_mut().and_then(|s| s.rt.as_mut())) {
-        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance) => {
+        (Some((id, distance)), Some(rt)) if raw_hit.is_none_or(|h| distance < h.distance) && chosen.as_ref().is_none_or(|c| distance < c.distance && matches!(c.action, Action::Name | Action::Hostile)) => {
             water_target(rt, sim, id, distance).or(chosen)
         }
         _ => chosen,
@@ -1056,9 +1055,10 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
 }
 
 /// What E does to a terminal: one that must still be hacked (or refuses, or is locked
-/// out) is prompted as a lock of its difficulty, "Locked (Easy)" (the owner,
-/// 2026-10-22; `fnv_game::terminal::still_locked`); one that opens at its menu is
-/// accessed. Without the scripts: Access.
+/// out) is prompted as a lock of its difficulty, "[Locked - Easy]" under its name (the
+/// owner, 2026-10-22; [observed: screen-strings-observed.md, `screens3` q_terminal];
+/// `fnv_game::terminal::still_locked`); one that opens at its menu is accessed. Without
+/// the scripts: Access.
 fn terminal_action(rt: Option<&mut crate::script::Runtime>, sim: &mut SimState, id: u32) -> Action {
     let (Some(rt), Some(base)) = (rt, sim.base_of(id)) else { return Action::Access };
     // The player's tweak: a locked terminal the note opens says so [design: docs/design/tweaks.md].
@@ -1110,6 +1110,13 @@ pub(crate) fn owned_by_other(game: Option<&fnv_game::Game>, sim: &SimState, form
 /// Whether a reference is furniture to sleep in (FURN marker flags).
 fn is_bed(game: &fnv_game::Game, sim: &SimState, form_id: u32) -> bool {
     sim.base_of(form_id).and_then(|b| game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0)
+}
+
+/// Whether a reference is furniture to sit on (FURN marker flags) [observed: "E) Sit" over
+/// a stool; hypothesis: every other seat too].
+fn is_seat(game: &fnv_game::Game, sim: &SimState, form_id: u32) -> bool {
+    use fnv_game::package::furniture::{SIT, SLEEP};
+    sim.base_of(form_id).and_then(|b| game.data.furniture.get(&b)).is_some_and(|f| f & (SIT | SLEEP) == SIT)
 }
 
 /// Whether the target, a container to open or a body (or its ash pile) to search, holds
@@ -1267,7 +1274,7 @@ impl HoldKinds {
         match &t.action {
             Action::Search => self.containers,
             Action::Open => self.containers && matches!(base, Some(BaseData::Container(_))),
-            Action::Activate | Action::Sleep => self.furniture && matches!(base, Some(BaseData::Furniture)),
+            Action::Activate | Action::Sleep | Action::Sit => self.furniture && matches!(base, Some(BaseData::Furniture)),
             Action::Drink => self.water,
             _ => false,
         }

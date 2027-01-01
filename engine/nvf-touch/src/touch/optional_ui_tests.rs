@@ -75,5 +75,6 @@ fn restored_terminal_off_still_accepts_real_generic_touch_cancel() {
     restored.update();
     assert!(!restored.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::Escape));
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }

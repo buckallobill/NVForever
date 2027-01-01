@@ -559,7 +559,7 @@ strength/distance/range (`WNAM`, `XNAM`, `YNAM`); 63 edits full-screen motion bl
 strength (`NAM4`).
 
 [design, mapped; engine design choice] For a nonanimatable modifier actually selected
-for the screen or lens, evaluate its ordinary record and then apply the current session's
+for the screen, evaluate its ordinary record and then apply the current session's
 assigned values across traits 1–63 (with a fast exit when no trait overrides exist in the
 session). Follow the existing IMAD getter and decoder: 3–36 map directly to the 17
 `Hdr` multiply/add pairs (`ScreenModifiers::hdr`, feeding eye adaptation, light glow,
@@ -600,7 +600,7 @@ Existing session-only trait lifetime is preserved, and removal must restore the
 current base/other effects rather than replay a cached grade. Authored fixtures
 exercise compiled setter calls and getter-to-setter round trips through
 actual ImageSpaceGrade and ScreenModifiers::hdr output, warm-cache updates, nonfinite
-and f32-overflow guards, removal, re-entry, lens isolation, missing runtime and fresh
+and f32-overflow guards, removal, re-entry, missing runtime and fresh
 restore.
 No native, GPU or full installed-mod acceptance follows from CPU controls.
 
@@ -615,7 +615,7 @@ apply without mutating the base record, and overlaying live trait `0` (duration)
 trait `64` (animatable) onto `data.image_modifiers[base]` for `Game::update_image_modifiers`
 timed expiry (`OnRemoveIMOD`) and `nvforever::imagespace::ScreenModifiers` (active,
 forced, and one-shot playback, `modifier_sounds` with runtime EditorID labels,
-`black_text`, `hidden_text`, and `lens_held`).
+`black_text` and `hidden_text`).
 
 ## Wave 6D-10 Live Clean-Room ImageSpace Modifier Lifecycle & Trait Baselines
 

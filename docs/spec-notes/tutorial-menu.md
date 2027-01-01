@@ -55,7 +55,8 @@ The strings are game settings that are not in the masters (the executable's defa
 - `Game::show_tutorial`: the message is a page of the tutorial menu, which opens over the
   menu that is open and remembers it (`Game::menu_under`); closing the tutorial makes that
   menu the open one again; a message already shown is not added twice; further messages
-  while it is open are more pages [hypothesis]. A message box shown meanwhile waits.
+  while it is open are more pages [hypothesis]. A message box shown meanwhile waits. A page's
+  text is the one a script gave the message, if any (`Game::message_text`, jip-records-6.md §3).
   If the engine closes the menu underneath (the Pip-Boy put away), it is forgotten.
 - MenuMode 1059 while it is open, and not 1001: it is no message box [observed: capture mh1_tutorial, save nvfstrip, 2026-10-18].
   `MenuMode 1` stays true over the Pip-Boy [hypothesis]. A second ShowTutorialMenu while it

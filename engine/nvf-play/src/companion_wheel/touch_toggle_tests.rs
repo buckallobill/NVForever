@@ -83,6 +83,7 @@ fn registered_wheel_switch_restores_independently_of_legacy_drag_preference() {
     tap(&mut restored, w, at(Command::BackUp));
     assert!(restored.world().resource::<WheelStats>().commands.is_empty());
     std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
     std::fs::remove_dir(dir).unwrap();
 }
 

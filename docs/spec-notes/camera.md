@@ -143,12 +143,15 @@ is not covered: the frames show no weapon.
   owner's video). The node goes on along the line of sight until the right hand is 3
   units ahead of the eye (`iron_sights::eye_relief`, measured while the gun is only
   held, not while a lever is worked); the sights stay on the eye's line [design].
-  (12 units until 2026-11-30.) Down the sights the arms rig zooms with the view: drawn
+  (12 units until 2026-11-30.) Where the arm would show over the gun at that distance (the
+  Caravan, Hunting, Lever-Action and Single Shotguns: a weaker zoom or sights lower over the
+  hand) the hand comes nearer the eye, or behind it, until its arm is below the view
+  (`iron_sights::grip_ahead`) [design: #10924]. Down the sights the arms rig zooms with the view: drawn
   as at the unzoomed view, the share of the way the sights are up, so the gun is
   magnified as the world is and the hand and forearm leave the frame [design: the owner,
   2026-11-30, a screenshot of the original's Cowboy Repeater down its sights, the rear
   sight ring about two fifths of the view's height with the front post inside, no hand;
-  this section's "both points of view zoom" hypothesis]. Not with a 3D scope.
+  this section's "both points of view zoom" hypothesis]. Not with a scope a code mod draws.
   Only weapons whose model has the node; the others keep the original aim
   [design: the owner, 2026-10-20, "check its nif for the sight node"]. The crosshair is
   hidden while the sights come up [design: the owner, 2026-10-20]. The switch is on the

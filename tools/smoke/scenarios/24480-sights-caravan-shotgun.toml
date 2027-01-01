@@ -1,0 +1,15 @@
+[[scenario]]
+name = "sights-caravan-shotgun"
+source = "#10924 (a player's picture: the right forearm and sleeve across the bottom of the view down the Caravan Shotgun's sights): the hand comes nearer the eye than MIN_GRIP_AHEAD where its arm would show (engine/nvforever/src/iron_sights.rs grip_ahead)"
+note = "the Caravan Shotgun equipped at 2.5 s, drawn at 4 s, Block held from 8 s; the sights 7.3 units past the eye before the fix, under 4 since (it comes up through the smaller values); screenshot at 10 s (the barrels and the front bead, no arm)"
+areas = ["combat", "camera"]
+paths = ["engine/nvforever/src/iron_sights.rs"]
+env = { RUST_LOG = "info,nvforever::player_body=debug", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT = "2:call:player:AddItem:WeapNVCaravanShotgun:1,2:call:player:AddItem:Ammo20Ga:60,2.5:call:player:EquipItem:WeapNVCaravanShotgun", NVF_PLAY_TEST_CONTROL = "4:weapon,8:aim", NVF_PLAY_TEST_SHOTS = "10:caravan_sights.png" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 12
+expect = [
+  { re = 'aim zoom: WeapNVCaravanShotgun \S+ sight FOV', label = "aiming the Caravan Shotgun zooms in" },
+  { re = 'true iron sights: the sights are on the eye', label = "aimed, the Caravan Shotgun's sights come onto the eye" },
+  { re = 'true iron sights: eye relief [1-3]\.\d units', label = "the gun is measured for its distance from the eye" },
+  { re = 'true iron sights: eye relief ([4-9]|\d\d)\.\d units', count = 0, label = "and never held so far out that the arm shows" },
+]

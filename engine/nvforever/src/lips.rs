@@ -39,6 +39,10 @@
 //!   ([`LipState::emotions_off`]); `MFG` sets morphs on a face through [`FaceMorphs`]
 //!   ([`mfg`]), its head modifiers turning the head bone as a `.lip`'s head channels do.
 //!
+//! - **What is kept.** A face's prepared shapes are kept for the next line of an actor with the
+//!   same ones ([`reuse`], within a fixed number of bytes); each speaker's clock, emotion, eyes,
+//!   shown weights and meshes are its own.
+//!
 //! One log line per response: `lip: animating <path> ...` or `lip: skipped <path>: <why>`;
 //! a `lip summary:` and a `face idle summary:` at the end. `--no-lip` turns it all off,
 //! `--no-face-idle` the faces between lines only.
@@ -46,6 +50,7 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::mesh::VertexAttributeValues;
 use bevy::prelude::*;
+use fnv_actor::facegen::Egm;
 use fnv_actor::records::FaceGen;
 use fnv_actor::tri::{label_aliases, Tri};
 use fnv_actor::Appearance;
@@ -65,6 +70,9 @@ use crate::head_look::{HeadLook, NoHeadLook};
 use crate::limbs::ActorRig;
 use crate::locomotion::Dying;
 use crate::ragdoll::Corpse;
+
+mod reuse;
+use reuse::{FaceShape, KeptShapes, SHAPE_BYTES};
 
 /// The `.lip` modifier channels applied to morphs (with every mouth shape).
 pub const DRIVEN_MODIFIERS: [&str; 14] = [
@@ -579,8 +587,9 @@ struct Moving {
     rest: Handle<Mesh>,
     /// The mesh it is drawn from while its face moves.
     mesh: Handle<Mesh>,
-    base: Vec<[f32; 3]>,
-    morphs: Vec<(usize, Displacement)>,
+    /// Shared with the other faces of the same shape ([`FaceShape`]).
+    base: Arc<Vec<[f32; 3]>>,
+    morphs: Arc<Vec<(usize, Displacement)>>,
     /// The weights its mesh was last written with (all 0: the base positions it is made
     /// with).
     shown: Weights,
@@ -683,6 +692,8 @@ pub struct LipState {
     /// The faces between lines (`--no-face-idle` turns them off).
     pub idle: bool,
     tris: HashMap<String, Option<Arc<Tri>>>,
+    /// The face shapes prepared lately.
+    kept_shapes: KeptShapes,
     faces: HashMap<u32, Face>,
     speaking: HashMap<FormId, Speaking>,
     /// (speaker, path, start) of the response last looked at per speaker, animated or
@@ -736,6 +747,7 @@ impl LipState {
             emotions_off: false,
             idle,
             tris: HashMap::new(),
+            kept_shapes: KeptShapes::new(SHAPE_BYTES),
             faces: HashMap::new(),
             speaking: HashMap::new(),
             seen: HashMap::new(),
@@ -780,42 +792,52 @@ impl LipState {
 }
 
 /// The positions of a mesh.
-fn positions(mesh: &Mesh) -> Option<Vec<[f32; 3]>> {
+fn positions(mesh: &Mesh) -> Option<&[[f32; 3]]> {
     match mesh.attribute(Mesh::ATTRIBUTE_POSITION)? {
-        VertexAttributeValues::Float32x3(p) => Some(p.clone()),
+        VertexAttributeValues::Float32x3(p) => Some(p),
         _ => None,
     }
 }
 
+/// The rest positions of a shape whose model has the vertices `cpu` (the model's, shaped by
+/// the `.egm` and coefficients of `shaping` as facegen.rs shapes them) and its morphs.
+fn face_shape(cpu: &[[f32; 3]], tri: &Tri, shaping: Option<(&Egm, &FaceGen)>) -> FaceShape {
+    let mut base = cpu.to_vec();
+    // The file's own positions (mesh vertices, then the statistical morphs' targets),
+    // shaped like the mesh, so a blink's targets follow the face.
+    let mut shaped = tri.positions.clone();
+    if let Some((egm, fg)) = shaping {
+        egm.apply(&mut base, &fg.fggs, &fg.fgga);
+        egm.apply(&mut shaped, &fg.fggs, &fg.fgga);
+    }
+    let morphs = shape_morphs(tri, Some(&shaped));
+    FaceShape { base: Arc::new(base), morphs: Arc::new(morphs) }
+}
+
 /// Set up the moving shapes of an actor: per shape with a `.tri` of its vertex count, the
-/// rest positions (the model's, shaped by the actor's `.egm` as facegen.rs shapes them)
-/// and the morphs. Returns the shapes and the number of morphs found.
+/// rest positions and the morphs ([`face_shape`], or the ones kept from an actor with the
+/// same shape) and a mesh of its own. Returns the shapes and the number of morphs found.
 fn prepare(st: &mut LipState, rig: &LipRig, world: &ActorWorld, data: &GameData, meshes: &mut Assets<Mesh>) -> (Vec<Moving>, usize) {
     let mut out = Vec::new();
     let mut count = 0;
     for s in &rig.shapes {
-        let Some(tri) = st.tri(data, &sibling(&s.model, "tri")) else { continue };
-        let Some(mut base) = positions(&s.cpu) else { continue };
-        if base.len() != tri.vertices {
-            continue;
-        }
-        // The file's own positions (mesh vertices, then the statistical morphs'
-        // targets), shaped like the mesh, so a blink's targets follow the face.
-        let mut shaped = tri.positions.clone();
-        if let Some(fg) = &rig.facegen {
-            let egm = world.facegen.lock().expect("facegen cache").egm(data, &sibling(&s.model, "egm"));
-            if let Some(egm) = egm.filter(|e| base.len() <= e.vertices) {
-                egm.apply(&mut base, &fg.fggs, &fg.fgga);
-                egm.apply(&mut shaped, &fg.fggs, &fg.fgga);
-            }
-        }
-        let morphs = shape_morphs(&tri, Some(&shaped));
+        let tri = st.tri(data, &sibling(&s.model, "tri"));
+        let Some(tri) = tri else { continue };
+        let Some(cpu) = positions(&s.cpu).filter(|p| p.len() == tri.vertices) else { continue };
+        let egm = rig.facegen.as_ref().and_then(|_| world.facegen.lock().expect("facegen cache").egm(data, &sibling(&s.model, "egm"))).filter(|e| cpu.len() <= e.vertices);
+        let shaping = egm.as_ref().zip(rig.facegen.as_ref());
+        let kept = st.kept_shapes.get(&s.cpu, &tri, shaping);
+        let FaceShape { base, morphs } = kept.unwrap_or_else(|| {
+            let made = face_shape(cpu, &tri, shaping.map(|(egm, fg)| (&**egm, fg)));
+            st.kept_shapes.keep(&s.cpu, &tri, shaping, &made);
+            made
+        });
         if morphs.is_empty() {
             continue;
         }
         let mut mesh = (*s.cpu).clone();
         mesh.asset_usage = RenderAssetUsages::MAIN_WORLD | RenderAssetUsages::RENDER_WORLD;
-        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.clone());
+        mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, base.to_vec());
         count += morphs.len();
         out.push(Moving { entity: s.entity, rest: s.rest.clone(), mesh: meshes.add(mesh), base, morphs, shown: [0.0; SLOTS] });
     }
@@ -1133,9 +1155,20 @@ fn drive(
         st.speaking.remove(&s);
     }
 
+    // A loaded Code Mod track needs a face even on silent frames. A fallback jaw
+    // only moves a face already in use.
+    let mouths = if st.enabled && st.hold.is_none() {
+        p2c.as_deref().map(|b| b.active_mouths()).unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+
+    let has_lip = |reference: u32| mouths.get(&reference).is_some_and(|mouth| mouth.has_lip);
+
     // A speaker drawn again while it speaks (its cell reloaded) gets its face back.
     for (root, actor, rig, ..) in &rigs {
-        if st.speaking.contains_key(&FormId(actor.reference)) && st.faces.get(&actor.reference).is_none_or(|f| f.root != root) {
+        let speaking = st.speaking.contains_key(&FormId(actor.reference)) || has_lip(actor.reference);
+        if speaking && st.faces.get(&actor.reference).is_none_or(|f| f.root != root) {
             ensure_face(st, &mut commands, root, actor, rig, &world, &data, &mut meshes, clock);
         }
     }
@@ -1202,9 +1235,9 @@ fn drive(
                 taken = sp.emotion_share(heard);
                 w[s] += full * taken;
             }
-        } else if let Some(jaw) = p2c.as_deref().and_then(|b| b.jaw_open(reference)) {
-            speech = jaw;
-            w[0] = jaw;
+        } else if let Some(mouth) = mouths.get(&reference) {
+            speech = mouth.weights.iter().copied().fold(0.0, f32::max);
+            w[..PHONEMES].copy_from_slice(&mouth.weights);
         }
         let far = cam.is_none_or(|c| g.translation().distance(c) > IDLE_RELEASE);
         let asks = st.enabled && face.held.is_none() && !far && morphs.is_some_and(|m| !m.is_empty());
@@ -1241,7 +1274,7 @@ fn drive(
             let v = (tv + glance.1).clamp(-EYE_LIMIT, EYE_LIMIT);
             layered_eyes(&mut w, (h, v), lids, lid_share);
         }
-        if face.held.is_none() && !st.speaking.contains_key(&FormId(reference)) && !idle_here && !asks {
+        if face.held.is_none() && !st.speaking.contains_key(&FormId(reference)) && !has_lip(reference) && !idle_here && !asks {
             gone.push(reference);
             continue;
         }
@@ -2000,6 +2033,22 @@ mod tests {
             self.faces();
         }
 
+        /// Another actor with the same head, saying nothing yet.
+        fn another(&mut self, who: FormId) -> LipShape {
+            let skel = self.app.world().get::<ActorRig>(self.root).unwrap().skel.clone();
+            let w = self.app.world_mut();
+            let entity = w.spawn(Mesh3d(self.shape.rest.clone())).id();
+            let head = w.spawn(Transform::default()).id();
+            let shape = LipShape { entity, ..self.shape.clone() };
+            let rig = ActorRig { reference: who.0, base: 0, body: 0, skeleton: String::new(), skel, nodes: vec![head], base_scale: 1.0 };
+            w.spawn((rig, LipRig { shapes: vec![shape.clone()], facegen: None }, GlobalTransform::default()));
+            shape
+        }
+
+        fn state(&self) -> &LipState {
+            self.app.world().resource::<LipState>()
+        }
+
         /// The face systems of a frame, after the voice's.
         fn faces(&mut self) {
             use bevy::ecs::system::RunSystemOnce;
@@ -2044,6 +2093,57 @@ mod tests {
     fn speaking_line() -> Lip {
         let c = |n| channel(n).unwrap();
         lip(-3, vec![frame(&[(c("Aah"), 0.6), (c("BlinkLeft"), 0.5), (c("BlinkRight"), 0.5), (c("LookLeft"), 0.15), (HEAD_PITCH, 0.06)]); 93])
+    }
+
+    #[test]
+    fn a_codemod_jaw_only_moves_a_face_kept_for_another_reason() {
+        // Text alone, then a PCM envelope standing in for a WAV without a lip file.
+        for (envelope, jaw) in [(vec![], 0.25), (vec![0.75], 0.75)] {
+            let mut t = Talker::new(&speaking_line(), false);
+            let bridge = nvf_codemods::codemod_p2c::Phase2cBridge::default();
+            t.app.insert_resource(bridge.clone());
+            bridge.push_active_voice("speaker".into(), SPEAKER.0, "Line".into(), 1.0, envelope);
+            t.faces();
+            assert!(t.app.world().resource::<LipState>().tris.is_empty(), "prepared a face");
+            assert!(test_faces::moved(&t.app).is_empty());
+
+            t.app.world_mut().resource_mut::<LipState>().idle = true;
+            t.faces();
+            assert_eq!(t.shown()[0], jaw);
+
+            t.app.world_mut().resource_mut::<LipState>().idle = false;
+            t.faces();
+            assert!(test_faces::moved(&t.app).is_empty());
+            assert_eq!(t.app.world().get::<Mesh3d>(t.shape.entity).unwrap().0, t.shape.rest);
+        }
+    }
+
+    #[test]
+    fn a_codemod_line_moves_and_releases_its_own_face_without_idle() {
+        let mut line = speaking_line();
+        line.start_frame = 3;
+        let mut t = Talker::new(&line, false);
+        let bridge = nvf_codemods::codemod_p2c::Phase2cBridge::default();
+        t.app.insert_resource(bridge.clone());
+        bridge.test_voice_lip(SPEAKER.0, line);
+        t.faces();
+        assert_eq!(t.shown(), [0.0; HEAD_MORPHS.len()]);
+        assert_eq!(test_faces::moved(&t.app), [t.shape.entity]);
+        bridge.tick_voices(0.2);
+        t.faces();
+        assert!((t.shown()[0] - 0.6).abs() < 1e-5);
+        assert!(t.shown()[1..].iter().all(|&w| w == 0.0));
+        assert!(t.head_turn() < 1e-3);
+        t.app.world_mut().resource_mut::<LipState>().enabled = false;
+        t.faces();
+        assert!(test_faces::moved(&t.app).is_empty());
+        t.app.world_mut().resource_mut::<LipState>().enabled = true;
+        t.faces();
+        assert!((t.shown()[0] - 0.6).abs() < 1e-5);
+        bridge.tick_voices(0.9);
+        t.faces();
+        assert!(test_faces::moved(&t.app).is_empty());
+        assert_eq!(t.app.world().get::<Mesh3d>(t.shape.entity).unwrap().0, t.shape.rest);
     }
 
     /// #9143: a line whose begin script opens a menu is held from its first frame on. Its
@@ -2115,6 +2215,86 @@ mod tests {
         }
         // About six blinks of 0.2 s in 20 s, the lids up between them.
         assert!((10..200).contains(&shut) && open > 900, "{shut} {open}");
+    }
+
+    /// A three-second line whose mouth opens evenly: `Aah` is 0.3 for each second said.
+    fn opening_line() -> Lip {
+        lip(0, (0..91u8).map(|i| frame(&[(channel("Aah").unwrap(), f32::from(i) / 100.0)])).collect())
+    }
+
+    /// Two actors with the same head say the same line half a second apart: they share their
+    /// prepared shape, and nothing else.
+    #[test]
+    fn two_speakers_of_one_line_move_on_their_own() {
+        const OTHER: FormId = FormId(0x0A03_6F7E);
+        let mut t = Talker::new(&opening_line(), false);
+        let other = t.another(OTHER);
+        let mouth = |t: &Talker, s: &LipShape| test_faces::offsets(&t.app, s)[0][0];
+        t.say(3.0);
+        t.steps(0.5);
+        assert_eq!(mouth(&t, &other), 0.0, "only the first one speaks");
+        let now = t.now();
+        t.voice().test_say(OTHER, LINE, now, 3.0);
+        t.steps(1.0);
+        let (first, second) = (mouth(&t, &t.shape), mouth(&t, &other));
+        assert!((first - 0.45).abs() < 0.02 && (second - 0.3).abs() < 0.02, "{first} {second}");
+        let st = t.state();
+        let (a, b) = (&st.faces[&SPEAKER.0].shapes[0], &st.faces[&OTHER.0].shapes[0]);
+        assert!(Arc::ptr_eq(&a.base, &b.base) && Arc::ptr_eq(&a.morphs, &b.morphs));
+        assert_ne!(a.mesh, b.mesh, "each is drawn from a mesh of its own");
+        // The first is interrupted: its face is let go, the other's line goes on.
+        t.voice().test_stop(SPEAKER);
+        t.steps(EASE_SECONDS + 0.05);
+        assert_eq!(mouth(&t, &t.shape), 0.0);
+        assert!(!t.state().faces.contains_key(&SPEAKER.0));
+        let going = mouth(&t, &other);
+        assert!((going - 0.36).abs() < 0.03, "{going}");
+        // It says the line again: from the start, on a new mesh at rest.
+        t.say(3.0);
+        assert!(mouth(&t, &t.shape) < 0.01);
+        t.steps(0.5);
+        let (first, second) = (mouth(&t, &t.shape), mouth(&t, &other));
+        assert!((first - 0.15).abs() < 0.02 && (second - going - 0.15).abs() < 0.03, "{first} {second}");
+        assert_eq!((t.state().animated, t.state().skipped), (3, 0));
+    }
+
+    /// A `.lip` that is broken or missing is not remembered: the next line tries it again.
+    #[test]
+    fn a_line_whose_lip_failed_is_tried_again() {
+        let good = opening_line();
+        let mut t = Talker::new(&good, false);
+        let file = t._files.path().join(fnv_voice::lip::lip_path(LINE).replace('\\', "/"));
+        let say = |t: &mut Talker| {
+            // A start of its own on the clock.
+            t.step(false);
+            t.say(3.0);
+            (t.state().animated, t.state().skipped)
+        };
+        std::fs::write(&file, b"broken").unwrap();
+        assert_eq!(say(&mut t), (0, 1), "does not decode");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(say(&mut t), (0, 2), "cannot be read");
+        assert!(test_faces::moved(&t.app).is_empty());
+        std::fs::write(&file, good.to_bytes()).unwrap();
+        assert_eq!(say(&mut t), (1, 2), "tried again");
+        t.steps(0.5);
+        assert!((t.shown()[0] - 0.15).abs() < 0.02, "{:?}", t.shown());
+    }
+
+    /// A speaker drawn some frames after its line started: its mouth takes the line up where
+    /// the sound is.
+    #[test]
+    fn a_late_speakers_mouth_joins_the_line_where_it_is() {
+        let mut t = Talker::new(&opening_line(), false);
+        let root = t.root;
+        let rig = t.app.world_mut().entity_mut(root).take::<LipRig>().unwrap();
+        t.say(3.0);
+        t.steps(1.0);
+        assert_eq!((t.state().animated, t.state().skipped), (0, 0), "still waited for");
+        t.app.world_mut().entity_mut(root).insert(rig);
+        t.step(false);
+        assert_eq!((t.state().animated, t.state().skipped), (1, 0));
+        assert!((t.shown()[0] - 0.3).abs() < 0.02, "{:?}", t.shown());
     }
 
     #[test]

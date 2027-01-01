@@ -108,8 +108,11 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   for half a second, and the body not being looted. One the guest carried stays where it was
   put down until the host's body moves: the host is not told of a carried body, so each game
   has it in its own place then. A piece shot off on the guest stays where it lies, and a body
-  in other pieces than the host's stays as it fell. One drawn dead, or drawn alive for less
-  than a second, can take the host's pose as soon as nobody is looting it.
+  in other pieces than the host's stays as it fell. A piece that has not come to rest on the
+  guest goes where the host's lies: one lost while the body was not drawn there (below), or one
+  of a body that left the guest's world in a fall. So does any piece when the host's trunk lies
+  more than 256 units from the guest's: the host has moved the body since (#10950). One drawn
+  dead, or drawn alive for less than a second, can take the host's pose as soon as nobody is looting it.
 - [design] The host's rest already includes the fall and its blow. The guest puts it back
   asleep without lifting or dropping it to fit local ground. A later hit, grab or scripted
   move can move it again. A new destination starts its own half second out of view.
@@ -117,6 +120,16 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   of. A blast strikes no one part of the body, and this engine does not throw somebody the
   blast itself kills, on the host either, so the body drops where it stood in both games. An
   NPC that a blast knocks down and does not kill is #9904.
+
+- [design] A part that comes off is told once, as it happens (`Effect::Dismember`), with its
+  gore. For a guest that joins, comes back or walks up later the parts an actor has lost are
+  also part of its state (`Value::Gone`, #11126), told once they have been gone for a second and
+  before the pose the body lies in. That guest takes them off without the gore. They are told
+  again after each change of `Value::Life`: the guest makes a revived actor whole, the host may
+  not (ResurrectActor 1). The two can come in either order, so the guest keeps the host's word
+  for the actor's present life and takes the parts off again after its own revive. The state goes
+  only where both sides have the optional feature 11126 (`features/parts-gone.wire`); an older
+  guest still sees such a body whole.
 
 ## Knockdowns that throw
 
@@ -139,13 +152,96 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
 - A throw knocks nobody down, and is not for the dead: an actor that one script pushes and
   kills (`PushActorAway`, then `KillActor`) is thrown as it dies on the host only, as before
   there was a throw to tell. Lost, or told by nobody (a host without
-  the tag), the copy falls where it stands and gets up at the host's place, as before. Where it
-  comes to rest is always the host's; the two falls may differ a little.
+  the tag), the copy falls where it stands and gets up at the host's place, as before. The two
+  falls may differ a little even so; the next section brings them together.
 - This engine gives no throw to somebody a blast kills, in single player or in co-op, so there
   is none to tell.
+
+## Where it lies (#9971)
+
+[design] The host sends the pelvis position and rotation and, when available, the chest
+rotation. Both games run their own ragdolls.
+
+| Tag | Act | What it says |
+|---|---|---|
+| 8 | lies | Position of the first ragdoll body, a person's pelvis (three `f32`), pelvis and chest rotations (a quaternion of four `i16` each, as in `repl::PoseBone`), and one byte of flags for rest (1), chest present (2), face up or down (4, 8) and left side up or down (16, 32) |
+
+29 bytes, 38 with the act's head. A place that is not finite or past 4,000,000 units, a turn
+that is no unit quaternion, both sides of a pair, a set bit nobody uses or a chest that is not
+said to be there makes the packet invalid. The extension body holds up to 1,024 bytes, so 26 of
+these go in one.
+
+- **Told.** While the body moves the host aims for 10 Hz, sending one copy with a new count
+  each time. The frame rate and replication ticks can make that 8 Hz at 32 frames/s. The
+  next sample replaces a lost one. At rest it is a state like swimming: one count for as long as
+  nothing changes, told three times at once and again every second, so a guest that comes later
+  has it too. The final sample uses the sides the host chose at the rise. A change of
+  KNOCKED goes out on that replication tick even for distant actors. Within a stream, only rest
+  samples refresh on a repeated count. The dead are told by their whole pose (`replication::corpses_out`).
+- **Steered.** A guest pulls its own falling ragdoll there ([ragdoll](../spec-notes/ragdoll.md),
+  "Steering"), from the moment it has its throw, or 0.1 s into a fall without one. What is told
+  is a little old, so it is compared with where the guest's own body was 0.1 s ago, and that gap
+  is added to where the body is now. Two equal falls have no gap.
+  [design] If the first comparison puts either trunk bone more than 0.6 rad from its
+  target, use the newest reported rotations directly for this throw. Adding the old
+  angular gap again can repeat up to 0.8 rad of a turn already made at the steering
+  limit. Position and velocity still use the same comparison. When both bones have
+  a large turn to make, the limbs share the acceleration in free flight. A new push
+  starts the comparison over. Told nothing for 0.2 s, it
+  falls on by itself. A rest sample lasts up to 4 s. Samples arriving together are spaced
+  back in time so the newest is at most 0.1 s ahead. Another shove cancels the old rest
+  target and local comparison history, keeping new movement already heard. If the push
+  arrives after the new rest, the guest ignores repeats for 0.2 s, then waits for two
+  reports of that count at least 0.2 s apart. This keeps one late copy of the retired
+  count from restoring the previous target.
+  A repeat push also ends the exemption for a body the guest carried and released.
+- **Lying in sight it is left as it lies.** Out of every camera's view for half a second, and
+  not looked through, a body more than 10 units or 15° from the host's is moved there as one
+  piece. One that lay before the guest came can be moved at once. [design] Once placed,
+  that drawn body waits out of view for later moves even across a stream restart. A whole pose takes
+  precedence and has no distance threshold. Both placements wait while the body is looted.
+  A whole pose may precede the first knockdown by up to a second. A rise clears pending
+  poses. For an NPC tracked with this tag, a later pose can also wait up to a second
+  for the knockdown. After a rise or repeat push, that copy checks an ambiguous whole
+  pose against the new resting pelvis within the same 10 units and 15°. If the track
+  disappears or the actor dies while the pose waits for that check, the guest drops it.
+  A death has its own whole pose.
+- **Getting up** [design] the guest compares its last drawn fall with the latest fresh lie
+  when the host clears KNOCKED. If either the pelvis or chest still differs by more than
+  0.6 rad in 3D, use the sides measured on the local bones. This avoids rolling the body
+  into the opposite clip after a wall or the ground stopped its turn. For a close call
+  or without a local trunk sample, the host decides. Each fills in sides the other
+  cannot tell. A later packet cannot change the clip.
+  Depending on the skeleton, the game chooses a clip by the face or the side that points up.
+  The clip starts over the local body. If the host's choice changes the clip and the clip
+  drives the pelvis, the pelvis turns from its last drawn orientation into the clip over at
+  most 0.3 s. The move to the host takes the last 60 % of the clip, when the actor rises.
+  The turn continues in the same direction across a half turn.
+  More than 256 units away horizontally or at least 48 units away vertically, it goes
+  straight to the host's place once that part of the clip starts.
+- [design] The guest logs the larger 3D trunk error at the start of steering and at
+  get-up. The get-up line also gives the horizontal distance, the signed pelvis heading
+  difference and the face chosen and last reported. The clip alignment log measures a
+  separate turn from the clip's pelvis-to-head line to the local ragdoll's.
+- **A peer without the tag** skips it. One without the lane is sent no acts. The falling copy
+  gets no steering from this tag. Whole resting poses still travel on the reliable stream.
+
+## A weapon out of the hand (#11002)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 10 | disarmed | The weapon that fell out of the living NPC's hand |
+
+- The weapon on the ground is the host's and goes as any shared drop does. This act takes the
+  one in the hand off the copy: one unit leaves the copy's inventory, with nothing placed, and
+  the hand lets go. A spare stays, and what the NPC draws next is its pose's to say.
+- Told once more 0.15 s later, as a kill is; a guest takes one of the two. Lost both times, or
+  by a guest not near the NPC, the copy keeps the weapon until its pose names another.
+- Not told for the dead, whose hands each game empties itself.
 
 ## Not covered
 
 An NPC that fights a guest away from the host (`far_combat.rs`) is not drawn on
 the host, so there is no clip to tell and its copy plays its own; and the timing within an
-automatic weapon's burst.
+automatic weapon's burst. A knocked-down body's limbs lie as they fell in each game until it is
+at rest and out of sight or begins to get up.

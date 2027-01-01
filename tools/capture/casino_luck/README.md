@@ -14,10 +14,16 @@ printed counts behind its tables are in [counts/](counts/).
 | `counts/early-bird.txt` | `analyze.py --early-bird luck_eb1.log`, 2026-12-28 |
 | `slots_rule.py` | sets the counts of slot logs beside the rule of casino-luck.md §5 |
 | `counts/slots-rule.txt` | its output for the test of the rule and for the spins it was made from, 2026-12-29 |
+| `pack_reels.py` | matches the pictures of the reels to the spins they show (Windows) |
+| `reel_pictures.py` | reads what the reels show from those pictures |
+| `slots_payouts.py` | sets the prizes of slot logs, by bet, beside the chips moved, and beside what the reels showed (slots.md §3) |
+| `counts/slots-payouts.txt` | its output for the 134,123 spins of 2026-12-29 |
 | `blackjack_rule.py` | plays the rule of casino-luck.md §6 (`--predict`) and sets the counts of blackjack logs beside it |
 | `counts/blackjack-rule.json` | what the rule gives, 1.8 million hands for each Luck and way to play |
 | `counts/blackjack-rule.txt` | the test of the rule, and the 29,700 hands counted before it, 2026-12-29 |
 | `counts/blackjack-bet-2.txt` | `analyze.py luck_bj1.log … luck_bj5.log`, 2026-12-29 |
+| `naturals.py` | what a natural pays, and that the dealer's ends the hand at the deal (blackjack.md §3) |
+| `counts/naturals.txt` | its output for the hands of 2026-12-28 to 30 |
 
 The scripts open the casino menus, press their own buttons and write down what the menus show.
 They read and patch no game program. `plans.py` gives the plans that were played, and
@@ -32,6 +38,14 @@ after each result, through xNVSE's console interface. For those of the cards the
 themselves (`shots` in a plan), or, while the game ran in the background, a small tool asked Windows
 for a picture of the game's window. The pictures hold the game's art and are
 not in the repository. Neither the plugin nor the scripts read the game's program or memory.
+
+The pictures of the reels are of 2026-12-29, at The Tops, bet 1, with the setup named below, and the window in front at
+800 x 600, where the key works: 105 spins to learn the looks from, 35 each at Luck 1, 5 and 10, then
+three batches of 3,000 (900, 900 and 1,200). In the first two batches the next spin began too soon for the
+pictures of lost spins, so only their wins count; in the third the scripts waited 24 frames
+(`hold` in a plan). `pack_reels.py` tells which spin a picture shows by the time between the key press and
+the saved file, and checks it by the chip count in the picture. `reel_pictures.py` compares each
+reel's window with the looks of the 105, and does not see the prize.
 
 ## Repeating it: Luck 1, 5 and 10
 

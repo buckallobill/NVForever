@@ -54,6 +54,11 @@ The game's folder comes from, in order:
    [Game]
    Path=F:\SteamLibrary\steamapps\common\Fallout New Vegas
    ```
+   It is written whole or not at all: beside its place as `NVForever.ini.tmp`, flushed, then
+   put in its place. The game and the launcher each hold the home's lock
+   (`.codemod-browser/lock`, `fnv_install::home_lock`) from the read to the write, so neither
+   writes over the other's change; the game writes it on a thread of its own, since the flush
+   can take seconds on a busy hard disk (`nvf_play::ini_file`, #10911) [design].
    An empty `Path=`, as in the INI the launcher makes at its first launch
    (docs/design/launcher.md), names no folder: NVForever asks, as with no INI.
 3. Otherwise NVForever asks: a welcome box, then the system's folder picker (opened at
@@ -250,7 +255,8 @@ refuses a move while the game, a benchmark or a mod install runs, and under
 
 **Copy, not move** [design]. The player chooses between copying the current home into the
 new folder and starting empty there. The copy takes every file and folder of the home
-except `cache` (it is made again and can be gigabytes) and `home-location.txt`; a file
+except `cache` (it is made again and can be gigabytes), top-level `nightly` (the AppImage's
+nightly install when it sits in the default local data folder, #9871), and `home-location.txt`; a file
 already in the new folder is kept, not replaced; folder links are not followed; every
 write passes `guard_write`. The old home is never changed or deleted, so a copy cut short
 (the launcher closed, a full disk) loses nothing: the location file is written **only

@@ -26,7 +26,7 @@
 //!
 //! [design: the multi-seat rules are NVForever's; one seat is the single table exactly.]
 
-use super::{dealer_stands, Action, Card, Event, Phase, Refusal, Rules, Shoe, Table, MAX_CARDS};
+use super::{dealer_stands, natural, Action, Card, Event, Phase, Refusal, Rules, Shoe, Table, MAX_CARDS};
 use rand_chacha::ChaCha8Rng;
 use rand_core::SeedableRng;
 
@@ -301,6 +301,13 @@ impl Shared {
             s.chips -= bet;
             s.moved = now;
         }
+        // A dealer's natural ends the round at the deal, as at the single table: every seat
+        // stands at once, a step any game at the table can follow.
+        if natural(&self.dealer) {
+            for i in dealt {
+                self.stand(i, now);
+            }
+        }
         self.advance();
         Ok(())
     }
@@ -573,8 +580,26 @@ mod tests {
         t.stack(&cards("Ah 9c Kd 7s"));
         t.deal(0, 100, 0.0).unwrap();
         assert_eq!(t.phase, Phase::Over, "nobody has a choice to make");
-        assert_eq!(outcome(&t, 0), vec![(Outcome::Blackjack, 12)]);
-        assert_eq!(t.seat_of(0).unwrap().chips, 95 + 12);
+        assert_eq!(outcome(&t, 0), vec![(Outcome::Blackjack, 13)]);
+        assert_eq!(t.seat_of(0).unwrap().chips, 95 + 13);
+    }
+
+    #[test]
+    fn a_dealers_natural_settles_every_seat_at_the_deal() {
+        // Seat 0 holds 17, seat 1 a natural of its own.
+        let mut t = two("10h Ac Kh 7s Qd As", "5h");
+        t.deal(0, 500, 0.0).unwrap();
+        assert_eq!(t.phase, Phase::Over, "nobody has a choice to make");
+        assert_eq!(t.dealer, cards("Kh As"), "no draw");
+        assert_eq!(outcome(&t, 0), vec![(Outcome::Lose, 0)]);
+        assert_eq!(outcome(&t, 1), vec![(Outcome::Push, 5)]);
+        let v = t.view();
+        for p in [0, 1] {
+            let (host, told) = (t.seat_of(p).unwrap(), v.seat(p).unwrap());
+            let stood = host.log[1..host.log.len() - 1].iter().all(|s| matches!(s, Step::Act { action: Action::Stay, .. }));
+            assert!(stood && matches!(host.log.last(), Some(Step::Settle { .. })), "stood for, then settled");
+            assert_eq!(told.table(v.rules).hands, host.table.hands, "a game that follows plays the same");
+        }
     }
 
     #[test]

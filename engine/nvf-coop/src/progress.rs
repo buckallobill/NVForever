@@ -108,7 +108,7 @@ pub enum Progress {
     /// infamy by reputation (whole points).
     KillCredit { to: u8, target: u32, target_base: u32, npc: bool, xp: u32, karma: i32, killer: bool, infamy: Vec<(u32, i32)> },
     /// A guest's own hit, for its hit and damage challenges (`weapon` 0 and `part`
-    /// `u32::MAX` for none).
+    /// `u32::MAX` for none). Part 0 with zero damage and no flags credits only a knockdown.
     HitCredit { to: u8, target: u32, weapon: u32, part: u32, dealt: u32, critical: bool, crippled: bool },
     /// `what`, for player `to` alone: the host's catch-up for a player that dropped and
     /// came back, what it would have got had it been there [design]. Never nested.
@@ -119,12 +119,24 @@ pub enum Progress {
     /// goes beside the host as before. `interior`: `cell` is an interior cell, else a
     /// worldspace. `feet` and `yaw` (radians) as [`crate::net::PlayerState`] has them.
     Spawn { found: bool, interior: bool, cell: u32, feet: [f32; 3], yaw: f32 },
+    /// The host's quest `quest` (0: none) lent or took back `count` of `item`
+    /// (`fnv_game::coop_loans::LoanNote`). `lent`: player `who` got it in its own talk, and
+    /// notes it. Else it goes back from everyone but `who`, whose script it was (0: the
+    /// host). `id` (never 0) names it: one heard again does nothing. Only to guests that
+    /// agreed to `net::features::QUEST_LOANS` ([`is_loan`]).
+    Loan { id: u64, item: u32, count: u32, quest: u32, who: u8, lent: bool },
 }
 
 const FOR_TAG: u8 = 10;
 const SPAWN_TAG: u8 = 11;
 /// A [`Progress::Reward`] with its award (12 was another layout in a test build).
 const AWARD_TAG: u8 = 13;
+const LOAN_TAG: u8 = 20;
+
+/// Whether a reliable item is a [`Progress::Loan`].
+pub(crate) fn is_loan(item: &[u8]) -> bool {
+    matches!(item, [kind::PROGRESS, LOAN_TAG, ..] | [kind::PROGRESS, FOR_TAG, _, LOAN_TAG, ..])
+}
 
 pub(crate) fn is_spawn(item: &[u8]) -> bool {
     matches!(item, [kind::PROGRESS, SPAWN_TAG, ..] | [kind::PROGRESS, FOR_TAG, _, SPAWN_TAG, ..])
@@ -402,6 +414,15 @@ fn put_progress(b: &mut Vec<u8>, what: &Progress) {
                 b.extend_from_slice(&v.to_bits().to_le_bytes());
             }
         }
+        Progress::Loan { id, item, count, quest, who, lent } => {
+            b.push(LOAN_TAG);
+            b.extend_from_slice(&id.to_le_bytes());
+            for v in [item, count, quest] {
+                b.extend_from_slice(&v.to_le_bytes());
+            }
+            b.push(*who);
+            b.push(u8::from(*lent));
+        }
         Progress::For { to, what } => {
             b.push(FOR_TAG);
             b.push(*to);
@@ -471,6 +492,13 @@ fn get_progress(r: &mut Reader) -> Option<Progress> {
                 return None;
             }
             Progress::Reward { quest, award, xp, caps }
+        }
+        LOAN_TAG => {
+            let (id, item, count, quest, who, lent) = (u64_of(r)?, r.u32()?, r.u32()?, r.u32()?, r.u8()?, flag(r)?);
+            if id == 0 || item == 0 || count == 0 {
+                return None;
+            }
+            Progress::Loan { id, item, count, quest, who, lent }
         }
         FOR_TAG => {
             let to = r.u8()?;
@@ -825,10 +853,14 @@ mod tests {
             Progress::StageResult { quest: 0x0011_76B8, stage: -1, taken: false },
             Progress::KillCredit { to: 1, target: 0x0010_4C1D, target_base: 0x0010_4C1E, npc: true, xp: 10, karma: -5, killer: true, infamy: vec![(0x0010_4C2A, 30)] },
             Progress::HitCredit { to: 2, target: 0x0010_4C1D, weapon: 0x000E_3778, part: u32::MAX, dealt: 12, critical: true, crippled: false },
+            Progress::HitCredit { to: 2, target: 3, weapon: 4, part: 0, dealt: 0, critical: false, crippled: false },
             Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 0, xp: 300, caps: 50 }) },
             Progress::For { to: 2, what: Box::new(Progress::Reward { quest: 0x0011_76B8, award: 7, xp: 300, caps: 50 }) },
             Progress::For { to: 1, what: Box::new(Progress::Spawn { found: true, interior: true, cell: 0x0010_4C2B, feet: [1.5, -2.0, 300.0], yaw: 1.25 }) },
             Progress::Spawn { found: false, interior: false, cell: 0, feet: [0.0; 3], yaw: 0.0 },
+            Progress::Loan { id: u64::MAX, item: 0x0012_0001, count: 1, quest: 0x0010_4C1E, who: 0, lent: false },
+            Progress::Loan { id: 1, item: 0x0012_0001, count: 100, quest: 0, who: 2, lent: true },
+            Progress::For { to: 2, what: Box::new(Progress::Loan { id: 2, item: 3, count: 4, quest: 5, who: 0, lent: false }) },
         ]
     }
 
@@ -879,6 +911,22 @@ mod tests {
         let mut none = reward(9).encode();
         none[6..14].fill(0);
         assert_eq!(decode(&none), None);
+    }
+
+    /// A loan's bytes, and which are not read: no number, no item, nothing to take. Only the
+    /// host sends one.
+    #[test]
+    fn a_loan_with_no_number_item_or_count_is_not_read_and_a_guest_cannot_send_it() {
+        let loan = |id, item, count| Progress::Loan { id, item, count, quest: 5, who: 1, lent: true };
+        let ok = loan(2, 3, 4).encode();
+        assert_eq!(ok, [kind::PROGRESS, 20, 2, 0, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0, 1, 1]);
+        assert!(is_loan(&ok) && is_loan(&Progress::For { to: 1, what: Box::new(loan(2, 3, 4)) }.encode()));
+        assert!(!is_loan(&Progress::Reload { stamp: 1 }.encode()));
+        for bad in [loan(0, 3, 4), loan(2, 0, 4), loan(2, 3, 0)] {
+            assert_eq!(decode(&bad.encode()), None, "{bad:?}");
+        }
+        assert!(loan(2, 3, 4).host_only());
+        assert!(matches!(HostChecks::default().judge(1, kind::PROGRESS, &ok, Instant::now()), Verdict::Drop(Reason::HostOnly)));
     }
 
     #[test]

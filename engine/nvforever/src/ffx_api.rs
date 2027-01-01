@@ -298,7 +298,7 @@ unsafe extern "system" fn device_proc_addr(device: vk::Device, name: *const std:
                 return Some(found);
             }
         }
-        // SAFETY (both): Vulkan's generic function pointer type; the library casts it to the
+        // SAFETY: Vulkan's generic function pointer type; the library casts it to the
         // command's own signature before calling.
         if DEBUG_ONLY.contains(&text.as_ref()) {
             return Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(debug_noop) });
@@ -307,6 +307,9 @@ unsafe extern "system" fn device_proc_addr(device: vk::Device, name: *const std:
         if !missing.iter().any(|m| *m == text) {
             missing.push(text.into_owned());
         }
+        // SAFETY: Vulkan's `PFN_vkVoidFunction` is a generic function-pointer slot; casting the
+        // local fallback stub relies on the existing x64 caller-cleanup assumption noted on
+        // `debug_noop` below rather than a general cross-ABI signature guarantee.
         Some(unsafe { std::mem::transmute::<unsafe extern "system" fn() -> i32, unsafe extern "system" fn()>(missing_function) })
     }))
     .unwrap_or(None)

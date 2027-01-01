@@ -1,0 +1,13 @@
+[[scenario]]
+name = "caravan-tips-write"
+source = "the Caravan table's Tips key was only in NVForever.ini once another settings row changed: here it is pressed once with no other row changed, and caravan-tips-read starts from what this run keeps"
+note = "Starts from tips off; caravan-tips-read turns them off again. After a run that stopped between the two, delete the home."
+areas = ["caravan", "settings"]
+paths = ["engine/nvf-minigames/src/caravan.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "caravan-tips-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CARAVAN = "1:seed:7,14:caps:200,15:cards:15D7A2,16:open:104C7D:15D7A2:0.25,18:help,19:match,20:accept,21:help,22:randomize,23:play,25:tips" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice", "--no-messages"]
+run_seconds = 28
+expect = [
+  { re = 'settings: caravan-tips (on|off)', count = 1, label = "the key switches the row once" },
+  "caravan: tips on",
+]

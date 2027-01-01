@@ -552,6 +552,89 @@ impl AdmitRead<'_, '_> {
     }
 }
 
+/// Whom the script of a door's base form could let through by name
+/// ([`Game::door_script_admits`]), read from its statements alone: whatever its variables
+/// hold, whatever the form lists it names hold and whatever has been destroyed. It does not
+/// change during a game, so a door it leaves out need not be asked; the script a base has
+/// can (SetScript, RemoveScript), and so can a reference's base (SetBaseForm)
+/// [engineering choice].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MayAdmit {
+    Nobody,
+    /// Nobody but these, whom its `IsActionRef` tests name.
+    Only(Vec<FormId>),
+    /// Anyone: whom it names is known only as the game stands (a variable, a form list,
+    /// `GetActionRef` compared with something, an actor's template).
+    Anyone,
+}
+
+impl MayAdmit {
+    pub fn read(data: &crate::data::GameData, base: FormId) -> MayAdmit {
+        use fnv_script::ir::Arg;
+        if data.actors.contains_key(&base) || data.leveled_actors.contains_key(&base) {
+            return MayAdmit::Anyone;
+        }
+        let Some(unit) = data.script_of_base(base).and_then(|s| data.enabled_script(s)) else { return MayAdmit::Nobody };
+        let mut names = Vec::new();
+        for b in unit.program.blocks.iter().filter(|b| b.event == event::ON_ACTIVATE) {
+            let mut calls = Vec::new();
+            calls_in(&b.body, &mut calls);
+            if !calls.iter().any(|c| c.opcode == ACTIVATE && c.on.is_none()) {
+                continue;
+            }
+            if matches!(b.params.as_deref(), Some([Arg::Ref(_), ..])) || !tests_name(unit, &b.body, &mut names) {
+                return MayAdmit::Anyone;
+            }
+        }
+        if names.is_empty() { MayAdmit::Nobody } else { MayAdmit::Only(names) }
+    }
+
+    /// Whether `actor` may be one of them.
+    pub fn covers(&self, actor: FormId) -> bool {
+        match self {
+            MayAdmit::Nobody => false,
+            MayAdmit::Only(names) => names.contains(&actor),
+            MayAdmit::Anyone => true,
+        }
+    }
+}
+
+/// Adds to `names` the forms that the conditions of `body` test the action reference
+/// against ([`AdmitRead::cond`]); `false` when they may name others too.
+fn tests_name(unit: &crate::data::Compiled, body: &[fnv_script::ir::Stmt], names: &mut Vec<FormId>) -> bool {
+    use fnv_script::ir::{Arg, Stmt, Token};
+    use fnv_script::unit::RefSlot;
+    for st in body {
+        let known = match st {
+            Stmt::If { arms, otherwise } => {
+                for t in arms.iter().flat_map(|a| &a.cond.0) {
+                    let Token::Call { call } = t else { continue };
+                    match call.opcode {
+                        GET_ACTION_REF if call.on.is_none() => return false,
+                        IS_ACTION_REF if call.on.is_none() => match call.args.first() {
+                            Some(Arg::Ref(r)) => match unit.unit.slot(*r) {
+                                Some(RefSlot::Form(f)) => names.push(FormId(f)),
+                                Some(RefSlot::Local(_)) => return false,
+                                Some(RefSlot::Unmapped(_)) | None => {}
+                            },
+                            Some(Arg::Var(_)) => return false,
+                            _ => {}
+                        },
+                        _ => {}
+                    }
+                }
+                arms.iter().all(|a| tests_name(unit, &a.body, names)) && otherwise.as_deref().is_none_or(|o| tests_name(unit, o, names))
+            }
+            Stmt::While { body, .. } | Stmt::ForEach { body, .. } => tests_name(unit, body, names),
+            _ => true,
+        };
+        if !known {
+            return false;
+        }
+    }
+    true
+}
+
 impl Game<'_> {
     /// Whether `door`'s own OnActivate block lets `actor` through by name, read from the
     /// script without running it (docs/spec-notes/doors.md §5.3, #8055): a call of
@@ -689,11 +772,11 @@ impl Game<'_> {
     /// `SetOpenState` called on a form their script names, by that form: read once from
     /// the load order's scripts ([`crate::data::GameData::scripted_by_cell`]), whatever
     /// the conditions. [`Game::trigger_opens_door_for`] reads the conditions.
-    fn door_openers(&self) -> &std::collections::HashMap<FormId, Vec<FormId>> {
+    fn door_openers(&self) -> &std::collections::BTreeMap<FormId, Vec<FormId>> {
         use fnv_script::unit::RefSlot;
         self.door_openers.get_or_init(|| {
             let mut by_script: std::collections::HashMap<FormId, Vec<FormId>> = Default::default();
-            let mut out: std::collections::HashMap<FormId, Vec<FormId>> = Default::default();
+            let mut out: std::collections::BTreeMap<FormId, Vec<FormId>> = Default::default();
             for &r in self.data.scripted_by_cell.values().flatten() {
                 let Some(script) = self.ref_script(r) else { continue };
                 let targets = by_script.entry(script).or_insert_with(|| {
@@ -760,6 +843,12 @@ impl Game<'_> {
     pub fn doors_triggers_open_for(&self, actor: FormId, among: &[u32]) -> Vec<u32> {
         let refused = self.refused_doors(actor);
         among.iter().copied().filter(|&d| !refused.contains(&d) && self.trigger_opens_door_for(actor, FormId(d))).collect()
+    }
+
+    /// The forms some placed trigger's script opens, whatever its conditions, in FormID
+    /// order: [`Game::trigger_opens_door_for`] is false for every other door.
+    pub fn trigger_opened(&self) -> impl Iterator<Item = FormId> + '_ {
+        self.door_openers().keys().copied()
     }
 
     /// Whether any placed trigger's script opens `door`, whatever its conditions.

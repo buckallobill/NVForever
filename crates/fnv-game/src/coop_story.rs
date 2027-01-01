@@ -137,6 +137,17 @@ impl CoopStory {
         self.hand_outs.push(h);
     }
 
+    /// `n` of `item` went back while the guest is still here (`crate::coop_loans`): the
+    /// newest hand-outs of it are not to be undone again.
+    pub fn returned(&mut self, item: FormId, mut n: i32) {
+        for h in self.hand_outs.iter_mut().rev().filter(|h| h.kind == HandOutKind::Item && h.item == item) {
+            let c = h.count.min(n);
+            h.count -= c;
+            n -= c;
+        }
+        self.hand_outs.retain(|h| h.kind != HandOutKind::Item || h.count > 0);
+    }
+
     /// This record with the hand-outs `earned` returns true for left out (they stay in
     /// the character), and the items among the rest turned into given items, so
     /// [`CoopStory::undo_on`] takes those back like the story's own. Notes and cards stay
@@ -243,6 +254,8 @@ impl CoopStory {
                     // Given: take it back, those units first, then any of the item.
                     let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
                     if took > 0 {
+                        // Not lent any more either (`crate::coop_loans`).
+                        crate::coop_loans::settle(&mut s.player.coop_loans.lent, crate::coop_loans::Loan { item, count: took, quest: None }, true);
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
                     }

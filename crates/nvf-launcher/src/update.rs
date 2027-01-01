@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod appimage;
-pub use appimage::{start_of, ImageFile, Start};
+pub use appimage::{came_up, start, start_of, ImageFile, Start};
 
 /// The checksum list every release carries (`.github/workflows/release.yml`, `sha256sum *`).
 pub const CHECKSUMS: &str = "SHA256SUMS.txt";

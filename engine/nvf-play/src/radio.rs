@@ -47,7 +47,8 @@
 //!   nowhere, and the station then goes back to its programme or, not broadcasting, falls
 //!   silent [documented]. A call while the station is still saying a conversation's
 //!   line is not taken [design: the NCR Emergency Radio's quest asks every ten seconds],
-//!   nor one on a disabled station ([`Radio::takes_conversation`]).
+//!   nor one on a disabled station ([`Radio::takes_conversation`]). It ends at its first
+//!   line when nobody listens, and when the station is disabled ([`conversation_stops`]).
 //! - **Silence and static**: what plays a station that is saying nothing plays the
 //!   station's own looping sound (TACT `SNAM`; Hanlon's recording has `OBJRadioStaticLP`)
 //!   [hypothesis: GECK wiki SetBroadcastState, off, "the station will play static except
@@ -424,6 +425,8 @@ struct Programme {
     wait_until: f64,
     /// Saying a conversation a script started.
     conversation: bool,
+    /// Somebody has listened to that conversation since it began.
+    heard: bool,
     /// A conversation asked for (the topic named), not yet started.
     pending: Option<Option<FormId>>,
     /// Saying nothing, in no conversation and not broadcasting: its loop (static) plays.
@@ -436,6 +439,51 @@ impl Programme {
         if quiet {
             self.on_air = None;
         }
+    }
+
+    /// Drop the conversation a script started where it is: the line on the air ends without
+    /// its end script and no line follows. A broadcasting station then begins again from
+    /// RadioHello, a silent one falls silent.
+    fn drop_conversation(&mut self, now: f64) {
+        self.on_air = None;
+        self.last = None;
+        self.conversation = false;
+        self.heard = false;
+        self.wait_until = now;
+    }
+
+    /// Why the conversation does not go on, if it does not ([`conversation_stops`]), with
+    /// somebody listening now or not. Heard once, it stays heard.
+    fn conversation_stops(&mut self, enabled: bool, listening: bool) -> Option<&'static str> {
+        if !self.conversation {
+            return None;
+        }
+        self.heard |= listening;
+        conversation_stops(enabled, self.heard)
+    }
+}
+
+/// The stations somebody listens to: those that play here (`playing`), the player's own
+/// Pip-Boy's (`own`), and on a co-op host those the guests' games play and their Pip-Boys
+/// are tuned to, whatever their sound settings (docs/spec-notes/radio.md §5).
+fn listened(playing: impl Iterator<Item = u32>, own: Option<u32>, shared: Option<&crate::coop_audio::SharedAudio>) -> BTreeSet<u32> {
+    let mut out: BTreeSet<u32> = playing.chain(own).collect();
+    if let Some(sh) = shared.filter(|s| s.on && s.host) {
+        out.extend(sh.asked.keys().chain(sh.pipboys.values()).copied());
+    }
+    out
+}
+
+/// Why a conversation a script started does not go on, if it does not: its station is
+/// disabled, or nobody has listened since the call [observed: the original, Hanlon's station,
+/// `tools/capture/radio_conversations`, 2026-12-31; docs/spec-notes/radio.md §5] (#10955).
+/// One heard and then left goes on to its end [design: the original stops it, but Hanlon's
+/// trigger asks once, and a quest waits for a late line].
+fn conversation_stops(enabled: bool, heard: bool) -> Option<&'static str> {
+    match (enabled, heard) {
+        (false, _) => Some("the station is disabled"),
+        (true, false) => Some("nobody listens"),
+        (true, true) => None,
     }
 }
 
@@ -602,8 +650,9 @@ pub struct Radio {
     pub refused: u32,
     pub conversations: u32,
     pub conversations_ignored: u32,
-    /// The Pip-Boy radio plays a station now ([`pipboy_holds_music`]). The place's music is
-    /// turned down while it does (`crate::music`, #3311).
+    /// The Pip-Boy radio plays a station now, or the Esc menu has paused it
+    /// ([`pipboy_holds_music`]). The place's music and battle music are turned down while
+    /// it does (`crate::music`, #3311).
     pub pipboy_playing: bool,
     /// The station (placed reference) the Pip-Boy last made one of its lines or songs
     /// heard on, and when (the radios' clock); cleared on retuning, switching off and a
@@ -947,9 +996,7 @@ fn speaker(sim: &SimState, places: &RadioPlaces, host: Option<&BTreeSet<u32>>, b
 impl Radio {
     /// Whether a script's StartRadioConversation on the station `base` is taken: not while
     /// every transmitter of it is disabled, so none of its lines' result scripts run
-    /// (#10215) [hypothesis: as a disabled actor starts no conversation (documented: GECK
-    /// wiki StartConversation) and a disabled station cannot be tuned to (documented:
-    /// PipBoyRadio); docs/spec-notes/radio.md §5]. The call is not kept for later. Refusals
+    /// (#10215) [observed: the original, #10955; docs/spec-notes/radio.md §5]. The call is not kept for later. Refusals
     /// are logged once until the station is enabled, as some quests ask every few seconds.
     fn takes_conversation(&mut self, sim: &SimState, places: &RadioPlaces, base: u32) -> bool {
         if places.transmitters_of(base).iter().any(|&r| enabled(sim, places, None, r)) {
@@ -1499,11 +1546,29 @@ fn play(
         }
     }
     if !held && !follows {
+        // With no sound at all, or at the poker table, the world's radios are not looked at:
+        // every station then counts as heard, so no quest waits for a line that never comes.
+        let all_heard = !settings.play || table.is_some();
+        let own = pip_station.filter(|_| pip_share.is_some()).map(|(_, b)| b);
+        let listened = listened(heard.iter().map(|h| h.1), own, shared.as_deref());
         for &st in &stations {
             let Some(sref) = speaker(&sim, &places, host_enabled, st) else { continue };
             let station_ref = FormId(sref);
             let broadcasting = with_world(rt, &mut sim, |rt| rt.game.broadcasting(station_ref));
+            let on = places.transmitters_of(st).iter().any(|&r| enabled(&sim, &places, None, r));
+            let listening = all_heard || listened.contains(&st);
             for _ in 0..8 {
+                // Before the next call is looked at: one made while nobody listened is over
+                // with its first line's begin script, so the next one is taken.
+                let p = radio.programmes.entry(st).or_default();
+                if let Some(why) = p.conversation_stops(on, listening) {
+                    p.drop_conversation(now);
+                    // Once per station and reason: the NCR Emergency Radio's quest asks
+                    // again every ten seconds.
+                    if radio.reported.insert(format!("drop {st:08X} {why}")) {
+                        info!("radio: {} drops its conversation: {why}", name(&places, st));
+                    }
+                }
                 let p = radio.programmes.entry(st).or_default();
                 if let Some(topic) = p.pending.take() {
                     if p.conversation && p.on_air.is_some() {
@@ -1524,7 +1589,9 @@ fn play(
                             Some((topic, info)) => {
                                 radio.conversations += 1;
                                 info!("radio: {} starts a conversation (StartRadioConversation)", name(&places, st));
-                                radio.programmes.entry(st).or_default().conversation = true;
+                                let p = radio.programmes.entry(st).or_default();
+                                p.conversation = true;
+                                p.heard = false;
                                 put_on_air(radio, &places, &rt.game, &sfx, &bank, &data.vfs, st, topic, info, now);
                                 continue;
                             }
@@ -1795,9 +1862,10 @@ fn play(
     });
     // The Pip-Boy plays its station for the music while one of that station's lines or
     // songs is heard (not static alone, not a line without a file, not one at no level),
-    // bridged over the gaps; not while it is held (the Esc menu, a loading screen it does
-    // not go on through), its clock standing still. Read after what no longer sounds was
-    // let go, so a line of the station tuned away from is not credited to the new one.
+    // bridged over the gaps, and the Esc menu, where it is only paused: its clock stands
+    // still, so its line is as recent as when the menu opened. Not behind a loading screen
+    // it does not go on through. Read after what no longer sounds was let go, so a line of
+    // the station tuned away from is not credited to the new one.
     let tuned = pip_station.filter(|_| pip_heard);
     // Muted outright even between lines: no sound, the Radio volume or the conversation
     // tweak at 0, or the station all static.
@@ -1828,7 +1896,8 @@ fn play(
         });
     }
     radio.pipboy_line_at = pipboy_line_seen(radio.pipboy_line_at, tuned.map(|(s, _)| s), line_gain, muted, now);
-    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), held && carried.is_none(), radio_volume, radio.pipboy_line_at, now);
+    let covered = *state.get() == PlayState::Loading && carried.is_none();
+    radio.pipboy_playing = pipboy_holds_music(tuned.map(|(s, _)| s), covered, radio_volume, radio.pipboy_line_at, now);
     for (e, sink) in &sinks {
         match (held && !(travelling && radio.is_pipboys(e)), sink.is_paused()) {
             (true, false) => sink.pause(),
@@ -2089,13 +2158,14 @@ pub fn pipboy_line_seen(last: Option<(FormId, f64)>, tuned: Option<FormId>, line
 }
 
 /// Whether the Pip-Boy radio counts as playing for the music (#3311): tuned to a station
-/// it plays (`tuned`, as for [`pipboy_line_seen`]), the Pip-Boy not held (`held`: the Esc
-/// menu, a loading screen but a travel's), the player's Radio volume above 0, and a line
-/// or song of that station heard within [`MUSIC_HOLD`] seconds (`line`, on the radios'
-/// clock `now`).
+/// it plays (`tuned`, as for [`pipboy_line_seen`]), not behind a loading screen it does
+/// not go on through (`covered`: any but a travel's), the player's Radio volume above 0,
+/// and a line or song of that station heard within [`MUSIC_HOLD`] seconds (`line`, on the
+/// radios' clock `now`). The Esc menu stops that clock, so a radio paused by it still
+/// counts, and the music does not come up for the time of the menu and a fade after it.
 /// Static alone and a station with nothing to play leave the music alone [design].
-pub fn pipboy_holds_music(tuned: Option<FormId>, held: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
-    !held && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
+pub fn pipboy_holds_music(tuned: Option<FormId>, covered: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
+    !covered && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
 }
 
 fn report(mut exit: MessageReader<AppExit>, radio: Res<Radio>, script: Res<ScriptState>, places: Option<Res<RadioPlaces>>) {
@@ -2687,6 +2757,44 @@ mod tests {
         assert!(!radio.takes_conversation(&sim, &places, signal), "and off again");
     }
 
+    /// #10955: a script's conversation nobody has listened to does not go on, nor one whose
+    /// station is disabled; what is dropped leaves nothing on the air, so the next call is
+    /// taken. One heard and then left goes on (Hanlon's trigger asks once).
+    #[test]
+    fn a_conversation_goes_on_once_it_is_heard() {
+        let started = || Programme { conversation: true, ..Default::default() };
+        assert_eq!(started().conversation_stops(true, false), Some("nobody listens"));
+        let mut left = started();
+        assert_eq!(left.conversation_stops(true, true), None);
+        assert_eq!(left.conversation_stops(true, false), None, "heard, then not");
+        assert_eq!(left.conversation_stops(false, true), Some("the station is disabled"));
+        assert_eq!(Programme::default().conversation_stops(false, false), None, "no conversation");
+        let part = Part { response: 1, path: None, stereo: None, seconds: 8.0, song: false, gain: 1.0 };
+        let mut p = Programme {
+            on_air: Some(OnAir { info: FormId(1), parts: vec![part], part: 0, started: 3.0 }),
+            last: Some(FormId(1)),
+            conversation: true,
+            ..Default::default()
+        };
+        p.drop_conversation(5.0);
+        assert!(p.on_air.is_none() && !p.conversation && !p.heard && p.last.is_none());
+        assert_eq!(p.wait_until, 5.0);
+    }
+
+    /// A co-op guest counts as a listener by what its game plays, and by its Pip-Boy's
+    /// station also with its sound off; only on the host.
+    #[test]
+    fn a_guests_pip_boy_counts_as_a_listener() {
+        let mut sh = crate::coop_audio::SharedAudio::default();
+        (sh.on, sh.host) = (true, true);
+        sh.asked.insert(3, 6.0);
+        sh.pipboys.insert(1, 4);
+        assert_eq!(listened([1].into_iter(), Some(2), Some(&sh)), BTreeSet::from([1, 2, 3, 4]));
+        sh.host = false;
+        assert_eq!(listened([1].into_iter(), None, Some(&sh)), BTreeSet::from([1]));
+        assert_eq!(listened([].into_iter(), Some(2), None), BTreeSet::from([2]));
+    }
+
     /// Play Music off silences a station's songs and leaves its talk; on changes
     /// nothing (#8455).
     #[test]
@@ -2734,7 +2842,7 @@ mod tests {
         assert!(!pipboy_holds_music(a, false, 0.0, line, 10.0));
         // Off, out of range, at the poker table: never, whatever played.
         assert!(!pipboy_holds_music(None, false, 0.5, line, 10.0));
-        // The Esc menu holds the radios and their clock: the music is let go meanwhile.
+        // A loading screen the Pip-Boy does not go on through: the music is let go.
         assert!(!pipboy_holds_music(a, true, 0.5, line, 10.0));
         // Retuned to a quiet station: the last station's line does not hold it.
         assert!(!pipboy_holds_music(b, false, 0.5, line, 10.5));

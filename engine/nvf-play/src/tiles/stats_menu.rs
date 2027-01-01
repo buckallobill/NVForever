@@ -646,6 +646,8 @@ pub struct At {
     pub device: bool,
     /// The limb hovered or chosen on Status > CND (`StatsView::aimed`).
     pub aimed: Option<usize>,
+    /// A controller is choosing among them ([`StatsView::choosing_limb`]).
+    pub choosing: bool,
 }
 
 /// What General shows beside its list, as written last. No word here comes from the hand-built
@@ -706,7 +708,11 @@ pub struct StatusShown {
     pub needs: [String; 3],
     pub hardcore: bool,
     pub no_effects: bool,
+    /// The limb hint is there: on CND with a controller (#11160).
+    pub limb_hint: bool,
+    /// The limb hint's words and key; no key: the file's own stays.
     pub switch_limbs: String,
+    pub limb_key: String,
 }
 
 /// A hint's line.
@@ -745,7 +751,9 @@ impl StatusShown {
             needs: snap.needs.map(stats::model::meter_figure),
             hardcore: snap.hardcore,
             no_effects: at.status == 2 && snap.effects.is_empty(),
-            switch_limbs: snap.switch_limbs.clone(),
+            limb_hint: at.status == 0 && words.controller,
+            switch_limbs: stats::limb_word(&snap.switch_limbs, at.choosing, words.controller),
+            limb_key: words.limb_keys[usize::from(at.choosing)].clone(),
         }
     }
 }
@@ -1022,6 +1030,14 @@ fn write_status(ui: &mut Ui, menu: TileId, st: &StatusPaths, s: &StatusShown, su
     // [observed: run07, the bag's y 114, two boxes of 52 down]: with no words it would measure
     // nothing, and the bag would stand under the wrong point. When `sSwitchLimbs` is present,
     // writing it also gives the controller-visible tile its label (#3431).
+    // Whether it shows is written here: the file asks its console flag, which is off on a PC
+    // whatever the device [observed: the file's traits; #10068 for the original with a controller].
+    if let Some(button) = st.healing {
+        ui.write_changed(button, "visible", flag(s.limb_hint));
+    }
+    if let Some(button) = st.healing.filter(|_| !s.limb_key.is_empty()) {
+        ui.write_changed(button, "_PCButtonText", Value::Str(s.limb_key.clone()));
+    }
     if let Some(words) = st.healing_text {
         if !s.switch_limbs.is_empty() {
             ui.write_changed(words, "string", Value::Str(s.switch_limbs.clone()));
@@ -1109,14 +1125,21 @@ fn write_tabs(ui: &mut Ui, p: &Paths, marked: &mut bool) {
 
 /// The marks of [`write_tabs`] on buttons and their inner rects. The status page's six are the
 /// same prefab [documented: the file's tree]: unmarked they stand twice as far down, over each other.
+/// A tile that has its mark is not written again, so a pass over marked tiles changes nothing
+/// [design: the status page's are gone over again when the tree's shape changes].
 fn mark_inner_rects(ui: &mut Ui, buttons: impl IntoIterator<Item = (TileId, Option<TileId>)>) {
+    let marked = |ui: &Ui, t: TileId, mark: &str| ui.tile(t).get(mark).is_some_and(Value::truthy);
     for (tab, inner) in buttons {
         let Some(inner) = inner else { continue };
-        ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        if !marked(ui, tab, fnv_ui::input::NO_ORIGIN) {
+            ui.set_trait(tab, fnv_ui::input::NO_ORIGIN, Value::Num(1.0));
+        }
         let mut stack = ui.tile(inner).children.clone();
         while let Some(t) = stack.pop() {
             stack.extend(ui.tile(t).children.iter().copied());
-            ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            if !marked(ui, t, layout::OWN_ALPHA) {
+                ui.set_trait(t, layout::OWN_ALPHA, Value::Num(1.0));
+            }
         }
     }
 }
@@ -1477,8 +1500,9 @@ pub(crate) struct Written {
     file_sizes: HashMap<TileId, (String, f64)>,
     /// Each file's own size in texels, zoom left out, as found ([`write_file_sizes`]).
     file_texels: HashMap<String, Option<(f64, f64)>>,
-    /// What is under the status page's buttons' inner rects is marked ([`write_tabs`]).
-    subs_marked: bool,
+    /// The tree's shape when what is under the status page's buttons' inner rects was last
+    /// marked ([`mark_inner_rects`]); none before the first time.
+    subs_marked: Option<u64>,
     /// Each list code has counted for its scroll bar, and the `_scroll_delta` the file gave it.
     counted: Vec<(TileId, f64)>,
     shown: Option<Shown>,
@@ -1565,6 +1589,10 @@ pub struct PageWords {
     pub switch_general: String,
     /// The hints' keys ([`HINT_SETTINGS`]).
     pub hint_keys: [String; 4],
+    /// The limb hint's key, and its key in the controller's limb mode ([`stats::limb_key`]).
+    pub limb_keys: [String; 2],
+    /// The hints name a controller's buttons.
+    pub controller: bool,
     /// The word before the level under the Vault Boy ([`LEVEL_WORD`]).
     pub level_word: String,
 }
@@ -1753,7 +1781,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         view.set_status_pages(if snap.hardcore { SUB_BUTTONS.len() } else { 3 });
     }
     let aimed = (tab == STATUS_TAB && view.status == 0).then(|| view.aimed()).flatten();
-    let at = At { tab, reputation: view.reputation, status: view.status, highlight: view.highlight, selected: view.selected[tab], device, aimed };
+    let at = At { tab, reputation: view.reputation, status: view.status, highlight: view.highlight, selected: view.selected[tab], device, aimed, choosing: tab == STATUS_TAB && view.choosing_limb() };
     let rows = rows_of(snap, tab, at.reputation, at.status);
     let wanted: Vec<(usize, RowKey, &str)> = rows.iter().enumerate().map(|(i, r)| (i, r.key, r.name.as_str())).collect();
     let row_parts = p.row_parts();
@@ -1856,6 +1884,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         ui.update();
         if w.layout_revision == Some(LayoutRevision::read(ui, view, tab, fonts)) {
             tiles.pieces.clone_from(&w.layout_pieces);
+            show_limb_mode(ui, &p, view, &mut tiles.pieces);
             tiles.desc_area = w.layout_desc_area;
             return Ok(p.menu);
         }
@@ -1884,9 +1913,13 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
         write_tabs(ui, &p, &mut w.tabs_marked);
         if let TabPaths::Status(st) = &p.tab {
-            if !std::mem::replace(&mut w.subs_marked, true) {
+            // Again whenever the tree's shape changed: a mod's script adds words under an inner
+            // rect after the first pass, and unmarked they take the rect's `alpha`, 0 (#10004).
+            // While the shape stands this is one comparison; a walk writes only the new tiles.
+            if w.subs_marked != Some(ui.shape()) {
                 let subs: Vec<(TileId, Option<TileId>)> = st.subs.iter().map(|&b| (b, find_named(ui, b, TAB_INNER))).collect();
                 mark_inner_rects(ui, subs);
+                w.subs_marked = Some(ui.shape());
             }
         }
         write_frame(ui, &p, device, &mut w.flat);
@@ -1971,7 +2004,7 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         let mut pieces = fonts.set_out(ui, p.menu);
         let in_sight = w.geometry.as_ref().map_or(0..w.rows.len(), |g| g.shown.clone());
         tiles.desc_area = usable(ui, &p, &w.rows, in_sight, &pieces)?;
-        if let (TabPaths::Status(st), Some(limb)) = (&p.tab, aimed) {
+        if let (TabPaths::Status(st), Some(limb), false) = (&p.tab, aimed, at.choosing) {
             append_limb_box(ui, &mut pieces, st.limbs[limb]);
         }
         tiles.pieces = pieces;
@@ -1981,6 +2014,8 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
             w.layout_pieces.clone_from(&tiles.pieces);
             w.layout_desc_area = tiles.desc_area;
         }
+        show_limb_mode(ui, &p, view, &mut tiles.pieces);
+        let w = &mut tiles.written;
         if std::mem::take(&mut w.tell) {
             info!("{}", describe(ui, &p, w));
         }
@@ -2007,6 +2042,41 @@ pub(crate) fn page(ui: &mut Ui, snap: &Snapshot, view: &mut StatsView, tab: usiz
         }
     }
     Ok(p.menu)
+}
+
+/// The body part a tile draws: the nearest of its tiles up from it (a part may hang from another),
+/// the face the head's.
+fn limb_of(ui: &Ui, st: &StatusPaths, tile: TileId) -> Option<usize> {
+    let mut at = Some(tile);
+    while let Some(t) = at {
+        if t == st.face {
+            return Some(0);
+        }
+        if let Some(i) = st.limbs.iter().position(|l| [l.picture, l.pct, l.crippled].contains(&t)) {
+            return Some(i);
+        }
+        at = ui.tile(t).parent;
+    }
+    None
+}
+
+/// The controller's limb mode on the page's pieces (#10068): the chosen part, with its bar or word
+/// (and the face on the head), as far faded as the model says, and the tabs and CND, RAD and EFF
+/// dim [observed: the reporter's video of the original]. Put on the painted pieces alone, after the
+/// layout kept for the next frames, so a fade works no size or place out again.
+fn show_limb_mode(ui: &Ui, p: &Paths, view: &StatsView, pieces: &mut [Piece]) {
+    let (TabPaths::Status(st), Some(limb), Some(ink)) = (&p.tab, view.limb, view.limb_ink()) else { return };
+    let dim = crate::pipboy::frame::DIMMED / 255.0;
+    for piece in pieces {
+        let within = |tiles: &[TileId]| tiles.iter().any(|&t| inside(ui, piece.tile, t));
+        if limb_of(ui, st, piece.tile) == Some(limb) {
+            piece.colour[3] *= ink;
+        } else if within(&p.tabs) || within(&st.subs) {
+            for c in &mut piece.colour[..3] {
+                *c *= dim;
+            }
+        }
+    }
 }
 
 /// Frame the aimed limb's condition bar (or its "Crippled" word at 0) on tile-drawn
@@ -2128,6 +2198,8 @@ fn pass(p: &mut StatsPage<'_>, late: bool) -> Option<Result<TileId, String>> {
         let rad = p.view.as_deref().is_some_and(|v| v.status == 1);
         let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: if rad { crate::pad::STATS_RAD } else { 0 } };
         words.hint_keys = std::array::from_fn(|i| crate::pad::game_hint(&setting(HINT_SETTINGS[i]), &[stats::HINT_KEY_CODES[i]], at));
+        words.limb_keys = [false, true].map(stats::limb_key);
+        words.controller = crate::pad::labels() != crate::pad::Labels::Keys;
         words.level_word = setting(LEVEL_WORD);
     }
     if p.tiles.words != words {
@@ -2187,7 +2259,7 @@ pub(crate) fn settle(mut p: StatsPage) {
 /// for its pages' keys (`crate::pad::menu_buttons`). R, E and X and the controller's A, Y and X
 /// too, for General's switch and Status's hints: the file's root binds these keys to those buttons
 /// [documented: its `_PCButton_*`], which would act twice.
-pub const HAND_BUILT_KEYS: [&str; 16] = ["W", "S", "A", "D", "R", "E", "X", "xup", "xdown", "xleft", "xright", "xbuttonlt", "xbuttonrt", "xbuttona", "xbuttony", "xbuttonx"];
+pub const HAND_BUILT_KEYS: [&str; 17] = ["W", "S", "A", "D", "R", "E", "X", "xup", "xdown", "xleft", "xright", "xbuttonlt", "xbuttonrt", "xbuttona", "xbuttony", "xbuttonx", "xbuttonb"];
 
 /// Whether the open menu is one over the Pip-Boy's pages and not one of them.
 pub fn modal_over(open: Option<u16>) -> bool {
@@ -2511,7 +2583,7 @@ pub(crate) fn feed(
     // What is under the pointer of what the hand-built page calls so (`Spot`): the limb a
     // Stimpak (or in Hardcore, a Doctor's Bag) goes on while there (`StatsView::aimed`); the
     // file's own `mouseover` boxes draw the buttons' look. An unmoved pointer on a limb does
-    // not reclaim a limb chosen by keyboard or controller (`cycle_limb` / `choose_limb`, #1898).
+    // not reclaim a limb chosen by keyboard or controller (`choose_limb`, #1898).
     let spot = under.and_then(what).and_then(|w| match w {
         StatsTile::Switch => Some(stats::Spot::Switch),
         StatsTile::Sub(i) => Some(stats::Spot::Sub(i)),
@@ -2574,7 +2646,7 @@ pub(crate) fn feed(
                     asks.write(ask);
                 }
             }
-            StatsTile::SwitchLimbs => view.cycle_limb(),
+            StatsTile::SwitchLimbs => view.click_limbs(),
             StatsTile::Limb(i) => {
                 asks.write(stats::UseHint { hint: stats::limb_click_hint(hardcore), limb: Some(i) });
             }
@@ -2634,6 +2706,59 @@ mod tests {
     include!("stats_menu/tab_swipe_tests.rs");
     use fnv_ui::input::{no_measure, By, Input, Pointer};
     use fnv_ui::MemSource;
+
+    #[test]
+    fn the_controllers_limb_mode_fades_the_part_and_dims_the_buttons_and_tabs() {
+        let (mut ui, mut t) = (tree(), status_tiles());
+        t.words.controller = true;
+        t.words.limb_keys = ["<X>".into(), "<B>".into()];
+        let s = status_snap();
+        let st = status_paths(&ui);
+        for limb in st.limbs {
+            ui.set_trait(limb.pct, "filename", Value::Str("pics\\a.dds".into()));
+        }
+        ui.set_trait(st.subs[1], "filename", Value::Str("pics\\b.dds".into()));
+        let healing = st.healing.unwrap();
+        let colour = |t: &StatsTiles, tile: TileId| t.pieces.iter().find(|p| p.tile == tile).map(|p| p.colour).unwrap();
+        run_tab(&mut ui, &s, &mut StatsView::default(), STATUS_TAB, &mut t).unwrap();
+        let before = t.pieces.clone();
+        let was = colour(&t, st.limbs[1].pct);
+        assert_eq!(text(&ui, healing, "_PCButtonText"), "<X>");
+        // Half faded, and again from the layout kept: no fade upon a fade.
+        for share in [0.5, 0.5, 1.0, 0.0] {
+            run_tab(&mut ui, &s, &mut StatsView::choosing(1, share), STATUS_TAB, &mut t).unwrap();
+            assert_eq!(colour(&t, st.limbs[1].pct)[3], was[3] * (1.0 - share), "{share}");
+            assert_eq!(colour(&t, st.limbs[0].pct), was, "the other parts stand");
+            assert!(!t.pieces.iter().any(|p| p.look == Look::Box && inside(&ui, p.tile, st.limbs[1].pct)), "no box");
+        }
+        assert_eq!((text(&ui, st.healing_text.unwrap(), "string"), text(&ui, healing, "_PCButtonText")), (stats::limb_word("", true, true), "<B>".to_string()));
+        let p = t.written.paths.unwrap();
+        let mut dimmed = 0;
+        for (now, old) in t.pieces.iter().zip(&before) {
+            let waits = p.tabs.iter().chain(&st.subs).any(|&w| inside(&ui, now.tile, w));
+            let f = if waits { crate::pipboy::frame::DIMMED / 255.0 } else { 1.0 };
+            dimmed += usize::from(waits);
+            assert_eq!(now.colour[0], old.colour[0] * f, "{}", ui.tile(now.tile).name);
+        }
+        assert!(dimmed > 0, "the fixture draws a tab or a button");
+        run_tab(&mut ui, &s, &mut StatsView::default(), STATUS_TAB, &mut t).unwrap();
+        assert_eq!(t.pieces.len(), before.len());
+        assert_eq!(colour(&t, st.limbs[1].pct), was, "all as before after B");
+    }
+
+    /// #11160: the limb hint is a controller's, and only CND's; a change of device shows at once.
+    #[test]
+    fn the_limb_hint_shows_on_cnd_with_a_controller_only() {
+        let (mut ui, mut t) = (tree(), status_tiles());
+        let healing = status_paths(&ui).healing.unwrap();
+        for (controller, status, shows) in [(false, 0, 0.0), (true, 0, 1.0), (true, 1, 0.0), (true, 0, 1.0), (false, 0, 0.0)] {
+            t.words.controller = controller;
+            let mut v = StatsView::default();
+            v.status = status;
+            run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+            assert_eq!(num(&ui, healing, "visible"), shows, "controller {controller}, sub-page {status}");
+        }
+    }
 
     /// The tab the first slice drew, which most of these tests are on.
     const PAGE: usize = 1;
@@ -3732,6 +3857,47 @@ mod tests {
         assert_eq!(tile_at(745.0, 145.0), None, "not where the two places added would be");
     }
 
+    /// [design] Words a mod's script puts under a sub-page button's inner rect after the page was
+    /// first written (#10004), in names and numbers of this test's own: they keep their own alpha
+    /// as the file's words do, a pass with nothing new changes neither the shape nor a value, and
+    /// going over marked tiles writes no trait.
+    #[test]
+    fn words_added_later_under_a_sub_buttons_inner_rect_keep_their_own_alpha() {
+        let plain = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height></hotrect>"#;
+        let nested = r#"<hotrect name="stats_RAD_button"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height>
+          <rect name="stb_text_box"><target>&true;</target><x>20</x><y>-40</y><width>18</width><height>18</height><alpha>0</alpha><text name="InnerWords"><alpha>200</alpha><string>S</string></text></rect></hotrect>"#;
+        let (mut ui, mut v, mut t) = (tree_changed(|x| x.replace(plain, nested)), view(), status_tiles());
+        let menu = run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        let alpha_of = |ui: &Ui, name: &str| layout::layout(ui, menu, &|_, _, _| (0.0, 0.0), true).iter().find(|i| ui.tile(i.tile).name == name).map(|i| i.alpha);
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        let inner = find_named(&ui, status_paths(&ui).subs[1], TAB_INNER).unwrap();
+        let inner_path = ui.path_of(inner);
+        // After the first pass, as the script does: a text, and a rect holding another.
+        let added = r#"<text name="LateWords"><alpha>180</alpha><string>T</string></text>
+          <rect name="LateBox"><image name="LatePicture"><alpha>90</alpha><width>4</width><height>4</height></image></rect>"#;
+        assert!(ui.inject_text(&MemSource::default(), &inner_path, added));
+        ui.update();
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!((alpha_of(&ui, "LateWords"), alpha_of(&ui, "LatePicture")), (Some(180.0), Some(90.0)), "their own, not the rect's 0");
+        assert_eq!(alpha_of(&ui, "InnerWords"), Some(200.0));
+        // Nothing new: the pass leaves the tree's shape and its values as they are.
+        let stands = |ui: &Ui| (ui.shape(), ui.value_gen());
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // A change of shape elsewhere goes over the buttons again, and that changes nothing.
+        ui.set_trait(menu, "_elsewhere", Value::Num(1.0));
+        let before = stands(&ui);
+        run_tab(&mut ui, &status_snap(), &mut v, STATUS_TAB, &mut t).unwrap();
+        assert_eq!(stands(&ui), before);
+        // Going over marked tiles writes no trait at all, not even the same value again.
+        let subs: Vec<(TileId, Option<TileId>)> = status_paths(&ui).subs.iter().map(|&b| (b, find_named(&ui, b, TAB_INNER))).collect();
+        assert!(subs.iter().any(|(_, inner)| inner.is_some_and(|i| !ui.tile(i).children.is_empty())), "there are tiles to go over");
+        let before = (stands(&ui), ui.trait_write_counts());
+        mark_inner_rects(&mut ui, subs);
+        assert_eq!((stands(&ui), ui.trait_write_counts()), before);
+    }
+
     /// The file works from a picture's size: written for the file it shows, its zoom in, again
     /// when the file changes; one of an atlas, or a file not found, gets none.
     #[test]
@@ -4382,7 +4548,7 @@ mod tests {
     #[test]
     fn what_is_shown_is_compared_without_a_copy_of_the_rows() {
         let s = snap();
-        let at = At { tab: PAGE, reputation: false, status: 0, highlight: false, selected: 1, device: true, aimed: None };
+        let at = At { tab: PAGE, reputation: false, status: 0, highlight: false, selected: 1, device: true, aimed: None, choosing: false };
         let none = PageWords::default();
         let shown = Shown::of(&s, at, &none);
         assert!(shown.same(&s, at, &none));
@@ -4396,7 +4562,7 @@ mod tests {
         other.special[6].name = "Other".into();
         assert!(!shown.same(&other, at, &none));
         // General's side and its key are what it shows too.
-        let at = At { tab: GENERAL_TAB, reputation: false, status: 0, highlight: false, selected: 0, device: true, aimed: None };
+        let at = At { tab: GENERAL_TAB, reputation: false, status: 0, highlight: false, selected: 0, device: true, aimed: None, choosing: false };
         let s = general_snap();
         let key = PageWords { switch_hint: "<key>".into(), ..PageWords::default() };
         let shown = Shown::of(&s, at, &key);
@@ -4596,8 +4762,8 @@ mod tests {
         // Frame 1: pointer moves onto limb 2 -> hover = Limb(2).
         app.update();
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(2));
-        // Player cycles limb with X (advances to 3 and clears hover).
-        app.world_mut().resource_mut::<StatsView>().cycle_limb();
+        // The player chooses limb 3 by its key, which clears the hover.
+        app.world_mut().resource_mut::<StatsView>().choose_limb(3);
         assert_eq!(app.world().resource::<StatsView>().aimed(), Some(3));
         // Frame 2: pointer has not moved -> feed must NOT reclaim hover back to limb 2.
         app.update();

@@ -206,7 +206,7 @@ fn draws_the_screen(label: &str) -> bool {
 /// apart is the view's projection: a directional light's shadow view is orthographic, which
 /// its key says and the pipeline's `VIEW_PROJECTION_ORTHOGRAPHIC` shader definition shows
 /// [documented: `render/light.rs`, the `light_key`; `prepass/mod.rs`]. The only cameras with
-/// a prepass here are perspective [design: main.rs `setup`, scope_view.rs's lens camera; the
+/// a prepass here are perspective [design: main.rs `setup`, codemod_render_fx.rs's cameras; the
 /// scope's orthographic cameras have none]. A point or spot light's shadow pipeline is left
 /// out of this: perspective like the camera's, the two can be one pipeline; the flashlight
 /// and the poker table's lamp are the only such casters.

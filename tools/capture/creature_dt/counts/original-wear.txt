@@ -1,0 +1,58 @@
+RUN 1.296 creaturedt wear 6.48 57.3
+JIP bIgnoreDTDRFix 0 bProjImpactDmgFix 0 bLocalizedDTDR 0
+CHECK 11.390 0 1 0 37000.0 -117160.0 4 0 1 2 50000 15 0 100 2 1 484.3
+CHECK 17.031 1 1 0 36999.0 -117158.3 4 0 1 2 50000 18 0 100 2 1 71.9
+CHECK 24.812 2 1 0 36998.3 -117160.4 4 0 1 2 50000 23 0 100 2 1 212.3
+CHECK 31.531 3 1 0 37001.2 -117161.9 4 0 1 2 50000 25 0 100 2 1 172.7
+CHECK 62.421 4 1 0 36998.0 -117160.5 4 0 1 2 50000 25 40 100 2 1 149.3
+DONE 77.953 5
+
+Giant Radscorpion worn 10: damage 60, 2 hits, 2 blows
+  pace by the game's clock, 1 gaps: average 2.29 s, median 2.29 (2.29-2.29)
+  pace in real time, 1 gaps: average 1.72 s, median 1.72 (1.72-1.72); the clock ran 1.33 times as fast
+  t 12.2 lost 45.00, DT read 15, DR 0, DT that fits 15.00, body 59.75, head 10.00
+  t 13.7 lost 45.00, DT read 15, DR 0, DT that fits 15.00, body 54.50, head 10.00, worn by 5.25 and 0.00
+
+Giant Radscorpion worn 20: damage 60, 2 hits, 2 blows
+  pace by the game's clock, 1 gaps: average 2.42 s, median 2.42 (2.42-2.42)
+  pace in real time, 1 gaps: average 1.84 s, median 1.84 (1.84-1.84); the clock ran 1.31 times as fast
+  t 19.4 lost 42.00, DT read 18, DR 0, DT that fits 18.00, body 123.70, head 20.00
+  t 21.5 lost 42.00, DT read 18, DR 0, DT that fits 18.00, body 117.40, head 20.00, worn by 6.30 and 0.00
+
+Giant Radscorpion worn 40: damage 60, 2 hits, 2 blows
+  pace by the game's clock, 1 gaps: average 2.60 s, median 2.60 (2.60-2.60)
+  pace in real time, 1 gaps: average 1.95 s, median 1.95 (1.95-1.95); the clock ran 1.33 times as fast
+  t 26.4 lost 97.00 critical, DT read 23, DR 0, DT that fits 23.00, body 251.95, head 40.00
+  t 28.2 lost 37.00, DT read 23, DR 0, DT that fits 23.00, body 243.90, head 40.00, worn by 8.05 and 0.00
+
+Giant Radscorpion wear by DT: damage 60, 14 hits, 15 blows
+  pace by the game's clock, 14 gaps: average 2.50 s, median 2.41 (1.78-3.67)
+  pace in real time, 14 gaps: average 1.86 s, median 1.80 (1.33-2.80); the clock ran 1.34 times as fast
+  only between two blows that both hit, 12 gaps: average 2.57 s
+  blows without a hit, at distance: [197]
+  t 33.0 lost 35.00, DT read 25, DR 0, DT that fits 25.00, body 641.30, head 99.90
+  t 34.8 lost 35.00, DT read 25, DR 0, DT that fits 25.00, body 633.25, head 99.90, worn by 8.05 and 0.00
+  t 36.8 lost 45.00, DT read 15, DR 0, DT that fits 15.00, body 628.00, head 99.90, worn by 5.25 and 0.00
+  t 40.1 lost 105.00 critical, DT read 15, DR 0, DT that fits 15.00, body 622.75, head 99.90, worn by 5.25 and 0.00
+  t 42.0 lost 38.00, DT read 22, DR 0, DT that fits 22.00, body 615.05, head 99.90, worn by 7.70 and 0.00
+  t 43.6 lost 38.00, DT read 22, DR 0, DT that fits 22.00, body 607.35, head 99.90, worn by 7.70 and 0.00
+  t 45.6 lost 36.00, DT read 24, DR 0, DT that fits 24.00, body 598.95, head 99.90, worn by 8.40 and 0.00
+  t 47.2 lost 36.00, DT read 24, DR 0, DT that fits 24.00, body 590.55, head 99.90, worn by 8.40 and 0.00
+  t 50.0 lost 30.00, DT read 30, DR 0, DT that fits 30.00, body 584.25, head 99.90, worn by 6.30 and 0.00
+  t 52.0 lost 30.00, DT read 30, DR 0, DT that fits 30.00, body 577.95, head 99.90, worn by 6.30 and 0.00
+  t 53.4 lost 20.00, DT read 40, DR 0, DT that fits 40.00, body 575.15, head 99.90, worn by 2.80 and 0.00
+  t 55.2 lost 20.00, DT read 40, DR 0, DT that fits 40.00, body 572.35, head 99.90, worn by 2.80 and 0.00
+  t 56.8 lost 35.00, DT read 25, DR 0, DT that fits 25.00, body 564.30, head 99.90, worn by 8.05 and 0.00
+  t 59.0 lost 35.00, DT read 25, DR 0, DT that fits 25.00, body 556.25, head 99.90, worn by 8.05 and 0.00
+
+Giant Radscorpion wear by DT, DR 40: damage 60, 8 hits, 8 blows
+  pace by the game's clock, 7 gaps: average 2.41 s, median 2.48 (1.44-2.84)
+  pace in real time, 7 gaps: average 1.78 s, median 1.81 (1.05-2.11); the clock ran 1.35 times as fast
+  t 64.8 lost 12.00, DT read 25, DR 40, DT that fits 24.00, body 641.30, head 99.90
+  t 66.6 lost 12.00, DT read 25, DR 40, DT that fits 24.00, body 633.25, head 99.90, worn by 8.05 and 0.00
+  t 68.1 lost 31.00, DT read 5, DR 40, DT that fits 5.00, body 623.10, head 99.90, worn by 10.15 and 0.00
+  t 70.1 lost 31.00, DT read 5, DR 40, DT that fits 5.00, body 612.95, head 99.90, worn by 10.15 and 0.00
+  t 72.2 lost 21.00, DT read 15, DR 40, DT that fits 15.00, body 601.40, head 99.90, worn by 11.55 and 0.00
+  t 73.4 lost 21.00, DT read 15, DR 40, DT that fits 15.00, body 589.85, head 99.90, worn by 11.55 and 0.00
+  t 75.0 lost 12.00, DT read 40, DR 40, DT that fits 24.00, body 587.05, head 99.90, worn by 2.80 and 0.00
+  t 77.3 lost 12.00, DT read 40, DR 40, DT that fits 24.00, body 584.25, head 99.90, worn by 2.80 and 0.00

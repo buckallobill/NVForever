@@ -36,7 +36,8 @@ pub struct ClimateWeather {
 #[derive(Debug, Default)]
 pub struct Jip7State {
     /// AddAmmoEffect's and RemoveAmmoEffect's lists, by ammunition (`Game::ammo_effects`).
-    pub ammo_effects: HashMap<FormId, Vec<FormId>>,
+    pub(crate) ammo_effects: HashMap<FormId, Vec<FormId>>,
+    ammo_rev: u64,
     /// ClimateAddWeatherType's and ClimateRemoveWeatherType's lists, by climate
     /// (`Game::climate_weathers`).
     pub climate_weathers: HashMap<FormId, Vec<ClimateWeather>>,
@@ -86,6 +87,39 @@ pub fn sound_level_code(label: &str) -> u8 {
 }
 
 impl Game<'_> {
+    pub(crate) fn note_ammo_change(&mut self, id: FormId) {
+        if self.data.sig(self.unclone(id)) == Some(*b"AMMO") {
+            self.other.jip7.ammo_rev = super::nvse::next_revision();
+        }
+    }
+
+    pub fn has_ammo_effect_override(&self, id: FormId) -> bool {
+        self.other.jip7.ammo_effects.contains_key(&id)
+    }
+
+    pub fn set_ammo_effects(&mut self, id: FormId, effects: Vec<FormId>) {
+        if self.other.jip7.ammo_effects.get(&id) != Some(&effects) {
+            self.other.jip7.ammo_effects.insert(id, effects);
+            self.note_ammo_change(id);
+        }
+    }
+
+    /// [design] Both stamps use the same process-wide monotonic counter.
+    pub fn ammo_stat_revision(&self) -> u64 {
+        self.field_overrides.ammo_stat_rev.max(self.other.jip7.ammo_rev)
+    }
+
+    pub fn ammo_stat_changes(&self) -> std::collections::BTreeSet<FormId> {
+        self.field_overrides.ammo_stat_keys.iter().map(|(id, _)| id)
+            .chain(self.other.jip7.ammo_effects.keys())
+            .chain(self.playable_overrides.keys())
+            .chain(self.name_overrides.keys())
+            .chain(self.clones().keys())
+            .copied()
+            .filter(|&id| self.data.sig(self.unclone(id)) == Some(*b"AMMO"))
+            .collect()
+    }
+
     /// Resolve an `AMEF` form's (or `TempCloneForm` clone's) live numeric traits
     /// (`SetAmmoEffectTraitNumeric` / `SetAmmoEffectTraitNumericAlt` over authored `DATA`).
     pub fn ammo_effect_traits(&self, effect: FormId) -> Option<AmmoEffectTraits> {

@@ -147,30 +147,129 @@ fn a_tutorial_over_rad_holds_a_through_the_frame_it_closes_in() {
 }
 
 #[test]
-fn cnd_pad_x_cycles_all_limbs_and_wraps_to_the_body() {
-    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: 0 };
-    let key = crate::pad::menu_buttons(at).iter().find(|(b, _)| *b == GamepadButton::West).unwrap().1;
+fn cnd_x_and_the_limb_hint_do_nothing_with_the_keyboard_and_mouse() {
+    // The original has them with a controller only (#11160).
+    let _labels = crate::pad::labels_at(crate::pad::Labels::Keys);
     let mut view = StatsView::default();
-    for expected in (0..6).map(Some).chain([None, Some(0)]) {
+    for limb in [None, Some(2)] {
+        view.limb = limb;
         let mut input = ButtonInput::default();
-        input.press(key);
+        input.press(KeyCode::KeyX);
         assert_eq!(keys(&input, &mut view, 0, false), None);
-        assert_eq!(view.limb, expected);
-        assert_eq!(view.aimed(), expected);
-        assert_eq!(hint_pressed(&view, model::STIMPAK, false).unwrap().limb, expected);
-        assert_eq!(hint_pressed(&view, model::DOCTORS_BAG, true).unwrap().limb, expected);
+        view.click_limbs();
+        assert_eq!((view.limb, view.choosing_limb()), (limb, false));
     }
-    // A pointer left on a limb must not mask the new choice.
+    // A digit still chooses, over the pointer on another limb.
     view.hover = Some(Spot::Limb(2));
-    view.cycle_limb();
+    view.choose_limb(3);
     assert_eq!(view.aimed(), Some(3));
-    for (tab, status) in [(0, 1), (0, 2), (1, 0), (2, 0), (3, 0), (4, 0)] {
-        let mut view = StatsView { status, ..default() };
+}
+
+#[test]
+fn a_controllers_x_goes_into_the_limbs_and_the_stick_moves_round_the_body() {
+    use KeyCode::*;
+    let _labels = crate::pad::labels_at(crate::pad::Labels::Xbox);
+    let mut view = StatsView::default();
+    let press = |view: &mut StatsView, key| {
         let mut input = ButtonInput::default();
         input.press(key);
-        keys(&input, &mut view, tab, false);
-        assert_eq!(view.limb, None);
+        keys(&input, view, 0, false)
+    };
+    // Outside the mode Down goes to RAD, as before.
+    press(&mut view, ArrowDown);
+    assert_eq!((view.status, view.choosing_limb()), (1, false));
+    press(&mut view, ArrowUp);
+    press(&mut view, KeyX);
+    assert_eq!((view.choosing_limb(), view.aimed()), (true, Some(0)), "the head first");
+    press(&mut view, KeyX);
+    assert_eq!(view.aimed(), Some(0), "X does not cycle on a controller");
+    let (head, torso, left_arm, right_arm, left_leg, right_leg) = (0, 1, 2, 3, 4, 5);
+    for (key, to) in [
+        (ArrowUp, head), (ArrowDown, torso), (ArrowRight, left_arm), (ArrowRight, left_arm), (ArrowDown, left_leg),
+        (ArrowLeft, right_leg), (ArrowUp, right_arm), (ArrowRight, torso), (ArrowUp, head),
+    ] {
+        press(&mut view, key);
+        assert_eq!((view.status, view.aimed()), (0, Some(to)), "{key:?}");
     }
+    // Every part is reached, and none leads out of the body.
+    let mut seen = std::collections::BTreeSet::from([0]);
+    for _ in 0..6 {
+        let next: Vec<usize> = seen.iter().flat_map(|&i: &usize| LIMB_STEPS[i]).collect();
+        seen.extend(next);
+    }
+    assert_eq!(seen.into_iter().collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+    // The Stimpak goes on the part, wherever a pointer was left.
+    view.hover = Some(Spot::Limb(4));
+    assert_eq!(press(&mut view, KeyS), Some(UseHint { hint: model::STIMPAK, limb: Some(head) }));
+    assert!(view.choosing_limb(), "and the mode goes on");
+    view.click_limbs();
+    assert_eq!((view.choosing_limb(), view.limb), (false, None), "its hint is B's there");
+    view.click_limbs();
+    assert!(view.choosing_limb(), "and X's outside");
+}
+
+#[test]
+fn b_leaves_the_limbs_before_the_pip_boy_and_the_tabs_wait_meanwhile() {
+    use crate::pad::{Labels, MenuKeys};
+    let _labels = crate::pad::labels_at(Labels::Xbox);
+    let mut app = App::new();
+    app.edit_schedule(Update, |s| { s.set_executor(bevy::ecs::schedule::SingleThreadedExecutor::new()); });
+    app.init_resource::<ButtonInput<KeyCode>>()
+        .init_resource::<super::super::KeysTaken>()
+        .init_resource::<crate::menu::PromptKeys>()
+        .init_resource::<crate::menu::ActiveMenu>()
+        .init_resource::<super::super::repair::PipRepair>()
+        .init_resource::<super::super::item_mod::PipItemMod>()
+        .insert_resource(Time::<()>::default())
+        .init_resource::<crate::pause::PlayClock>()
+        .init_resource::<Prepared>()
+        .insert_resource(sim_with_radaway(0))
+        .insert_resource(MenuKeys::with_back(true))
+        .insert_resource(PipBoy { page: Page::Stats, phase: super::super::Phase::Up, tabs: [0, 0, 0], ..default() })
+        .insert_resource(StatsView::default())
+        .add_message::<super::super::PipBoyInput>()
+        .add_message::<crate::menu::MenuInput>()
+        .add_message::<UseHint>()
+        .add_message::<MouseWheel>()
+        .add_systems(Update, (super::super::close_keys, super::super::keys, super::super::apply_input, prepare).chain());
+    app.update();
+    // What a press does: whether the Pip-Boy was told to close, and the page, tab, mode and limb.
+    let press = |app: &mut App, key: KeyCode| {
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(key);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        let closed = app.world_mut().resource_mut::<Messages<crate::menu::MenuInput>>().drain().count();
+        let (pip, view) = (app.world().resource::<PipBoy>(), app.world().resource::<StatsView>());
+        (closed, pip.page, pip.tab(), view.choosing_limb(), view.limb)
+    };
+    use KeyCode::*;
+    assert_eq!(press(&mut app, KeyX), (0, Page::Stats, 0, true, Some(0)));
+    for (key, limb) in [(ArrowRight, 2), (F2, 2), (F3, 2), (ArrowLeft, 1)] {
+        assert_eq!(press(&mut app, key), (0, Page::Stats, 0, true, Some(limb)), "{key:?}");
+    }
+    assert_eq!(press(&mut app, Escape), (0, Page::Stats, 0, false, None), "B: back to the body");
+    assert_eq!(press(&mut app, ArrowRight), (0, Page::Stats, 1, false, None), "the tabs again");
+    assert_eq!(press(&mut app, ArrowLeft), (0, Page::Stats, 0, false, None));
+    assert_eq!(press(&mut app, Escape).0, 1, "B again puts the Pip-Boy away");
+    // The keyboard and mouse taken up end it.
+    assert!(press(&mut app, KeyX).3);
+    let _keyboard = crate::pad::labels_at(Labels::Keys);
+    assert_eq!(press(&mut app, F13), (0, Page::Stats, 0, false, None));
+}
+
+#[test]
+fn the_chosen_part_fades_out_and_in_and_the_hint_says_body() {
+    assert_eq!((fade_step(0.0), fade_step(LIMB_FADE_SECS / 2.0), fade_step(LIMB_FADE_SECS)), (0, LIMB_FADE_STEPS, 0));
+    assert_eq!(StatsView::choosing(1, 0.5).limb_ink(), Some(0.5));
+    assert_eq!(StatsView { limb: Some(1), ..default() }.limb_ink(), None, "a limb chosen by key does not fade");
+    let own = fnv_ui::strings::shown("sSwitchLimbs").unwrap();
+    assert_eq!(limb_word(own, false, false), own);
+    assert_eq!((limb_word(own, false, true), limb_word(own, true, true)), ("Limbs".to_string(), "Body".to_string()));
+    assert_eq!(limb_word("A mod's", false, true), "A mod's", "a load order's setting wins");
+    let _labels = crate::pad::labels_at(crate::pad::Labels::Xbox);
+    assert_eq!((limb_key(false), limb_key(true)), ("X)".to_string(), "B)".to_string()));
 }
 
 #[test]
@@ -276,23 +375,30 @@ fn hardcore_use_hints_targets_selected_hurt_limb_and_refuses_unhurt_limb() {
 }
 
 #[test]
-fn cnd_draws_three_hints_in_the_existing_slots() {
+fn cnd_draws_the_limb_hint_with_a_controller_only() {
     // The page lays out in the Pip-Boy screen's own units, as `prepare` draws it (#1631).
     let _canvas = crate::interface::original_units();
-    let mut world = World::new();
-    world.run_system_once(|mut commands: Commands| {
-        let mut kit = Kit::default();
-        let mut images = Assets::<Image>::default();
-        let glyphs = crate::pad::PadGlyphs::default();
-        let mut c = Ctx::new(&mut kit, None, &mut images, None, &glyphs);
-        let s = Snapshot { switch_limbs: "Test target".into(), ..default() };
-        commands.spawn(Node::default()).with_children(|p| status(p, &mut c, &mut StatsView::default(), &s));
-    }).unwrap();
-    let mut hints: Vec<_> = world.query::<(&Spot, &Node)>().iter(&world).filter_map(|(spot, node)| {
-        if let Spot::Hint(i) = spot { Some((*i, node.top)) } else { None }
-    }).collect();
-    hints.sort_by_key(|(i, _)| *i);
+    let drawn = |labels| {
+        let _labels = crate::pad::labels_at(labels);
+        let mut world = World::new();
+        world.run_system_once(|mut commands: Commands| {
+            let mut kit = Kit::default();
+            let mut images = Assets::<Image>::default();
+            let glyphs = crate::pad::PadGlyphs::default();
+            let mut c = Ctx::new(&mut kit, None, &mut images, None, &glyphs);
+            let s = Snapshot { switch_limbs: "Test target".into(), ..default() };
+            commands.spawn(Node::default()).with_children(|p| status(p, &mut c, &mut StatsView::default(), &s));
+        }).unwrap();
+        let mut hints: Vec<_> = world.query::<(&Spot, &Node)>().iter(&world).filter_map(|(spot, node)| {
+            if let Spot::Hint(i) = spot { Some((*i, node.top)) } else { None }
+        }).collect();
+        hints.sort_by_key(|(i, _)| *i);
+        hints
+    };
+    let hints = drawn(crate::pad::Labels::Xbox);
     assert_eq!(hints.len(), 3);
+    let kept: Vec<_> = hints.iter().copied().filter(|(i, _)| *i != SWITCH_LIMBS).collect();
+    assert_eq!(drawn(crate::pad::Labels::Keys), kept, "no limb hint, the others where they were (#11160)");
     let top = |i| hints.iter().find(|(hint, _)| *hint == i).unwrap().1;
     // Spots are placed in interface units (`crate::interface::at`, a part of the view's
     // height), not pixels.

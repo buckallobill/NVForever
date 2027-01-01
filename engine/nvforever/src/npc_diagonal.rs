@@ -352,7 +352,9 @@ fn pose(nodes: &[Entity], legs: &LegRig, turn: f32, written: &mut [Option<(Quat,
     let (lower_new, upper_new) = turned_locals(parent, lower, upper_parent, upper, turn);
     for (k, (i, base, new)) in [(legs.lower, lower, lower_new), (legs.upper, upper, upper_new)].into_iter().enumerate() {
         let mut t = transforms.get_mut(nodes[i]).ok()?;
-        t.rotation = new;
+        if t.rotation != new {
+            t.rotation = new;
+        }
         written[k] = Some((base, new));
     }
     Some(())
@@ -363,7 +365,7 @@ fn give_back(nodes: &[Entity], legs: &LegRig, written: &mut [Option<(Quat, Quat)
     for (k, i) in [legs.lower, legs.upper].into_iter().enumerate() {
         let (Some((base, w)), Some(&e)) = (written[k].take(), nodes.get(i)) else { continue };
         if let Ok(mut t) = transforms.get_mut(e) {
-            if t.rotation.abs_diff_eq(w, 1e-6) {
+            if t.rotation.abs_diff_eq(w, 1e-6) && t.rotation != base {
                 t.rotation = base;
             }
         }
@@ -658,5 +660,56 @@ mod tests {
         // No legs (a robot on a wheel, a turret): nothing turns.
         let legless = skeleton(&[("Scene Root", None), ("Bip01", Some(0)), ("Bip01 NonAccum", Some(1)), ("Bip01 Spine", Some(2)), ("Bip01 Head", Some(3))]);
         assert!(leg_rig(&legless).is_err());
+    }
+
+    #[test]
+    fn pose_and_give_back_skip_marking_unchanged_transforms() {
+        use bevy::ecs::system::SystemState;
+
+        let mut world = World::new();
+        let nodes = [
+            world.spawn(Transform::IDENTITY).id(),
+            world.spawn(Transform::IDENTITY).id(),
+            world.spawn(Transform::IDENTITY).id(),
+        ];
+        let legs = LegRig { lower: 1, upper: 2, above: vec![0], between: vec![], feet: [0, 0], feet_bind: [0.0; 2] };
+        let mut written = [None; 2];
+
+        // Clear initial Added change tick so only writes from `pose` count as changed.
+        world.clear_trackers();
+        let mut state: SystemState<Query<&mut Transform>> = SystemState::new(&mut world);
+        {
+            let mut transforms = state.get_mut(&mut world).unwrap();
+            assert!(pose(&nodes, &legs, 20.0 * DEG, &mut written, &mut transforms).is_some());
+        }
+        let changed_after_first = world.query_filtered::<Entity, Changed<Transform>>().iter(&world).count();
+        assert_eq!(changed_after_first, 2, "first turn writes lower and upper bones");
+
+        // Second call with identical turn and unchanged animated base must not re-dirty Transform.
+        world.clear_trackers();
+        {
+            let mut transforms = state.get_mut(&mut world).unwrap();
+            assert!(pose(&nodes, &legs, 20.0 * DEG, &mut written, &mut transforms).is_some());
+        }
+        let changed_after_repeat = world.query_filtered::<Entity, Changed<Transform>>().iter(&world).count();
+        assert_eq!(changed_after_repeat, 0, "repeating the same turn must not mark transforms changed");
+
+        // `give_back` restores the original rotations once; when already at base, it skips writing.
+        world.clear_trackers();
+        {
+            let mut transforms = state.get_mut(&mut world).unwrap();
+            give_back(&nodes, &legs, &mut written, &mut transforms);
+        }
+        let changed_after_restore = world.query_filtered::<Entity, Changed<Transform>>().iter(&world).count();
+        assert_eq!(changed_after_restore, 2);
+
+        world.clear_trackers();
+        written = [Some((Quat::IDENTITY, Quat::IDENTITY)); 2];
+        {
+            let mut transforms = state.get_mut(&mut world).unwrap();
+            give_back(&nodes, &legs, &mut written, &mut transforms);
+        }
+        let changed_after_noop_restore = world.query_filtered::<Entity, Changed<Transform>>().iter(&world).count();
+        assert_eq!(changed_after_noop_restore, 0, "restoring an already-identical rotation must not mark changed");
     }
 }

@@ -29,6 +29,8 @@ pub const HOTRECT_FILL: &str = "_NVFHotrectFill";
 /// it and a file naming it would be read too. Only mark_zoom_scaled_texts writes it, and
 /// only under a ConditionInfo carrying the mod-only ConditionLabel runs, so no stock
 /// file, whose zoom the original does not apply (menu-xml.md T12e), can trigger scaling.
+/// With UIO installed every text's zoom counts and no mark is needed
+/// ([`Ui::text_zoom_scale`]).
 pub const ZOOM_SCALE_TEXT: &str = "_NVFZoomScaleText";
 
 /// Whether text_scale may scale this tile: it carries the engine mark above.
@@ -281,16 +283,16 @@ pub fn mark_zoom_scaled_texts(ui: &mut Ui, texts: &[TileId]) {
 }
 
 /// Resolve a marked text tile's scale from its zoom trait (100 = 1.0, non-positive or
-/// omitted = 1.0). Unmarked tiles return 1.0 whatever their zoom: stock text ignores
-/// zoom in the original (menu-xml.md T12e: the Hardcore HUD words at zoom 75 draw full
-/// size), and only the engine mark above, which no stock file triggers, opts a mod tile
-/// in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
+/// omitted = 1.0). An unmarked tile's zoom counts only with UIO installed
+/// ([`Ui::text_zoom_scale`]): without it text ignores zoom in the original (menu-xml.md
+/// T12e: the Hardcore HUD words at zoom 75 draw full size), and only the engine mark
+/// above, which no stock file triggers, opts a mod tile in. For TrueCondition's three side-by-side runs inside ConditionInfo, also clamp the
 /// group uniformly to the ConditionMeter backing width so the last glyph stays inside
 /// the meter [design].
 pub fn text_scale(ui: &Ui, id: TileId, measure: &Measure<'_>) -> f64 {
     let tile = ui.tile(id);
     if !zoom_scaled_text(tile) {
-        return 1.0;
+        return ui.text_zoom_scale(id);
     }
     let zoom = text_zoom(tile);
     let Some(parent) = tile.parent.map(|parent| ui.tile(parent)).filter(|parent| is_condition_run(tile) && parent.name.eq_ignore_ascii_case("ConditionInfo")) else {

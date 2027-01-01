@@ -1448,6 +1448,16 @@ impl Ui {
         crate::input::init_drag_traits(self, tile);
     }
 
+    /// What a text's `zoom` makes of its size: a percentage with UIO installed, whichever
+    /// file wrote it or a script over the file's, and nothing without UIO; 0 and less leave
+    /// the size as it is [observed: tools/capture/menu_text_probe.py, menu-xml.md "Text and
+    /// zoom"]. A zoom above 0 that the engine writes counts the same [hypothesis: none was
+    /// measured].
+    pub fn text_zoom_scale(&self, tile: TileId) -> f64 {
+        let zoom = self.tile(tile).get("zoom").map_or(0.0, Value::num);
+        if self.uio.installed && zoom > 0.0 && zoom.is_finite() { zoom / 100.0 } else { 1.0 }
+    }
+
     /// A template's content with its includes spliced in, so that tiles made from it
     /// later need no files.
     fn expand_includes(&mut self, src: &dyn Source, nodes: &[Node], depth: usize) -> Vec<Node> {
@@ -3069,8 +3079,9 @@ impl Ui {
         sources.clear();
         struct_deps.clear();
         let v = {
+            let start = start_value(&self.tiles[id].kind, &self.tiles[id].traits[k].name);
             let ops = self.tiles[id].traits[k].expr.as_deref().expect("checked expr.is_some()");
-            self.eval_reading(tid, ops, &mut deps, sources, Some(struct_deps))
+            self.eval_reading_from(start, tid, ops, &mut deps, sources, Some(struct_deps))
         };
         if let Some(r) = root_slot {
             self.tiles[r].root_evaluated = true;
@@ -3475,9 +3486,23 @@ impl Ui {
         ops: &[Op],
         deps: &mut u64,
         sources: &mut Vec<(TileId, u32)>,
+        struct_deps: Option<&mut Vec<StructDep>>,
+    ) -> Value {
+        self.eval_reading_from(Value::default(), me, ops, deps, sources, struct_deps)
+    }
+
+    /// [`Ui::eval_reading`] with the value the first operator works on: a trait's own
+    /// list starts at [`start_value`], a list nested in an operator at 0.
+    fn eval_reading_from(
+        &self,
+        start: Value,
+        me: TileId,
+        ops: &[Op],
+        deps: &mut u64,
+        sources: &mut Vec<(TileId, u32)>,
         mut struct_deps: Option<&mut Vec<StructDep>>,
     ) -> Value {
-        let mut acc = Value::default();
+        let mut acc = start;
         for (k, op) in ops.iter().enumerate() {
             let arg = match &op.arg {
                 Arg::None => Value::default(),
@@ -3490,10 +3515,11 @@ impl Ui {
                     // menu-xml.md §2.3; an unknown constant names no suffix) [hypothesis:
                     // the meter prefab's `_SolidMeter` and vertical_fade_line.xml's
                     // `_bottom_to_top` are `&false;`/`&true;` before the copy, and their
-                    // `_filename_0`/`_Filename_1` are the two pictures; T15a].
+                    // `_filename_0`/`_Filename_1` are the two pictures; T15a]. The three
+                    // directions by theirs (`value::named_number`).
                     let name: std::borrow::Cow<'_, str> = match (&acc, name.ends_with('_')) {
                         (Value::Num(n), true) if op.kind == OpKind::Copy => std::borrow::Cow::Owned(format!("{name}{}", *n as i64)),
-                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::sym_number) {
+                        (v, true) if op.kind == OpKind::Copy => match v.sym_name().as_deref().and_then(crate::value::named_number) {
                             Some(n) => std::borrow::Cow::Owned(format!("{name}{}", n as i64)),
                             None => std::borrow::Cow::Borrowed(name.as_str()),
                         },
@@ -3704,6 +3730,20 @@ fn integer_extra(kind: OpKind, acc: Value, arg: Value) -> Value {
         _ => None,
     };
     result.map(|value| Value::Num(f64::from(value))).unwrap_or(acc)
+}
+
+/// What a trait's operators start from when the first is no `<copy>`: the trait's default
+/// on that tile, so `<brightness><mul>0.8</mul></brightness>` on a text is 204, not 0:
+/// 255 for `alpha` and `brightness` on `<text>` and `<image>`, 0 for every other trait and
+/// on a `<rect>` [observed: tools/capture/menu_text_probe.py, menu-xml.md §4.2; other tile
+/// kinds: hypothesis].
+fn start_value(kind: &str, name: &str) -> Value {
+    let shown = kind.eq_ignore_ascii_case("text") || kind.eq_ignore_ascii_case("image");
+    if shown && (name.eq_ignore_ascii_case("alpha") || name.eq_ignore_ascii_case("brightness")) {
+        Value::Num(255.0)
+    } else {
+        Value::default()
+    }
 }
 
 fn apply(kind: OpKind, acc: Value, a: Value, me: TileId, k: usize) -> Value {

@@ -74,6 +74,9 @@ fn production_mesh_and_prepass_positions_are_invariant() {
     for extra in [
         &[][..],
         &["SKINNED"][..],
+        // The arms, the held weapon and the Pip-Boy (nvf-assets `EYE_RELATIVE_DEF`).
+        &["NVF_EYE_RELATIVE"][..],
+        &["NVF_EYE_RELATIVE", "SKINNED"][..],
         &["MORPH_TARGETS"][..],
         &["VERTEX_POSITIONS_COMPRESSED", "VERTEX_NORMALS_COMPRESSED"][..],
     ] {

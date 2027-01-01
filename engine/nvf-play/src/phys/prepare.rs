@@ -30,7 +30,7 @@ pub(super) fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-type Objects = Arc<Vec<CollisionObject>>;
+pub(super) type Objects = Arc<Vec<CollisionObject>>;
 
 /// What a model contributes: its solid collision objects, its water volumes (phantoms
 /// on the Water layer, physics.md §6.6), its animation when its sequences move a node

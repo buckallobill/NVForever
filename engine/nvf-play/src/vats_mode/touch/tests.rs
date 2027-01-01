@@ -285,7 +285,7 @@ fn actual_settings_pick_store_reload_preserves_each_mode_and_unrelated_entry_pre
         crate::settings::apply_stored(reload.world_mut());
         assert_eq!(reload.world().resource::<State>().mode().name(), name);
     }
-    std::fs::remove_file(file).unwrap(); std::fs::remove_dir(directory).unwrap();
+    std::fs::remove_file(file).unwrap(); std::fs::remove_dir_all(directory.join(fnv_install::home_lock::LOCK_DIR)).unwrap(); std::fs::remove_dir(directory).unwrap();
 }
 
 #[test]

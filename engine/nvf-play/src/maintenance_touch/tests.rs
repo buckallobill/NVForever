@@ -141,7 +141,7 @@ fn actual_donor_consumer_selects_then_confirms_once_and_cancel_preserves_units()
 fn actual_mod_consumer_installs_and_removes_one_and_rejects_stale_inventory() {
     for native_configuration in [false, true] {
         let mut app = fixture(true, native_configuration);
-        tap(&mut app, 10, Action::Select(1)); assert_eq!(count(&app, MOD), 2);
+        tap(&mut app, 10, Action::Select(0)); assert_eq!(count(&app, MOD), 2);
         raw_tap(&mut app, 11, Action::Confirm); raw_tap(&mut app, 12, Action::Confirm); app.update();
         assert_eq!(count(&app, MOD), 1);
         assert_eq!(app.world().resource::<item_mod::PipItemMod>().0.as_ref().unwrap().offer.extra.mods, 1);
@@ -149,7 +149,7 @@ fn actual_mod_consumer_installs_and_removes_one_and_rejects_stale_inventory() {
         assert_eq!(count(&app, MOD), 2);
         assert_eq!(app.world().resource::<item_mod::PipItemMod>().0.as_ref().unwrap().offer.extra.mods, 0);
         tap(&mut app, 14, Action::Cancel); assert_eq!(count(&app, MOD), 2);
-        let mut stale = fixture(true, native_configuration); tap(&mut stale, 15, Action::Select(1));
+        let mut stale = fixture(true, native_configuration); tap(&mut stale, 15, Action::Select(0));
         raw_tap(&mut stale, 16, Action::Confirm);
         assert_eq!(stale.world_mut().resource_mut::<SimState>().world.inventory_mut(FormId::PLAYER_REF).unwrap().remove(MOD, 2), 2);
         stale.update();

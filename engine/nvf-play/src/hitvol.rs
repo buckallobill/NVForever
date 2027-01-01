@@ -248,6 +248,17 @@ impl ActorParts {
     pub fn data_of(&self, form_id: u32) -> Option<FormId> {
         self.by_ref.get(&form_id).map(|p| p.data)
     }
+
+    /// The weapon left `actor`'s hand (it broke, or was knocked out of it). The parts are
+    /// as drawn last frame, so without this the rest of the frame's hits on the weapon, a
+    /// shotgun's other pellets, find it still held and the rules give the actor another
+    /// one (#10999). The renderer publishes the redrawn hand at the end of the frame.
+    pub fn weapon_left(&mut self, actor: FormId) {
+        if let Some(p) = self.by_ref.get_mut(&actor.0) {
+            p.weapon = None;
+            p.segments.retain(|s| s.part != WEAPON_PART);
+        }
+    }
 }
 
 /// A body part capsule's radius as a share of the actor's size [design: about a human's

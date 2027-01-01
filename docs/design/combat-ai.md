@@ -2747,11 +2747,31 @@ Combat is not a parity target; the rules are **[design]** unless tagged. Rules:
   not fleeing, not on furniture, whose package does not continue during combat: an NPC,
   or a Super Mutant creature (CREA type 4, the creatures whose skeleton has the people's
   weapon stances, `outfits.rs`). Animals, insects, robots and ghouls do not.
-  A companion is an NPC here like any other: the owner's request made no exception. That
-  an actor in the original looks for a better weapon in the middle of a fight is
-  [documented: GECK wiki, SetNoWeaponSearch]; whether its companions do, and whether they
-  take ammunition from bodies (#10132), is not known (observer check
-  10132-companion-weapon-pickup).
+- **Companions keep their own weapon** (owner 2027-01-01, #10132) [design]. A teammate of
+  the player (`Game::is_teammate`) that holds a usable weapon does not go for a better one,
+  on the ground or on a body, whatever its damage. With none (it broke, fell out of a
+  crippled arm) it takes the best it carries, and only without that looks round as others
+  do; it takes no ammunition from a body even then, only from the ground or a container.
+  Given a weapon on its way to another, it gives the fetch up. Everybody else keeps the
+  rules below.
+- **The original** keeps to its weapon more than this does, for everybody [observed:
+  2026-12-30, base game, 60 s a try, a Brush Gun with its ammunition as the better weapon,
+  #10132]:
+
+  | Who, in a fight | took it from the ground | took it from a body |
+  |---|---|---|
+  | Raul, a teammate, armed | 0 of 2 | 0 of 2 |
+  | Raul, teammate flag off, armed | 0 of 3 | 0 of 3 |
+  | an ordinary person, armed | 0 of 3 | 0 of 3 |
+  | an ordinary person, unarmed | 1 of 1 | 1 of 1 |
+  | Raul, flag off, unarmed | 1 of 1 | no valid try |
+
+  The one who took it from the body moved the ammunition, all 40 rounds, and did not copy
+  it. Raul took none for his own gun from a body (0 of 2). One pair of guns and few tries;
+  an unarmed teammate could not be set up. An actor there does look for a better weapon
+  in the middle of a fight by the GECK wiki (SetNoWeaponSearch) [documented]; when is not
+  known. That everybody else here goes for a clearly better one, and that ammunition is
+  copied, are the owner's rules of 2026-10-25, not the original's.
 - **The rank of a weapon** for an actor (`Game::weapon_rank`), compared in this order:
   1. its class is the actor's: ranged (Guns, Energy Weapons, Big Guns, Explosives) for an
      NPC whose best ranged skill is at least its best melee skill (Melee Weapons,
@@ -2855,8 +2875,11 @@ anywhere; a gun with no rounds is left; the weapon held is kept over other carri
 until lost; a cornered incinerator user takes up its knife, and with nothing else its
 fists until the target is clear or the fight ends, #2745; a knife fighter with its target
 beside it does not go for a better axe a floor below, an unarmed one does, a weapon only
-1.1 times as good is left, and a fetch is given up when the target comes near, #7228);
-smoke `combat-npc-rearm`. Observed 2026-10-25: Violet, stripped of her items,
+1.1 times as good is left, and a fetch is given up when the target comes near,
+#7228; a teammate keeps its knife beside a better axe and leaves a body's rounds, another
+fighter takes both, #10132);
+smoke `combat-npc-rearm`, `combat-companion-keeps-weapon` and, the same without the
+teammate flag, `combat-npc-better-gun`. Observed 2026-10-25: Violet, stripped of her items,
 ran 1,638 units, copied a 5.56mm round from a placed `LootAmmoBox556mm` (nearer than the
 box laid for her), picked up the service rifle and fired with it; in `battle-ncr-fiends`
 seven fetches, none given up, and Cook-Cook kept his Incinerator.

@@ -43,6 +43,15 @@ queue. A UI-only change needs no wire declaration. Keep actual dependencies
   Story wait (6240, revision 1) carries the host's NPC (u32) and one guest ID
   byte per far player, at most five. An empty body clears the offer. Without
   agreement the scene is unchanged and no teleport is offered.
+  Spatial subtitles (10723, revision 1) use one complete host snapshot
+  when agreed and at least one line needs extra data. It has the kind 17
+  sequence (u32), count (u8, at most 24) and 23-byte records, each followed
+  by a u32 activator reference (zero for the speaker, 0xFFFFFFFF for an
+  unshared activator) and a u8 in-range subtitle override (0 or 1). The body
+  is at most 677 bytes. Both encodings share the host-only guard and sequence.
+  Other snapshots, including clears and unnegotiated links, use kind 17.
+  A guest cannot place an unshared activator. It skips spatial sound and
+  spatial text there, retaining announcements and 2D playback.
 * **Required.** Use for any change that must agree across the lobby, including
   authoritative item transfers or incompatible reliable records. Both builds
   must declare the same required ID and revision. This permits independent PRs
@@ -195,6 +204,13 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
 - Not a bit of the player's state: an older build refuses a whole state with a bit it does not
   know. Where the lane was not agreed, the player counts as not cloaked, as before.
 
+## Hits on held weapons (#11002)
+
+[design] Optional feature 11002 revision 1 (`features/weapon-hits.wire`). It has no lane of its
+own: with it the host takes a hit whose location is `HitView::WEAPON` (coop-social.md, "A
+guest's hit on the host's world"). To a host without it a guest sends none, and that weapon
+takes no harm from the guest.
+
 ## Writes
 
 - Co-op writes through `fnv_install::guard_write` first, in the home (`fnv_install::EngineHome`):
@@ -254,3 +270,20 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
 - The angles go only to guests that agreed to the feature; the others get the same blast
   without them (`Session::send_reliable`), as with the award number of feature 8652. A guest
   sends none: only its own player's blasts leave its game, and no script placed those.
+
+## A guest's items through the traps (`#10904` optional feature `10904`) [design]
+
+- `engine/nvf-coop/features/item-crossings.wire` (`10904 1 optional`): one more message of
+  the reliable trap item (`nvf_coop::repl::Trap::Crossed`, tag 6): the trap's reference and
+  the item's, each `u32`, neither 0 nor the same. Guest to host only.
+- The guest sends it when an item it dropped, carries or has just let go of comes into the
+  volume of a trap's model in its game, at most once a second for a trap and an item. A drop
+  is named by the number the host gave it, so one that falls through a trap goes to the host
+  at once, not when it lies still, and the message follows the host's answer.
+- The host takes it for an item and a trap loaded in the guest's space, the guest and the
+  item within 2,048 units of the trap (`coop::checks::crossed`), when the reference named
+  has a trap's volume. The item then enters the trap once, unless the host's own copy came
+  into it within the last second.
+- **An older peer.** The feature is optional, so both still play together. A guest with an
+  older host sends nothing and its drops go when at rest; a host with an older guest hears
+  nothing. Either way it is as before: a guest's item through a tripwire sets nothing off.

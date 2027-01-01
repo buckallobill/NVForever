@@ -484,12 +484,16 @@ impl Game<'_> {
             return;
         }
         let who: Vec<CharacterId> = to.iter().filter_map(|a| self.coop_joint_guests.get(a)).map(|j| j.character).filter(|c| *c != 0).collect();
+        let prior: Vec<i32> = self.quests.get(&q).map(|s| s.stages_done.iter().copied().filter(|s| *s != stage).collect()).unwrap_or_default();
+        let mut offer = StageOffer { quest: q, stage, prior, line: self.coop_line, to };
+        if !self.scripted_offer(&mut offer, &who) {
+            return;
+        }
         // Nobody here (a sharing player away): no presence line for the stage.
         if !who.is_empty() {
             self.coop_presence.stages.entry(q).or_default().entry(stage).or_default().extend(who);
         }
-        let prior: Vec<i32> = self.quests.get(&q).map(|s| s.stages_done.iter().copied().filter(|s| *s != stage).collect()).unwrap_or_default();
-        self.coop_joint_out.push(StageOffer { quest: q, stage, prior, line: self.coop_line, to });
+        self.coop_joint_out.push(offer);
     }
 
     /// The host's stage offers since the last call, for the engine to send.
@@ -584,6 +588,7 @@ impl Game<'_> {
         }
         self.coop_replaying = false;
         self.player.claims.live.clear();
+        self.player.coop_loans.back.clear();
         lines
     }
 

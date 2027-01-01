@@ -11,7 +11,7 @@ anything solid, and the water type names an actor effect, the crosshair offers D
 the name "Water" [design: our own word; a water type's FULL is not shown because several
 are leftover test names such as "TestGrantWater"]. Drinking applies the water type's
 effect as at a sink. An item floating above the surface or standing in front of it keeps
-the crosshair; one sunk under it yields to the water [hypothesis]. With the eye under the
+the crosshair, and since #10996 so does one sunk under it [observed: activators.md §9.1]. With the eye under the
 surface no drink is offered; wading, or swimming with the head above water, it is
 [hypothesis].
 
@@ -21,8 +21,6 @@ In the original:
   verb, word for word (screenshot);
 - whether the drink is offered while standing in the water (wading), while swimming
   with the head above it, and looking up at it from under the surface;
-- an item lying on the bottom of shallow water (a bottle dropped in a trough): whether
-  the crosshair takes the item or the water;
 - whether the water's effect (health, rads, H2O with Hardcore) applies once per press as
   at a sink.
 

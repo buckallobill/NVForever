@@ -15,6 +15,7 @@ pub(super) const ITEM_USE: u32 = 7758;
 pub(super) const SCENE_CLONES: u32 = 9437;
 pub(super) const SNEAK: u32 = 8176;
 pub(super) const CHAT: u32 = 8124;
+pub(super) const MECHANISMS: u32 = 9023;
 /// Listen to Conversation (#5218). A peer without it is told nothing of it: it is no
 /// listener and nobody listens to it.
 pub(super) const LISTEN: u32 = 5218;
@@ -29,6 +30,9 @@ pub(super) const REWARD_EARLY: u32 = 8652;
 const VATS_STYLE_LOCK: u32 = 5257;
 /// What an attack or a reload was (#6398, [`crate::acts`]). A peer without it plays plain ones.
 pub(super) const ACTS: u32 = 6398;
+/// What the host's quests lend and take back ([`crate::progress::Progress::Loan`],
+/// #10934). A guest without it keeps what it was lent, as before.
+pub(super) const QUEST_LOANS: u32 = 10934;
 /// The host's actors' stealth fields and script shaders (#9147, [`crate::stealth`]): host to
 /// guest only. A guest without it draws them from its own game, as before.
 pub(super) const STEALTH: u32 = 9147;
@@ -47,9 +51,28 @@ pub(super) const BLAST_TURN: u32 = 10059;
 /// the key's FormID on the lane, guest to host only. A host without it is sent the plain
 /// [`super::Msg::Unlock`], as before, which it refuses for a lock only its key opens.
 pub(super) const KEY_UNLOCK: u32 = 10433;
+/// Revision 2 sends the owner's key as well as its level and locked flag.
+/// Without agreement, each door carries its effective lock and absence means unlock.
+pub(super) const OWN_LOCKS: u32 = 10695;
+/// Host NPC speech with a talking activator or an in-range subtitle override (#10723).
+pub(super) const LINE_SOURCES: u32 = 10723;
+/// The host's barter settings in the last part of a vendor's stock (#10692,
+/// [`crate::vendor::BarterTerms`]), host to guest only. A guest without it gets the stock
+/// alone and prices it by its own settings, as before.
+pub(super) const VENDOR_TERMS: u32 = 10692;
 /// Which players are cloaked (#10905, [`crate::cloak`]), both ways. A peer without it is told
 /// of none and tells none: its player is measured and drawn as not cloaked, as before.
 pub(super) const CLOAK: u32 = 10905;
+/// A guest's hit on the weapon an NPC holds ([`super::HitView::WEAPON`], #11002), guest to host
+/// only. A host without it is sent none: that weapon takes no harm from the guest.
+pub(super) const WEAPON_HITS: u32 = 11002;
+/// A guest's item through a trap's volume (#10904): [`crate::repl::Trap::Crossed`], guest to
+/// host only. Neither side sends it without the feature: a guest's item then sets off no
+/// tripwire, as before.
+pub(super) const CROSSINGS: u32 = 10904;
+/// The body parts an actor has lost, as state ([`crate::repl::Value::Gone`], #11126), host to
+/// guest. A guest without it hears of a part only as it comes off, as before.
+pub(super) const PARTS_GONE: u32 = 11126;
 const LIMIT: usize = 128;
 const LOCAL: &[Feature] = include!(concat!(env!("OUT_DIR"), "/features.rs"));
 const _: () = assert!(LOCAL.len() <= LIMIT);
@@ -67,6 +90,7 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         6009 => Some("Shared Scene Skip"),
         STORY_WAIT => Some("Story Wait"),
         6382 => Some("Destroyed Doors"),
+        6396 => Some("Shared Vendors"),
         ACTS => Some("Attack and Reload Animations"),
         6661 => Some("Code Mod Sync"),
         7447 => Some("Shared Faction Standing"),
@@ -86,22 +110,30 @@ pub fn feature_name(id: u32) -> Option<&'static str> {
         7779 => Some("Perk Triggers"),
         8119 => Some("Friendly Fire Effects"),
         8120 => Some("Quest Log Sync"),
+        WEAPON_HITS => Some("Hits on Held Weapons"),
         PARTY_GUEST_MENU => Some("Party Guest Menu"),
         SCENE_CLONES => Some("Temporary Scene Clones"),
         CHAT => Some("Co-op Chat"),
+        MECHANISMS => Some("Shared Mechanisms"),
         8167 => Some("Party Host Busy"),
         RADIO_SYNC => Some("Radio Sync"),
         PARTY_BOX_VARS => Some("Party Box Numbers"),
         10012 => Some("Guest Quest Tools"),
         REWARD_EARLY => Some("Early Quest Rewards"),
         VATS_STYLE_LOCK => Some("V.A.T.S. Style Lock"),
+        QUEST_LOANS => Some("Quest Loans"),
         SNEAK => Some("Guest Sneak"),
         STEALTH => Some("Stealth Fields"),
         LOCKOUT => Some("Terminal Lockout"),
         OUT_COLD => Some("Out-Cold Actors"),
         BLAST_TURN => Some("Placed Explosion Turn"),
         KEY_UNLOCK => Some("Key Unlocks"),
+        OWN_LOCKS => Some("Reference Lock Ownership"),
+        LINE_SOURCES => Some("Spatial Subtitles"),
+        VENDOR_TERMS => Some("Vendor Price Settings"),
         CLOAK => Some("Player Cloaks"),
+        PARTS_GONE => Some("Lost Body Parts"),
+        CROSSINGS => Some("Items Through Traps"),
         LISTEN => Some("Listen to Conversation"),
         _ => None,
     }
@@ -252,6 +284,12 @@ mod tests {
     use super::*;
 
     #[test]
+    fn spatial_subtitles_use_the_issue_id_in_packets_and_offers() {
+        assert_eq!(LINE_SOURCES, 10723);
+        assert!(LOCAL.contains(&Feature { id: LINE_SOURCES, revision: 1, required: false }));
+    }
+
+    #[test]
     fn scene_clones_require_matching_optional_offers() {
         let current = Offer::default();
         let mut older = current.clone();
@@ -265,10 +303,57 @@ mod tests {
     }
 
     #[test]
+    fn own_locks_require_matching_optional_offers() {
+        let current = Offer::default();
+        assert!(current.features.contains(&Feature { id: OWN_LOCKS, revision: 2, required: false }));
+        assert!(current.select(&current).unwrap().has(OWN_LOCKS));
+        let mut other = current.clone();
+        other.features.iter_mut().find(|f| f.id == OWN_LOCKS).unwrap().revision = 1;
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
+        other.without(OWN_LOCKS);
+        assert!(!current.select(&other).unwrap().has(OWN_LOCKS));
+        assert!(!other.select(&current).unwrap().has(OWN_LOCKS));
+    }
+
+    #[test]
     fn every_local_feature_has_a_name() {
         for feature in LOCAL {
             assert!(feature_name(feature.id).is_some_and(|name| !name.trim().is_empty()), "unnamed feature {}", feature.id);
         }
+    }
+
+    #[test]
+    fn mechanisms_need_both_peers_at_the_same_revision() {
+        let current = Offer::default();
+        assert!(current.features.iter().any(|f| f.id == MECHANISMS && f.revision == 1 && !f.required));
+        assert!(current.select(&current).unwrap().has(MECHANISMS));
+        for mismatch in [false, true] {
+            let mut other = current.clone();
+            if mismatch {
+                other.bump_revision(MECHANISMS);
+            } else {
+                other.without(MECHANISMS);
+            }
+            for (host, guest) in [(&current, &other), (&other, &current)] {
+                let agreed = host.select(guest).unwrap();
+                assert!(!agreed.has(MECHANISMS));
+                assert!(agreed.has(LISTEN));
+                assert!(agreed.has(PARTY_GUEST_MENU));
+            }
+        }
+    }
+
+    #[test]
+    fn guest_quest_tools_refuses_revision_one() {
+        let current = Offer::default();
+        let id = 10012;
+        assert!(current.features.contains(&Feature { id, revision: 2, required: true }));
+        // Revision 1 places a live explosion when the host returns a strike.
+        let mut older = current.clone();
+        older.features.iter_mut().find(|f| f.id == id).unwrap().revision = 1;
+        assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+        assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
     }
 
     #[test]
@@ -292,6 +377,21 @@ mod tests {
         older.features.retain(|f| f.id != id);
         assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
         assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+    }
+
+    #[test]
+    fn shared_vendor_orders_and_counted_pickups_require_both_peers() {
+        let current = Offer::default();
+        for (id, revision) in [(6396, 2), (7762, 3)] {
+            assert!(current.features.contains(&Feature { id, revision, required: true }));
+            let mut older = current.clone();
+            older.features.iter_mut().find(|f| f.id == id).unwrap().revision -= 1;
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+            older.without(id);
+            assert_eq!(current.select(&older), Err(Mismatch::Required(id)));
+            assert_eq!(older.select(&current), Err(Mismatch::Required(id)));
+        }
     }
 
     #[test]
@@ -331,6 +431,7 @@ mod tests {
         for (host, guest) in [(&current, &older), (&older, &current)] {
             let selected = host.select(guest).unwrap();
             assert!(!selected.has(id));
+            assert!(selected.has(MECHANISMS));
             assert!(selected.has(6000));
         }
         // The test builds that had it as a required feature (revisions 1 and 2) are refused:

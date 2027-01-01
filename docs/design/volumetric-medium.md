@@ -338,7 +338,7 @@ a lost trace and a proxy that cannot be drawn still hand back at once.
 A frame the render world alone
 cannot draw leaves a buffer that had a whole write as it was (one frame of last frame's
 clouds) and clears one that never had. The flat layers move to a render layer of their own while the volume draws, so
-the water's mirror, the scope's lens and the extra cameras keep the weather's flat clouds. Under water the
+the water's mirror and the extra cameras keep the weather's flat clouds. Under water the
 request is taken back in `PostUpdate`, after that frame's camera was found under water (`underwater_fog`)
 and before the handover (`trace_above_water`), so the flat layers are back in the frame it goes under.
 
@@ -1188,7 +1188,7 @@ weather and the size were not kept].
 
 An engineering choice of the enhanced look, never a parity claim (solid_cores.rs,
 nif_spawn.rs `solid_core_rules`, `solid_core`). One class is drawn with the light off too, for
-another reason (#4290): a shape whose texture is three quarters solid or more and that has no environment map
+another reason (#4290): a shape whose texture is three quarters solid or more and that has no environment map, or that its file marks for one
 ("Always drawn" below; docs/spec-notes/nif.md, "Solid shapes that blend").
 
 **Why.** The composite tells each pixel's distance from the depth prepass, which holds no blended
@@ -1226,7 +1226,7 @@ choice]. Glass of 0.88 and above in a mostly solid texture would still hide what
 **Always drawn** (#4290, #8960). Where three quarters or more of all the texels of the texture's top level are at 250 of 255 or
 above (`SolidTexels::Surface` from three quarters, `SolidTexels::Whole` from nine tenths, the water tank's 96 %;
 `SolidTexels::core_at_all_times`) and the shape has no environment map, the core is
-drawn whether or not the light is, indoors and at night too, and is not hidden when the gate closes. What it
+drawn whether or not the light is (a shape marked for an environment map: "Glass with ribs" below), indoors and at night too, and is not hidden when the gate closes. What it
 fixes is the shape's own order: without depth its triangles paint in their stored order. The rest of this section holds for it.
 A cut-out edge is the core's hard one behind the blend's soft one. Of 33 models placed alone and turned four ways, old build against new, the
 Gomorrah lanterns (`spherelight.nif`, `moroccanlanternorange.nif`) and the antique Mr Handy's saws changed most, and each towards the original captured beside them:
@@ -1241,6 +1241,16 @@ its core is drawn there too at the 0.88 cut; the pane (alpha 139 to 224 but for 
 #9783 above (86.9 % solid) is of this class too: its core is drawn by day and indoors as well, its globe (0.851) left out. A texture with a see-through part of more than a quarter keeps its core for the light alone. Only `Whole` makes an
 environment-mapped shape write depth in the main pass (`blend_writes_depth`, #6174): that draw has no cut at 0.88, so
 a pane's depth would hide what is behind it. Observer check 8960-mutagen-tank-from-every-side asks the original.
+
+**Glass with ribs** (#10908). The virtual reality pod's lid (`furniture\tlpod01.nif`, `PodLid01:1`: flags 4333, ZBuffer_Write)
+is glass and ribs in one shape, its texture `MQ04TranquilityPodGlass.dds` 11.6 % solid; its far ribs were drawn over its near
+ones [observed: NVForever, NellisHangar2, 2026-12-30]. The shape is marked for an environment map in its shader flags and names only
+the map's mask, not the map [observed: `fnvtool nif decode`]. A shape so marked, whether or not it names the map
+(`SolidCoreSource::shiny`), has its core at all times for any solid texel, at the 0.98 cut while the light is off: only what
+is solid beyond doubt hides what is behind it. A texture nearly all solid with the map drawn needs none
+(`blend_writes_depth`). At most 86 shapes in 67 models of the base game's archives are of this class: spectacles, bottles, the
+Marquee posters, the klaxon, train windows, the pods [observed 2026-12-30, `blend_opaque_survey`] [engineering choice;
+what the original draws was not looked at].
 
 **The colour is close, not the same.** Where the texture's alpha is between 0.88 and 1 the
 blend let up to 12 % of the background through; that part is now the core's colour (the first cut, 0.98,

@@ -84,7 +84,7 @@ impl Source {
         first.min(self.rows().saturating_sub(1))
     }
     fn rows(&self) -> usize {
-        match self { Self::Repair(s) => s.offer.parts.len() + 1, Self::Mod(s) => s.offer.choices.len() + 1, Self::Vendor(_, v) => v.rows.len() }
+        match self { Self::Repair(s) => s.offer.parts.len() + 1, Self::Mod(s) => s.offer.choices.len(), Self::Vendor(_, v) => v.rows.len() }
     }
 }
 

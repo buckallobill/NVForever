@@ -11,9 +11,9 @@ order = [[
   "after combat: in a fight, boxes wait",
   "after combat: the fight is over",
   { re = 'after combat: settled, boxes may come up \(2\.0 s' },
-  "reputation: Goodsprings Neutral -> Trusted (fame 12, infamy 0)",
+  "reputation: Goodsprings Neutral -> Liked (fame 12, infamy 0)",
 ]]
 expect = [
-  { gap = ["after combat: the fight is over", "reputation: Goodsprings Neutral -> Trusted"], range = [1.9, 4.0], label = "the box comes about 2 s after the fight ends, not at once" },
+  { gap = ["after combat: the fight is over", "reputation: Goodsprings Neutral -> Liked"], range = [1.9, 4.0], label = "the box comes about 2 s after the fight ends, not at once" },
 ]
 forbid = [{ re = 'the player died', label = "the player dies" }]

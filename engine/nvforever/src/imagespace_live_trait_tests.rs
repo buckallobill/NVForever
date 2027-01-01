@@ -200,7 +200,7 @@ fn runtime(
     )
 }
 
-fn app() -> (App, Entity, Entity) {
+fn app() -> (App, Entity) {
     let (world, play, forms, refs) = records();
     let (script, sim) = runtime(play, forms, refs);
     let mut a = App::new();
@@ -212,11 +212,7 @@ fn app() -> (App, Entity, Entity) {
         .init_resource::<ScreenModifiers>()
         .add_systems(Update, update_grade);
     let main = a.world_mut().spawn(ImageSpaceGrade::default()).id();
-    let lens = a
-        .world_mut()
-        .spawn((ImageSpaceGrade::default(), LensGrade))
-        .id();
-    (a, main, lens)
+    (a, main)
 }
 
 fn source(a: &mut App, body: &str) -> XVal {
@@ -272,7 +268,7 @@ fn tint(a: Vec4, b: Vec4) {
 
 #[test]
 fn compiled_radiation_edits_reach_warm_grade_live_updates_and_real_removal() {
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     selected(&mut a, "AuthoredRadiationEffect");
     a.update();
     tint(grade(&a, main).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
@@ -331,49 +327,46 @@ fn compiled_radiation_edits_reach_warm_grade_live_updates_and_real_removal() {
 }
 
 #[test]
-fn lens_uses_live_traits_while_other_and_animated_records_keep_their_own_tracks() {
-    let (mut a, main, lens) = app();
+fn a_held_modifier_uses_live_traits_and_an_animated_one_keeps_its_own_tracks() {
+    let (mut a, main) = app();
     a.world_mut()
         .resource_mut::<ScreenModifiers>()
-        .hold_lens(MAIN, true);
-    selected(&mut a, "AuthoredNeighborEffect");
+        .hold(MAIN, true);
     round_trip(&mut a, 50, 178.5);
     a.update();
-    tint(grade(&a, lens).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
+    tint(grade(&a, main).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
     set(&mut a, 47, 153.0);
     set(&mut a, 48, 102.0);
     set(&mut a, 49, 51.0);
     set(&mut a, 50, 127.5);
     a.update();
-    tint(grade(&a, lens).tint, Vec4::new(0.6, 0.4, 0.2, 0.5));
-    tint(grade(&a, main).tint, Vec4::new(0.8, 0.2, 0.1, 0.25));
+    tint(grade(&a, main).tint, Vec4::new(0.6, 0.4, 0.2, 0.5));
     source(
         &mut a,
         "SetImageSpaceModTrait AuthoredAnimatedEffect 50 255",
     );
     a.world_mut()
         .resource_mut::<ScreenModifiers>()
-        .hold_lens(MAIN, false);
+        .hold(MAIN, false);
     a.world_mut()
         .resource_mut::<ScreenModifiers>()
-        .hold_lens(ANIMATED, true);
+        .hold(ANIMATED, true);
     a.update();
-    tint(grade(&a, lens).tint, Vec4::new(0.2, 0.4, 0.6, 0.5));
+    tint(grade(&a, main).tint, Vec4::new(0.2, 0.4, 0.6, 0.5));
     a.world_mut().remove_resource::<ScriptState>();
     a.world_mut()
         .resource_mut::<ScreenModifiers>()
-        .hold_lens(ANIMATED, false);
+        .hold(ANIMATED, false);
     a.world_mut()
         .resource_mut::<ScreenModifiers>()
-        .hold_lens(MAIN, true);
+        .hold(MAIN, true);
     a.update();
-    tint(grade(&a, lens).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
-    tint(grade(&a, main).tint, ImageSpaceGrade::default().tint);
+    tint(grade(&a, main).tint, Vec4::new(0.1, 0.3, 0.8, 0.7));
 }
 
 #[test]
 fn checked_restore_does_not_inherit_old_edits_and_source_load_reset_restores_base() {
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     set(&mut a, 47, 230.0);
     set(&mut a, 48, 25.0);
     set(&mut a, 49, 76.0);
@@ -416,7 +409,7 @@ fn checked_restore_does_not_inherit_old_edits_and_source_load_reset_restores_bas
 /// opaque one (the playtest's whole screen turned cyan in irradiated water).
 #[test]
 fn radiation_controller_alpha_is_0_to_255_like_its_rgb() {
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     set(&mut a, 47, 0.0);
     set(&mut a, 48, 255.0);
     set(&mut a, 49, 33.0);
@@ -429,7 +422,7 @@ fn radiation_controller_alpha_is_0_to_255_like_its_rgb() {
 #[test]
 fn nonanimated_hdr_fade_radial_dof_and_motion_traits_reach_grade_and_restore() {
     use fnv_world::imagespace::{HDR_BRIGHT_SCALE, HDR_EMISSIVE_MULT, HDR_TARGET_LUM};
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     selected(&mut a, "AuthoredRadiationEffect");
     a.update();
     for (id, value) in [
@@ -491,7 +484,7 @@ fn nonanimated_hdr_fade_radial_dof_and_motion_traits_reach_grade_and_restore() {
 #[test]
 fn nonfinite_and_f32_overflow_trait_overrides_leave_grade_and_hdr_finite() {
     use fnv_world::imagespace::HDR_EMISSIVE_MULT;
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     selected(&mut a, "AuthoredRadiationEffect");
     // Valid sibling edit alongside NaN, +/-inf, and finite f64 that overflows f32.
     set(&mut a, 48, 204.0);
@@ -518,7 +511,7 @@ fn nonfinite_and_f32_overflow_trait_overrides_leave_grade_and_hdr_finite() {
 
 #[test]
 fn stacked_imod_draws_single_instance_per_form_while_events_count_instances() {
-    let (mut a, main, _) = app();
+    let (mut a, main) = app();
     source(
         &mut a,
         r#"SetEventHandler "OnRemoveIMOD" (Begin Function {ref rImad}
@@ -570,7 +563,7 @@ End)"#,
 
 #[test]
 fn console_resolves_set_editor_id_cloned_imad_with_live_traits_and_timed_expiry() {
-    let (mut a, main, lens) = app();
+    let (mut a, main) = app();
     source(
         &mut a,
         r#"SetEventHandler "OnRemoveIMOD" (Begin Function {ref rImad}
@@ -601,8 +594,6 @@ Console "IMOD SyntheticCloneImad""#,
     close(g.saturation, 0.8);
     close(g.brightness, 0.75);
     tint(g.tint, Vec4::new(0.2, 0.6, 0.8, 0.5));
-    // Lens view remains unaffected unless the clone is explicitly held there.
-    close(grade(&a, lens).blur, 0.0);
 
     // Base record stays unmodified when applied independently.
     source(&mut a, r#"Console "RIMOD SyntheticCloneImad""#);

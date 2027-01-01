@@ -12,6 +12,7 @@ mod tray_editor_regressions {
     impl Drop for Files {
         fn drop(&mut self) {
             for name in ["touch-controls.json","touch-controls.json.tmp","settings.ini"] {let _=std::fs::remove_file(self.0.join(name));}
+            let _=std::fs::remove_dir_all(self.0.join(fnv_install::home_lock::LOCK_DIR));
             let _=std::fs::remove_dir(&self.0);
         }
     }

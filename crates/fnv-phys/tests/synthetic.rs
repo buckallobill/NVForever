@@ -4348,3 +4348,50 @@ fn scripted_mass_pins_against_grabs_impulses_and_character_pushes_until_restored
     w.push_ref(1, pos, impulse, 1000.0).unwrap();
     assert!((w.ref_bodies(1)[0].linvel[0] - 8.0).abs() < 0.01);
 }
+
+/// A jump from a static floor (a building's: its shell is thinner than the terrain's) flies
+/// its whole arc at every physics rate. At 120 Hz the first step rises 2.4 units, still in
+/// the controller's grounded band over a static; the step after was taken for walking off an
+/// edge, and the fall was pulled onto the floor from 32 units up (#7152).
+#[test]
+fn a_jump_from_a_static_floor_or_terrain_flies_its_whole_arc_at_every_rate() {
+    for terrain in [false, true] {
+        for hz in [30.0f32, 60.0, 90.0, 120.0, 144.0, 160.0, 240.0] {
+            for run in [0.0, 200.0] {
+                let what = format!("terrain {terrain}, {hz} Hz, running at {run}");
+                let mut w = PhysWorld::new(PhysParams { dt: 1.0 / hz, ..Default::default() });
+                if terrain {
+                    for x in -1..=0 {
+                        for y in -1..=0 {
+                            w.add_terrain((x, y), &flat(0.0));
+                        }
+                    }
+                } else {
+                    w.add_ref(&at(1, [0.0, 0.0, -10.0]), &[object(boxed([2000.0, 2000.0, 10.0]), Motion::Static)]);
+                }
+                let mut c = w.add_character(1, CharacterParams::default(), [0.0, 0.0, 5.0]);
+                for _ in 0..(hz as usize) {
+                    w.move_character(&mut c, CharacterInput::default());
+                }
+                assert!(c.grounded, "{what}: stands");
+                let (ground, mut top, mut air, mut drop) = (c.feet[2], c.feet[2], 0, 0.0f32);
+                for i in 0..(2 * hz as usize) {
+                    let before = c.feet[2];
+                    w.move_character(&mut c, CharacterInput { velocity: [run, 0.0], jump: i == 0, ..Default::default() });
+                    top = top.max(c.feet[2]);
+                    drop = drop.max(before - c.feet[2]);
+                    if c.grounded && i > 0 && c.feet[2] < ground + 0.5 {
+                        break;
+                    }
+                    air += 1;
+                }
+                let g: f32 = w.params.gravity;
+                let (v, secs) = ((2.0 * g * 61.6).sqrt(), air as f32 / hz);
+                assert!((top - ground - 61.6).abs() < 1.5, "{what}: rises {}", top - ground);
+                assert!((secs - 2.0 * v / g).abs() < 0.05, "{what}: {secs} s in the air, the whole arc takes {}", 2.0 * v / g);
+                // Gravity's step, and the 3.4 units within which a fall counts as down.
+                assert!(drop < v / hz + 3.5, "{what}: fell {drop} units in one step");
+            }
+        }
+    }
+}

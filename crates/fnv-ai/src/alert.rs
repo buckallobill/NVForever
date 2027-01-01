@@ -1058,12 +1058,21 @@ impl Ai {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn close_in(&mut self, game: &mut Game, nav: &NavGraph, actor: FormId, target: FormId, at: [f32; 3], away: f32, stop: f32) {
         let in_combat = game.awareness.state(actor).in_combat();
-        let params = self.path_params(game, actor);
+        let now = game.time;
+        // No way found to this target a moment ago: hold, without searching again.
+        let retry_later = self.agents.get(&actor).and_then(|a| a.no_way_to).is_some_and(|(t, until, _)| t == target && now < until);
+        let params = if retry_later {
+            // No way is planned below, so what one may use is not worked out. The actor's
+            // state is reached for as [`Ai::path_params`] does, which a co-op host notes.
+            let _ = game.world.get(actor);
+            self.cfg.params.clone()
+        } else {
+            self.path_params(game, actor)
+        };
         let params = if in_combat { within(params, FIGHT_SEARCH_LIMIT) } else { params };
         let aiming = game.awareness.aiming.contains(&actor);
         let own = self.alert_speeds(actor);
         let speed = if aiming { own.walk } else { own.run * game.awareness.pace_of(actor) };
-        let now = game.time;
         // A way that ends short of an actor the AI walks does not count it out of reach,
         // only no way at all (§24): such an actor stands on the navmesh or where a script
         // put it, and its place in the game can keep the height a script gave it while
@@ -1084,8 +1093,6 @@ impl Ai {
         // Led only while it has ground to make up: at its distance it keeps there.
         let ahead = if away > stop { lead(at, drift.speed) } else { at };
         let goal = chase_goal(a.walker.feet, [ahead[0], ahead[1], at[2]], stop);
-        // No way found to this target a moment ago: hold, without searching again.
-        let retry_later = a.no_way_to.is_some_and(|(t, until, _)| t == target && now < until);
         let point = if retry_later { None } else { nav.nearest(space, goal, 512.0).map(|(_, p)| p) };
         (a.walker.speed, a.walk_pace) = (speed, None);
         let path = point.and_then(|p| {

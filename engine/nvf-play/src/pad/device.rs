@@ -713,6 +713,44 @@ pub(crate) mod tests {
         super::test_support::control_button(app, pad, device, control, down);
     }
 
+    /// #10070: with a menu open the right trigger and bumper raise "How many?" and the left
+    /// ones lower it, a quarter and a tenth of the most, once a press; the Page Up or Page
+    /// Down they hold down is told from the keyboard's, which stays ten.
+    #[test]
+    fn the_triggers_and_bumpers_ask_for_their_share_of_the_most() {
+        use bevy::input::gamepad::{RawGamepadButtonChangedEvent, RawGamepadEvent};
+        let (mut app, pad) = app();
+        app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
+        let set = |app: &mut App, b, down: bool| {
+            app.world_mut().write_message(RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, b, if down { 1.0 } else { 0.0 })));
+            app.update();
+        };
+        let jump = |app: &App, most| {
+            let w = app.world();
+            crate::menu::quantity_jump(w.resource::<ButtonInput<KeyCode>>(), Some(w.resource::<super::super::MenuKeys>()), most)
+        };
+        for (b, percent, of_40) in [
+            (GamepadButton::RightTrigger2, 25, 10),
+            (GamepadButton::LeftTrigger2, -25, -10),
+            (GamepadButton::RightTrigger, 10, 4),
+            (GamepadButton::LeftTrigger, -10, -4),
+        ] {
+            set(&mut app, b, true);
+            assert_eq!(app.world().resource::<super::super::MenuKeys>().amount_percent(), percent, "{b:?}");
+            assert_eq!(jump(&app, 40), of_40, "{b:?}");
+            // Held on: once.
+            app.update();
+            assert_eq!(jump(&app, 40), 0, "{b:?} held");
+            set(&mut app, b, false);
+            assert_eq!(jump(&app, 40), 0, "{b:?} let go");
+        }
+        let mut keys = ButtonInput::<KeyCode>::default();
+        keys.press(KeyCode::PageUp);
+        let none = super::super::MenuKeys::default();
+        assert_eq!(crate::menu::quantity_jump(&keys, Some(&none), 40), crate::menu::model::QUANTITY_JUMP);
+        assert_eq!(crate::menu::quantity_jump(&keys, None, 40), crate::menu::model::QUANTITY_JUMP);
+    }
+
     fn switch_from(app: &mut App, pad: Entity, device: InputDevice, down: bool) {
         if device == InputDevice::KeyboardMouse {
             button(app, pad, down);

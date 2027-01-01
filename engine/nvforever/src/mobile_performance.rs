@@ -943,6 +943,7 @@ mod tests {
         assert_eq!(edited.world().resource::<FramePace>().cap, 60);
         assert_eq!(preset_chosen(edited.world()), "Quality");
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -1186,6 +1187,7 @@ mod tests {
             UpscalerChoice::Off
         );
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(dir).unwrap();
     }
 
@@ -1235,6 +1237,7 @@ mod tests {
         impl Drop for File {
             fn drop(&mut self) {
                 let _ = std::fs::remove_file(&self.0);
+                let _ = std::fs::remove_dir_all(self.0.parent().unwrap().join(fnv_install::home_lock::LOCK_DIR));
                 let _ = std::fs::remove_dir(self.0.parent().unwrap());
             }
         }

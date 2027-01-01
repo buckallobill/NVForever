@@ -166,13 +166,20 @@ fn player_swimming_source_tracks_player_motion_across_call_contexts() {
     let f = fixture();
     let mut g = game(&f);
     for (player, other) in [(false, true), (true, false), (false, false), (true, true)] {
-        g.set_motion(FormId::PLAYER_REF, Motion { swimming: player, ..Default::default() });
+        let immersion = if player { 0.75 } else { 0.0 };
+        g.set_motion(FormId::PLAYER_REF, Motion { swimming: player, immersion, ..Default::default() });
         g.set_motion(OTHER, Motion { swimming: other, ..Default::default() });
         assert_eq!(source(&mut g, "IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "OwnedOtherWeapon.IsPlayerSwimming"), XVal::Num(f64::from(u8::from(player))));
-        assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(f64::from(u8::from(player))));
+        assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(f64::from(immersion)));
+        assert_eq!(source(&mut g, "PlayerREF.IsInWater"), XVal::Num(f64::from(u8::from(player))));
         assert_eq!(source(&mut g, "PlayerREF.IsSwimming"), XVal::Num(0.0));
     }
+    // Wading: in water, not swimming.
+    g.set_motion(FormId::PLAYER_REF, Motion { immersion: 0.25, ..Default::default() });
+    assert_eq!(source(&mut g, "PlayerREF.IsInWater"), XVal::Num(1.0));
+    assert_eq!(source(&mut g, "PlayerREF.GetWaterImmersionPerc"), XVal::Num(0.25));
+    assert_eq!(source(&mut g, "IsPlayerSwimming"), XVal::Num(0.0));
     g.set_motion(FormId::PLAYER_REF, Motion { swimming: false, ..Default::default() });
     assert_eq!(query(&mut g, "if IsPlayerSwimming\nSetFunctionValue 9\nelse\nSetFunctionValue 4\nendif"), XVal::Num(4.0));
     g.set_motion(FormId::PLAYER_REF, Motion { swimming: true, ..Default::default() });

@@ -131,8 +131,8 @@ fn plugin_bytes() -> Vec<u8> {
             "FollowersWait" => (set_ref(WAITING, "1"), vec![]),
             // As the shipped FollowersLetsGo lines: Waiting is cleared by the end script.
             "FollowersLetsGo" => (vec![], set_ref(WAITING, "0")),
-            "FollowersTacticsCombatAggressive" => (set_ref(AGGRESSIVE, "1"), vec![]),
-            "FollowersTacticsCombatPassive" => (set_ref(AGGRESSIVE, "0"), vec![]),
+            // As Veronica's, Arcade's and most of Cass's lines: no script (#11078).
+            "FollowersTacticsCombatAggressive" | "FollowersTacticsCombatPassive" => (vec![], vec![]),
             "FollowersTacticsDistanceLong" => (set_ref(LONG, "1"), vec![]),
             "FollowersTacticsDistanceDefault" => (set_ref(LONG, "0"), vec![]),
             "FollowersTacticsCombatRanged" => (set_ref(RANGED, "1"), vec![]),
@@ -227,8 +227,12 @@ fn the_wheel_opens_only_on_a_teammate_and_is_menu_1075() {
     assert!(g.open_companion_wheel(companion()));
     assert_eq!(g.menu, Some(MENU_CODE));
     assert_eq!(g.wheel_companion(), Some(companion()));
+    // Scripts read whose wheel it is.
+    let target = |g: &mut Game| g.run_query("Begin Function { }\nSetFunctionValue (GetMenuTargetRef 1075)\nEnd\n", Default::default());
+    assert_eq!(target(&mut g), Ok(fnv_script::vm::XVal::Ref(companion().0)));
     assert!(g.in_menu());
     assert!(g.close_companion_wheel());
+    assert_eq!(target(&mut g), Ok(fnv_script::vm::XVal::Ref(0)));
     assert_eq!(g.menu, None);
     assert_eq!(g.wheel_companion(), None);
 }
@@ -244,7 +248,7 @@ fn wait_and_follow_say_the_followers_topics_and_their_results_set_waiting() {
     // The begin script ran at once.
     assert_eq!(var_of(&g, "Waiting"), 1.0);
     let b = button(&mut g, Command::StayFollow);
-    assert!(b.alt && b.label == "Follow");
+    assert!(b.alt && b.label == "Follow Me");
     frames(&mut g, 600);
     // Let's Go clears Waiting in its end script, which a wheel command runs as the line
     // starts (owner, 2026-10-27), and not again when the line is over.
@@ -278,6 +282,30 @@ fn the_toggles_say_their_topics_by_the_companions_state() {
         assert_eq!(var_of(&g, name), 0.0, "{c:?} off");
         frames(&mut g, 600);
     }
+}
+
+/// #11078: the lines have no script, and every press switches all the same, again while the
+/// companion is still talking, and stays with the wheel closed.
+#[test]
+fn be_aggressive_switches_whatever_the_line_does() {
+    let f = fixture();
+    let mut g = hired(&f);
+    assert!(g.is_passive_teammate(companion()));
+    for press in 1..=4 {
+        let on = press % 2 == 1;
+        assert!(matches!(g.wheel_command(Command::AggressivePassive).unwrap(), Outcome::Said { .. }));
+        assert_eq!(var_of(&g, "FollowerSwitchAggressive") == 1.0, on, "press {press}");
+        assert_eq!(g.is_passive_teammate(companion()), !on, "press {press}");
+        let b = button(&mut g, Command::AggressivePassive);
+        assert_eq!((b.alt, b.label), (on, if on { "Be Passive" } else { "Be Aggressive" }));
+        frames(&mut g, 1);
+    }
+    g.wheel_command(Command::AggressivePassive).unwrap();
+    assert!(g.close_companion_wheel());
+    for _ in 0..600 {
+        g.tick();
+    }
+    assert!(!g.is_passive_teammate(companion()), "kept with the wheel closed and the line over");
 }
 
 #[test]

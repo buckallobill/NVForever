@@ -24,6 +24,10 @@ pub(crate) use fnv_game::ext_state::nvse_anim_folders::plugin_of;
 /// The folder under meshes.
 pub const ROOT: &str = "AnimGroupOverride";
 
+/// The kinds of file a set's folder is listed for in the archives: its animations and its
+/// `chances.txt`.
+const SET_KINDS: [&str; 2] = ["kf", "txt"];
+
 /// How often non-polled entries are checked again, in frames (at 60 a second, four times
 /// a second). Prior recorded [decision: the original checks a condition when an animation
 /// starts, or every frame with `pollCondition` (hypothesis); a quarter second is close
@@ -291,10 +295,10 @@ fn build_weighted_groups(matched: Vec<(String, f64)>) -> Vec<WeightedGroup> {
 /// order: `RefreshAnimData` 26.9 ms a call, 261 ms at worst, from `ln_b42interact.txt`, the
 /// first call reading the folders; the lookup walked every read root for each directory
 /// with animations, most of them without a `chances.txt`]. The listing
-/// ([`fnv_game::mod_files::files_under`]) and the lookup ([`fnv_game::mod_files::read_loose`])
-/// search the same disk roots, any case, and the host's loose files [hypothesis: the
-/// host's lister and lookup answer from the same index, so a loose file one has the other
-/// has], so the weights are the same.
+/// ([`fnv_game::mod_files::files_under_with_archives`]) and the lookup
+/// ([`fnv_game::mod_files::read_data_file`]) search the same disk roots, any case, the host's loose files and its archives
+/// [hypothesis: the host's lister, archive paths and lookup answer from the same index, so
+/// a file one has the other has], so the weights are the same.
 fn partition_dir_files(
     dir_data_path: &str,
     dir_files: Vec<String>,
@@ -335,9 +339,17 @@ fn partition_dir_files(
 /// subfolders named as their own `folder` by another JSON entry) and Mod Organizer
 /// `*.mohidden` directories are excluded so child sets never leak into a parent set
 /// [observed: nested sets such as `Pack\Flag\_1stPerson` and `_male.mohidden`; design].
-fn folder_files(folder: &str, known_folders: &HashSet<String>) -> FolderScan {
+///
+/// The archives' files count as the loose ones do, a loose file hiding the archived one of
+/// its path [observed: a mod list with such sets in an archive, knvse-anim-folders.md §3;
+/// hypothesis: kNVSE reads them]. With `loose` false the folder is known to be in the
+/// archives only and is not looked for on disk, for the cost [`folder_may_exist`] names.
+fn folder_files(folder: &str, known_folders: &HashSet<String>, loose: bool) -> FolderScan {
     let base = format!("meshes\\{ROOT}\\{folder}");
-    scan_folder_listing(folder, fnv_game::mod_files::files_under(&base), known_folders, &mut fnv_game::mod_files::read_loose)
+    if !loose {
+        return scan_folder_listing(folder, fnv_game::mod_files::archived_under(&base, &SET_KINDS), known_folders, &mut fnv_game::mod_files::read_data);
+    }
+    scan_folder_listing(folder, fnv_game::mod_files::files_under_with_archives(&base, &SET_KINDS), known_folders, &mut fnv_game::mod_files::read_data_file)
 }
 
 /// [`folder_files`] over a listing already read: `listing` is every file under the set
@@ -475,9 +487,9 @@ pub fn form_folders(top: &[String], load_order: &[String], mut list: impl FnMut(
 }
 
 /// Whether a JSON entry's `folder` can be there: its first part is in `top`, the names
-/// (lower case) of what is directly under `AnimGroupOverride` in every read root and the
-/// host's index ([`fnv_game::mod_files::entries_in`], the places
-/// [`fnv_game::mod_files::files_under`] looks in). A folder that is not gives no files, so it
+/// (lower case) of what is directly under `AnimGroupOverride` in every read root, the
+/// host's index and its archives ([`fnv_game::mod_files::entries_in_with_archives`], the
+/// places [`folder_files`] looks in). A folder that is not gives no files, so it
 /// is not looked for: looking for a missing name lists all of `AnimGroupOverride` again to
 /// match it in any case, for each entry [observed: 2026-12-19, about 250 plugins
 /// through Mod Organizer 2's virtual folder: 305 of the named folders were missing, 26 ms
@@ -500,7 +512,9 @@ struct RawEntry {
     priority: i64,
 }
 
-/// Every entry of the JSON files directly under the folder, the files read in name order
+/// Every entry of the JSON files directly under the folder, loose files only [hypothesis:
+/// the one list seen with its animations in an archive has its JSON files loose,
+/// knvse-anim-folders.md §3], the files read in name order
 /// without regard to case [hypothesis: mods name files `1Another_Millenia_base.json` and
 /// `zzz_heavy_fatman.json` to come first or last]. A file that is empty, not JSON, or an
 /// entry without a folder, whose plugin is not loaded, or whose folder is missing is
@@ -577,8 +591,8 @@ fn load(load_order: &[String]) -> Vec<FolderEntry> {
     // [hypothesis]. A folder a JSON entry names is left to that entry, whose condition
     // and priority then hold [design].
     let named: HashSet<String> = known_folders.clone();
-    let top = fnv_game::mod_files::entries_in(&root);
-    let list = |plugin: &str| fnv_game::mod_files::entries_in(&format!("{root}\\{plugin}"));
+    let top = fnv_game::mod_files::entries_in_with_archives(&root, &SET_KINDS);
+    let list = |plugin: &str| fnv_game::mod_files::entries_in_with_archives(&format!("{root}\\{plugin}"), &SET_KINDS);
     let mut by_plugin = Vec::new();
     for (folder, form) in form_folders(&top, load_order, list) {
         let key = norm_folder(&folder);
@@ -600,10 +614,11 @@ fn load(load_order: &[String]) -> Vec<FolderEntry> {
 
     // Pass 2: walk each referenced folder that is there once.
     let top: HashSet<String> = top.iter().map(|n| n.to_ascii_lowercase()).collect();
+    let loose_top: HashSet<String> = fnv_game::mod_files::entries_in(&root).iter().map(|n| n.to_ascii_lowercase()).collect();
     let mut out = Vec::new();
     let mut walked: HashMap<String, FolderScan> = HashMap::new();
     for raw in raw_entries {
-        let scan = walked.entry(norm_folder(&raw.folder)).or_insert_with(|| if folder_may_exist(&raw.folder, &top) { folder_files(&raw.folder, &known_folders) } else { FolderScan::default() }).clone();
+        let scan = walked.entry(norm_folder(&raw.folder)).or_insert_with(|| if folder_may_exist(&raw.folder, &top) { folder_files(&raw.folder, &known_folders, folder_may_exist(&raw.folder, &loose_top)) } else { FolderScan::default() }).clone();
         let entry = FolderEntry {
             forms: raw.forms,
             plugins: raw.plugins,

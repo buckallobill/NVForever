@@ -18,10 +18,12 @@
 //!   that width at the top and, on a mod, an arrow 80 square in the middle, the gain in
 //!   font 4 at three quarters, 30 under the arrow's top, and the cards after the mod at
 //!   the bottom (on an attached mod, the weapon without it); "Mod Enter)" at 855, 75 down,
-//!   dim on the weapon's own row, and under it "Exit E)", the words right-aligned at 855
-//!   with the keys after them (#1896; `frame::Ctx::hint_column`).
-//!   The first row is the weapon,
-//!   boxed; the others the mods [hypothesis: as the repair list].
+//!   and under it "Exit E)", as bright, the words right-aligned at 855 with the keys after
+//!   them (#1896; `frame::Ctx::hint_column`).
+//!   The rows are the mods alone: the weapon is the heading's name and no row, and with no
+//!   mod to list the list is empty, the weapon's picture and its CND and DAM cards still
+//!   shown [observed: #10094, the reporter's screenshot of the original]. The first mod is
+//!   chosen as the menu opens [hypothesis: observer check 10094-weapon-mod-list].
 //! - Keys: Up/Down (W/S) choose, Enter or Space attaches or removes the chosen mod, E or
 //!   Esc goes back [documented: `_PCButton_E` IMM_CancelButton; design: the rest]. The
 //!   pointer as the repair list's: a row under it is chosen, a click on the chosen mod
@@ -85,16 +87,16 @@ const EFFECT_IN: f32 = 15.0;
 /// under it [documented: the file lists the Mod button before `IMM_CancelButton`;
 /// observed: "Mod" over "Exit" on the original's screenshots on issue #1896, taken with a
 /// controller; hypothesis: the same two with the keyboard and mouse]: "Mod
-/// Enter)" (Enter, with a controller A), attaching or removing the chosen mod and dim on
-/// the weapon's own row, where it does nothing [documented: the file's Mod button names
+/// Enter)" (Enter, with a controller A), attaching or removing the chosen mod, as bright as Exit
+/// with an empty list too, where it does nothing [observed: #10094, the reporter's screenshot
+/// of the original; documented: the file's Mod button names
 /// `sInventoryMod`, `fnv_ui::strings`; design: its words "Mod" as the ITEMS page's, shown
 /// on the PC too, and its key]; then "Exit E)" (E or Esc, with a controller B [#1662];
 /// `IMM_CancelButton`'s `sExit` [documented], its words the setting's text, else "Exit"
 /// [hypothesis: as the companion wheel's]).
-pub fn menu_hints(s: &Session) -> [Hint; 2] {
-    let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).is_some();
+pub fn menu_hints() -> [Hint; 2] {
     [
-        Hint::new(super::labels::built_in_label("sInventoryMod"), crate::pad::hint(&[KeyCode::Enter], items_at()), !chosen),
+        Hint::new(super::labels::built_in_label("sInventoryMod"), crate::pad::hint(&[KeyCode::Enter], items_at()), false),
         Hint::new(super::labels::built_in_label("sExit"), crate::pad::hint(&[KeyCode::KeyE, KeyCode::Escape], items_at()), false),
     ]
 }
@@ -114,7 +116,7 @@ pub enum ModInput {
     Down,
     Use,
     Cancel,
-    /// The pointer came onto the row at this place (0 the weapon, then its mods).
+    /// The pointer came onto the row at this place.
     Hover(usize),
     /// A click on the row at this place: chooses it, or attaches the mod already chosen.
     Click(usize),
@@ -166,7 +168,7 @@ fn on_act_click(click: On<PointerClick>, act: Query<&ModAct>, mut out: MessageWr
 /// it, any other click chooses its row.
 pub fn resolve(selected: Option<usize>, step: ModInput) -> ModInput {
     match (selected, step) {
-        (Some(s), ModInput::Click(i)) if i == s && i > 0 => ModInput::Use,
+        (Some(s), ModInput::Click(i)) if i == s => ModInput::Use,
         (_, ModInput::Click(i)) => ModInput::Hover(i),
         (_, x) => x,
     }
@@ -188,7 +190,7 @@ pub struct Session {
     /// The list's first row shown: moved only to keep the choice in view (the keys), so
     /// the pointer never scrolls the list.
     pub first: usize,
-    /// 0: the weapon itself; else the mod at this place, less one.
+    /// The chosen mod's place in the list; 0 with an empty list, where none is chosen.
     pub selected: usize,
 }
 
@@ -385,7 +387,7 @@ pub fn keys(
                 continue;
             }
             if let crate::maintenance_touch::Action::Scroll(by) = request.action {
-                if let Some(s) = menu.0.as_mut() { s.first = crate::maintenance_touch::scroll(s.first, by, s.offer.choices.len() + 1); }
+                if let Some(s) = menu.0.as_mut() { s.first = crate::maintenance_touch::scroll(s.first, by, s.offer.choices.len()); }
                 continue;
             }
         }
@@ -413,13 +415,13 @@ pub fn keys(
             (None, _) => {}
             (Some(s), ModInput::Up) => {
                 s.selected = s.selected.saturating_sub(1);
-                s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len() + 1, SHOWN);
+                s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len(), SHOWN);
             }
             (Some(s), ModInput::Down) => {
-                s.selected = (s.selected + 1).min(s.offer.choices.len());
-                s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len() + 1, SHOWN);
+                s.selected = (s.selected + 1).min(s.offer.choices.len().saturating_sub(1));
+                s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len(), SHOWN);
             }
-            (Some(s), ModInput::Hover(i)) => s.selected = i.min(s.offer.choices.len()),
+            (Some(s), ModInput::Hover(i)) => s.selected = i.min(s.offer.choices.len().saturating_sub(1)),
             (Some(_), ModInput::Click(_) | ModInput::Open) => {}
             (Some(_), ModInput::Cancel) => {
                 info!("pipboy mod: cancel");
@@ -427,7 +429,7 @@ pub fn keys(
                 menu.0 = None;
             }
             (Some(s), ModInput::Use) => {
-                let Some(ch) = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).cloned() else { continue };
+                let Some(ch) = chosen(s).cloned() else { continue };
                 let o = &s.offer;
                 // The slot's flag goes on, or off for an attached mod.
                 let flags = o.extra.mods ^ mod_flag(ch.slot);
@@ -459,9 +461,9 @@ pub fn keys(
                 let unit = if done { Extra { mods: flags, ..o.extra } } else { o.extra };
                 match offer_now(&sim, combat.as_deref(), o.item, Some(unit.condition_or_whole()), unit.mods, unit.equipped) {
                     Some(n) => {
-                        s.selected = n.choices.iter().position(|c| c.item == ch.item && c.slot == ch.slot).map_or(0, |i| i + 1);
+                        s.selected = n.choices.iter().position(|c| c.item == ch.item && c.slot == ch.slot).unwrap_or(0);
                         s.offer = n;
-                        s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len() + 1, SHOWN);
+                        s.first = crate::menu::model::keep_in_view(s.first, s.selected, s.offer.choices.len(), SHOWN);
                     }
                     None => {
                         info!("pipboy mod: the weapon is gone");
@@ -519,7 +521,7 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
     // The two hints as the ITEMS page's column (Mod, then Exit), each with its click area
     // over its drawn text and 10 past it.
     let by = MAIN.min.y + BUTTONS.y + frame::BUTTON_TEXT_Y;
-    let hints = menu_hints(s);
+    let hints = menu_hints();
     let rows = c.hint_column(p, &hints, MAIN.min.x + BUTTONS.x, by);
     let area = |r: &Rect| at(r.min.x, r.min.y - 5.0, r.width() + 10.0, 40.0);
     let chosen = chosen(s);
@@ -529,11 +531,9 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
     if let Some(r) = rows.get(1) {
         p.spawn((area(r), ModExit, Pickable::default())).observe(on_exit_click);
     }
-    // The rows: the weapon, then the mods (an attached one marked, as the equipped
-    // weapon), each mod's effect under its name.
-    let rows: Vec<(String, bool, Option<&str>)> = std::iter::once((o.name.clone(), o.extra.equipped, None))
-        .chain(o.choices.iter().map(|ch| (row_name(ch), ch.attached, ch.effect.as_deref())))
-        .collect();
+    // The rows: the mods (an attached one marked, as an equipped item), each one's effect
+    // under its name.
+    let rows: Vec<(String, bool, Option<&str>)> = o.choices.iter().map(|ch| (row_name(ch), ch.attached, ch.effect.as_deref())).collect();
     let x0 = MAIN.min.x + LIST.min.x + ROW_X;
     let mut y = MAIN.min.y + LIST.min.y;
     let first = s.first;
@@ -546,7 +546,7 @@ pub fn draw_list(p: &mut ChildSpawnerCommands, c: &mut Ctx, s: &Session, combat:
         if y + h > MAIN.min.y + LIST.max.y {
             break;
         }
-        if i == 0 || i == s.selected {
+        if i == s.selected {
             c.boxed(p, Rect::new(x0, y, x0 + ROW_W, y + h), line, None);
         }
         if *worn {
@@ -613,7 +613,7 @@ pub struct Compare {
 /// [`Compare`] for the session's chosen row, by the weapon's stats `w`.
 pub fn compare(s: &Session, w: &WeaponStats) -> Compare {
     let o = &s.offer;
-    let chosen = s.selected.checked_sub(1).and_then(|i| o.choices.get(i));
+    let chosen = chosen(s);
     let now = w.modded(o.extra.mods);
     let condition = o.extra.condition_or_whole();
     let effect = chosen.and_then(|ch| w.mods.iter().find(|m| m.slot == ch.slot)).and_then(|m| m.effect.clone());
@@ -632,9 +632,14 @@ pub fn compare(s: &Session, w: &WeaponStats) -> Compare {
     Compare { condition, now: stat(&now), after: after.as_ref().map(stat), gain }
 }
 
-/// The chosen row's mod, if a mod's row is chosen.
+/// The chosen mod; none with an empty list.
 pub fn chosen(s: &Session) -> Option<&Choice> {
-    s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i))
+    s.offer.choices.get(s.selected)
+}
+
+/// The chosen mod's description, by the reader of an item's (`text`), for the hand-built card.
+pub(super) fn description(s: &Session, text: impl FnOnce(FormId) -> String) -> Option<String> {
+    chosen(s).map(|ch| text(ch.item))
 }
 
 /// A row's name as the list shows it: a carried mod's count after its name when more than one
@@ -696,20 +701,14 @@ mod tests {
         assert_eq!(offer(&bare, &forms, &WeaponStats::default(), GUN, Some(1.0), 0, true), None);
     }
 
-    /// The menu's two hints (#1896): "Mod Enter)" over "Exit E)", the Mod hint dim on the
-    /// weapon's own row and bright on a mod; with a controller A and B.
+    /// The menu's two hints (#1896): "Mod Enter)" over "Exit E)", both bright (#10094); with a
+    /// controller A and B.
     #[test]
     fn the_menu_shows_its_mod_and_exit_hints() {
-        let forms = store();
-        let on = Extra { equipped: true, ..Extra::default() };
-        let groups = vec![(GUN, on, 1), (MAGS, Extra::default(), 1)];
-        let mut s = Session { offer: offer(&groups, &forms, &pistol(), GUN, Some(1.0), 0, true).unwrap(), first: 0, selected: 0 };
-        let shown = |s: &Session| menu_hints(s).iter().map(|h| (h.text(), h.dim)).collect::<Vec<_>>();
-        assert_eq!(shown(&s), [("Mod Enter)".to_string(), true), ("Exit E)".to_string(), false)]);
-        s.selected = 1;
-        assert_eq!(shown(&s), [("Mod Enter)".to_string(), false), ("Exit E)".to_string(), false)]);
+        let shown = || menu_hints().iter().map(|h| (h.text(), h.dim)).collect::<Vec<_>>();
+        assert_eq!(shown(), [("Mod Enter)".to_string(), false), ("Exit E)".to_string(), false)]);
         crate::pad::set_labels(crate::pad::Labels::Xbox);
-        let keys: Vec<String> = menu_hints(&s).iter().map(|h| h.key.clone()).collect();
+        let keys: Vec<String> = menu_hints().iter().map(|h| h.key.clone()).collect();
         crate::pad::set_labels(crate::pad::Labels::Keys);
         assert_eq!(keys, ["A)", "B)"]);
     }
@@ -734,17 +733,19 @@ mod tests {
         assert_eq!(figure(None, &w, 1.0), None);
     }
 
-    /// What both drawings' cards compare (`compare`): the weapon's damage on its own row; on a mod
-    /// the figure it changes before and after, whole, decimal or in words, and the gain.
+    /// What both drawings' cards compare (`compare`): the weapon's damage with no mod to list
+    /// (#10094); on a mod the figure it changes before and after, whole, decimal or in words, and the gain.
     #[test]
     fn the_comparison_words_whole_decimal_and_worded_figures() {
         let forms = store();
         let on = Extra { equipped: true, ..Extra::default() };
         let groups = vec![(GUN, on, 1), (MAGS, Extra::default(), 1), (SIGHT, Extra::default(), 1), (SILENCER, Extra::default(), 1)];
         let offer = offer(&groups, &forms, &pistol(), GUN, Some(1.0), 0, true).unwrap();
-        let at = |name: &str| offer.choices.iter().position(|c| c.name.ends_with(name)).unwrap() + 1;
+        let at = |name: &str| offer.choices.iter().position(|c| c.name.ends_with(name)).unwrap();
         let cmp = |selected: usize| compare(&Session { offer: offer.clone(), first: 0, selected }, &pistol());
-        let weapon = cmp(0);
+        let bare = Session { offer: Offer { choices: Vec::new(), ..offer.clone() }, first: 0, selected: 0 };
+        assert_eq!(chosen(&bare), None, "nothing to choose");
+        let weapon = compare(&bare, &pistol());
         assert_eq!((weapon.now.map(|f| f.1), weapon.after, weapon.gain, weapon.condition), (Some("22".to_string()), None, None, 1.0));
         let mags = cmp(at("Magazine"));
         assert_eq!((mags.now.map(|f| f.1), mags.after.flatten().map(|f| f.1), mags.gain.as_deref()), (Some("12".into()), Some("16".into()), Some("+4")));
@@ -755,11 +756,25 @@ mod tests {
         assert_eq!(quiet.gain, None, "words have no gain");
     }
 
+    /// Each row's card describes the row's own mod, the first one's too (#10094); an empty list
+    /// has nothing to describe.
+    #[test]
+    fn the_description_is_the_chosen_mods() {
+        let forms = store();
+        let groups = vec![(GUN, Extra::default(), 1), (MAGS, Extra::default(), 1), (SILENCER, Extra::default(), 1)];
+        let offer = offer(&groups, &forms, &pistol(), GUN, Some(1.0), 0, true).unwrap();
+        let of = |offer: &Offer, selected| description(&Session { offer: offer.clone(), first: 0, selected }, |id| format!("about {:X}", id.0));
+        assert_eq!(of(&offer, 0).as_deref(), Some("about 201"));
+        assert_eq!(of(&offer, 1).as_deref(), Some("about 203"));
+        assert_eq!(of(&Offer { choices: Vec::new(), ..offer.clone() }, 0), None);
+    }
+
     #[test]
     fn a_click_chooses_a_row_and_a_second_click_attaches_the_mod() {
         assert_eq!(resolve(Some(0), ModInput::Click(1)), ModInput::Hover(1));
         assert_eq!(resolve(Some(1), ModInput::Click(1)), ModInput::Use);
-        assert_eq!(resolve(Some(0), ModInput::Click(0)), ModInput::Hover(0));
+        assert_eq!(resolve(Some(1), ModInput::Click(0)), ModInput::Hover(0));
+        assert_eq!(resolve(Some(0), ModInput::Click(0)), ModInput::Use, "the first row is a mod's (#10094)");
         assert_eq!(resolve(None, ModInput::Down), ModInput::Down);
     }
 

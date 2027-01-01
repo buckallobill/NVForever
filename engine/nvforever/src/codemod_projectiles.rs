@@ -176,7 +176,7 @@ pub(crate) fn attach_form_models(
         commands.entity(root).remove::<PendingFormModel>();
         match models.model(&p.path) {
             Some(pm) => {
-                crate::shot_fx::spawn_model(&mut commands, root, &pm, crate::world::game_to_bevy());
+                crate::shot_fx::spawn_model(&mut commands, root, &pm, crate::world::game_to_bevy(), None);
                 commands.entity(root).insert(FormModelDrawn { form: p.form, path: p.path.clone() });
             }
             None => {

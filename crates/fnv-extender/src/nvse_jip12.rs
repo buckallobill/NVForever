@@ -11,6 +11,7 @@
 
 use crate::traits::*;
 use fnv_game::cond::{Cmp, Condition, Operand, RunOn};
+use fnv_game::ext_state::nvse_jip12::RoomClimate;
 use fnv_game::game::{Game, RunCtx};
 use fnv_script::vm::{ArrayKind, XKey, XVal};
 use fnv_sim::FormId;
@@ -121,6 +122,8 @@ pub trait NvseJip12Game {
     fn current_image_space(&self) -> Option<FormId>;
     fn script_climate(&self) -> Option<FormId>;
     fn current_climate(&self) -> Option<FormId>;
+    fn sky_climate(&self) -> Option<FormId>;
+    fn climate_read_back(&self) -> Option<FormId>;
     fn current_climate_weathers(&self) -> Vec<crate::nvse_jip7::ClimateWeather>;
     fn current_climate_default_weather(&self) -> Option<FormId>;
     fn climate_refresh_gen(&self) -> u64;
@@ -231,6 +234,41 @@ impl NvseJip12Game for Game<'_> {
     fn current_climate(&self) -> Option<FormId> {
         let w = self.player_world()?;
         self.script_climate().or_else(|| self.worldspace_climate(w))
+    }
+
+    /// The climate the sky is on, which `IsNight` without a climate reads, `GetCurrentClimate`
+    /// but for one set in the room ([`climate_read_back`](NvseJip12Game::climate_read_back)),
+    /// and `GetMoonPhase`: [`current_climate`](NvseJip12Game::current_climate) outdoors.
+    /// Indoors the sky keeps one all the same [observed: in `GSDocMitchellHouse`
+    /// (`0x00103DF9`) `GetCurrentClimate` gave `0000015F`, `DefaultClimate`
+    /// (`w4h_07_moon_phase_days_climate`), and `IsNight` without a climate turned `1` at hour
+    /// 2 (`w6d10_18_climate_traits_sun_volatility_and_isnight_edges`)]: the one the player came
+    /// in with, which a script does not change before the next cell change. That is
+    /// `ForceClimate`'s, else the last worldspace's [observed: a house entered from the Mojave
+    /// and one from the Strip; `ForceClimate` indoors, at once and 14 s later, and outdoors
+    /// before going in; docs/spec-notes/jip-world-12.md §1], `SetCurrentClimate`'s while it was
+    /// set there [design]; for a player not outdoors yet `DefaultClimate` (`0x0000015F`) or
+    /// `NVDefaultClimate` [hypothesis].
+    fn sky_climate(&self) -> Option<FormId> {
+        let (j, last) = (&self.other.jip12, self.other.jg6.last_exterior_world);
+        self.current_climate()
+            .or_else(|| j.room.and_then(|r| r.held))
+            .or(j.forced_climate)
+            .or_else(|| j.set_climate.filter(|&(_, w)| last.is_none_or(|l| l == w)).map(|(c, _)| c))
+            .or_else(|| last.and_then(|w| self.worldspace_climate(w)))
+            .or_else(|| {
+                [Some(FormId(0x0000_015F)), self.data.by_edid("DefaultClimate"), self.data.by_edid("NVDefaultClimate")]
+                    .into_iter()
+                    .flatten()
+                    .find(|&c| self.data.sig(self.unclone(c)) == Some(*b"CLMT"))
+            })
+    }
+
+    /// What `GetCurrentClimate` answers: [`sky_climate`](NvseJip12Game::sky_climate), but
+    /// indoors the one `SetCurrentClimate` set in there, from the call until the player leaves
+    /// [observed: at once and 14 s later, `IsNight` not following; the Mojave's again outside].
+    fn climate_read_back(&self) -> Option<FormId> {
+        self.other.jip12.room.and_then(|r| r.set).or_else(|| self.sky_climate())
     }
 
     /// The weather table (`WLST`, with `ClimateAddWeatherType` / `ClimateRemoveWeatherType`
@@ -703,9 +741,15 @@ impl NvseJip12Own for Game<'_> {
     }
 }
 
-/// The climate the player's worldspace shows now: the scripts', else the record's.
-pub fn current_climate(g: &Game) -> Option<FormId> {
-    g.current_climate()
+/// Indoors, before a script changes the climate: the one the player came in with stays the
+/// sky's until the next cell change ([`NvseJip12Game::sky_climate`]).
+fn hold_room_climate(g: &mut Game) {
+    if g.other.jip12.room.is_some() || g.player_world().is_some() {
+        return;
+    }
+    let Some(cell) = g.cell_of(FormId::PLAYER_REF) else { return };
+    let held = g.sky_climate();
+    g.other.jip12.room = Some(RoomClimate { cell, held, set: None });
 }
 
 pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
@@ -715,6 +759,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // A climate locked until ForceClimate without one or SetCurrentClimate
         // [documented]; NVForever's sky changes to it (`nvforever::worldspace`).
         "forceclimate" => {
+            hold_room_climate(g);
             g.other.jip12.forced_climate = form(args, 0).filter(|&c| g.data.sig(g.unclone(c)) == Some(*b"CLMT"));
             if g.other.jip12.forced_climate.is_some() {
                 g.other.jip12.set_climate = None;
@@ -727,8 +772,12 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // page's "Bugs" note, the climate going back after about 7 seconds, is not followed].
         "setcurrentclimate" => {
             let c = form(args, 0).filter(|&c| g.data.sig(g.unclone(c)) == Some(*b"CLMT"));
+            hold_room_climate(g);
             g.other.jip12.forced_climate = None;
             g.other.jip12.set_climate = c.zip(g.player_world());
+            if let Some(r) = &mut g.other.jip12.room {
+                r.set = c;
+            }
             zero
         }
         // Degrees, 0 north, 90 east, -90 west, ±180 south [documented]; -1 radian in

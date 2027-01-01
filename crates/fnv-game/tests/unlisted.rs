@@ -27,6 +27,7 @@ const REPU: u32 = 0x906;
 const WEAP: u32 = 0x907;
 const LIGH: u32 = 0x908;
 const FLST: u32 = 0x909;
+const QUEST: u32 = 0x90A;
 
 fn f32b(v: f32) -> Vec<u8> {
     v.to_le_bytes().to_vec()
@@ -60,6 +61,22 @@ fn plugin_bytes() -> Vec<u8> {
     let weap = edid(b"WEAP", WEAP, "TestGun", &[]);
     let ligh = edid(b"LIGH", LIGH, "TestLight", &[]);
     let flst = edid(b"FLST", FLST, "TestList", &[sub(b"LNAM", WEAP.to_le_bytes().to_vec()), sub(b"LNAM", LIGH.to_le_bytes().to_vec())]);
+    let qust = edid(
+        b"QUST",
+        QUEST,
+        "TestQuest",
+        &[
+            sub(b"FULL", z("Synthetic Quest")),
+            sub(b"QOBJ", 10i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("First objective")),
+            sub(b"QOBJ", 20i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Second objective")),
+            sub(b"QOBJ", 30i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Third objective")),
+            sub(b"QOBJ", 40i32.to_le_bytes().to_vec()),
+            sub(b"NNAM", z("Fourth objective")),
+        ],
+    );
     // An interior cell with a name.
     let cell = edid(b"CELL", CELL, "TestCell", &[sub(b"FULL", z("Test Room")), sub(b"DATA", vec![1])]);
     let refs = [placed(b"ACHR", NPC_REF, "NpcRef", NPC, [0.0, 0.0, 0.0]), placed(b"REFR", BOX_REF, "BoxRef", BOX, [300.0, 400.0, 100.0])].concat();
@@ -73,6 +90,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"WEAP", &weap),
         top(b"LIGH", &ligh),
         top(b"FLST", &flst),
+        top(b"QUST", &qust),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
     .concat()
@@ -681,6 +699,75 @@ fn batch_five_answers() {
     for call in ["SetWindSpeedMult 1", "ResetClouds", "NpcRef.ToggleNoZPosReset 0", "SuppressQuestMessages", "EnableImprovedRecipeMenu"] {
         assert_eq!(n(&mut g, call), 0.0, "{call}");
     }
+}
+
+#[test]
+fn suppress_quest_messages_is_per_frame_and_creation_time() {
+    use fnv_game::trace::EventKind;
+
+    let f = fixture();
+    let mut g = game(&f);
+    let qid = FormId(QUEST);
+
+    // (a) Same script right after SuppressQuestMessages: notice is dropped (silent),
+    // while quest state and objectives still update.
+    assert!(!g.ui.suppress_quest_messages);
+    g.events.clear();
+    q(&mut g, "SuppressQuestMessages\nSetObjectiveDisplayed TestQuest 10 1\nSetObjectiveCompleted TestQuest 10 1");
+    assert!(g.ui.suppress_quest_messages);
+    assert!(!g.ui.quest_messages_off);
+    assert_eq!(n(&mut g, "GetQuestRunning TestQuest"), 1.0);
+    assert_eq!(n(&mut g, "GetObjectiveDisplayed TestQuest 10"), 1.0);
+    assert_eq!(n(&mut g, "GetObjectiveCompleted TestQuest 10"), 1.0);
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 10, on: true, silent: true } if quest == qid)),
+        "same-script objective display after SuppressQuestMessages must be silent: {:?}",
+        g.events
+    );
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveCompleted { quest, index: 10, on: true, silent: true } if quest == qid)),
+        "same-script objective completion after SuppressQuestMessages must be silent: {:?}",
+        g.events
+    );
+
+    // (b) Next frame (after tick ends the frame's script pass): suppression clears and
+    // new quest notices show again.
+    g.tick();
+    assert!(!g.ui.suppress_quest_messages, "tick must clear per-frame suppression");
+    g.events.clear();
+    q(&mut g, "SetObjectiveDisplayed TestQuest 20 1");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 20, on: true, silent: false } if quest == qid)),
+        "next-frame objective display must show: {:?}",
+        g.events
+    );
+
+    // (c) Two SuppressQuestMessages calls in one script do NOT toggle suppression off.
+    g.events.clear();
+    q(&mut g, "SuppressQuestMessages\nSuppressQuestMessages\nSetObjectiveDisplayed TestQuest 30 1");
+    assert!(g.ui.suppress_quest_messages, "repeat call in same frame must keep suppression active");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 30, on: true, silent: true } if quest == qid)),
+        "two calls in one script must still suppress the notice: {:?}",
+        g.events
+    );
+
+    // (d) A notice already queued before SuppressQuestMessages is called is kept and
+    // shown, while a notice created after the call in the same frame is dropped.
+    g.tick();
+    assert!(!g.ui.suppress_quest_messages);
+    g.events.clear();
+    q(&mut g, "SetObjectiveDisplayed TestQuest 40 1\nSuppressQuestMessages\nSetObjectiveCompleted TestQuest 40 1");
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveDisplayed { quest, index: 40, on: true, silent: false } if quest == qid)),
+        "notice queued before SuppressQuestMessages must be kept: {:?}",
+        g.events
+    );
+    assert!(
+        g.events.iter().any(|e| matches!(e.kind, EventKind::ObjectiveCompleted { quest, index: 40, on: true, silent: true } if quest == qid)),
+        "notice created after SuppressQuestMessages must be dropped: {:?}",
+        g.events
+    );
 }
 
 #[test]

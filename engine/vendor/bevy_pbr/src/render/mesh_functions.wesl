@@ -49,6 +49,12 @@ fn get_local_from_world(instance_index: u32) -> mat4x4<f32> {
     return inverse_model_4x4_no_trans * inverse_model_4x4_only_trans;
 }
 
+// NVForever eye-relative: the place of a vertex from the view's eye, along the world's axes.
+fn mesh_position_from_eye(world_from_local: mat4x4<f32>, vertex_position: vec3<f32>, eye: vec3<f32>) -> vec3<f32> {
+    let linear = mat3x3<f32>(world_from_local[0].xyz, world_from_local[1].xyz, world_from_local[2].xyz);
+    return linear * vertex_position + (world_from_local[3].xyz - eye);
+}
+
 fn mesh_position_local_to_world(world_from_local: mat4x4<f32>, vertex_position: vec4<f32>) -> vec4<f32> {
     return world_from_local * vertex_position;
 }

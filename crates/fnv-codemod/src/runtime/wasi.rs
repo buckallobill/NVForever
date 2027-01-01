@@ -3,11 +3,13 @@ use super::{
     Data, SharedRng,
 };
 use rand_core::RngCore;
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::io;
 use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::io::AsyncWrite;
 use wasmtime::component::{HasSelf, Linker, Resource, ResourceTable};
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
@@ -30,6 +32,66 @@ pub(super) fn insecure_seed(rng: &mut super::RandomState) -> u128 {
     u128::from(rng.next_u64()) << 64 | u128::from(rng.next_u64())
 }
 
+/// Maximum gameplay WASI stdout/stderr lines emitted per 1-second window per mod instance.
+pub(super) const MAX_GAMEPLAY_WASI_LINES_PER_SEC: usize = 64;
+/// Maximum gameplay WASI stdout/stderr UTF-8 bytes emitted per 1-second window per mod instance.
+pub(super) const MAX_GAMEPLAY_WASI_BYTES_PER_SEC: usize = 32 * 1024;
+/// Maximum UTF-8 bytes retained for a single gameplay WASI stdout/stderr line.
+pub(super) const MAX_GAMEPLAY_WASI_LINE_BYTES: usize = 4096;
+
+const GAMEPLAY_WASI_WINDOW: Duration = Duration::from_secs(1);
+
+struct GameplayWasiBudget {
+    entries: VecDeque<(Instant, usize)>,
+    bytes: usize,
+    last_notice: Option<Instant>,
+}
+
+impl GameplayWasiBudget {
+    fn new() -> Self {
+        Self {
+            entries: VecDeque::with_capacity(MAX_GAMEPLAY_WASI_LINES_PER_SEC),
+            bytes: 0,
+            last_notice: None,
+        }
+    }
+
+    fn allow(&mut self, line_bytes: usize, now: Instant) -> GameplayLogDecision {
+        while let Some(&(ts, len)) = self.entries.front() {
+            if now.saturating_duration_since(ts) >= GAMEPLAY_WASI_WINDOW {
+                self.entries.pop_front();
+                self.bytes = self.bytes.saturating_sub(len);
+            } else {
+                break;
+            }
+        }
+        if self.entries.len() < MAX_GAMEPLAY_WASI_LINES_PER_SEC
+            && self.bytes.saturating_add(line_bytes) <= MAX_GAMEPLAY_WASI_BYTES_PER_SEC
+        {
+            self.entries.push_back((now, line_bytes));
+            self.bytes = self.bytes.saturating_add(line_bytes);
+            GameplayLogDecision::Allow
+        } else if self
+            .last_notice
+            .is_none_or(|ts| now.saturating_duration_since(ts) >= GAMEPLAY_WASI_WINDOW)
+        {
+            self.last_notice = Some(now);
+            GameplayLogDecision::SuppressWithNotice
+        } else {
+            GameplayLogDecision::Suppress
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum GameplayLogDecision {
+    Allow,
+    SuppressWithNotice,
+    Suppress,
+}
+
+type SharedGameplayLog = Arc<Mutex<GameplayWasiBudget>>;
+
 impl State {
     pub(super) fn new(
         id: &str,
@@ -39,10 +101,14 @@ impl State {
         visual_log: Option<SharedLog>,
     ) -> Self {
         let mut builder = WasiCtx::builder();
+        let gameplay_log = visual_log
+            .is_none()
+            .then(|| Arc::new(Mutex::new(GameplayWasiBudget::new())));
         let sink = |is_err| LogOutput {
             id: id.to_owned(),
             is_err,
             visual_log: visual_log.clone(),
+            gameplay_log: gameplay_log.clone(),
         };
         let ctx = builder
             .stdout(sink(false))
@@ -148,13 +214,16 @@ struct WasiRandom(SharedRng);
 impl rand::TryRng for WasiRandom {
     type Error = Infallible;
     fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        Ok(self.0.lock().unwrap().next_u32())
+        Ok(self.0.lock().unwrap_or_else(PoisonError::into_inner).next_u32())
     }
     fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        Ok(self.0.lock().unwrap().next_u64())
+        Ok(self.0.lock().unwrap_or_else(PoisonError::into_inner).next_u64())
     }
     fn try_fill_bytes(&mut self, bytes: &mut [u8]) -> Result<(), Self::Error> {
-        self.0.lock().unwrap().fill_bytes(bytes);
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fill_bytes(bytes);
         Ok(())
     }
 }
@@ -164,6 +233,18 @@ struct LogOutput {
     id: String,
     is_err: bool,
     visual_log: Option<SharedLog>,
+    gameplay_log: Option<SharedGameplayLog>,
+}
+
+fn truncate_utf8_line(line: &str, max_bytes: usize) -> &str {
+    if line.len() <= max_bytes {
+        return line;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !line.is_char_boundary(end) {
+        end -= 1;
+    }
+    &line[..end]
 }
 
 impl LogOutput {
@@ -171,14 +252,37 @@ impl LogOutput {
         if let Some(budget) = &self.visual_log {
             if data.len() <= MAX_VISUAL_LOG_BYTES {
                 let text = String::from_utf8_lossy(data);
-                if budget.lock().unwrap().allow(text.len()) {
+                if budget
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allow(text.len())
+                {
                     self.write_line(&text);
                 }
             }
             return;
         }
-        for line in String::from_utf8_lossy(data).lines() {
-            self.write_line(line);
+        let now = Instant::now();
+        for raw_line in String::from_utf8_lossy(data).lines() {
+            let line = truncate_utf8_line(raw_line, MAX_GAMEPLAY_WASI_LINE_BYTES);
+            if let Some(budget) = &self.gameplay_log {
+                let decision = budget
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .allow(line.len(), now);
+                match decision {
+                    GameplayLogDecision::Allow => self.write_line(line),
+                    GameplayLogDecision::SuppressWithNotice => {
+                        tracing::warn!(
+                            "codemod[{}]: WASI stdout/stderr rate limit reached; suppressing further output until the next second",
+                            self.id
+                        );
+                    }
+                    GameplayLogDecision::Suppress => return,
+                }
+            } else {
+                self.write_line(line);
+            }
         }
     }
 
@@ -262,11 +366,13 @@ mod tests {
             id: "hello".into(),
             is_err: false,
             visual_log: Some(budget.clone()),
+            gameplay_log: None,
         };
         let stderr = LogOutput {
             id: "hello".into(),
             is_err: true,
             visual_log: Some(budget.clone()),
+            gameplay_log: None,
         };
         for _ in 0..MAX_VISUAL_LOG_CALLS - 2 {
             stdout.log(b"");
@@ -290,6 +396,51 @@ mod tests {
         assert!(
             budget.lock().unwrap().allow(MAX_VISUAL_LOG_BYTES),
             "a new tick resets the visual cap"
+        );
+    }
+
+    #[test]
+    fn gameplay_wasi_output_enforces_sliding_line_and_byte_budgets() {
+        let t0 = Instant::now();
+        let t_09 = t0 + Duration::from_millis(900);
+        let t_11 = t0 + Duration::from_millis(1100);
+        let t_20 = t0 + Duration::from_millis(2000);
+        let t_31 = t0 + Duration::from_millis(3100);
+
+        let mut budget = GameplayWasiBudget::new();
+        // Fill the full 64-line budget at t = 0.9s.
+        for _ in 0..MAX_GAMEPLAY_WASI_LINES_PER_SEC {
+            assert_eq!(budget.allow(16, t_09), GameplayLogDecision::Allow);
+        }
+        // At t = 1.1s (only 0.2s later), a fixed 1s window would have reset and allowed a 2x burst;
+        // a true sliding window must still suppress.
+        assert_eq!(
+            budget.allow(16, t_11),
+            GameplayLogDecision::SuppressWithNotice,
+            "first excess line across boundary emits one suppression notice"
+        );
+        assert_eq!(
+            budget.allow(16, t_11),
+            GameplayLogDecision::Suppress,
+            "subsequent excess lines within the sliding 1s window stay suppressed"
+        );
+
+        // At t = 2.0s (1.1s after t = 0.9s), the old entries have expired and budget re-opens.
+        assert_eq!(
+            budget.allow(MAX_GAMEPLAY_WASI_BYTES_PER_SEC, t_20),
+            GameplayLogDecision::Allow,
+            "sliding window re-opens once aged entries expire"
+        );
+        // Byte cap immediately blocks any further bytes in the rolling window.
+        assert_eq!(
+            budget.allow(1, t_20),
+            GameplayLogDecision::Suppress,
+            "notice rate limit avoids duplicate warnings within 1s of t = 1.1s"
+        );
+        assert_eq!(
+            budget.allow(1, t_31),
+            GameplayLogDecision::Allow,
+            "byte budget re-opens after the 32 KiB entry ages past 1s"
         );
     }
 }

@@ -18,7 +18,7 @@ use crate::owned_handles::{
 use crate::phase2a::{Phase2aAction, Phase2aCommand, Phase2aHost, WeatherStateSnapshot};
 use crate::phase2b::{Phase2bAction, Phase2bCommand, Phase2bHost};
 use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
-use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost};
+use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, SpawnTarget};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
 use crate::phase3a::{ModRateLimiter, Phase3aAction, Phase3aCommand, Phase3aHost};
@@ -211,6 +211,9 @@ struct Transaction {
     weather: crate::surface_weather::Pending,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    // Only this call's spawns and releases override the host's live mapping.
+    staged_spawns: BTreeMap<u32, SpawnTarget>,
+    staged_equipment: BTreeMap<u32, usize>,
     staged_state_sets: BTreeSet<(String, String)>,
     staged_state_deletes: BTreeSet<(String, String)>,
     staged_entities: BTreeMap<HandleToken, String>,
@@ -1855,15 +1858,43 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn command_queue_full(&self, owner: &OwnerScope) -> bool {
+        self.open
+            .get(owner)
+            .is_some_and(|tx| tx.actions.len() >= MAX_TRANSACTION_ACTIONS)
+    }
+
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
+        Self::try_push_bounded_action(owner, transaction, action);
+    }
+
+    fn try_push_bounded_action(
+        owner: &OwnerScope,
+        transaction: &mut Transaction,
+        action: ScopeAction,
+    ) -> bool {
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
+            // Index only accepted actions. Commit still publishes the original sequence.
+            match &action {
+                ScopeAction::Phase2c(Phase2cCommand::SpawnWorldRef { ref_id, .. }) => {
+                    transaction.staged_spawns.insert(*ref_id, SpawnTarget::Pending(0));
+                    transaction.staged_equipment.remove(ref_id);
+                }
+                ScopeAction::Phase2c(Phase2cCommand::ChangeSpawnEquipment { ref_id, .. }) => {
+                    *transaction.staged_equipment.entry(*ref_id).or_default() += 1;
+                }
+                _ => {}
+            }
             transaction.actions.push(action);
-        } else if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
+            return true;
+        }
+        if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
             tracing::warn!(
                 "codemod[{owner}]: per-call command queue reached {MAX_TRANSACTION_ACTIONS}; \
                  dropping further commands in this call"
             );
         }
+        false
     }
 
     pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) {
@@ -1980,15 +2011,38 @@ impl ScopeState {
         Ok(())
     }
 
-    pub(super) fn record_phase2c_command(&mut self, owner: &OwnerScope, command: Phase2cCommand) {
-        match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c(command)),
-            None => {
-                if let Some(phase2c) = &self.phase2c {
-                    phase2c.apply_actions(&[Phase2cAction::Command(command)]);
-                }
+    pub(super) fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
+        let tx = self.open.get(owner);
+        let target = tx
+            .and_then(|t| t.staged_spawns.get(&raw).copied())
+            .unwrap_or_else(|| {
+                self.phase2c
+                    .as_ref()
+                    .map_or(SpawnTarget::Live(raw), |host| host.spawn_target(owner, raw))
+            });
+        match target {
+            SpawnTarget::Pending(n) => {
+                let queued = tx.and_then(|t| t.staged_equipment.get(&raw)).copied().unwrap_or(0);
+                SpawnTarget::Pending(n + queued)
             }
+            _ => target,
         }
+    }
+
+    pub(super) fn record_phase2c_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase2cCommand,
+    ) -> bool {
+        if let Some(transaction) = self.open.get_mut(owner) {
+            let action = ScopeAction::Phase2c(command);
+            return Self::try_push_bounded_action(owner, transaction, action);
+        }
+        if let Some(phase2c) = &self.phase2c {
+            phase2c.apply_actions(&[Phase2cAction::Command(command)]);
+            return true;
+        }
+        false
     }
 
     pub(super) fn record_phase2c1_command(
@@ -2500,6 +2554,11 @@ impl ScopeState {
         if let Some(transaction) = self.open.get_mut(owner) {
             for (rel_tok, entry) in &released {
                 match entry.resource.kind {
+                    HandleKind::WorldReference => {
+                        if let Ok(id) = u32::try_from(entry.resource.backend) {
+                            transaction.staged_spawns.insert(id, SpawnTarget::Invalid);
+                        }
+                    }
                     HandleKind::PostShader => {
                         transaction.staged_post_shaders.remove(rel_tok);
                         transaction.staged_removed_post_shaders.insert(*rel_tok);
@@ -2584,8 +2643,13 @@ impl ScopeState {
         if let Some(phase2d) = &self.phase2d {
             phase2d.apply_actions(&[Phase2dAction::Scope(event.clone())]);
         }
-        if let Some(phase3a) = &self.phase3a {
-            phase3a.apply_actions(&[Phase3aAction::Scope(event.clone())]);
+        // A visual store cannot use coop-net. Retiring it must neither tell
+        // the bridge to retire the whole mod nor refill its gameplay quota.
+        if owner.tier != TierKind::Visual {
+            if let Some(phase3a) = &self.phase3a {
+                phase3a.apply_actions(&[Phase3aAction::Scope(event.clone())]);
+            }
+            self.rate_limiter.remove_mod(&owner.mod_id);
         }
         if let Some(phase3b) = &self.phase3b {
             phase3b.apply_actions(&[Phase3bAction::Scope(event.clone())]);
@@ -2614,7 +2678,6 @@ impl ScopeState {
         if let Some(phase3h) = &self.phase3h {
             phase3h.apply_actions(&[Phase3hAction::Scope(event)]);
         }
-        self.rate_limiter.remove_mod(&owner.mod_id);
         if let Some(assets) = &self.phase3_1_assets {
             assets.retire_owner(owner);
         }
@@ -2940,6 +3003,12 @@ impl super::Host {
                 };
                 scope.rebind(owner, RetireReason::Restore);
             }
+            // Rig writes compare each motion store's epoch to gameplay's.
+            for tier in module.motion.iter_mut().chain(&mut module.motion_workers) {
+                let scope = &mut tier.store.data_mut().scope;
+                let owner = OwnerScope { session, ..scope.owner.clone() };
+                scope.rebind(owner, RetireReason::Restore);
+            }
         }
         Ok(())
     }
@@ -3083,6 +3152,76 @@ mod tests {
         )
     }
 
+    #[test]
+    fn spawn_equipment_is_private_until_commit_and_discarded_on_rollback() {
+        use crate::phase2c::{EquipmentChange, RecordingPhase2cHost, SpawnRefSpec};
+
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        let host = RecordingPhase2cHost::new();
+        state.set_phase2c(host.clone());
+        let m = owner(1);
+        state.register(&m);
+        let ref_id = 123;
+        let live = SpawnTarget::Live(ref_id);
+        assert_eq!(state.spawn_target(&m, ref_id), live);
+        state.begin(&m);
+        let resource = OwnedResource::new(HandleKind::WorldReference, u64::from(ref_id));
+        let token = state.insert_handle(&m, resource, BTreeSet::new()).unwrap();
+        state.record_phase2c_command(
+            &m,
+            Phase2cCommand::SpawnWorldRef {
+                owner: m.clone(),
+                token,
+                ref_id,
+                spec: SpawnRefSpec {
+                    base: 42,
+                    cell: None,
+                    position: [0.0; 3],
+                    rotation: [0.0; 3],
+                    scale: 1.0,
+                },
+            },
+        );
+        state.record_phase2c_command(
+            &m,
+            Phase2cCommand::ChangeSpawnEquipment {
+                owner: m.clone(),
+                ref_id,
+                change: EquipmentChange {
+                    item: 7,
+                    equip: true,
+                    silent: false,
+                },
+            },
+        );
+        assert_eq!(state.spawn_target(&m, ref_id), SpawnTarget::Pending(1));
+        assert_eq!(state.spawn_target(&owner(2), ref_id), live);
+        // Unrelated actions must not grow the lookup tables or change the count.
+        for _ in 0..4000 {
+            assert!(state.record_phase2c_command(
+                &m,
+                Phase2cCommand::SetHeldDown {
+                    owner: m.clone(),
+                    actor: 42,
+                    held: true,
+                },
+            ));
+        }
+        let tx = &state.open[&m];
+        assert_eq!(tx.staged_spawns.len(), 1);
+        assert_eq!(tx.staged_equipment.len(), 1);
+        assert_eq!(tx.staged_equipment[&ref_id], 1);
+        assert_eq!(state.spawn_target(&m, 42), SpawnTarget::Live(42));
+        assert_eq!(state.spawn_target(&m, ref_id), SpawnTarget::Pending(1));
+        state
+            .release_handle(&m, token, HandleKind::WorldReference)
+            .unwrap();
+        assert_eq!(state.spawn_target(&m, ref_id), SpawnTarget::Invalid);
+        state.rollback(&m);
+        assert!(host.actions().is_empty());
+        assert_eq!(state.spawn_target(&m, ref_id), live);
+    }
+
     fn layer(target: &str, name: &str) -> LayerRow<ScopeTarget, f64> {
         LayerRow {
             target: target.into(),
@@ -3221,6 +3360,25 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn visual_fault_preserves_the_gameplay_network_budget() {
+        let mut state = ScopeState::default();
+        let gameplay = owner(1);
+        let visual = gameplay.with_tier(TierKind::Visual);
+        state.register(&gameplay);
+        state.register(&visual);
+
+        // Use one timestamp so the bucket cannot refill between checks.
+        let now = std::time::Instant::now();
+        let bytes = crate::phase3a::MAX_BYTES_PER_SEC as usize;
+        let id = gameplay.mod_id.as_ref();
+        assert!(state.rate_limiter.check_and_consume(id, now, bytes));
+        assert!(state.retire_owner(&visual, RetireReason::VisualFault));
+        assert!(!state.rate_limiter.check_and_consume(id, now, 1));
+        assert!(state.retire_owner(&gameplay, RetireReason::Shutdown));
+        assert!(state.rate_limiter.check_and_consume(id, now, bytes));
     }
 
     #[test]

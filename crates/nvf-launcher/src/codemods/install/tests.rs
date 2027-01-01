@@ -1035,26 +1035,21 @@ fn oversized_component_cannot_replace_the_installed_version() {
     assert_eq!(fs::read_to_string(home.switches()).unwrap(), ini);
 }
 
+/// #10911: the launcher's lock is the one the game takes: while either has it the other does
+/// not write, and an INI edit of the launcher's says why.
 #[test]
-fn dropping_home_lock_releases_it_even_with_a_duplicated_handle() {
+fn the_launcher_and_the_game_share_one_lock() {
+    use std::time::Duration;
     let home = Home::new();
-    let guard = lock(&home.0).unwrap();
-    let busy = lock(&home.0).err().expect("second lock must fail while held");
+    let launcher = lock(&home.0).unwrap();
+    assert!(lock_home(&home.0.root, Duration::ZERO).is_err());
+    drop(launcher);
+    let game = lock_home(&home.0.root, Duration::ZERO).unwrap();
+    let busy = crate::launch::write_ini(&home.0, false, |_| "[Game]\nPath=x\n".into()).unwrap_err();
     assert!(busy.contains("busy"), "unexpected error: {busy}");
-
-    // Model a concurrently spawned child process transiently inheriting a
-    // duplicated descriptor before execve (O_CLOEXEC).
-    let inherited = guard.0.try_clone().unwrap();
-    drop(guard);
-
-    let reacquired = lock(&home.0);
-    assert!(
-        reacquired.is_ok(),
-        "lock should release on Drop even while a duplicated handle is alive: {:?}",
-        reacquired.err()
-    );
-    drop(reacquired);
-    drop(inherited);
+    assert!(!home.0.config_file().exists());
+    drop(game);
+    crate::launch::write_ini(&home.0, false, |_| "[Game]\nPath=x\n".into()).unwrap();
 }
 
 #[test]

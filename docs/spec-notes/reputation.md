@@ -26,8 +26,8 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - [observed: `fnvtool esm inventory`] The load order holds one of the descriptions as a
   setting, `sRepTitlePosTwoNegThreeDesc` (fame level 2 with infamy level 3), in
   FalloutNV.esm; no title and no other description is a setting, in FalloutNV.esm or the
-  DLC masters. The original's other words are built in, not in the data, and NVForever
-  does not copy them (LEGAL.md, #2982).
+  DLC masters. The original's other words are not in the data. NVForever shows them as they
+  were read off its screen (#10912, screen-strings-observed.md "Reputation titles"; LEGAL.md).
 - **Amounts.** Killing Kilborn beside the gate raised NCR infamy by 30 [observed:
   disguises.md]; a murder at Cottonwood Cove took Legion infamy from 0 to 60 [observed:
   observer check 203, victim NVCCLegionary4REF]. **The original adds the 30 once for each of
@@ -99,6 +99,34 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
   [design; the original gave 2, not 30, in the one seen case: §2]: the
   owner's box for infamy level 3 came from killing Powder Gangers. Opening an owned lock,
   trespass and assault change no reputation.
+- [design] For a direct kill by a co-op guest, the host checks which NPCs
+  detected that guest's stand-in. The same sighting rule feeds infamy, disguise
+  checks and murder reactions. The host's planted-explosive history only applies
+  to its own player. ITR:OnWitnessed reports the killer and the witness's
+  detection of that killer. World hostility and quest attribution remain shared.
+  Only host kills use the host's disguise check. With shared standing on, a
+  guest's non-defensive kill seen by another member of the victim's armour
+  faction suppresses that guest's matching disguise for the usual faction
+  crime interval, even if the host wears the same gear. This session-only
+  change leaves the reported equipment alone.
+  Self-defence uses the victim's hostility to the killer, including the
+  killer's disguise and any combat order that covers that player. Murder
+  lines address the killer. For a guest kill, only witnesses eligible both
+  at the kill and after OnMurder can turn hostile or trigger ITR:OnWitnessed.
+  The guest's credit includes only the infamy for this kill, even when a
+  callback causes another crime.
+- [design] With shared standing on, other players' disguises hold against the
+  faction flags of a guest's crime. A guest's kill does not flag the armour
+  factions of the disguises. Any other flag that only guests' crimes set gives
+  way to a friendly, unflagged armour faction, whatever the order of the actor's
+  factions (disguises.md §2 has the order for every other flag). So people who
+  did not see the kill leave a disguised player alone and attack the exposed
+  guest and anyone without a disguise. The witness still turns on the whole party.
+  The host's own crime against that faction, or a script's flag, makes it an
+  ordinary flag until it ends. A guest's crime while an ordinary flag is up
+  restarts its count and leaves it ordinary. The "only from guests" mark ends with
+  the flag and is not saved: after a load the flag counts for everyone for what
+  is left of its 0.18 game hours.
 - **Who counts towards what** [design: `functions/reputation.rs` `reputations_of`]: a
   faction that owns the goods counts towards its own reputation. A killed actor is a
   reference: the factions it is in now, run-time changes included. Goods owned by an NPC or
@@ -109,19 +137,31 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - **The box** [observed: the screenshots]: when a reputation's title changes the game's
   message box opens (it stops the game as message boxes do, queued with the others),
   titled with the reputation's name; the text is the new title, then its description
-  (the setting `sRepTitlePos<n>Neg<m>Desc` where the load order has it, else NVForever's
-  own); a Vault Boy face 100 × 100 at the left (the message menu file's icon place); one
+  (the setting `sRepTitlePos<n>Neg<m>Desc` where the load order has it, else the
+  original's as seen); a Vault Boy face 100 × 100 at the left (the message menu file's icon place); one
   button, the setting `sOk`. The title is the setting `sRepTitlePos<n>Neg<m>` where the
-  load order has it (a localized master holds them), else NVForever's own word in the
-  chosen language (`nvf-play` reputation.rs `TITLES`, `DESCRIPTIONS`) [design, #2982].
+  load order has it (a localized master holds them), else the original's word as seen, in the
+  chosen language (`nvf-play` reputation.rs `TITLES`, `DESCRIPTIONS`; the translations are
+  NVForever's own, the descriptions are in English only) [observed: all sixteen, #10912].
   The levels' words in those names are `None`, `One`, `Two`, `Three` [observed: the
   translation's `FalloutNV.esm.GMST.json` (Sources below) names all sixteen titles and
   sixteen descriptions so: 31 at FormIDs 000C05 to 000C23, and
-  `sRepTitlePosTwoNegThreeDesc` at 16951C, the one FalloutNV.esm itself holds]. The face is
-  `glow_message_vaultboy_very_happy` when fame's level is above infamy's and
-  `glow_message_vaultboy_sad` when below [observed: fame 2 alone, infamy 3 alone];
-  `glow_message_vaultboy_neutral` when equal [hypothesis]. `UIRepGood` plays when fame
-  reached a new level, else `UIRepBad` [hypothesis].
+  `sRepTitlePosTwoNegThreeDesc` at 16951C, the one FalloutNV.esm itself holds]; that one has no
+  fallback of ours, as the game's data always brings it. The face goes by the
+  pair, not by which level is higher [observed: `tools/capture/reputation_titles`, the
+  open box's icon tile, 2026-12-31] (`glow_message_vaultboy_…`):
+
+  | Fame \ infamy | 0 | 1 | 2 | 3 |
+  |---|---|---|---|---|
+  | 0 | neutral | in_pain | sad | sad |
+  | 1 | neutral | neutral | sad | sad |
+  | 2 | very_happy | very_happy | in_pain | in_pain |
+  | 3 | very_happy | very_happy | sad | in_pain |
+
+  A pair looks the same whether fame or infamy rose last, and a loss that ends at 0 and 0
+  opens the "Neutral" box too [observed: the same job]. `UIRepGood` plays when fame
+  reached a new level, else `UIRepBad` [hypothesis: the job could not tell them apart, both
+  read as playing for as long as the boxes held the game].
 - **Pip-Boy, Stats / General, reputation mode** [observed: the screenshots]: the
   reputations the player has fame or infamy with; beside the list the reputation's
   picture, its title and under it its name.

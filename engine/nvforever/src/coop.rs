@@ -85,10 +85,10 @@
 //! looks the same on every screen ([`follow_looks`]); the guest's own created references
 //! are numbered above the host's ([`GUEST_CREATED`]). The host's world wins whatever the
 //! guest's save did: an NPC dead in the guest's game but alive in the host's stands up
-//! again ([`place_like_host`]), and an actor the guest's game draws near the host that the
-//! host's world does not have is disabled for as long as the guest is in the host's world
-//! ([`not_in_hosts_world`]). What the host's scripts enabled or disabled that is not an
-//! NPC it draws goes as its world's presence: every placed reference whose own enabled
+//! again ([`place_like_host`]). Near the host, only actors within the guest's stream
+//! can be hidden for lack of a pose ([`not_in_hosts_world`]).
+//! What the host's scripts enabled or disabled that is not an NPC it draws goes as
+//! its world's presence: every placed reference whose own enabled
 //! flag differs from its plugin's ([`presence_of`], `net::Msg::Presence`); a guest takes
 //! those flags, and once it has the whole list puts back its plugin's flag on what only
 //! its own game changed ([`follow_presence`]). Doors go the same way ([`share_doors`]):
@@ -179,6 +179,7 @@ mod edition;
 mod error_dialog;
 mod games;
 mod loot;
+mod vendors;
 pub(crate) mod net_settings;
 mod test_service;
 mod areas;
@@ -190,6 +191,7 @@ mod codemod_sync;
 mod far_combat;
 mod sneak;
 pub(crate) mod leave;
+mod lies;
 mod opening_kit;
 mod out_cold;
 mod places;
@@ -410,6 +412,8 @@ pub(crate) struct Coop {
     /// sets this too), and it stays set after the lobby ends: the systems that clean up
     /// after a session keep running ([`coop_runs`]).
     session_seen: bool,
+    /// Changes even when one link replaces another between two script updates.
+    session_number: u64,
     /// Item uses taken from other players on the optional lane, waiting for `peer_uses`.
     uses_heard: Vec<nvf_coop::item_use::ItemUse>,
     /// The other players' cloaks, waiting for `cloak::cloaks` (#10905).
@@ -516,9 +520,17 @@ pub(crate) struct Coop {
     reactions: Vec<(nvf_coop::acts::Who, u8, f32)>,
     /// A guest's: the blows the host's NPCs died of, until their bodies fall here.
     killed: HashMap<u32, acts::Killed>,
+    /// A guest's: the host's NPCs that lost the weapon in their hand, and which, until
+    /// [`acts::disarms_in`] takes it from their copies here.
+    disarmed: Vec<(u32, FormId)>,
     /// A guest's: the lying bodies this game's own shots shoved, and when (seconds of `Time`).
     shoved: HashMap<u32, f32>,
-    /// A host's: the kills told once, and when, to be told again ([`acts::kills_out`]).
+    /// A guest's: the falls of the host's knocked-down NPCs here ([`lies`]).
+    falls: HashMap<u32, lies::Fall>,
+    /// A host's: its knocked-down NPCs as the guests were told where they lie ([`lies`]).
+    lying: HashMap<u32, lies::Told>,
+    /// A host's: the kills and disarms told once, and when, to be told again
+    /// ([`acts::kills_out`], [`acts::disarms_out`]).
     kills_again: Vec<(nvf_coop::acts::Act, f32)>,
     /// A host's: what its NPCs were asked to play last frame, told this frame ([`acts`]).
     npc_begun: Vec<PlayAttack>,
@@ -573,6 +585,7 @@ pub(crate) struct Coop {
     swept_at: f32,
     /// A guest's: its own actors near the host that the host's world does not have, since
     /// when each has not been heard of, and those it disabled ([`not_in_hosts_world`]).
+    streamed_since: Option<(u32, f32)>,
     unheard: HashMap<u32, f32>,
     hidden: HashSet<FormId>,
     /// A guest's: references the host's scripts disabled (and have not enabled since)
@@ -649,6 +662,8 @@ pub(crate) struct Coop {
     actions_in: Vec<(u8, Vec<u8>)>,
     /// The duels and trades the host's checks know of (`social::Open`).
     social_open: social::Open,
+    /// The host: guests that started over ([`guest_started_over`]), for `Tables::started_over`.
+    started_over: Vec<u8>,
     /// Shared progress's state on this side (`progress`).
     progress: progress::Shared,
     /// The host's story for the guests (`story`).
@@ -665,6 +680,7 @@ impl Coop {
             link: None,
             voice_heard: Vec::new(),
             session_seen: false,
+            session_number: 0,
             uses_heard: Vec::new(),
             cloaks_heard: Vec::new(),
             stealth_heard: None,
@@ -720,7 +736,10 @@ impl Coop {
             npc_limps: HashMap::new(),
             reactions: Vec::new(),
             killed: HashMap::new(),
+            disarmed: Vec::new(),
             shoved: HashMap::new(),
+            falls: HashMap::new(),
+            lying: HashMap::new(),
             kills_again: Vec::new(),
             npc_begun: Vec::new(),
             npc_turns: Vec::new(),
@@ -744,6 +763,7 @@ impl Coop {
             strays: Vec::new(),
             unknock: Vec::new(),
             swept_at: 0.0,
+            streamed_since: None,
             unheard: HashMap::new(),
             hidden: HashSet::new(),
             host_disabled: HostDisables::default(),
@@ -781,6 +801,7 @@ impl Coop {
             checks: Default::default(),
             actions_in: Vec::new(),
             social_open: social::Open::default(),
+            started_over: Vec::new(),
             progress: Default::default(),
             story: Default::default(),
             codemod: Default::default(),
@@ -801,6 +822,12 @@ fn runs_coop(linked: bool, seen: bool, solo_perf: bool) -> bool {
 }
 
 impl Coop {
+    fn install_link(&mut self, link: Link) {
+        self.link = Some(link);
+        self.session_seen = true;
+        self.session_number = self.session_number.wrapping_add(1);
+    }
+
     /// [`runs_coop`] for this game.
     fn runs(&self) -> bool {
         runs_coop(self.link.is_some(), self.session_seen, replication::solo_perf())
@@ -862,6 +889,7 @@ impl Plugin for CoopPlugin {
         app.insert_resource(coop)
             .init_resource::<HoldLeave>()
             .add_message::<PuppetShot>()
+            .add_message::<nvf_play::crime::ItemsTaken>()
             .add_message::<nvf_play::terminal::TerminalLockedOut>()
             .add_message::<nvf_play::coop_voice::VoiceOut>()
             .add_message::<nvf_play::coop_voice::VoiceIn>()
@@ -922,7 +950,9 @@ impl Plugin for CoopPlugin {
                     .after(nvf_play::PlaySet::Physics),
             )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
+            .add_systems(Update, sync_coop_game.after(lobby).before(send).before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
+            .add_systems(Update, test_service::find_drop_place.run_if(test_service::drop_wanted))
             // Always: this player's own menus pause the world in single player too
             // (`nvf_play::coop_hold`).
             .add_systems(Update, hold_from_peers.before(nvf_play::PlaySet::Input))
@@ -944,15 +974,29 @@ impl Plugin for CoopPlugin {
             .add_systems(Update, out_cold::actors.after(take_events))
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
-            .add_systems(Update, loot::tick.after(replication::replicate).before(follow_looks))
+            // The last private Take All must reach this reader before lobby sync.
+            .add_systems(Update, loot::tick.after(replication::replicate).after(nvf_play::PlaySet::Ui).before(follow_looks))
+            // Always, for the same reason: what a guest takes for itself is kept with its save.
+            .init_resource::<nvf_play::save::GuestLoot>()
+            .add_systems(
+                Update,
+                nvf_play::save::remember_guest_loot
+                    .after(nvf_play::PlaySet::Sync)
+                    .after(games::sync_lobby_settings)
+                    .after(progress::progress)
+                    .before(nvf_play::save::SaveSnapshotSystems),
+            )
+            .add_systems(Update, vendors::tick.after(replication::replicate).run_if(coop_runs))
             .add_systems(Update, late_throws.after(follow_npcs).run_if(coop_runs))
             .add_systems(Update, traps::traps.after(replication::replicate).run_if(coop_runs))
-            .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, ((acts::reactions_out, acts::kills_out).before(replication::replicate).after(share_npcs), (acts::own_shoves, acts::kill_shoves).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
+            .add_systems(Update, (replication::dismember_out.before(replication::replicate), replication::dismember_in.after(replication::replicate).before(replication::corpses_in)).run_if(coop_runs))
+            .add_systems(Update, ((acts::reactions_out, (acts::kills_out, acts::disarms_out).chain()).before(replication::replicate).after(share_npcs), acts::disarms_in.after(replication::replicate), (acts::own_shoves, acts::kill_shoves.after(replication::corpses_in)).chain().after(replication::replicate), acts::reactions_in.after(replication::replicate), acts::remote_limps.after(take_events)).run_if(coop_runs))
             .add_systems(Update, (replication::blasts_out.before(replication::replicate), replication::blasts_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::shots_out.before(replication::replicate), replication::shots_in.after(replication::replicate)).run_if(coop_runs))
             .add_systems(Update, (replication::impacts_out.before(replication::replicate), replication::impacts_in.after(replication::replicate)).run_if(coop_runs))
-            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws).before(crate::ragdoll::lie_still)).run_if(coop_runs))
+            .add_systems(Update, (replication::corpses_out.after(crate::ragdoll::pose).before(replication::replicate), replication::corpses_in.after(late_throws)).run_if(coop_runs))
+            // After what the host told of the fall, its throw and its whole pose.
+            .add_systems(Update, (lies::lies_out.after(share_npcs).before(replication::replicate), lies::lies_in.after(replication::corpses_in).before(crate::ragdoll::lie_still)).run_if(coop_runs))
             .add_systems(Update, far_combat::far_fights.after(areas::coop_areas).before(replication::replicate).run_if(coop_runs))
             // On the slide marker before the camera is placed, so the frame shows its view.
             .add_systems(Update, scene::slide_spot.in_set(nvf_play::PlaySet::Physics).before(nvf_play::control::place_camera).run_if(coop_runs))
@@ -1045,11 +1089,19 @@ const NPC_FIGHT_DELAY: f32 = 2.0 / nvf_coop::repl::FIGHT_HZ;
 /// The time (seconds) a guest takes to go over to [`NPC_FIGHT_DELAY`] or back, quicker than
 /// [`NPC_DELAY_EASE`]: a hit has to look as if it came from where the NPC is drawn [design].
 const NPC_FIGHT_EASE: f32 = 0.25;
-/// The least time between two of an NPC's states on a guest, in rounds of the host's
+/// Preferred spacing between two of an NPC's states on a guest, in rounds of the host's
 /// top pose rate (`repl::FIGHT_HZ`) [design: under one round, so stamps on time do not
 /// drift later than they came, whatever rate the host sends at; [`NPC_FIGHT_DELAY`] is two
 /// rounds, so a spaced state is still blended to].
 const NPC_SPACING: f32 = 0.75;
+/// Estimate the send rate over the newest eight states, even when the drawing
+/// still needs older ones. Bound a burst by a full delay and [`NPC_AHEAD`] at the
+/// preferred spacing plus the states either side of the draw time [design, guest-npc-gait.md].
+const NPC_RATE_SAMPLES: usize = 8;
+const NPC_HISTORY: usize = ((NPC_DELAY_MAX + NPC_AHEAD) * nvf_coop::repl::FIGHT_HZ / NPC_SPACING) as usize + 2;
+/// The furthest past its receipt (seconds) a state is stamped to give it room: one round
+/// of the host's top pose rate [design, guest-npc-gait.md].
+const NPC_AHEAD: f32 = 1.0 / nvf_coop::repl::FIGHT_HZ;
 /// The host goes on sending an NPC it stopped drawing this long (seconds), from where its
 /// AI has it, longer than a guest's [`NPC_FORGET`] would keep it ([`share_npcs`]).
 const NPC_LINGER: f32 = 5.0;
@@ -1077,10 +1129,8 @@ fn sent_furniture(on: Option<(u32, bool, bool)>, putting_on: Option<u32>) -> (u3
 }
 /// How often every body of the other players is checked for strays (seconds, [`draw`]).
 const SWEEP_EVERY: f32 = 1.0;
-/// A guest's own actor this near the host (game units, across the floor), which the
-/// host's NPCs have not included for [`HIDE_AFTER`] seconds (and the host has been in
-/// the place that long), is not in the host's world there ([`not_in_hosts_world`]).
-/// Well inside the cells the host draws around it.
+/// How close to either player to check for guest-only actors (game units across the
+/// floor), and how long to wait for the area and then each missing actor (#9773).
 const HIDE_REACH: f32 = 3000.0;
 const HIDE_AFTER: f32 = 3.0;
 /// A guest's own references created at run time are numbered from here, above the
@@ -1091,9 +1141,15 @@ const GUEST_CREATED: u32 = 0xFF80_0000;
 #[derive(Default)]
 struct NpcTrack {
     samples: VecDeque<(f32, NpcState)>,
+    /// Poses heard together at `heard_at` (bounded by the history).
+    batch_len: usize,
+    /// When the newest state came (its stamp can be up to [`NPC_AHEAD`] later).
+    heard_at: f32,
     /// How far behind its newest state it is drawn (seconds; 0 until first drawn):
     /// [`eased_delay`].
     delay: f32,
+    /// Draw time at the start of this frame, before the delay changed.
+    draw_from: f32,
     /// When its first state was heard (seconds of `Time`): a new host's first states
     /// do not take it off its furniture here ([`furniture_here`]).
     first_heard: Option<f32>,
@@ -1151,24 +1207,126 @@ impl NpcTrack {
     /// The time between its states as they came (seconds; [`NPC_DELAY`]'s round when
     /// fewer than two).
     fn spacing(&self) -> f32 {
-        match (self.samples.front(), self.samples.back()) {
-            (Some((a, _)), Some((b, _))) if self.samples.len() > 1 => (b - a) / (self.samples.len() - 1) as f32,
+        let n = self.samples.len().min(NPC_RATE_SAMPLES);
+        match (self.samples.get(self.samples.len() - n), self.samples.back()) {
+            (Some((a, _)), Some((b, _))) if n > 1 => (b - a) / (n - 1) as f32,
             _ => 1.0 / net::NPC_HZ as f32,
         }
     }
 
     /// A state heard at `now`. States heard in one frame (one late, the next on time) are
-    /// spaced [`NPC_SPACING`] of a round apart, not given the same time: blended over no
+    /// spaced [`NPC_SPACING`] of a round apart when there is room: blended over no
     /// time, the second was put on at once, and a runner at about 516 units/s on a guest
     /// was put 48-56 units on in one frame again and again [observed: buckallobill, in game, FNV 1.4.0.525].
     fn heard(&mut self, now: f32, n: NpcState) {
         self.first_heard.get_or_insert(now);
-        let at = self.samples.back().map_or(now, |&(last, _)| now.max(last + NPC_SPACING / nvf_coop::repl::FIGHT_HZ));
+        // [design] Space a late batch back from receipt. A stamp far in the future
+        // would delay the stop, hide a real gap and extend the track's lifetime.
+        let together = self.batch_len > 0 && self.heard_at == now;
+        self.heard_at = now;
+        self.batch_len = if together { (self.batch_len + 1).min(NPC_HISTORY) } else { 1 };
+        if self.batch_len > 1 {
+            // Fit only this batch into the wait; `spread_undrawn` makes room
+            // among the older stamps. Use the whole wait for a walker
+            // carried on past the previous receipt so it does not go back.
+            let spacing = NPC_SPACING / nvf_coop::repl::FIGHT_HZ;
+            let mut earliest = f32::NEG_INFINITY;
+            let step = match self.samples.len().checked_sub(self.batch_len) {
+                Some(i) if self.batch_len < NPC_HISTORY => {
+                    let (at, was) = &self.samples[i];
+                    let first = &self.samples[i + 1].1;
+                    let wait = (now - at).max(0.0);
+                    let room = wait / self.batch_len as f32;
+                    if wait > NPC_GAP && was.space == first.space
+                        && Vec3::from_array(was.feet).distance(Vec3::from_array(first.feet)) > NPC_JUMP
+                    {
+                        // The older NPC stream keeps both sides of a placement.
+                        // Rounding the first stamp down to NPC_GAP would blend it.
+                        earliest = (*at + NPC_GAP).next_up().min(now);
+                        ((now - earliest) / (self.batch_len - 1) as f32).min(spacing)
+                    } else if was.has(npc_flag::MOVING) && wait <= NPC_GAP {
+                        room
+                    } else {
+                        room.min(spacing)
+                    }
+                }
+                _ => spacing,
+            };
+            for (i, (at, _)) in self.samples.iter_mut().rev().take(self.batch_len - 1).enumerate() {
+                *at = (now - (i + 1) as f32 * step).max(earliest);
+            }
+        }
         self.acts.counted(n.attacks, now);
-        self.samples.push_back((at, n));
-        while self.samples.len() > 8 {
+        self.samples.push_back((now, n));
+        // Keep the previous receipt while this batch grows. Only drawing
+        // knows which part of the history this frame will cross.
+        while self.samples.len() > NPC_HISTORY {
             self.samples.pop_front();
         }
+        self.spread_undrawn(now);
+    }
+
+    /// [design] Give a state that came soon after the last one room too: one late and the
+    /// next a frame later were drawn as a whole step in that frame. The step being drawn
+    /// stays as it is. The states after it move back towards it to be [`NPC_SPACING`]
+    /// apart, and the newest goes at most [`NPC_AHEAD`] past `now` for what is missing.
+    /// States on time come further apart than that, so the drawing catches up again.
+    fn spread_undrawn(&mut self, now: f32) {
+        let drawn = now - self.delay;
+        let Some(first) = self.samples.iter().position(|(at, _)| *at > drawn) else { return };
+        // All before this batch is drawn: it has the wait to itself.
+        if first + self.batch_len >= self.samples.len() {
+            return;
+        }
+        let end = self.samples.len() - 1;
+        let from = self.samples[first].0;
+        let steps = (end - first) as f32;
+        let spacing = NPC_SPACING / nvf_coop::repl::FIGHT_HZ;
+        let newest = (from + steps * spacing).min(now + NPC_AHEAD).max(now);
+        let step = ((newest - from) / steps).min(spacing);
+        self.samples[end].0 = newest;
+        for i in (first + 1..end).rev() {
+            let latest = self.samples[i + 1].0 - step;
+            self.samples[i].0 = self.samples[i].0.min(latest).max(from + (i - first) as f32 * step);
+        }
+    }
+
+    fn draw_pose(&mut self, now: f32, dt: f32, top: f32) -> Option<([f32; 3], f32, bool)> {
+        // Close the batch even if the next frame has the same clock reading.
+        self.batch_len = 0;
+        self.draw_from = now - dt - self.delay;
+        self.delay = eased_npc_delay(self.delay, self.spacing(), dt, self.fighting(now));
+        // Eight poses at 20 Hz may not cover the delay on approach.
+        // Keep the step into a repeated stop for walking_span too.
+        let t = now - self.delay;
+        let from = self.draw_from.min(t);
+        while self.samples.len() > NPC_RATE_SAMPLES && self.samples[1].0 <= from {
+            self.samples.pop_front();
+        }
+        self.pose(t, top)
+    }
+
+    /// [design] Either end of the drawn interval reports a walk. After
+    /// the last pose, keep the last interval for any remaining catch-up.
+    fn walking_span(&self, t: f32) -> bool {
+        let mut end = self.samples.partition_point(|(at, _)| *at < t).min(self.samples.len().saturating_sub(1));
+        while end > 0 {
+            let (at, a) = &self.samples[end - 1];
+            let b = &self.samples[end].1;
+            if a.space != b.space {
+                return false;
+            }
+            if a.has(npc_flag::MOVING) || b.has(npc_flag::MOVING) {
+                return true;
+            }
+            // A fighter repeats its stop at 20 Hz. A slow frame can
+            // include the last step and finish between two copies of it.
+            if *at <= self.draw_from || a.feet[..2] != b.feet[..2] {
+                return false;
+            }
+            end -= 1;
+        }
+        false
     }
 
     /// Where to draw it at `t`: feet and heading blended between the states either side.
@@ -1185,10 +1343,16 @@ impl NpcTrack {
         let ((ta, a), (tb, b)) = (*self.samples.get(n.checked_sub(2)?)?, *self.samples.back()?);
         let span = tb - ta;
         let gap = (0..3).map(|k| (b.feet[k] - a.feet[k]).powi(2)).sum::<f32>().sqrt();
-        if !b.has(npc_flag::MOVING) || a.space != b.space || span <= 1e-3 || span > NPC_GAP || gap / span > top {
+        if !b.has(npc_flag::MOVING) || a.space != b.space || span <= 1e-3 || span > NPC_GAP {
             return None;
         }
-        let k = (t - tb).clamp(0.0, NPC_CARRY_ON) / span;
+        // Two late poses can be drawn only 10 ms apart. Limit the speed
+        // we predict, while still rejecting jumps on the drawing clock.
+        let prediction_span = span.max(1.0 / nvf_coop::repl::FIGHT_HZ);
+        if gap / prediction_span > top || (gap > NPC_JUMP && gap / span > top) {
+            return None;
+        }
+        let k = (t - tb).clamp(0.0, NPC_CARRY_ON) / prediction_span;
         Some((std::array::from_fn(|i| b.feet[i] + (b.feet[i] - a.feet[i]) * k), b.heading, true))
     }
 
@@ -1222,6 +1386,17 @@ impl Coop {
     /// the host, else [`PUPPET_REF`] + its id), for `match_end.rs`.
     pub(crate) fn puppet_reference(&self, id: u8) -> u32 {
         self.peers.get(&id).map_or(PUPPET_REF + id as u32, |p| p.reference(id))
+    }
+
+    /// A contest drink needs a live puppet here, including on the host where it
+    /// can have a world actor's reference. Never replay it on a returning peer.
+    pub(crate) fn drinking_puppet(&self, id: u8, here: &Location) -> Option<(u32, Entity)> {
+        let p = self.peers.get(&id)?;
+        // A rebuilt stand-in can share this reference until one_body_each runs.
+        let root = p.root?;
+        let s = p.newest()?;
+        (s.place == place_of(here) && !p.lost && !s.loading() && !s.has(flag::DOWN) && !s.has(flag::LYING) && p.rising.is_none())
+            .then(|| (p.reference(id), root))
     }
 
     pub(crate) fn is_host(&self) -> bool {
@@ -1281,6 +1456,8 @@ impl Coop {
     /// Discard the old run's positions and action counts. Retire its body too so a
     /// clip already playing cannot continue while we wait for the first new state.
     fn restart_peer(&mut self, id: u8, fighters: &mut Fighters, now: f32) {
+        // A new process reuses order numbers. Only a stream reset can retry an old order.
+        self.repl.vendors.left(id);
         if let Some(p) = self.peers.get_mut(&id) {
             fighters.set_puppet(p.reference(id), None);
             p.undraw();
@@ -1352,8 +1529,7 @@ impl Coop {
     fn start_hosting(&mut self, port: u16, again: Option<(String, String)>) {
         match connect::host_link(port, &self.name, &self.host_options, &self.place, self.friendly_fire, again.as_ref()) {
             Ok((link, control)) => {
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.port = port;
                 self.listing_sent = None;
                 let online = test_service::service().is_some();
@@ -1422,8 +1598,7 @@ impl Coop {
         let link = Link::new(session).map_err(|e| format!("no network thread: {e}"))?;
         link.set_name(&self.name);
         link.set_join_profile(nvf_build::describe(), &connect::plugins());
-        self.link = Some(link);
-        self.session_seen = true;
+        self.install_link(link);
         self.local = Some((port, secret.value()));
         info!("co-op: hosting for this PC only (127.0.0.1:{port}, split screen): no router port, no firewall prompt");
         Ok((port, secret.value()))
@@ -1535,8 +1710,7 @@ impl Coop {
                     info!("co-op: joining the lobby on this PC at {addr} (split screen)");
                     link.set_join_profile(nvf_build::describe(), &connect::plugins());
                     self.progress.places.reset_guest();
-                    self.link = Some(link);
-                    self.session_seen = true;
+                    self.install_link(link);
                     self.control = None;
                     self.join_lan_port = None;
                     self.joining = Joining::Finding;
@@ -1552,8 +1726,7 @@ impl Coop {
                 self.join_lan_port = lan_port;
                 self.joined_code = Some(at.to_string());
                 self.progress.places.reset_guest();
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1572,8 +1745,7 @@ impl Coop {
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
                 self.joined_code = Some(code.to_string());
-                self.link = Some(link);
-                self.session_seen = true;
+                self.install_link(link);
                 self.control = Some(control);
                 self.joining = Joining::Finding;
                 self.finding_since = None;
@@ -1643,6 +1815,8 @@ impl Coop {
 
     fn forget_host_npcs(&mut self) {
         self.npcs.clear();
+        self.streamed_since = None;
+        self.unheard.clear();
         self.host_disabled = HostDisables::default();
         self.presence = HostPresence::default();
         self.repl.enabled_heard.clear();
@@ -1672,6 +1846,7 @@ impl Coop {
     /// the next frame, and their aims with them ([`draw`]).
     fn forget_peers(&mut self) {
         self.vacant_seats.clear();
+        self.started_over.clear();
         self.new_runs.clear();
         self.restarts.clear();
         self.told_again.clear();
@@ -1756,6 +1931,10 @@ impl FormCheck for HostForms {
     }
     fn item(&self, form: u32) -> bool {
         self.sig(form).is_some_and(|s| ITEM_SIGS.contains(&s))
+    }
+    fn vendor_item(&self, form: u32) -> bool {
+        self.item(form) || self.caravan_card(form)
+            || (self.sig(form) == Some(*b"LIGH") && self.forms.item(FormId(form)).is_some())
     }
     fn item_data(&self, form: u32, data: &nvf_coop::repl::ItemData) -> bool {
         // A mod only in a slot the weapon has (WMI1 to WMI3, bits 1, 2, 4); an owner the
@@ -3003,6 +3182,10 @@ fn hit_view(h: &RelayedHit) -> HitView {
 /// `kind`: what the target is here, when it is loaded; `destructible`: it has destruction
 /// stages.
 fn host_takes_hit(h: &RelayedHit, actor: bool, kind: Option<checks::ThingKind>, destructible: bool) -> bool {
+    // The weapon of one of the host's actors (#11002); another player's is that player's own.
+    if h.location == HitView::WEAPON {
+        return actor && !is_puppet(h.target.0);
+    }
     if h.location != HitView::OBJECT {
         // A shot that struck scenery is no hit on anyone: sent as one, the host refused
         // it as a hit on a thing that takes no hits (the Ultra-Luxe's bar counter, 47
@@ -3187,11 +3370,52 @@ pub(super) fn note_bad(coop: &mut Coop) {
     }
 }
 
+fn refresh_slots(host: bool, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_coop::action::{Action, ACTION};
+    use nvf_minigames::coop_tables::slots::Tell;
+    use nvf_play::coop_tables::game::SLOTS;
+    tables.slot_refresh = true;
+    if host {
+        return;
+    }
+    // Discard old watcher snapshots before the new stream's items are appended.
+    // Preserve delivered rolls for the open menu, even across a stream change.
+    let me = tables.me;
+    let own = |blob: &[u8]| matches!(Tell::decode(blob), Some(Tell::State(v)) if me.is_some() && v.player == me);
+    tables.actions_in.retain(|a| a.2 != SLOTS || own(&a.3));
+    inbox.retain(|(_, item)| !item.starts_with(&[ACTION, SLOTS]) || Action::decode(item).is_some_and(|a| own(&a.blob)));
+}
+
+fn forget_slots(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_minigames::coop_tables::slots::{Tell, View};
+    use nvf_play::coop_tables::game::SLOTS;
+    inbox.retain(|(from, item)| *from != id || !item.starts_with(&[nvf_coop::action::ACTION, SLOTS]));
+    if let Some(t) = tables {
+        t.slot_resets.insert(id);
+        t.actions_in.retain(|a| a.0 != id || a.2 != SLOTS);
+        // The table names the machine. The old player is in the queued view or refusal.
+        t.actions_out.retain(|(_, game, blob)| {
+            *game != SLOTS || !matches!(Tell::decode(blob),
+                Some(Tell::State(View { player: Some(p), .. }) | Tell::Refused { player: p, .. }) if p == id)
+        });
+    }
+}
+
 fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAudio, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_coop::action::{Action, AUDIO};
     audio.set_pipboy(id, None);
     tables.actions_in.retain(|a| a.0 != id || a.2 != AUDIO);
     inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
+}
+
+/// The host can see the same slot reused before the party system runs again.
+fn forget_quest_blast(id: u8, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_party::is_blast, coop_tables::game};
+    let blast = |kind, blob: &[u8]| kind == game::PARTY && is_blast(blob);
+    tables.quest_blasts.remove(&id);
+    tables.actions_in.retain(|a| a.0 != id || !blast(a.2, &a.3));
+    tables.actions_out.retain(|a| a.0 != u32::from(id) || !blast(a.1, &a.2));
+    inbox.retain(|(from, item)| *from != id || !nvf_coop::action::Action::decode(item).is_some_and(|a| blast(a.game, &a.blob)));
 }
 
 fn forget_throw(id: u8, host: bool, social: &mut nvf_play::coop_social::Social, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
@@ -3255,7 +3479,14 @@ fn take_events(
     let is_host = link.is_host();
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
-    for e in link.events() {
+    let mut events = link.events();
+    if is_host {
+        coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
+    }
+    for e in events {
+        if let Some(id) = guest_started_over(&e, is_host) {
+            forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
+        }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             use nvf_play::coop_tables::game::LISTEN;
             // A new player in the slot has lent no skill and cast no vote.
@@ -3280,6 +3511,14 @@ fn take_events(
         }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_player(&coop.social_open, id);
+            // Only actions after this event belong to the new occupant of the slot.
+            coop.actions_in.retain(|(from, item)| {
+                *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
+            });
+            coop.started_over.push(id);
+            if let Some(t) = tables.as_deref_mut() {
+                forget_quest_blast(id, t, &mut coop.actions_in);
+            }
             if seat_replaced(&mut coop.vacant_seats, &e) {
                 coop.new_runs.push(id);
             }
@@ -3289,6 +3528,9 @@ fn take_events(
                 // Keep this game as the guest's own before the host's world reaches it,
                 // and leave the story to the host (`Game::coop_guest`).
                 if !is_host {
+                    if let Some(nvf_signal::code::JoinForm::Online(code)) = coop.joined_code.as_deref().and_then(nvf_signal::code::JoinForm::parse) {
+                        commands.queue(move |world: &mut World| nvf_play::lobby_settings::welcomed(world, code));
+                    }
                     commands.insert_resource(nvf_play::save::KeepSolo);
                     if let Some(rt) = rt.as_deref_mut() {
                         rt.game.coop_guest = true;
@@ -3453,6 +3695,7 @@ fn take_events(
                 coop.state_logged.remove(&id);
                 coop.checks.forget(id);
                 coop.repl.loot.stream_restarted(id);
+                coop.repl.vendors.left(id);
                 coop.progress.checks.left(id);
                 if id == 0 {
                     coop.host = None;
@@ -3523,6 +3766,11 @@ fn take_events(
                 }
                 // The guest's presentation does not decide what the host accepts.
                 let on_player = h.target == FormId::PLAYER_REF || coop.peers.values().any(|p| p.actor == Some(h.target));
+                // A player's weapon is that player's own, and wears in its own game (#11002).
+                if h.location == HitView::WEAPON && on_player {
+                    info!("co-op: player {}'s hit on the weapon {} holds dropped: a player's", id + 1, h.target);
+                    continue;
+                }
                 if !coop.friendly_fire && (on_player || rt.as_deref().is_some_and(|rt| rt.game.is_coop_companion(h.target))) {
                     info!("co-op: player {}'s hit on {} dropped: friendly fire is off", id + 1, h.target);
                     continue;
@@ -3623,7 +3871,7 @@ fn take_events(
                     link.send_revive_answer(by, answer);
                 }
                 if let Some(rt) = rt.as_deref_mut().filter(|rt| rt.game.is_dead(FormId::PLAYER_REF)) {
-                    rt.game.resurrect(FormId::PLAYER_REF, false);
+                    rt.game.resurrect_coop_player();
                     // The reviver's co-op perks are the progress side's (piece 3): none
                     // here yet.
                     let _ = perks;
@@ -3732,6 +3980,7 @@ fn take_events(
                             info!("co-op: the host's {r:08X} died of a blow (location {location}, shoved by {dv:?})");
                             coop.killed.insert(r, acts::Killed { at: now, location, point: point.map(|v| v as f32), dv: dv.map(f32::from) });
                         }
+                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Disarmed { weapon }) => coop.disarmed.push((r, FormId(weapon))),
                         (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Limps { on }) => {
                             coop.npc_limps.insert(r, (on, now));
                         }
@@ -3868,6 +4117,9 @@ fn take_events(
             // progress views again from the start.
             e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
                 if let Event::RelReset { id } = &e {
+                    if let Some(t) = tables.as_deref_mut() {
+                        refresh_slots(is_host, t, &mut coop.actions_in);
+                    }
                     coop.progress.views.again();
                     coop.codemod.rel_resets.push(*id);
                     // A guest's game started again in its slot: its place waits (places.rs).
@@ -4281,7 +4533,7 @@ fn stand_ins(
         }
         let players: HashMap<FormId, u8> = coop.peers.iter().filter_map(|(&id, p)| Some((p.actor?, id))).collect();
         let said: Vec<fnv_game::game::Speech> = rt.game.speech.iter().cloned().chain(conversation_line(&rt.game)).collect();
-        link.set_lines(lines_out(&said, |r| players.get(&r).copied()));
+        link.set_lines(lines_out(&said, |r| players.get(&r).copied(), |r| rt.game.always_subtitles(r)));
         // The host's world's presence, made again when it changed (or now and then: a
         // load makes a new world).
         let now = time.elapsed_secs();
@@ -4892,6 +5144,8 @@ fn follow_looks(
             info!("co-op: {name} {r} takes the host's leveled pick ({what}, level {}, rolls {rolls}){}", s.level, if again { ": drawn again" } else { "" });
         }
     }
+    // What was heard of the clothes of one made just now (#11014).
+    replication::dress_made(&mut coop.repl, &mut sim.world, residents.as_deref_mut(), &mut commands);
     // Dressed as the host's game draws it: the outfits follow the inventory,
     // so it is drawn again in it (`outfits::follow_inventory`).
     let heard: Vec<(u32, Vec<u32>)> = coop.wear_heard.iter().filter(|(r, w)| coop.wear_taken.get(*r) != Some(*w)).map(|(r, w)| (*r, w.clone())).collect();
@@ -4961,8 +5215,7 @@ fn follow_npcs(
     (mut told, mut drift_traced_at): (Local<usize>, Local<HashMap<u32, f32>>),
     (sfx, listener, mut sounds, mut sim, loc, second): (Option<Res<Sfx>>, Option<Res<Player>>, MessageWriter<PlaySound>, Option<ResMut<nvf_play::sim::SimState>>, Option<Res<Location>>, Option<Res<SecondListener>>),
     solo: Option<Res<nvf_play::save::SoloBase>>,
-    mut streamed_since: Local<Option<f32>>,
-    arm: Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>,
+    (arm, mut phys): (Option<Res<nvf_minigames::armwrestle_coop::ArmBodies>>, Option<ResMut<nvf_play::phys::PhysState>>),
 ) {
     let now = time.elapsed_secs();
     let coop = &mut *coop;
@@ -4981,6 +5234,7 @@ fn follow_npcs(
     let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
     if !guest {
         // Left the lobby: this game's world is its own again.
+        coop.streamed_since = None;
         if let Some(was) = coop.ai_was_off.take() {
             coop.parting = false;
             stats.relay = None;
@@ -5005,13 +5259,14 @@ fn follow_npcs(
             }
             // What the host's world hid of this one's is back.
             if let Some(sim) = sim.as_deref_mut() {
-                for r in coop.hidden.drain() {
-                    let _ = sim.world.set_enabled(r, true);
-                }
-                for (r, was) in coop.presence_was.drain() {
-                    let _ = sim.world.set_enabled(r, was);
+                let restored = undo_hides(coop, &mut sim.world);
+                if !restored.is_empty() {
+                    for id in with_enable_children(&sim.world, restored) {
+                        changed.write(nvf_play::RefChanged::new(id.0));
+                    }
                 }
             }
+            coop.hidden.clear();
             coop.presence_was.clear();
             coop.presence = HostPresence::default();
             coop.unheard.clear();
@@ -5027,7 +5282,14 @@ fn follow_npcs(
             coop.npc_limps.clear();
             coop.reactions.clear();
             coop.killed.clear();
+            coop.disarmed.clear();
             coop.shoved.clear();
+            // One in flight falls on by itself.
+            for (r, _) in coop.falls.drain() {
+                if let Some(p) = phys.as_deref_mut() {
+                    p.world.stop_steering(r);
+                }
+            }
             info!("co-op: this game runs its own NPCs again");
         }
         return;
@@ -5064,17 +5326,24 @@ fn follow_npcs(
             });
             // It is alive over there: the word that it is disabled is out of date.
             coop.host_disabled.current.remove(&r);
-            if coop.hidden.remove(&id) {
+            // A hit names only the number. Still ask for the attacker if its
+            // identity is missing, without revealing a different actor here.
+            let identified = !coop.hidden.contains(&id) || coop.repl.identifies_actor(&sim.world, id);
+            if identified && release_hide(&mut coop.hidden, &mut coop.unheard, id) {
                 let _ = sim.world.set_enabled(id, true);
-                changed.write(nvf_play::RefChanged::new(r));
+                for child in with_enable_children(&sim.world, vec![id]) {
+                    changed.write(nvf_play::RefChanged::new(child.0));
+                }
             }
-            coop.unheard.remove(&r);
             let asked = coop.link.as_ref().is_some_and(|l| coop.repl.ask_again(l, &sim.world, id));
             warn!("co-op: {} hit this player and has no copy here: {why}{}", g.data.name(id), if asked { "; the host is asked for it again" } else { "" });
         }
-        for r in place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled.current, after, now, has_walker) {
-            coop.hidden.remove(&r);
-            coop.unheard.remove(&r.0);
+        let shown = place_like_host(&mut sim.world, g, &coop.npcs, &coop.host_disabled.current, after, now, has_walker);
+        let restored = restore_hidden(coop, &mut sim.world, shown, after, now);
+        if !restored.is_empty() {
+            for id in with_enable_children(&sim.world, restored) {
+                changed.write(nvf_play::RefChanged::new(id.0));
+            }
         }
     }
     // What the host's scripts enabled or disabled, all over its world (module notes); the
@@ -5100,7 +5369,7 @@ fn follow_npcs(
         // with their marker on the host, were drawn here with no collision body, so a
         // guest's shots went through them to the fence [observed: buckallobill, in game, FNV 1.4.0.525].
         if !flipped.is_empty() {
-            for r in with_enable_children(sim.refs, flipped) {
+            for r in with_enable_children(&sim.world, flipped) {
                 changed.write(nvf_play::RefChanged::new(r.0));
             }
         }
@@ -5112,36 +5381,26 @@ fn follow_npcs(
     // once the host has streamed its actors of this place near here for a while (the
     // undrawn residents round away guests, `share_npcs`), so the host simulates this area.
     let mine = listener.as_deref().map(|p| p.feet);
-    let my_space = here.map_or(0, |p| match p {
-        Place::Interior(c) | Place::Exterior(c) => c,
+    let my_space = here.map_or(0, space_of);
+    let nearby = mine.filter(|me| {
+        my_space != 0 && coop.npcs.values().filter_map(|t| t.samples.back()).any(|(at, n)| now - at < NPC_FORGET && n.space == my_space && (n.feet[0] - me[0]).hypot(n.feet[1] - me[1]) <= HIDE_REACH)
     });
-    let streamed_here = mine.is_some_and(|me| {
-        my_space != 0 && coop.npcs.values().filter_map(|t| t.samples.back()).any(|(_, n)| n.space == my_space && (n.feet[0] - me[0]).hypot(n.feet[1] - me[1]) <= HIDE_REACH)
-    });
-    let away = settled.is_none() && streamed_here;
-    if away {
-        streamed_since.get_or_insert(now);
-    } else {
-        *streamed_since = None;
-    }
-    let centre = match (settled.filter(|s| now - s >= HIDE_AFTER), coop.host, *streamed_since, mine) {
-        (Some(_), Some(host), _, _) => Some(host.feet),
-        (None, _, Some(since), Some(me)) if now - since >= HIDE_AFTER => Some(me),
-        _ => None,
-    };
-    match (sim.as_deref_mut(), centre) {
-        (Some(sim), Some(centre)) if !coop.npcs.is_empty() => {
+    let host = host_hide_centre(coop, settled, now);
+    let centres = hide_centres(host, nearby, my_space, &mut coop.streamed_since, now);
+    match sim.as_deref_mut() {
+        Some(sim) if centres.iter().any(Option::is_some) && !coop.npcs.is_empty() => {
             let drawn: Vec<(u32, [f32; 3])> = actors.iter().map(|(_, v, _, _, _, _, t)| (v.0, t.translation.to_array())).collect();
             let heard: HashSet<u32> = coop.npcs.keys().copied().collect();
-            let missing = not_in_hosts_world(&drawn, &heard, centre, HIDE_REACH);
-            coop.unheard.retain(|r, _| missing.contains(r));
-            for r in missing {
-                let since = *coop.unheard.entry(r).or_insert(now);
-                if now - since < HIDE_AFTER || !coop.hidden.insert(FormId(r)) {
-                    continue;
+            let mut missing = not_in_hosts_world(&drawn, &heard, centres, here.zip(mine), |r| g.is_dead(FormId(r)));
+            missing.retain(|&r| !coop.repl.enabled_heard.contains_key(&r) && can_hide(&sim.world, g, FormId(r)));
+            let hidden = hide_unheard(coop, &mut sim.world, missing, now);
+            for &id in &hidden {
+                info!("co-op: {} is not in the host's world here: hidden{}", g.data.name(id), if host.is_none() { " (away from the host)" } else { "" });
+            }
+            if !hidden.is_empty() {
+                for id in with_enable_children(&sim.world, hidden) {
+                    changed.write(nvf_play::RefChanged::new(id.0));
                 }
-                info!("co-op: {} is not in the host's world here: hidden{}", g.data.name(FormId(r)), if away { " (away from the host)" } else { "" });
-                let _ = sim.world.set_enabled(FormId(r), false);
             }
         }
         _ => coop.unheard.clear(),
@@ -5167,7 +5426,12 @@ fn follow_npcs(
         info!("replication: this guest runs no world logic; the host's world is drawn");
     }
     if let (Some(out), Some(link)) = (stats.relay.as_mut(), coop.link.as_ref()) {
+        let weapon_hits = link.supports_peer(0, nvf_coop::net::WEAPON_HITS_FEATURE);
         for h in out.drain(..) {
+            let on_weapon = h.location == HitView::WEAPON;
+            if on_weapon && !weapon_hits {
+                continue;
+            }
             let actor = sim.as_deref().is_none_or(|s| s.is_actor(h.target.0));
             let kind = sim.as_deref().and_then(|s| {
                 use checks::HostWorld as _;
@@ -5180,7 +5444,7 @@ fn follow_npcs(
             info!("co-op: the host gets this game's hit on {} for {:.1}", h.target, h.dealt);
             link.send_hit(hit_view(&h));
             if let Some(t) = coop.npcs.get_mut(&h.target.0) {
-                t.struck_at = (!h.power && h.more.blast.is_none() && is_melee(actor_world.as_deref(), h.weapon)).then_some(now);
+                t.struck_at = (!on_weapon && !h.power && h.more.blast.is_none() && is_melee(actor_world.as_deref(), h.weapon)).then_some(now);
             }
         }
     }
@@ -5204,8 +5468,7 @@ fn follow_npcs(
             // first states were blended from where they were placed at 1165-1399 units/s
             // otherwise [observed: buckallobill, in game, FNV 1.4.0.525].
             let top = residents.as_deref().and_then(|res| res.top_speed(r)).map_or(NPC_JUMP_SPEED, |run| (run * NPC_RUN_ROOM).min(NPC_JUMP_SPEED));
-            t.delay = eased_npc_delay(t.delay, t.spacing(), dt, t.fighting(now));
-            let pose = t.pose(now - t.delay, top);
+            let pose = t.draw_pose(now, dt, top);
             if let (true, Some((feet, _, moving))) = (traced(r), pose) {
                 info!("co-op trace: {r:08X} drawn at {now:.3} for {:.3} (top {top:.0}): ({:.0}, {:.0}, {:.0}) moving {moving}", now - t.delay, feet[0], feet[1], feet[2]);
                 if drift_traced_at.get(&r).is_none_or(|at| now - at >= 1.0) {
@@ -5260,6 +5523,7 @@ fn follow_npcs(
         }
         if let Some(mut lo) = lo {
             lo.set_sneaking(s.has(npc_flag::SNEAKING));
+            lo.remote_walk = t.walking_span(now - t.delay);
             // The host's NPC sets off when its samples say so, with no warning here: its
             // walk starts at once, fading from a standing fade, as a creature's does
             // (Vulpes at Nipton slid at 69 units/s on Idle as his walk-up
@@ -5325,7 +5589,12 @@ fn follow_npcs(
     }
     // Knockdowns: lying here while the host's lies, getting up when the host's does
     // ([`follow_knockdowns`]).
+    follow_falls(g, coop, now);
+}
+
+fn follow_falls(g: &mut fnv_game::Game, coop: &mut Coop, now: f32) {
     for id in coop.host_disabled.end_knockdowns(g) {
+        coop.repl.forget_fall(id.0);
         info!("co-op: the host disabled {} while it lay knocked down: its knockdown ends with no get-up", g.data.name(id));
     }
     let knocked = follow_knockdowns(g, &coop.npcs, &coop.host_disabled.current);
@@ -5334,6 +5603,17 @@ fn follow_npcs(
         if down {
             info!("co-op: {} is knocked down in the host's world: down here too", g.data.name(id));
         } else {
+            // Freeze both answers on the knockout before lies_in can retire this fall.
+            if let (Some(t), Some(k)) = (coop.npcs.get(&id.0), g.extra.get_mut(&id).and_then(|e| e.knocked_out.as_mut())) {
+                t.acts.lies.get_up(k, coop.falls.get(&id.0), g.time, now);
+            }
+            coop.repl.forget_fall(id.0);
+            // A drawn fall keeps its last sample for the get-up log in lies_in.
+            if !coop.falls.contains_key(&id.0) {
+                if let Some(t) = coop.npcs.get_mut(&id.0) {
+                    t.acts.lies.restart(false, now);
+                }
+            }
             info!("co-op: {} is up in the host's world: gets up here too", g.data.name(id));
         }
     }
@@ -5352,7 +5632,7 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
             None => true,
             // Consume a delayed initial launch already included in the host's
             // pose. A second push goes through the knockout's shove as usual.
-            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains(&r)) => true,
+            Some(_) if ragdolls.as_deref().is_some_and(|b| b.from_host.contains_key(&r)) => true,
             Some(v) if body.live => phys.as_deref_mut().is_some_and(|p| p.world.launch_ragdoll(r, v)),
             Some(v) => {
                 body.velocity = v;
@@ -5361,6 +5641,21 @@ fn late_throws(time: Res<Time>, mut coop: ResMut<Coop>, mut script: Option<ResMu
         }
     });
     for (id, v, whole) in thrown {
+        // It falls anew: steered again once the host tells where to ([`lies`]).
+        if let Some(p) = phys.as_deref_mut() {
+            p.world.stop_steering(id.0);
+        }
+        if !whole {
+            if phys.as_deref().is_some_and(|p| p.world.ragdoll_held(id.0)) {
+                // Keep the last host pose to compare with the first one after release.
+                coop.repl.forget_pose(id.0);
+            } else {
+                coop.repl.forget_fall(id.0);
+            }
+            if let Some(fall) = coop.falls.get_mut(&id.0) {
+                fall.pushed();
+            }
+        }
         let how = if whole { "thrown" } else { "pushed again" };
         info!("knockout: {:08X} {how} at ({:.0}, {:.0}, {:.0}) units/s (told after the fall)", id.0, v[0], v[1], v[2]);
     }
@@ -5690,14 +5985,13 @@ fn enable_children(placed: &fnv_sim::refs::RefTable) -> std::borrow::Cow<'static
 }
 
 /// `refs` and every reference that follows one of them as its enable parent, or follows
-/// one of those in turn: what an Enable or Disable of `refs` changes.
-fn with_enable_children(placed: &fnv_sim::refs::RefTable, refs: Vec<FormId>) -> Vec<FormId> {
-    let children = enable_children(placed);
+/// one of those in turn, including links changed by SetEnableParent.
+fn with_enable_children(world: &fnv_sim::World, refs: Vec<FormId>) -> Vec<FormId> {
     let mut seen: HashSet<FormId> = refs.iter().copied().collect();
     let mut out = refs.clone();
     let mut todo = refs;
     while let Some(p) = todo.pop() {
-        for &c in children.get(&p).map_or(&[][..], |v| v.as_slice()) {
+        for c in world.enable_children(p) {
             if seen.insert(c) {
                 out.push(c);
                 todo.push(c);
@@ -6064,13 +6358,108 @@ fn one_body_each(mut commands: Commands, coop: Res<Coop>, main_menu: Option<Res<
     }
 }
 
-/// A guest's own actors drawn within `reach` of the host's feet (across the floor) that
-/// the host's NPCs (`heard`) do not include: not in the host's world there (module
-/// notes). The other players' puppets are not actors of either world.
-fn not_in_hosts_world(drawn: &[(u32, [f32; 3])], heard: &HashSet<u32>, host: [f32; 3], reach: f32) -> HashSet<u32> {
+// A local clone cannot have a matching pose. Silence also cannot cancel
+// a guest's running procedure, its leader role or a parent's decision.
+fn can_hide(world: &fnv_sim::World, g: &fnv_game::Game, id: FormId) -> bool {
+    !g.guest_own_refs.contains_key(&id) && !g.coop_view.led.contains_key(&id)
+        && !replication::local_clone_ref(world, id.0)
+        && world.present(id)
+        && (world.enable_parent(id).is_none() || world.keeps_own_enable(id))
+}
+
+fn undo_hides(coop: &mut Coop, world: &mut fnv_sim::World) -> Vec<FormId> {
+    // A presence change can predate the hide. Restore the original flag once.
+    for id in coop.hidden.drain() {
+        coop.presence_was.entry(id).or_insert(true);
+    }
+    coop.presence_was.drain().filter_map(|(id, was)| world.set_enabled(id, was).ok().map(|_| id)).collect()
+}
+
+fn hide_unheard(coop: &mut Coop, world: &mut fnv_sim::World, missing: HashSet<u32>, now: f32) -> Vec<FormId> {
+    coop.unheard.retain(|r, _| missing.contains(r));
+    let mut hidden = Vec::new();
+    for r in missing {
+        let since = *coop.unheard.entry(r).or_insert(now);
+        let id = FormId(r);
+        if now - since < HIDE_AFTER || coop.hidden.contains(&id) || world.set_enabled(id, false).is_err() {
+            continue;
+        }
+        coop.hidden.insert(id);
+        hidden.push(id);
+    }
+    hidden
+}
+
+fn release_hide(hidden: &mut HashSet<FormId>, unheard: &mut HashMap<u32, f32>, id: FormId) -> bool {
+    unheard.remove(&id.0);
+    hidden.remove(&id)
+}
+
+/// A placed actor may already have been enabled by placement. Its visual
+/// still needs the inverse of the hide notification. Visit current tracks
+/// rather than every actor ever hidden in a distant cell.
+fn restore_hidden(coop: &mut Coop, world: &mut fnv_sim::World, mut shown: Vec<FormId>, after: f32, now: f32) -> Vec<FormId> {
+    for id in &shown {
+        release_hide(&mut coop.hidden, &mut coop.unheard, *id);
+    }
+    if !coop.hidden.is_empty() {
+        for (&r, track) in &coop.npcs {
+            let id = FormId(r);
+            if !coop.hidden.contains(&id) || coop.host_disabled.current.contains(&r) {
+                continue;
+            }
+            let Some(&(at, state)) = track.samples.back() else { continue };
+            // Placement handles ordinary actors. A created actor needs the
+            // same live, positioned sample and a matching local identity.
+            if at < after || now - at > 1.0 || state.has(npc_flag::DEAD) || !feet_placed(state.feet)
+                || world.peek(id).is_none_or(|s| s.deleted() || s.base.0 != state.base)
+                || (world.enable_parent(id).is_some() && !world.keeps_own_enable(id))
+            {
+                continue;
+            }
+            if world.set_enabled(id, true).is_ok() {
+                release_hide(&mut coop.hidden, &mut coop.unheard, id);
+                shown.push(id);
+            }
+        }
+    }
+    shown
+}
+
+/// A new stream restarts the wait for absence without delaying placement or rejoining.
+fn host_hide_centre(coop: &Coop, settled: Option<f32>, now: f32) -> Option<[f32; 3]> {
+    settled.filter(|&since| now - since.max(coop.repl.npc_stream_since) >= HIDE_AFTER).and(coop.host.map(|h| h.feet))
+}
+
+/// The host streams around the guest even when both are far apart in one worldspace.
+/// Wait for a continuous stream nearby in this space before using the guest's feet.
+fn hide_centres(host: Option<[f32; 3]>, nearby: Option<[f32; 3]>, space: u32, since: &mut Option<(u32, f32)>, now: f32) -> [Option<[f32; 3]>; 2] {
+    if nearby.is_none() {
+        *since = None;
+    } else if since.is_none_or(|(last, _)| last != space) {
+        *since = Some((space, now));
+    }
+    [host, nearby.filter(|_| since.is_some_and(|(_, start)| now - start >= HIDE_AFTER))]
+}
+
+/// Drawn here but missing from the host's stream. Away from the host, an undrawn
+/// corpse without a walker has no pose to send (`Residents::simulated_poses`).
+fn not_in_hosts_world(
+    drawn: &[(u32, [f32; 3])],
+    heard: &HashSet<u32>,
+    [host, guest]: [Option<[f32; 3]>; 2],
+    stream: Option<(Place, [f32; 3])>,
+    dead: impl Fn(u32) -> bool,
+) -> HashSet<u32> {
     drawn
         .iter()
-        .filter(|(r, feet)| !is_puppet(*r) && !heard.contains(r) && (feet[0] - host[0]).hypot(feet[1] - host[1]) <= reach)
+        .filter(|(r, _)| !is_puppet(*r) && !heard.contains(r))
+        .filter(|(r, feet)| {
+            let near = |c: [f32; 3]| (feet[0] - c[0]).hypot(feet[1] - c[1]) <= HIDE_REACH;
+            // Drawn cells can extend beyond the area the host sends this guest.
+            let covered = |(place, me)| replication::actor_in_area(space_of(place), *feet, place, me);
+            (host.is_some_and(near) && stream.is_some_and(covered)) || (guest.is_some_and(near) && !dead(*r))
+        })
         .map(|(r, _)| *r)
         .collect()
 }
@@ -6081,11 +6470,18 @@ fn not_in_hosts_world(drawn: &[(u32, [f32; 3])], heard: &HashSet<u32>, host: [f3
 fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
     let c = g.dialogue.as_ref()?;
     let line = c.line.as_ref()?;
+    // The host already sends the dying speaker's cry in world speech. Older guests
+    // would alternate it with this line every frame, and start the line over after
+    // the cry (#10854).
+    if c.through.is_none() && g.is_dead(c.actor) && !g.killed_by_own_line(c.actor) {
+        return None;
+    }
     g.data.infos.get(&line.info)?;
     // The later responses and the pauses between them (#9017).
     let after = g.seconds_after_response(c.actor, line.info, line.response);
-    let mut s = lines_in(&[net::LineView { speaker: c.actor.0, target: 0, topic: line.topic.0, info: line.info.0, remaining: 1.0, flags: 0, conversation: 0 }], 0.0, None).pop()?;
+    let mut s = lines_in(&[net::LineView { speaker: c.actor.0, target: 0, topic: line.topic.0, info: line.info.0, remaining: 1.0, flags: 0, conversation: 0, source: Default::default() }], 0.0, None).pop()?;
     s.target = Some(FormId::PLAYER_REF);
+    s.through = c.through;
     s.remaining = line.remaining.max(0.0) + after;
     s.remote = false;
     Some(s)
@@ -6094,7 +6490,7 @@ fn conversation_line(g: &fnv_game::Game) -> Option<fnv_game::game::Speech> {
 /// The host's lines as they go to the guests: its player as [`net::LineView::HOST`], a
 /// guest's actor (`player`) as that guest; a line by an actor the host's scripts made
 /// (a reference no other game has) is not sent, nor a listener of that kind.
-fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<u8>) -> Vec<net::LineView> {
+fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Option<u8>, actor_forced: impl Fn(FormId) -> bool) -> Vec<net::LineView> {
     let map = |r: FormId| match (r, player(r)) {
         (FormId::PLAYER_REF, _) => Some(net::LineView::HOST),
         (_, Some(id)) => Some(net::LineView::guest(id)),
@@ -6112,11 +6508,21 @@ fn lines_out(speech: &[fnv_game::game::Speech], player: impl Fn(FormId) -> Optio
         .filter(|s| s.speaker != FormId::PLAYER_REF && player(s.speaker).is_none())
         .filter_map(|s| {
             let speaker = map(s.speaker).filter(|r| !is_puppet(*r))?;
+            let target = s.target.and_then(map).unwrap_or(0);
+            // [design] Losing a host-only listener must not turn a directed Say into
+            // an announcement. Only the in-range override survives on this line.
+            let local_force = s.force_subtitles && !s.say_to && s.target.is_some() && target == 0;
             let mut flags = 0;
-            for (on, f) in [(s.say_to, L::SAY_TO), (s.greeting, L::GREETING), (s.hello, L::HELLO), (s.force_subtitles, L::FORCE_SUBTITLES), (s.two_d, L::TWO_D)] {
+            for (on, f) in [(s.say_to, L::SAY_TO), (s.greeting, L::GREETING), (s.hello, L::HELLO), (s.force_subtitles && !local_force, L::FORCE_SUBTITLES), (s.two_d, L::TWO_D)] {
                 flags |= if on { f } else { 0 };
             }
-            Some(L { speaker, target: s.target.and_then(map).unwrap_or(0), topic: s.topic.0, info: s.info.0, remaining: s.remaining as f32, flags, conversation: s.conversation.unwrap_or(0).min(u16::MAX as u32) as u16 })
+            // Never resolve a host-created reference against the guest's dynamic IDs.
+            // Retain the speech for legacy peers, announcements and 2D playback.
+            let through = s.through.map_or(0, |t| {
+                if t.0 == 0 || t.0 >= 0xFF00_0000 || is_puppet(t.0) { u32::MAX } else { t.0 }
+            });
+            let source = net::LineSource { through, local_subtitles: local_force || s.local_subtitles || actor_forced(s.speaker) };
+            Some(L { speaker, target, topic: s.topic.0, info: s.info.0, remaining: s.remaining as f32, flags, conversation: s.conversation.unwrap_or(0).min(u16::MAX as u32) as u16, source })
         })
         .take(net::LINES_MAX)
         .collect()
@@ -6154,6 +6560,15 @@ fn lines_in(lines: &[net::LineView], ago: f32, me: Option<u8>) -> Vec<fnv_game::
             look: fnv_game::game::LineLook::Both,
             response: 0,
             force_subtitles: l.has(L::FORCE_SUBTITLES),
+            local_subtitles: false,
+            remote_source: (l.source != net::LineSource::default()).then(|| {
+                let through = match l.source.through {
+                    0 => None,
+                    r if r >= 0xFF00_0000 || is_puppet(r) => Some(FormId(0)),
+                    r => Some(FormId(r)),
+                };
+                fnv_game::game::RemoteSource { through, local_subtitles: l.source.local_subtitles }
+            }),
             two_d: l.has(L::TWO_D),
             end_ran: false,
             remote: true,
@@ -6311,6 +6726,19 @@ fn swimmers(coop: Res<Coop>, mut swim: ResMut<crate::swimming::Swimmers>, mut wa
     }
 }
 
+/// Whether this is a co-op game (a lobby hosted or joined), told to the scripts' game each
+/// frame: what fnv-game does only in co-op acts only then (`fnv_game::Game::coop_game`). Its
+/// own system, so a lobby that ends is told also while [`downed`] has no world to read.
+fn sync_coop_game(coop: Res<Coop>, mut session: Local<u64>, mut script: Option<ResMut<nvf_play::script::ScriptState>>) {
+    if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+        if *session != coop.session_number {
+            rt.game.set_coop_game(false);
+            *session = coop.session_number;
+        }
+        rt.game.set_coop_game(coop.link.is_some());
+    }
+}
+
 /// Down, revived and respawned (module notes): this player down, the others' puppets
 /// lying down while they are, and reviving one in reach.
 #[allow(clippy::type_complexity, clippy::too_many_arguments)]
@@ -6351,9 +6779,6 @@ fn downed(
         }
         return;
     };
-    // A co-op game (a lobby hosted or joined): what fnv-game does only in co-op acts
-    // only then (`fnv_game::Game::coop_game`).
-    rt.game.coop_game = in_coop;
     if !in_coop || at_main_menu(main_menu.as_deref()) {
         coop.downed_at = None;
         if screen.0.is_some() {
@@ -6552,7 +6977,7 @@ fn downed_body(
         }
         *shown = Some(nvf_play::coop_downed::Downed::Ready { by: target.as_ref().map(|(n, _)| n.clone()) });
         if respawn_taken(just_downed, pressed) {
-            g.resurrect(FormId::PLAYER_REF, false);
+            g.resurrect_coop_player();
             if let Some((name, q)) = target {
                 let (world, interior) = match q.place {
                     Place::Interior(c) => (None, Some(c)),
@@ -6760,15 +7185,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_reused_slot_keeps_neither_a_quest_blast_nor_its_cooldown() {
+        use nvf_coop::action::Action;
+        use nvf_play::{coop_party::Msg, coop_tables::game};
+        let mut tables = nvf_play::coop_tables::Tables::default();
+        let mut inbox = Vec::new();
+        let blast = Msg::Blast { explosion: 7, at: [0.0; 3] }.encode();
+        let leave = Msg::Leave { seq: 5 }.encode();
+        for id in [1, 2] {
+            tables.quest_blasts.insert(id, 3.0);
+            tables.actions_out.push((u32::from(id), game::PARTY, blast.clone()));
+            for blob in [blast.clone(), leave.clone()] {
+                tables.actions_in.push((id, 0, game::PARTY, blob.clone()));
+                let a = Action { game: game::PARTY, from: 255, table: 0, blob };
+                inbox.push((id, a.encode().unwrap()));
+            }
+        }
+        forget_quest_blast(1, &mut tables, &mut inbox);
+        assert_eq!(tables.quest_blasts, std::collections::HashMap::from([(2, 3.0)]));
+        assert_eq!(tables.actions_out, vec![(2, game::PARTY, blast.clone())]);
+        assert_eq!(tables.actions_in, vec![(1, 0, game::PARTY, leave.clone()), (2, 0, game::PARTY, blast), (2, 0, game::PARTY, leave.clone())]);
+        assert_eq!(inbox.len(), 3);
+        assert_eq!(Action::decode(&inbox[0].1).unwrap().blob, leave);
+    }
+
+    #[test]
     fn the_first_guest_in_a_new_lobby_replaces_nobody() {
         let mut coop = Coop::new(String::new());
         seat_replaced(&mut coop.vacant_seats, &Event::Left(2));
         coop.new_runs.push(2);
+        coop.started_over.push(2);
         coop.restarts.insert(2, 1);
         coop.told_again.push(1);
         coop.forget_peers();
         assert!(!seat_replaced(&mut coop.vacant_seats, &Event::Joined { id: 2, name: String::new() }));
-        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty());
+        assert!(coop.new_runs.is_empty() && coop.restarts.is_empty() && coop.told_again.is_empty() && coop.started_over.is_empty());
     }
 
     #[test]
@@ -6803,6 +7254,21 @@ mod tests {
             assert_eq!(inbox.len(), 1);
             assert!(audio.set_pipboy(1, Some(43)));
         }
+    }
+
+    #[test]
+    fn vendor_answers_survive_stream_resets_but_not_a_new_guest_run() {
+        use nvf_coop::vendor::{Body, Vendor};
+        let mut coop = Coop::new("Host".into());
+        let answer = Vendor { merchant: 42, id: 2, body: Body::Granted(Vec::new()) };
+        for id in [1, 2] {
+            coop.repl.vendors.answered.insert(id, answer.clone());
+        }
+        coop.repl.vendors.restart(1);
+        assert_eq!(coop.repl.vendors.answered.get(&1), Some(&answer));
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
+        assert!(!coop.repl.vendors.answered.contains_key(&1));
+        assert_eq!(coop.repl.vendors.answered.get(&2), Some(&answer));
     }
 
     #[test]
@@ -6925,6 +7391,17 @@ mod tests {
         assert!(host_takes_hit(&on(0x0010_4C80, 0), true, Some(ThingKind::Actor), false));
         assert!(host_takes_hit(&on(PUPPET_REF + 1, 0), false, None, false));
         assert!(!host_takes_hit(&on(0x0013_DA2F, HitView::NO_PART), false, Some(ThingKind::Other), false));
+    }
+
+    /// #11002: a guest's hit on the weapon an NPC holds is the host's to take; one on another
+    /// player's weapon is not sent.
+    #[test]
+    fn a_guests_hit_on_a_held_weapon_goes_to_the_host() {
+        assert_eq!(HitView::WEAPON, nvf_play::combat::WEAPON_LOCATION);
+        let on = |target: u32| relayed_hit(&HitView { target, dealt: 20.0, weapon: 7, location: HitView::WEAPON, critical: false, power: false, limb: None, flags: 0, ammo: 0, blast: 0, poison: 0, at: None });
+        assert!(host_takes_hit(&on(0x0010_4C80), true, Some(checks::ThingKind::Actor), false));
+        assert!(!host_takes_hit(&on(0x0013_DA2F), false, Some(checks::ThingKind::Other), true));
+        assert!(!host_takes_hit(&on(PUPPET_REF + 1), true, None, false));
     }
 
     /// An empty Username joins as "Courier" (#7301): messages about a player name its character.
@@ -7220,6 +7697,35 @@ mod tests {
     }
 
     #[test]
+    fn a_lobby_replaced_between_updates_releases_the_old_hold() {
+        let mut app = App::new();
+        let mut coop = Coop::new(String::new());
+        coop.host_local(None).unwrap();
+        app.insert_resource(coop)
+            .insert_resource(nvf_play::script::ScriptState::over_plugins(&[]))
+            .add_systems(Update, sync_coop_game.run_if(coop_runs));
+        app.update();
+        {
+            let mut scripts = app.world_mut().resource_mut::<nvf_play::script::ScriptState>();
+            let g = &mut scripts.rt.as_mut().unwrap().game;
+            assert!(g.coop_game);
+            let key = fnv_game::game::InstKey::Ref { reference: FormId::PLAYER_REF };
+            g.scripted_holds.insert(key, (None, 10.0));
+        }
+        app.update();
+        assert_eq!(app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game.scripted_holds.len(), 1);
+        {
+            let mut coop = app.world_mut().resource_mut::<Coop>();
+            coop.stop_hosting();
+            coop.host_local(None).unwrap();
+        }
+        app.update();
+        let g = &app.world().resource::<nvf_play::script::ScriptState>().rt.as_ref().unwrap().game;
+        assert!(g.coop_game);
+        assert!(g.scripted_holds.is_empty());
+    }
+
+    #[test]
     fn leaving_drops_a_wait_and_a_summon_before_another_join() {
         let mut guest = Coop::new(String::new());
         guest.scene.waiting = Some(((7, vec![1]), 0.0));
@@ -7227,6 +7733,21 @@ mod tests {
         guest.stop_joining();
         assert!(guest.scene.waiting.is_none());
         assert!(guest.repl.summon.is_none());
+    }
+
+    #[test]
+    fn loot_reads_menu_receipts_before_lobby_sync() {
+        use bevy::ecs::schedule::{NodeId, Schedules, SystemSet};
+        use nvf_play::PlaySet;
+        let mut app = App::new();
+        app.add_plugins(CoopPlugin(Config { host: None, join: None, name: "Solo".into() }));
+        let mut update = app.world_mut().resource_mut::<Schedules>().remove(Update).unwrap();
+        update.configure_sets((PlaySet::Physics, PlaySet::Activation, PlaySet::Scripts, PlaySet::Ui, PlaySet::Sync).chain());
+        update.initialize(app.world_mut()).unwrap();
+        let (tick, _) = update.systems().unwrap().find(|(_, s)| s.name().ends_with("coop::loot::tick")).unwrap();
+        let graph = update.graph();
+        let ui = graph.system_sets.get_key(PlaySet::Ui.intern()).unwrap();
+        assert!(graph.dependency().graph().contains_edge(NodeId::Set(ui), NodeId::System(tick)));
     }
 
     #[test]
@@ -7527,6 +8048,42 @@ mod tests {
         assert_eq!(menu_join_step(true, &Joining::Failed("x".into())), MenuJoin::Forget);
         for j in [Joining::Idle, Joining::Finding, Joining::Found, Joining::Failed("x".into())] {
             assert_eq!(menu_join_step(false, &j), MenuJoin::Wait);
+        }
+    }
+
+    #[test]
+    fn a_welcome_remembers_only_the_guests_online_code() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_play::lobby_settings::LobbySettings;
+
+        let settings = |value: &str| LobbySettings::parse_in(&[], &format!("[Lobby]\nlast-online-code={value}\n"), "").0;
+        let lan = nvf_coop::code::Lobby::ip(std::net::Ipv4Addr::LOCALHOST, nvf_coop::code::DEFAULT_PORT).encode();
+        for (joined, expected) in [
+            (Some("k7qm2x"), "K7Q-M2X"),
+            (Some("127.0.0.1:27015"), "ABC-123"),
+            (Some(lan.as_str()), "ABC-123"),
+            (Some("L-ABCDE"), "ABC-123"), // Code::parse alone would read the L as 1.
+            (None, "ABC-123"),
+        ] {
+            // Use a real welcome on loopback, supplying the original join text separately.
+            let mut host = Coop::new("Host".into());
+            let (port, secret) = host.host_local(None).unwrap();
+            let mut guest = Coop::new("Guest".into());
+            guest.start_joining(&crate::split::join_text(port, secret));
+            guest.joined_code = joined.map(str::to_owned);
+            let mut app = App::new();
+            app.insert_resource(guest).insert_resource(settings("ABC-123"))
+                .init_resource::<Time>().init_resource::<Time<Virtual>>().init_resource::<Fighters>()
+                .add_message::<RemoteHit>().add_message::<LockOpened>()
+                .add_message::<nvf_play::lockpick::KeyUsed>().add_message::<nvf_play::terminal::TerminalLockedOut>();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while app.world().resource::<Coop>().joining == Joining::Finding {
+                assert!(std::time::Instant::now() < deadline, "no welcome");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                app.world_mut().run_system_once(take_events).unwrap();
+            }
+            assert_eq!(app.world().resource::<Coop>().joining, Joining::Found);
+            assert_eq!(app.world().resource::<LobbySettings>(), &settings(expected), "{joined:?}");
         }
     }
 
@@ -8109,6 +8666,216 @@ mod tests {
         assert!(wants(&app).is_empty(), "lost");
     }
 
+    fn sip_rig(world: &mut World, reference: u32, bone: &str) -> crate::limbs::ActorRig {
+        let mut r = rig(reference);
+        r.nodes = vec![world.spawn(Transform::IDENTITY).id(), world.spawn(Transform::IDENTITY).id()];
+        let skel = Arc::make_mut(&mut r.skel);
+        skel.names = vec![Some("Root".into()), Some(bone.into())];
+        skel.by_name = HashMap::from([("Root".into(), 0), (bone.into(), 1)]);
+        skel.locals = vec![Transform::IDENTITY; 2];
+        skel.bind_world = vec![bevy::math::Affine3A::IDENTITY; 2];
+        r
+    }
+
+    fn sip_app(opponent: fnv_game::drink_contest::Who) -> (App, nvf_minigames::drink_contest::DrinkEvent) {
+        use crate::anim_objects::{hold, AnimObjects};
+        use crate::idles::PlayerIdles;
+        use fnv_game::drink_contest::{Drinker, Event as DrinkAction, Who as DrinkerId};
+        use fnv_nif::anim::{Channel, TransformTrack};
+        use nvf_assets::model::{PreparedModel, Rig, RigNode, RigShape};
+        use nvf_minigames::drink_contest::{Drink, DrinkEvent, DrinkLink, DrinkScreen, DrinkStart};
+        let bar = &fnv_game::drink_table::BARS[0];
+        let here = Location { world: 7, interior: Some(41) };
+        let script = nvf_play::script::ScriptState::over_plugins_with(&[], |data| {
+            data.edids.insert(bar.cell.to_ascii_lowercase(), FormId(41));
+            data.idles.insert(FormId(43), fnv_game::data::IdleDef { model: Some("sip.kf".into()), ..default() });
+            data.idles.insert(FormId(42), fnv_game::data::IdleDef { model: Some("sip.kf".into()), ..default() });
+        });
+        let mut parts = ActorParts::default();
+        let mut clip = nvf_assets::anim_play::Clip::from_sequence(&fnv_nif::anim::Sequence {
+            block: 0, name: Some("Sip".into()), start_time: 0.0, stop_time: 1.0, frequency: 1.0,
+            cycle_type: 2, accum_root_name: None, text_keys: Vec::new(), tracks: Vec::new(),
+        });
+        clip.tracks.push(("Hand".into(), Arc::new(TransformTrack {
+            translation: Channel::Static(Some([1.0, 0.0, 0.0])), rotation: Channel::Static(None),
+            scale: Channel::Static(None), euler: None, per_cycle: None,
+        })));
+        clip.priorities.push(1);
+        parts.insert_test_clip("meshes/sip.kf", clip);
+        let mut games = nvf_play::extra_games::ExtraGames::default();
+        games.set_own(true);
+        let bottle = bar.bottle().0;
+        let drinkers = [opponent, DrinkerId::Player(0)].into_iter().map(|who| Drinker { who, name: String::new(), endurance: 5 }).collect();
+        let start = DrinkStart { bottle, drinkers, seed: 7, stake: 0 };
+        let link = DrinkLink { on: matches!(opponent, DrinkerId::Player(_)), local: Some(1), ..default() };
+        let screen = DrinkScreen(Some(Drink::new(&start, &link, 0.0)));
+        let shrink = DrinkEvent { bottle, tick: 1, event: DrinkAction::Shrink { slot: 0, step: 1, radius: 0.5 } };
+        let mut app = App::new();
+        crate::particles::model_ctx_resources(app.world_mut());
+        // Both IDLEs have a readable KF. Only B has a model with a mesh.
+        let cup = PreparedModel { root: bevy::math::Affine3A::IDENTITY, rig: Some(Rig {
+            nodes: vec![RigNode { name: Some("Cup".into()), parent: None, local: Transform::IDENTITY, hidden: false, billboard: None }],
+            shapes: vec![RigShape { node: 0, mesh: default(), material: default(), skin: None, morph: None,
+                look: ("Cup".into(), [0.0; 3], 1.0, 1.0), refraction: 0.0, animated: false, external_emittance: false, block: 0 }],
+            idle: None, door: None, groups: Vec::new(), effect: None,
+        }), ..default() };
+        let mut empty = cup.clone();
+        empty.rig.as_mut().unwrap().shapes.clear();
+        let mut models = app.world_mut().resource_mut::<nvf_assets::ModelCache>();
+        models.insert_test_idle_model("empty.nif", 43, empty, HashMap::new());
+        models.insert_test_idle_model("cup.nif", 42, cup, HashMap::from([("Cup".into(), "Hand".into())]));
+        app.insert_resource(here).insert_resource(script).insert_resource(parts).insert_resource(screen).insert_resource(games)
+            .insert_resource(AnimObjects::for_test(&[(43, "aoDrinkingStandingA", "missing.nif"), (42, "aoDrinkingStandingB", "cup.nif")]))
+            .init_resource::<Time>().init_resource::<PlayerIdles>()
+            .add_message::<DrinkEvent>().add_message::<ActorHit>().add_message::<nvf_play::combat::ForcedHitReaction>()
+            .add_message::<TravelRequest>().add_message::<nvf_play::loading::CoverRequest>()
+            .add_plugins(crate::drink_stage::DrinkStagePlugin).add_systems(Update, hold);
+        (app, shrink)
+    }
+
+    #[test]
+    fn a_contest_sip_only_plays_on_the_kept_body_before_cleanup() {
+        use crate::anim_objects::{hold, HeldObjects};
+        use crate::idles::ActorIdle;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Player(3));
+        let here = *app.world().resource::<Location>();
+        let actor = 0xFF00_0003;
+        let mut coop = Coop::new(String::new());
+        let peer = coop.peers.entry(3).or_default();
+        peer.actor = Some(FormId(actor));
+        peer.spawned = true;
+        peer.samples.push_back((0.0, PlayerState::at(place_of(&here), [0.0; 3], 0.0)));
+        app.insert_resource(coop).add_systems(Update, one_body_each.after(hold));
+        let stand_in = sip_rig(app.world_mut(), actor, "Hand");
+        let spare = app.world_mut().spawn((stand_in, RefVisual(actor))).id();
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(spare).is_none(), "no root yet");
+
+        let puppet = sip_rig(app.world_mut(), actor, "Hand");
+        let hand = puppet.nodes[1];
+        let kept = app.world_mut().spawn((puppet, RefVisual(actor), Puppet)).id();
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&3).unwrap().root = Some(kept);
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get_entity(spare).is_err());
+        let idle = app.world().get::<ActorIdle>(kept).unwrap();
+        assert_eq!(idle.0.playing().unwrap().idle, 42);
+        assert_eq!(idle.0.playing().unwrap().clip.tracks[0].0, 1);
+        assert!(app.world().get::<HeldObjects>(kept).is_some());
+        let prop = app.world().get::<Children>(hand).unwrap()[0];
+        assert!(app.world().get::<Mesh3d>(prop).is_some());
+        assert!(app.world().get::<nvf_assets::anim_play::Playing>(prop).is_some());
+        app.insert_resource(Loading { cover: true, ..default() });
+        app.update();
+        assert!(app.world().get::<ActorIdle>(kept).unwrap().0.is_empty());
+        assert!(app.world().get::<HeldObjects>(kept).is_none());
+        assert!(app.world().get_entity(prop).is_err());
+    }
+
+    #[test]
+    fn a_contest_sip_discards_shrinks_on_cover_and_stops_on_travel_request() {
+        use crate::anim_objects::HeldObjects;
+        use crate::idles::ActorIdle;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Hand");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        app.init_resource::<Loading>();
+        app.world_mut().write_message(nvf_play::loading::CoverRequest { to: None });
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).is_none());
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_none(), "no replay");
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_some());
+        app.world_mut().write_message(TravelRequest(Travel { world: None, interior: Some(99), feet: [0.0; 3], heading_deg: 0.0, pitch_deg: None }));
+        app.update();
+        assert!(app.world().get::<HeldObjects>(actor).is_none());
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.is_empty());
+    }
+
+    #[test]
+    fn a_contest_sip_yields_to_injection_and_combat_after_open() {
+        use crate::idles::ActorIdle;
+        use fnv_game::idles::IdleSource;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Hand");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        app.world_mut().write_message(shrink);
+        app.update();
+        let mut current = app.world_mut().get_mut::<ActorIdle>(actor).unwrap();
+        let p = current.0.playing().unwrap();
+        let (clip, play) = (p.clip.clone(), p.play);
+        current.0.start_clip(IdleSource::Stimpak, clip, play);
+        current.0.cur.as_mut().unwrap().idle = 57;
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert_eq!(app.world().get::<ActorIdle>(actor).unwrap().0.playing().unwrap().source, IdleSource::Stimpak);
+        app.world_mut().entity_mut(actor).remove::<ActorIdle>();
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.playing().is_some());
+        app.world_mut().resource_mut::<nvf_play::script::ScriptState>().rt.as_mut().unwrap()
+            .game.awareness.actors.entry(FormId(71)).or_default().state = fnv_game::awareness::State::Combat;
+        app.world_mut().write_message(shrink);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).unwrap().0.is_empty());
+        assert!(app.world().get::<crate::anim_objects::HeldObjects>(actor).is_none());
+    }
+
+    #[test]
+    fn a_contest_sip_checks_both_skeletons_and_skips_an_empty_model() {
+        use crate::anim_objects::AnimObjects;
+        use crate::idles::{ActorIdle, PlayerIdles};
+        use crate::player_body::PlayerBody;
+        use fnv_game::drink_contest::Event as DrinkAction;
+        let (mut app, shrink) = sip_app(fnv_game::drink_contest::Who::Npc(71));
+        let npc = sip_rig(app.world_mut(), 71, "Other");
+        let actor = app.world_mut().spawn((npc, RefVisual(71))).id();
+        let local = nvf_minigames::drink_contest::DrinkEvent { event: DrinkAction::Shrink { slot: 1, step: 1, radius: 0.5 }, ..shrink };
+        let player = sip_rig(app.world_mut(), FormId::PLAYER_REF.0, "Other");
+        app.insert_resource(PlayerBody::synthetic_script_models((player.nodes[0], player), None));
+        app.world_mut().write_message(shrink);
+        app.world_mut().write_message(local);
+        app.update();
+        assert!(app.world().get::<ActorIdle>(actor).is_none());
+        assert!(app.world().resource::<PlayerIdles>().third.is_empty());
+
+        let player = sip_rig(app.world_mut(), FormId::PLAYER_REF.0, "Hand");
+        let hand = player.nodes[1];
+        app.insert_resource(PlayerBody::synthetic_script_models((player.nodes[0], player), None));
+        app.insert_resource(AnimObjects::for_test(&[(43, "aoDrinkingStandingA", "empty.nif"), (42, "aoDrinkingStandingB", "cup.nif")]));
+        app.world_mut().write_message(local);
+        app.update();
+        assert_eq!(app.world().resource::<PlayerIdles>().third.playing().unwrap().idle, 42);
+        let prop = app.world().get::<Children>(hand).unwrap()[0];
+        assert!(app.world().get::<Mesh3d>(prop).is_some());
+    }
+
+    #[test]
+    fn a_contest_sip_follows_the_live_puppet_reference_only_here() {
+        let mut coop = Coop::new(String::new());
+        let here = Location { world: 7, interior: None };
+        let up = PlayerState::at(place_of(&here), [0.0; 3], 0.0);
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.entry(2).or_default().samples.push_back((0.0, up));
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+        coop.peers.get_mut(&2).unwrap().root = Some(Entity::PLACEHOLDER);
+        assert_eq!(coop.drinking_puppet(2, &here), Some((PUPPET_REF + 2, Entity::PLACEHOLDER)));
+        coop.peers.get_mut(&2).unwrap().actor = Some(FormId(57));
+        assert_eq!(coop.drinking_puppet(2, &here), Some((57, Entity::PLACEHOLDER)));
+        for state in [PlayerState { place: Place::Exterior(8), ..up }, PlayerState { flags: flag::LYING, ..up }, PlayerState { flags: flag::DOWN, ..up }] {
+            coop.peers.get_mut(&2).unwrap().samples.push_back((1.0, state));
+            assert_eq!(coop.drinking_puppet(2, &here), None);
+        }
+        let p = coop.peers.get_mut(&2).unwrap();
+        p.samples.push_back((2.0, up));
+        p.lost = true;
+        assert_eq!(coop.drinking_puppet(2, &here), None);
+    }
+
     /// A peer's optional-lane item use reaches its puppet once while the peer is here and
     /// up, not before the peer has a state (initial contact), and not while away, down or
     /// lost (dropped rather than replayed later).
@@ -8355,7 +9122,7 @@ mod tests {
     }
 
     fn speech(speaker: u32, target: Option<u32>, remaining: f64) -> fnv_game::game::Speech {
-        let mut s = lines_in(&[net::LineView { speaker, target: 0, topic: 0x10, info: 0x11, remaining: 1.0, flags: 0, conversation: 0 }], 0.0, None).remove(0);
+        let mut s = lines_in(&[net::LineView { speaker, target: 0, topic: 0x10, info: 0x11, remaining: 1.0, flags: 0, conversation: 0, source: Default::default() }], 0.0, None).remove(0);
         s.target = target.map(FormId);
         s.remaining = remaining;
         s.remote = false;
@@ -8457,6 +9224,84 @@ mod tests {
     }
 
     #[test]
+    fn guest_npc_push_differs_from_a_walk_into_a_stop() {
+        let mut track = NpcTrack::default();
+        assert!(!track.walking_span(0.0));
+        for (i, flags) in [0, 0, npc_flag::MOVING, 0].into_iter().enumerate() {
+            track.heard(i as f32 * 0.1, ede_state([i as f32 * 1.75, 0.0, 0.0], flags));
+            if i == 0 {
+                assert!(!track.walking_span(0.05), "only a placement");
+            }
+        }
+        let (pose, step) = guest_step(&track, 0.075);
+        assert!(pose.walks(step, 0.05));
+        assert!(!track.walking_span(0.075));
+        assert!(track.walking_span(0.15));
+        assert!(track.walking_span(0.25));
+        assert!(track.walking_span(0.35), "catching up to the stop");
+        track.heard(0.4, ede_state([7.0, 0.0, 0.0], 0));
+        assert!(!track.walking_span(0.35), "pushed after stopping");
+    }
+
+    #[test]
+    fn guest_npc_slow_frame_walks_into_a_repeated_stop() {
+        // A 10 fps guest hears two 20 Hz poses each frame. The fighter
+        // stops on the first pose of the second batch.
+        let mut track = NpcTrack::default();
+        let walk = npc_flag::AIMING | npc_flag::MOVING;
+        let stop = ede_state([1.75, 0.0, 0.0], npc_flag::AIMING);
+        let dt = 0.1;
+        track.heard(0.0, ede_state([-1.75, 0.0, 0.0], walk));
+        track.heard(0.0, ede_state([0.0; 3], walk));
+        track.draw_pose(0.0, dt, 400.0).unwrap();
+        track.heard(0.1, stop);
+        track.heard(0.1, stop);
+        let before = track.draw_pose(0.1, dt, 400.0).unwrap().0[0];
+        track.heard(0.2, stop);
+        track.heard(0.2, stop);
+        let (feet, heading, moving) = track.draw_pose(0.2, dt, 400.0).unwrap();
+        let pose = RemotePose { feet, heading, moving, furniture: None, space: 7, in_air: false };
+        let step = feet[0] - before;
+        assert!(pose.walks(step, dt));
+        assert!(step / dt / 4.0 < fnv_actor::locomotion::STAND_SPEED);
+        assert!(track.walking_span(0.2 - track.delay), "the step ended inside this frame");
+        track.heard(0.3, stop);
+        track.heard(0.3, stop);
+        let still = track.draw_pose(0.3, dt, 400.0).unwrap().0;
+        assert_eq!(still, feet);
+        assert!(!track.walking_span(0.3 - track.delay), "no step in the next frame");
+    }
+
+    #[test]
+    fn guest_npc_keeps_the_step_into_a_stop_when_trimming_history() {
+        // After quiet keepalives, a fighter stops one round into a walk.
+        let mut track = NpcTrack { delay: NPC_DELAY_MAX, ..Default::default() };
+        for i in 0..7 {
+            track.heard(i as f32, ede_state([0.0; 3], 0));
+        }
+        track.heard(7.0, ede_state([0.0; 3], npc_flag::MOVING | npc_flag::AIMING));
+        let stop = ede_state([2.5, 0.0, 0.0], npc_flag::AIMING);
+        let dt = 0.05;
+        for i in 1..=7 {
+            let now = 7.0 + i as f32 * dt;
+            track.heard(now, stop);
+            track.draw_pose(now, dt, 400.0).unwrap();
+        }
+        track.heard(7.4, stop);
+        let before = track.draw_pose(7.4, dt, 400.0).unwrap().0[0];
+        track.heard(7.45, stop);
+        let (feet, heading, moving) = track.draw_pose(7.45, dt, 400.0).unwrap();
+        let pose = RemotePose { feet, heading, moving, furniture: None, space: 7, in_air: false };
+        let step = feet[0] - before;
+        assert!(pose.walks(step, dt));
+        assert!(step / dt / 4.0 < fnv_actor::locomotion::STAND_SPEED);
+        assert!(track.walking_span(7.45 - track.delay));
+        track.heard(7.5, stop);
+        assert_eq!(track.draw_pose(7.5, dt, 400.0).unwrap().0, feet);
+        assert!(!track.walking_span(7.5 - track.delay));
+    }
+
+    #[test]
     fn guest_npc_follows_again_after_leaving_view_without_walking_the_placement() {
         let mut track = NpcTrack::default();
         track.heard(0.0, ede_state([0.0; 3], npc_flag::MOVING));
@@ -8553,6 +9398,83 @@ mod tests {
         assert!(g.knockout(FormId(EDE)).is_none() && !g.extra.get(&FormId(EDE)).is_some_and(|e| e.out_cold()));
         // And nothing more happens while the host's stays up.
         assert!(follow_knockdowns(&mut g, &npcs, &HashSet::new()).is_empty());
+    }
+
+    #[test]
+    fn a_fresh_stream_discards_old_watcher_views_but_keeps_my_roll() {
+        use nvf_coop::action::Action;
+        use nvf_minigames::coop_tables::slots::{Tell, View};
+        use nvf_play::coop_tables::{game::SLOTS, Tables};
+        let mut tables = Tables::default();
+        (tables.on, tables.me) = (true, Some(1));
+        let mut inbox = Vec::new();
+        for id in [1, 2] {
+            let blob = Tell::State(View { player: Some(id), casino: 7, spins: 1, bet: 5, stops: [1; 3] }).encode().unwrap();
+            let table = u32::from(id);
+            inbox.push((0, Action { game: SLOTS, from: 0, table, blob: blob.clone() }.encode().unwrap()));
+            tables.actions_in.push((0, table, SLOTS, blob));
+        }
+        refresh_slots(false, &mut tables, &mut inbox);
+        assert!(tables.slot_refresh);
+        assert_eq!((inbox.len(), tables.actions_in.len()), (1, 1));
+        assert_eq!(Action::decode(&inbox[0].1).unwrap().table, 1);
+        assert_eq!(tables.actions_in[0].1, 1);
+    }
+
+    #[test]
+    fn a_reused_slot_hears_the_idle_machine_once_and_inherits_no_seat() {
+        use nvf_coop::action::{Action, ANYONE};
+        use nvf_minigames::coop_tables::slots::{pump, Intent, SlotsNet, Tell, Why};
+        use nvf_play::coop_tables::{game, Tables};
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        for id in [0, 1, 2] {
+            tables.names.insert(id, String::new());
+        }
+        let mut net = SlotsNet::default();
+        let arrive = Intent::Arrive { casino: 7, min: 1, max: 20 };
+        let spin = Intent::Spin { bet: 5, chips: 10 };
+        net.host.handle(0.0, 1, 42, &arrive, &|_| Some(vec![0; 14]), None);
+        net.host.handle(1.0, 1, 42, &spin, &|_| Some(vec![0; 14]), Some([2, 4, 6]));
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        let sent = |app: &mut App| std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        let first = sent(&mut app);
+        assert_eq!(first.len(), 1);
+        {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            refresh_slots(true, &mut tables, &mut Vec::new());
+        }
+        app.update();
+        assert_eq!(sent(&mut app), first, "a new stream needs the same seat and stops");
+        app.update();
+        assert!(sent(&mut app).is_empty());
+        // First replace the watcher, then the seated guest. No tick sees either ID absent.
+        for id in [2, 1] {
+            let mut tables = app.world_mut().resource_mut::<Tables>();
+            let old = Action { game: game::SLOTS, from: ANYONE, table: 42, blob: arrive.encode() };
+            let mut inbox = vec![(id, old.encode().unwrap())];
+            tables.actions_in.push((id, 42, game::SLOTS, old.blob));
+            tables.send(42, game::SLOTS, Tell::Refused { player: id, why: Why::Busy }.encode().unwrap());
+            for event in [Event::Left(id), Event::Joined { id, name: String::new() }] {
+                forget_slots(guest_started_over(&event, true).unwrap(), Some(&mut tables), &mut inbox);
+            }
+            assert!(inbox.is_empty() && tables.actions_in.is_empty() && tables.actions_out.is_empty());
+            if id == 1 {
+                // A new arrival must be able to take the freed seat in this same tick.
+                tables.actions_in.push((2, 42, game::SLOTS, arrive.encode()));
+            }
+            app.update();
+            let replay = sent(&mut app);
+            if id == 2 {
+                assert_eq!(replay, first);
+            } else {
+                let view = app.world().resource::<SlotsNet>().host.view(42).unwrap();
+                assert_eq!((view.player, view.spins, view.bet), (Some(2), 0, 0));
+            }
+            app.update();
+            assert!(sent(&mut app).is_empty());
+        }
     }
 
     #[test]
@@ -8736,6 +9658,8 @@ mod tests {
             coop.repl.enabled_heard.insert(NPC, 1.0);
             coop.presence.hear(1, 0, 1, vec![(NPC, false)]);
             coop.npcs.insert(NPC + 1, NpcTrack::default());
+            coop.streamed_since = Some((7, 1.0));
+            coop.unheard.insert(NPC + 2, 4.0);
             // Heard in the same update as what follows, not applied yet.
             coop.repl.inbox.push(Event::Actors { ms: 10, here_ms: 20, poses: Vec::new() });
 
@@ -8744,6 +9668,8 @@ mod tests {
                 let _ = coop.host_event(&Event::HostBack);
                 assert!(coop.host_disabled.current.contains(&NPC), "a reconnect to the same run keeps its flags");
                 assert_eq!(coop.repl.inbox.len(), 1, "and what it said");
+                assert_eq!(coop.streamed_since, Some((7, 1.0)));
+                assert_eq!(coop.unheard.get(&(NPC + 2)), Some(&4.0));
                 let _ = coop.host_event(&Event::HostRestarting);
                 let _ = coop.host_event(&Event::HostBack);
             } else {
@@ -8755,6 +9681,7 @@ mod tests {
             assert!(coop.repl.enabled_heard.is_empty());
             assert!(coop.repl.inbox.is_empty());
             assert!(coop.presence.fresh.is_empty() && !coop.presence.complete);
+            assert!(coop.streamed_since.is_none() && coop.unheard.is_empty());
             assert!(coop.npcs.is_empty());
         }
     }
@@ -8778,6 +9705,41 @@ mod tests {
         t.heard(now, ede_state([0.0, 0.0, 100.0], flags));
         if let Some(count) = count {
             t.acts.told(&nvf_coop::acts::Act { who: nvf_coop::acts::Who::Npc(EDE), count, what: nvf_coop::acts::thrown(THROW) }, now);
+        }
+    }
+
+    #[test]
+    fn the_host_picks_the_getup_side_once_per_npc_fall() {
+        use nvf_coop::acts::Lie;
+        use nvf_coop::repl::PoseBone;
+        let mut g = bare_game();
+        g.coop_guest = true;
+        let mut coop = Coop::new(String::new());
+        let id = FormId(EDE);
+        let lie = |up| Lie { pelvis: PoseBone::new([0.0; 3], Quat::IDENTITY.to_array()), chest: None, at_rest: true, face_up: Some(up), left_up: Some(!up) };
+        // Opposite sides both ways, then no lie, a late one and another fall.
+        for (i, host) in [Some(true), Some(false), None, None, None].into_iter().enumerate() {
+            let now = i as f32;
+            g.time = f64::from(now);
+            hear(&mut coop.npcs, now, npc_flag::KNOCKED, None);
+            follow_falls(&mut g, &mut coop, now);
+            let local = !host.unwrap_or(true);
+            g.set_knocked_side(id, local);
+            g.set_knocked_left_up(id, !local);
+            if let Some(up) = host {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(up), i as u16, now + 0.1);
+            }
+            hear(&mut coop.npcs, now + 0.2, 0, None);
+            follow_falls(&mut g, &mut coop, now + 0.2);
+            if i == 3 {
+                coop.npcs.get_mut(&EDE).unwrap().acts.lies.told(&lie(true), 3, now + 0.3);
+                follow_falls(&mut g, &mut coop, now + 0.3);
+            }
+            let k = g.knockout(id).unwrap();
+            let up = host.unwrap_or(local);
+            assert_eq!((k.facing_up, k.left_up), (Some(up), Some(!up)));
+            assert_eq!(crate::knockouts::getup_sides(&g, id, Some(local), Some(!local)), (Some(up), Some(!up)));
+            g.finish_getting_up(id);
         }
     }
 
@@ -8945,6 +9907,273 @@ mod tests {
         assert!(ok.samples.iter().enumerate().all(|(k, s)| (s.0 - k as f32 * 0.1).abs() < 1e-6));
     }
 
+    #[test]
+    fn guest_npc_short_batch_keeps_the_step_already_being_drawn() {
+        // A 20 Hz runner, drawn 100 ms behind. Two more poses arrive
+        // together only 20 ms after the last one.
+        let run = 516.0;
+        let state = |i: u32| ede_state([i as f32 * 0.05 * run, 0.0, 0.0], npc_flag::MOVING | npc_flag::AIMING);
+        for fps in [60, 240] {
+            let dt = 1.0 / fps as f32;
+            let mut track = NpcTrack::default();
+            for i in 0..=5 {
+                track.heard(i as f32 * 0.05, state(i));
+            }
+            let now = 0.27;
+            let top = run * NPC_RUN_ROOM;
+            let before = track.draw_pose(now - dt, dt, top).unwrap().0[0];
+            track.heard(now, state(6));
+            track.heard(now, state(7));
+            let after = track.draw_pose(now, dt, top).unwrap().0[0];
+            assert!((after - before - run * dt).abs() < 1e-4, "{fps} fps: {before} to {after}");
+            // Pose 4 ends the step being drawn. The later ones share the room.
+            for (i, sample) in track.samples.iter().enumerate() {
+                let at = if i <= 4 { i as f32 * 0.05 } else { 0.2 + (i - 4) as f32 * 0.0375 };
+                assert!((sample.0 - at).abs() < 1e-6, "pose {i} at {}", sample.0);
+            }
+            // The next packet is late. The 37.5 ms stamps still
+            // represent 25.8 units per host round.
+            let (feet, _, moving) = track.draw_pose(0.45, dt, top).unwrap();
+            assert!(moving);
+            assert!((feet[0] - (state(7).feet[0] + run * 0.0375)).abs() < 1e-3);
+            assert!(track.carried_on(0.35, run * 0.9).is_none());
+        }
+    }
+
+    #[test]
+    fn guest_npc_short_batch_does_not_speed_up_the_next_prediction() {
+        // A 60 units/s fighter. Two 20 Hz poses squeeze into 20 ms,
+        // then the next update takes 150 ms to reach the guest.
+        let state = |x| ede_state([x, 0.0, 0.0], npc_flag::MOVING | npc_flag::AIMING);
+        let mut track = NpcTrack::default();
+        for (at, x) in [(0.0, 0.0), (0.05, 3.0), (0.07, 6.0), (0.07, 9.0)] {
+            track.heard(at, state(x));
+        }
+        let before = track.draw_pose(0.21, 0.01, 400.0).unwrap().0[0];
+        track.heard(0.22, state(18.0));
+        let after = track.draw_pose(0.22, 0.01, 400.0).unwrap().0[0];
+        assert!((before - 11.4).abs() < 1e-4, "predicted {before}");
+        assert!((after - before - 0.6).abs() < 1e-4, "{before} to {after}");
+        // A full round would allow this 70-unit placement at 1500 units/s.
+        track.heard(0.23, state(88.0));
+        assert!(track.carried_on(0.25, 1500.0).is_none());
+        // Nearly coincident stamps still give no prediction.
+        let mut track = NpcTrack::default();
+        track.heard(0.23, state(88.0));
+        track.heard(0.2305, state(89.0));
+        assert!(track.carried_on(0.25, 400.0).is_none());
+    }
+
+    #[test]
+    fn guest_npc_drawing_closes_the_batch_even_when_time_stands_still() {
+        let mut track = NpcTrack::default();
+        let state = ede_state([0.0; 3], 0);
+        track.heard(1.0, state);
+        track.heard(1.0, state);
+        let first = track.samples[0].0;
+        track.draw_pose(1.0, 0.0, 400.0).unwrap();
+        track.heard(1.0, state);
+        assert_eq!(track.samples[0].0, first);
+        assert_eq!(track.samples[1].0, 1.0);
+        assert!((track.samples[2].0 - 1.0375).abs() < 1e-6, "a new batch, given room");
+        // The room past receipt does not add up.
+        for _ in 0..5 {
+            track.draw_pose(1.0, 0.0, 400.0).unwrap();
+            track.heard(1.0, state);
+            assert!(track.samples.back().unwrap().0 <= 1.0 + NPC_AHEAD);
+        }
+        assert!(track.samples.iter().zip(track.samples.iter().skip(1)).all(|(a, b)| a.0 < b.0));
+    }
+
+    /// Poses sent at 20 Hz, each late by up to `late` seconds (fixed pseudo-random), so
+    /// some come in neighbouring frames. Returns the fastest and the slowest frame against
+    /// the real speed, and the mean time drawn behind the host early and late in the run.
+    fn drawn_with_late_poses(fps: u32, late: f32, speed: f32, flags: u8) -> (f32, f32, f32, f32) {
+        let mut random = 0x9E37_79B9_u32;
+        let mut came = 0.0f32;
+        // A pose never overtakes the one before it.
+        let mut sent: VecDeque<(f32, f32)> = (0..1200)
+            .map(|i| {
+                random ^= random << 13;
+                random ^= random >> 17;
+                random ^= random << 5;
+                let at = i as f32 * 0.05;
+                came = came.max(at + late * (random >> 8) as f32 / (1 << 24) as f32);
+                (came, at)
+            })
+            .collect();
+        let mut track = NpcTrack::default();
+        let dt = 1.0 / fps as f32;
+        let (mut fastest, mut slowest) = (0.0f32, f32::MAX);
+        let mut behind = [(0.0, 0); 2];
+        let mut last = 0.0;
+        for frame in 6..58 * fps {
+            let now = frame as f32 * dt;
+            while let Some((_, at)) = sent.pop_front_if(|(came, _)| *came <= now) {
+                track.heard(now, ede_state([at * speed, 0.0, 0.0], flags));
+            }
+            let Some((feet, ..)) = track.draw_pose(now, dt, speed * NPC_RUN_ROOM) else { continue };
+            if now > 2.0 {
+                let pace = (feet[0] - last) / (speed * dt);
+                (fastest, slowest) = (fastest.max(pace), slowest.min(pace));
+                let half = &mut behind[usize::from(now > 30.0)];
+                *half = (half.0 + now - feet[0] / speed, half.1 + 1);
+            }
+            last = feet[0];
+        }
+        let [early, end] = behind.map(|(sum, n)| sum / n as f32);
+        (fastest, slowest, early, end)
+    }
+
+    /// One pose late and the next a frame later: neither is drawn as a whole 50 ms step
+    /// in one frame, and the room given does not add up to a growing delay.
+    #[test]
+    fn guest_npc_poses_in_neighbouring_frames_never_lurch() {
+        for fps in [60, 144] {
+            for late in [0.01, 0.03, 0.06] {
+                for speed in [60.0, 516.0] {
+                    for (flags, delay) in [(npc_flag::MOVING, NPC_DELAY), (npc_flag::MOVING | npc_flag::AIMING, NPC_FIGHT_DELAY)] {
+                        let (fastest, slowest, early, end) = drawn_with_late_poses(fps, late, speed, flags);
+                        let run = format!("{fps} fps, up to {late} s late, {speed} units/s, delay {delay}");
+                        assert!(fastest < 1.4, "{run}: a frame at {fastest:.2} times its speed");
+                        assert!(slowest > 0.05, "{run}: a frame at {slowest:.2} times its speed");
+                        assert!(end < delay + late + 0.01, "{run}: {end:.3} s behind");
+                        assert!((end - early).abs() < 0.005, "{run}: {early:.3} s behind, then {end:.3}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn guest_npc_late_batch_continues_the_extrapolated_walk() {
+        // Six 20 Hz poses arrive together after 300 ms. During the wait
+        // the guest has been drawing the same walk past the newest pose.
+        for fps in [20, 240] {
+            let dt = 1.0 / fps as f32;
+            let mut track = NpcTrack { delay: NPC_FIGHT_DELAY, ..Default::default() };
+            let state = |i: u32| ede_state([i as f32 * 3.0, 0.0, 0.0], npc_flag::MOVING | npc_flag::AIMING);
+            track.heard(0.0, state(0));
+            track.heard(0.05, state(1));
+            let now = 0.35;
+            let before = track.pose(now - dt - track.delay, 400.0).unwrap().0[0];
+            for i in 2..=7 {
+                track.heard(now, state(i));
+            }
+            let after = track.draw_pose(now, dt, 400.0).unwrap().0[0];
+            assert!((after - before - 60.0 * dt).abs() < 1e-4, "{fps} fps: {before} to {after}");
+        }
+    }
+
+    #[test]
+    fn guest_npc_burst_ends_at_receipt_and_does_not_hide_a_pause() {
+        let mut track = NpcTrack { delay: NPC_DELAY_MAX, ..Default::default() };
+        for i in 0..40 {
+            let flags = if i == 39 { 0 } else { npc_flag::MOVING };
+            track.heard(10.0, ede_state([i as f32 * 3.0, 0.0, 0.0], flags));
+        }
+        assert!(track.samples.len() <= NPC_HISTORY);
+        assert!(track.samples.front().unwrap().0 <= 10.0 - track.delay);
+        assert_eq!(track.samples.back().unwrap().0, 10.0);
+        assert!(track.spacing() > 0.0);
+        let end = track.pose(10.0, 400.0).unwrap();
+        assert_eq!(end.0[0], 117.0);
+        assert!(!end.2);
+        assert_eq!(track.pose(10.5, 400.0), Some(end));
+        let resume = 10.0 + NPC_GAP + 0.1;
+        track.heard(resume, ede_state([217.0, 0.0, 0.0], 0));
+        assert_eq!(track.pose(resume - 0.05, 400.0), Some(end), "no walk across the pause");
+        assert_eq!(track.pose(resume, 400.0).unwrap().0[0], 217.0);
+    }
+
+    #[test]
+    fn guest_npc_batch_after_a_pause_keeps_the_placement() {
+        for (now, room) in [(0.7, true), (NPC_GAP.next_up(), false)] {
+            let mut track = NpcTrack::default();
+            track.heard(0.0, ede_state([0.0; 3], 0));
+            track.heard(now, ede_state([100.0, 0.0, 0.0], 0));
+            track.heard(now, ede_state([103.0, 0.0, 0.0], npc_flag::MOVING));
+            assert_eq!(track.pose(0.6, 400.0).unwrap().0[0], 0.0);
+            assert!(track.samples[1].0 > NPC_GAP);
+            assert_eq!(track.samples[1].0 < now, room);
+            assert_eq!(track.pose(now, 400.0).unwrap().0[0], 103.0);
+            // With only one representable tick to spare, dividing it
+            // three ways can round the first stamp back onto the gap.
+            track.heard(now, ede_state([106.0, 0.0, 0.0], npc_flag::MOVING));
+            assert_eq!(track.pose(0.6, 400.0).unwrap().0[0], 0.0);
+            assert_eq!(track.pose(now, 400.0).unwrap().0[0], 106.0);
+        }
+    }
+
+    #[test]
+    fn guest_npc_small_move_after_a_pause_keeps_the_next_step_blended() {
+        let mut track = NpcTrack::default();
+        track.heard(0.0, ede_state([0.0; 3], 0));
+        track.heard(0.7, ede_state([3.0, 0.0, 0.0], npc_flag::MOVING));
+        track.heard(0.7, ede_state([69.0, 0.0, 0.0], npc_flag::MOVING));
+        // At 37.5 ms, 66 units is below the speed limit. Squeezing
+        // this step into the time after NPC_GAP would make it a jump.
+        let x = track.pose(0.68, NPC_JUMP_SPEED).unwrap().0[0];
+        assert!((x - 33.8).abs() < 1e-3, "blended to {x}");
+    }
+
+    /// #9588: the guest turns towards a walker as it comes within 1400 units
+    /// (3 Hz to 20 Hz). The guest draws at 20, 100 or 240 fps.
+    /// A step only on packet frames never gets past the start of the walk fade.
+    #[test]
+    fn guest_npc_keeps_walking_as_the_guest_comes_near() {
+        for frames_per_pose in [1, 5, 12] {
+            walk_into_view(frames_per_pose);
+        }
+    }
+
+    fn walk_into_view(frames_per_pose: u32) {
+        let mut track = NpcTrack::default();
+        let dt = 0.05 / frames_per_pose as f32;
+        let mut last = 0.0;
+        let near = 56 * frames_per_pose;
+        for frame in 0..=80 * frames_per_pose {
+            let now = frame as f32 * dt;
+            let interval = if frame <= near { 7 * frames_per_pose } else { frames_per_pose };
+            if frame.is_multiple_of(interval) {
+                track.heard(now, ede_state([60.0 * now, 10.0, 0.0], npc_flag::MOVING));
+            }
+            let (feet, heading, moving) = track.draw_pose(now, dt, 400.0).unwrap();
+            if frame > near {
+                let pose = RemotePose { feet, heading, moving, furniture: None, space: 7, in_air: false };
+                let step = feet[0] - last;
+                assert!(pose.walks(step, dt) && step < 100.0 * dt, "step {step} at {now}, delay {}", track.delay);
+            }
+            if frame == near + 7 * frames_per_pose {
+                assert!((track.spacing() - 0.05).abs() < 1e-5);
+            }
+            last = feet[0];
+        }
+    }
+
+    /// The same change of rate without a change of distance. A quiet NPC's
+    /// unchanged poses come a second apart until it starts walking nearby.
+    #[test]
+    fn guest_npc_starts_once_after_standing_through_keepalives() {
+        let mut track = NpcTrack::default();
+        let dt = 0.01;
+        let mut last = 0.0;
+        for frame in 0..=400 {
+            let now = frame as f32 * dt;
+            if frame <= 300 && frame % 100 == 0 {
+                track.heard(now, ede_state([0.0, 10.0, 0.0], 0));
+            } else if frame > 300 && frame % 5 == 0 {
+                track.heard(now, ede_state([60.0 * (now - 3.0), 10.0, 0.0], npc_flag::MOVING));
+            }
+            let x = track.draw_pose(now, dt, 400.0).unwrap().0[0];
+            if last > 0.0 {
+                assert!(x > last, "stopped again at {now}");
+            }
+            last = x;
+        }
+        assert!(last > 20.0);
+    }
+
     /// An NPC running about 430 units/s far from the guest, its poses sent at 3 Hz
     /// (every 6 or 7 ticks of 0.05 s): drawn frame by frame, it runs on every frame and
     /// is never held still and put 131-166 units on [observed: buckallobill, in game, FNV 1.4.0.525].
@@ -8958,16 +10187,11 @@ mod tests {
         let mut last: Option<f32> = None;
         while now < 6.0 {
             if now >= next_sent {
-                // As `replication` pushes a pose: stamped when it came.
-                t.samples.push_back((now, state(now * run)));
-                while t.samples.len() > 8 {
-                    t.samples.pop_front();
-                }
+                t.heard(now, state(now * run));
                 ticks += 1;
                 next_sent += if ticks % 2 == 0 { 0.30 } else { 0.35 };
             }
-            t.delay = eased_delay(t.delay, t.spacing(), 1.0 / 60.0);
-            let x = t.pose(now - t.delay, top).unwrap().0[0];
+            let x = t.draw_pose(now, 1.0 / 60.0, top).unwrap().0[0];
             if let (Some(l), true) = (last, now > 1.5) {
                 let step = x - l;
                 assert!(step < 48.0, "put {step:.0} units on at {now:.2} s (delay {:.2})", t.delay);
@@ -8993,14 +10217,10 @@ mod tests {
         let mut biggest = 0.0f32;
         while now < 8.0 {
             if now >= next_sent {
-                t.samples.push_back((now, state(now * run)));
-                while t.samples.len() > 8 {
-                    t.samples.pop_front();
-                }
+                t.heard(now, state(now * run));
                 next_sent += if now < 3.0 { 0.1 } else { 0.35 };
             }
-            t.delay = eased_delay(t.delay, t.spacing(), 1.0 / 60.0);
-            let x = t.pose(now - t.delay, run * NPC_RUN_ROOM).unwrap().0[0];
+            let x = t.draw_pose(now, 1.0 / 60.0, run * NPC_RUN_ROOM).unwrap().0[0];
             if let (Some(l), true) = (last, now > 0.5) {
                 biggest = biggest.max((x - l).abs());
                 assert!(x - l > -1.0, "went back {:.0} units at {now:.2} s", l - x);
@@ -9113,6 +10333,91 @@ mod tests {
         assert_eq!(hit_on_me(FormId::PLAYER_REF.0, &hit, Some(1)).by, FormId(PUPPET_REF));
     }
 
+    #[test]
+    fn the_host_sends_only_the_cry_while_its_speaker_dies() {
+        use fnv_game::data::InfoDef;
+        use fnv_game::dialogue::{Conversation, Line};
+
+        let (actor, greeting) = (FormId(0x201), FormId(0x401));
+        let mut state = nvf_play::script::ScriptState::over_plugins_with(&[], |data| {
+            data.infos.insert(greeting, InfoDef { responses: vec![Default::default()], response_chars: vec![1], ..Default::default() });
+        });
+        let g = &mut state.rt.as_mut().unwrap().game;
+        g.dialogue = Some(Conversation {
+            actor, through: None, choices: vec![], topic_list: false, lines: 1, then: None, ending: false,
+            line: Some(Line { topic: FormId(0x301), info: greeting, response: 0, remaining: 4.0 }),
+        });
+        let killer = FormId(0xFF00_0812);
+        let cry = speech(actor.0, Some(killer.0), 1.0);
+        let death = cry.info;
+        g.speech.push(cry);
+        assert_eq!(conversation_line(g).unwrap().info, greeting);
+        g.extra.entry(actor).or_default().dead = true;
+        let said: Vec<_> = g.speech.iter().cloned().chain(conversation_line(g)).collect();
+        let out = lines_out(&said, |r| (r == killer).then_some(1), |_| false);
+        let heard = lines_in(&out, 0.0, Some(1));
+        assert_eq!(heard.len(), 1);
+        assert_eq!((heard[0].info, heard[0].target), (death, Some(FormId::PLAYER_REF)));
+
+        g.speech.clear();
+        assert!(conversation_line(g).is_none(), "the dead speaker does not start its line over");
+        g.dialogue.as_mut().unwrap().through = Some(FormId(0x203));
+        assert_eq!(conversation_line(g).unwrap().info, greeting, "a line through an activator goes on");
+    }
+
+    #[test]
+    fn a_forced_say_losing_its_host_only_target_stays_local_on_the_guest() {
+        use nvf_play::script_hud::overheard_for_test;
+        let mut directed = speech(0x700, Some(0xFF00_1234), 4.0);
+        directed.force_subtitles = true;
+        let mut announcement = speech(0x701, None, 4.0);
+        announcement.force_subtitles = true;
+        let out = lines_out(&[directed, announcement], |_| None, |_| false);
+        assert_eq!(out[0].target, 0);
+        assert!(!out[0].has(net::LineView::FORCE_SUBTITLES));
+        assert!(out[0].source.local_subtitles);
+        let lines = lines_in(&out, 0.0, Some(1));
+        let line = &lines[0];
+        assert!(line.remote && !line.say_to && line.target.is_none());
+        let heard = |distance| nvf_play::voice::subtitle_in_reach(distance, false, Some(500.0));
+        assert!(overheard_for_test(line, heard(100.0), false), "near, Overheard off");
+        assert!(!overheard_for_test(line, heard(900.0), true), "far, Overheard on");
+        assert!(overheard_for_test(&lines[1], heard(900.0), false), "a genuine announcement");
+    }
+
+    #[test]
+    fn guest_hears_the_intercom_and_keeps_actor_force_distinct_from_say_force() {
+        let mut directed = speech(0x700, Some(0xFF00_1234), 4.0);
+        directed.say_to = true;
+        directed.force_subtitles = true;
+        directed.through = Some(FormId(0x701));
+        let say = speech(0x702, None, 3.0);
+        let said = [directed, say];
+        let out = lines_out(&said, |_| None, |r| r == FormId(0x702));
+        let mut g = bare_game();
+        g.set_remote_speech(lines_in(&out, 0.25, Some(1)), |_| false);
+        assert_eq!(g.speech.len(), 2);
+        let first = &g.speech[0];
+        assert_eq!((first.speaker, first.heard_through(), first.target), (FormId(0x700), Some(FormId(0x701)), None));
+        assert!(first.remote && first.say_to && first.force_subtitles);
+        assert_eq!(first.place(), first.speaker, "the guest's script identity stays local");
+        assert!(g.speech[1].remote_source.unwrap().local_subtitles);
+        assert!(!g.speech[1].force_subtitles);
+        let next = lines_out(&said, |_| None, |_| false);
+        g.set_remote_speech(lines_in(&next, 0.5, Some(1)), |_| false);
+        assert!(g.speech[1].remote_source.is_none());
+        g.set_remote_speech(Vec::new(), |_| false);
+        assert!(g.speech.is_empty());
+        assert!(!g.always_subtitles(FormId(0x702)));
+        let mut renewed = speech(0x703, None, 4.0);
+        renewed.local_subtitles = true;
+        renewed.through = Some(FormId(0xFF00_1234));
+        let out = lines_out(&[renewed], |_| None, |_| false);
+        let copy = lines_in(&out, 0.0, Some(1)).pop().unwrap();
+        assert_eq!(copy.heard_through(), Some(FormId(0)));
+        assert!(copy.remote_source.unwrap().local_subtitles && !copy.force_subtitles);
+    }
+
     /// The host's lines reach a guest as the host says them: its player is the host's
     /// puppet there, a guest's actor that guest's player (or its puppet on another
     /// guest); a line by an actor the host's scripts made is not sent; the time left
@@ -9128,7 +10433,7 @@ mod tests {
         let made = speech(0xFF00_0900, None, 5.0);
         let mut own_remote = speech(0x0010_4C1D, None, 5.0);
         own_remote.remote = true;
-        let out = lines_out(&[scene.clone(), hello, to_guest, made, own_remote], |r| (r == stand_in).then_some(1));
+        let out = lines_out(&[scene.clone(), hello, to_guest, made, own_remote], |r| (r == stand_in).then_some(1), |_| false);
         assert_eq!(out.len(), 3, "{out:?}");
         assert_eq!((out[1].target, out[2].target), (net::LineView::HOST, net::LineView::guest(1)));
         // On guest 1, half a second later.
@@ -9148,7 +10453,7 @@ mod tests {
         // stand-in for a guest are not sent as speakers.
         let host_grunt = speech(FormId::PLAYER_REF.0, None, 1.0);
         let stand_in_line = speech(stand_in.0, None, 1.0);
-        assert!(lines_out(&[host_grunt, stand_in_line], |r| (r == stand_in).then_some(1)).is_empty());
+        assert!(lines_out(&[host_grunt, stand_in_line], |r| (r == stand_in).then_some(1), |_| false).is_empty());
     }
 
     /// A line the host holds at its end (Click to Continue Dialogue: its player has not
@@ -9166,7 +10471,7 @@ mod tests {
             for frame in 0..120 {
                 let (update, ago) = (frame / 15, (frame % 15) as f32 / 60.0);
                 held.remaining = (first - update as f64 * 0.25).max(1e-6);
-                g.set_remote_speech(lines_in(&lines_out(std::slice::from_ref(held), |_| None), ago, Some(1)), |_| false);
+                g.set_remote_speech(lines_in(&lines_out(std::slice::from_ref(held), |_| None, |_| false), ago, Some(1)), |_| false);
                 let now = g.speech.iter().any(|s| s.remote);
                 times += usize::from(now && !said);
                 said = now;
@@ -9179,7 +10484,7 @@ mod tests {
         assert!(g.speech.is_empty());
         assert_eq!(begun(&mut g, &mut held, 0.0), (0, false), "first heard at its end");
         // The host not heard any more: a line does not stay up for good.
-        assert!(lines_in(&lines_out(&[held], |_| None), LINE_LINGER, Some(1)).is_empty());
+        assert!(lines_in(&lines_out(&[held], |_| None, |_| false), LINE_LINGER, Some(1)).is_empty());
     }
 
     fn placed(id: u32, disabled: bool) -> fnv_sim::refs::PlacedRef {
@@ -9237,8 +10542,7 @@ mod tests {
         for p in [bottle, placed(PARENT, true), placed(CRATE, false), placed(SIGN, true), placed(GECKO, true)] {
             table.refs.insert(p.id, p);
         }
-        // Leaked: `enable_children` keeps the first table it reads by its address.
-        let table: &'static fnv_sim::RefTable = Box::leak(Box::new(table));
+        let table = &table;
         let forms = fnv_sim::FormStore::default();
         let mut host = fnv_sim::World::new(&forms, table, Default::default());
         host.set_enabled(FormId(PARENT), true).unwrap();
@@ -9259,7 +10563,7 @@ mod tests {
         assert_eq!(flipped.len(), 2);
         assert!(guest.is_enabled(FormId(BOTTLE)).unwrap(), "the bottles come with their parent");
         // Their collision is asked for too [observed: buckallobill, in game: a guest's shots went through bottles drawn with no body].
-        let mut told = with_enable_children(table, flipped);
+        let mut told = with_enable_children(&guest, flipped);
         told.sort();
         assert_eq!(told, vec![FormId(CRATE), FormId(BOTTLE), FormId(PARENT)]);
         assert!(!guest.is_enabled(FormId(CRATE)).unwrap());
@@ -9271,6 +10575,28 @@ mod tests {
             guest.set_enabled(r, on).unwrap();
         }
         assert!(guest.is_enabled(FormId(SIGN)).unwrap() && guest.is_enabled(FormId(CRATE)).unwrap() && !guest.is_enabled(FormId(BOTTLE)).unwrap());
+    }
+
+    #[test]
+    fn a_hide_refreshes_the_current_enable_children() {
+        let [actor, child, other] = [FormId(101), FormId(102), FormId(103)];
+        let mut table = fnv_sim::RefTable::default();
+        for id in [actor, child] {
+            table.refs.insert(id, placed(id.0, false));
+        }
+        let mut p = placed(other.0, false);
+        p.enable_parent = Some(fnv_sim::refs::EnableParent { reference: actor, opposite: false, pop_in: false });
+        table.refs.insert(other, p);
+        let forms = fnv_sim::FormStore::default();
+        let mut world = fnv_sim::World::new(&forms, &table, Default::default());
+        world.set_enable_parent(child, Some(actor));
+        world.set_enable_parent(other, Some(child));
+        assert_eq!(with_enable_children(&world, vec![actor]), [actor, child, other]);
+        world.set_enabled(actor, false).unwrap();
+        assert!(!world.present(child) && !world.present(other));
+        world.set_enable_parent(child, None);
+        assert!(world.present(child) && world.present(other));
+        assert_eq!(with_enable_children(&world, vec![actor]), [actor]);
     }
 
     /// #6095: a downed player 2 vanished from player 1's half (its stand-in was disabled,
@@ -9436,12 +10762,41 @@ mod tests {
         let host_disabled = HashSet::from([GONE]);
         let enabled = place_like_host(&mut world, &mut g, &npcs, &host_disabled, 5.0, 10.2, |_| false);
         assert_eq!(enabled, vec![FormId(ALIVE)]);
+        let mut coop = Coop::new(String::new());
+        coop.hidden.extend([FormId(ALIVE), FormId(GONE)]);
+        coop.unheard.insert(ALIVE, 1.0);
+        coop.npcs = npcs;
+        coop.host_disabled.current = host_disabled;
+        let redraw = restore_hidden(&mut coop, &mut world, enabled, 5.0, 10.2);
+        assert_eq!(redraw, [FormId(ALIVE)]);
+        assert_eq!(coop.hidden, HashSet::from([FormId(GONE)]));
+        assert!(!coop.unheard.contains_key(&ALIVE));
+
         assert!(world.is_enabled(FormId(ALIVE)).unwrap() && !g.is_dead(FormId(ALIVE)), "alive and drawn as in the host's world");
         assert!(!world.is_enabled(FormId(KILLED)).unwrap() && g.is_dead(FormId(KILLED)), "dead on the host: left to the deaths");
         assert!(!world.is_enabled(FormId(GONE)).unwrap(), "the host disabled it");
         assert!(!world.is_enabled(FormId(UNPLACED)).unwrap() && g.is_dead(FormId(UNPLACED)), "a sample at the origin is no place: left for the next");
         // Revived where the host has it, not where the corpse (or nothing) put it here.
         assert_eq!(world.peek(FormId(ALIVE)).map(|s| s.pos), Some([10.0, 20.0, 30.0]), "stands up at the host's feet");
+        let id = FormId(ALIVE);
+        assert!(can_hide(&world, &g, id));
+        g.guest_own_refs.insert(id, 12.0);
+        assert!(!can_hide(&world, &g, id));
+        g.guest_own_refs.remove(&id);
+        g.coop_view.led.insert(id, 0);
+        assert!(!can_hide(&world, &g, id));
+        g.coop_view.led.remove(&id);
+        world.set_enable_parent(id, Some(FormId::PLAYER_REF));
+        assert!(!can_hide(&world, &g, id));
+        world.keep_own_enable(id);
+        assert!(can_hide(&world, &g, id));
+        world.set_enabled(id, false).unwrap();
+        coop.hidden.insert(id);
+        coop.presence_was.insert(FormId(GONE), false);
+        let restored = undo_hides(&mut coop, &mut world);
+        assert!(restored.contains(&id) && world.present(id));
+        assert!(!world.present(FormId(GONE)), "a previous presence change wins on leave");
+        assert!(coop.hidden.is_empty() && coop.presence_was.is_empty());
     }
 
     /// A guest places an NPC from an unloaded cell at the position the host sent and
@@ -9830,8 +11185,47 @@ End)"#), default()).unwrap();
             (0xFF00_0123, [1000.0, 1500.0, 0.0]),
         ];
         let heard: HashSet<u32> = [0x0010_4C3A].into();
-        let hidden = not_in_hosts_world(&drawn, &heard, host, HIDE_REACH);
+        let hidden = not_in_hosts_world(&drawn, &heard, [Some(host), None], Some((Place::Exterior(7), host)), |_| false);
         assert_eq!(hidden, [0x0010_4C1D, 0xFF00_0123].into());
+    }
+
+    #[test]
+    fn silence_near_the_host_counts_only_inside_the_guests_stream() {
+        let me = [100.0, 100.0, 0.0];
+        let host = [9600.0, 100.0, 0.0];
+        let drawn = [(1, host), (2, [9100.0, 100.0, 0.0]), (3, [9101.0, 100.0, 0.0])];
+        let missing = |place| not_in_hosts_world(&drawn, &HashSet::new(), [Some(host), None], Some((place, me)), |r| r == 3);
+        assert_eq!(missing(Place::Exterior(7)), [2].into());
+        assert_eq!(missing(Place::Interior(7)), [1, 2, 3].into());
+    }
+
+    #[test]
+    fn a_distant_guest_in_the_same_world_also_hides_its_own_actors() {
+        let host = Some([0.0; 3]);
+        let me = [15_000.0, 0.0, 0.0];
+        let drawn = [(1, me), (2, me), (3, [100.0; 3]), (4, [8000.0; 3]), (PUPPET_REF, me)];
+        let heard = [1].into();
+        let mut since = None;
+        let mut missing = |now, space, nearby| {
+            let centres = hide_centres(host, nearby, space, &mut since, now);
+            not_in_hosts_world(&drawn, &heard, centres, Some((Place::Exterior(space), me)), |_| false)
+        };
+        assert!(missing(0.0, 7, Some(me)).is_empty());
+        assert_eq!(missing(HIDE_AFTER, 7, Some(me)), [2].into());
+        assert!(missing(9.0, 8, Some(me)).is_empty());
+        assert!(missing(13.0, 8, None).is_empty());
+        assert!(missing(14.0, 8, Some(me)).is_empty());
+    }
+
+    #[test]
+    fn only_the_hosts_radius_can_hide_an_unheard_corpse() {
+        let me = [15_000.0, 0.0, 0.0];
+        let drawn = [(1, me), (2, me), (3, me)];
+        let heard = [1].into();
+        let missing = |host| not_in_hosts_world(&drawn, &heard, [host, Some(me)], Some((Place::Exterior(7), me)), |r| r == 2);
+        assert_eq!(missing(Some([0.0; 3])), [3].into());
+        assert_eq!(missing(None), [3].into());
+        assert_eq!(missing(Some(me)), [2, 3].into(), "the host's radius still applies in the overlap");
     }
 
     #[test]

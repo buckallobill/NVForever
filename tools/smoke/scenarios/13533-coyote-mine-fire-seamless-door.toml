@@ -1,0 +1,13 @@
+[[scenario]]
+name = "coyote-mine-fire-seamless-door"
+source = "#10966 (player report): Coyote Mine's fire pits played their sound but drew no flame, after walking in with Seamless doors on. Every small fire shares one particle system, drawn under the place it was first made in; a crossing left it there. Here a fire burns outside first, then the player walks in through the mine's door 0x00154D88"
+areas = ["particles", "effects"]
+paths = ["engine/nvforever/src/particles.rs", "engine/nvforever/src/place_layers.rs", "engine/nvf-play/src/seamless.rs", "engine/nvf-play/src/seamless/**"]
+env = { NVF_PLAY_TEST_START_SETTINGS = "seamless-doors", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_CONSOLE = "1:player.placeatme 00070587 1;1.5:close", NVF_PLAY_TEST_FACE = "4:00154D88", NVF_PLAY_TEST_ACTIVATE = "7,9,11", NVF_PLAY_TEST_GOTO = "16:1060:5013:5657", NVF_PLAY_TEST_LOOK = "16.5:180:10", NVF_PLAY_TEST_SHOTS = "3:coyote_fire_outside.png,22:coyote_fire_inside.png" }
+args = ["--pos=41200,-79400,7000", "--play", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 25
+manual = "coyote_fire_inside.png: flames over the pit's logs"
+expect = [
+  { re = 'seamless: crossed 0x00154D88 into', label = "into the mine through its door" },
+  { re = 'test aid: screenshot .*coyote_fire_inside\.png', label = "the frame is saved" },
+]

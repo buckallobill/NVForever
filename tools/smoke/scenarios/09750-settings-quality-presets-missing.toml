@@ -9,7 +9,7 @@ args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
 run_seconds = 17
 expect = [
   { re = 'quality presets: none of low\.ini, medium\.ini, high\.ini, VeryHigh\.ini in .*quality-presets-none: the Quality row is not shown', count = 1, label = "said once" },
-  { re = 'settings layout: \d+ row\(s\) in 8 tab\(s\), 0 not in the table', label = "every row still has its place" },
+  { re = 'settings layout: \d+ row\(s\) in 9 tab\(s\), 0 not in the table', label = "every row still has its place" },
   { re = 'NVF_PLAY_TEST_SETTINGS: no switch "quality"', label = "there is no Quality row to take a preset" },
 ]
 forbid = [

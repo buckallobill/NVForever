@@ -833,17 +833,98 @@ fn start(mut asked: MessageReader<PlayIntro>, mut intro: ResMut<Intro>, mut comm
     }
 }
 
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_DIM: u32 = 8192;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_FRAMES: u32 = 1_000_000;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_AUDIO_TRACKS: u32 = 64;
+#[cfg(any(feature = "intro-video", test))]
+const MAX_BIK_FRAME_BYTES: u64 = 64 << 20;
+#[cfg(any(feature = "intro-video", test))]
+const BIK_HEADER_BYTES: usize = 44;
+/// Maximum buffered decoded PCM samples (~10 s of 48 kHz stereo).
+#[cfg(any(feature = "intro-video", test))]
+const MAX_SOUND_SAMPLES: usize = 960_000;
+
+/// Validate a 44-byte Bink v1 header before `BikStreamingDecoder::new` allocates from its counts.
+#[cfg(any(feature = "intro-video", test))]
+fn validate_bik_header(header: &[u8; BIK_HEADER_BYTES], actual_len: u64) -> Result<(), String> {
+    let u32_at = |offset: usize| -> u32 { u32::from_le_bytes(header[offset..offset + 4].try_into().expect("4-byte header field")) };
+    let sig = &header[0x00..0x04];
+    // `BIKk` carries an extra 4-byte header field before audio tables not handled by `infinitier_bik_decoder 0.0.14`.
+    if !matches!(sig, b"BIKb" | b"BIKf" | b"BIKg" | b"BIKh" | b"BIKi") {
+        return Err(format!("unsupported Bink signature {sig:02X?}"));
+    }
+    let declared_len = u64::from(u32_at(0x04)) + 8;
+    let frame_count = u32_at(0x08);
+    if !(1..=MAX_BIK_FRAMES).contains(&frame_count) {
+        return Err(format!("film frame count {frame_count} out of range"));
+    }
+    let max_frame_size = u64::from(u32_at(0x0C));
+    let frame_cap = actual_len.min(declared_len).min(MAX_BIK_FRAME_BYTES);
+    if max_frame_size > frame_cap {
+        return Err(format!("film max frame size {max_frame_size} exceeds limit {frame_cap}"));
+    }
+    // 0x10..0x14: duplicate frame count, ignored.
+    let width = u32_at(0x14);
+    let height = u32_at(0x18);
+    if !(1..=MAX_BIK_DIM).contains(&width) || !(1..=MAX_BIK_DIM).contains(&height) {
+        return Err(format!("film size {width}x{height} out of range"));
+    }
+    let fps_num = u32_at(0x1C);
+    let fps_den = u32_at(0x20);
+    if fps_num == 0 || fps_den == 0 {
+        return Err(format!("film frame rate {fps_num}/{fps_den} is invalid"));
+    }
+    // 0x24..0x28: video_flags, preserved.
+    let num_tracks = u32_at(0x28);
+    if num_tracks > MAX_BIK_AUDIO_TRACKS {
+        return Err(format!("film audio track count {num_tracks} out of range"));
+    }
+    // Do not require the optional +4 trailing sentinel byte; the decoder tolerates its absence.
+    let min_bytes = (BIK_HEADER_BYTES as u64)
+        .checked_add(u64::from(num_tracks) * 12)
+        .and_then(|n| n.checked_add(u64::from(frame_count) * 4))
+        .ok_or_else(|| "film header table size overflow".to_string())?;
+    if min_bytes > actual_len {
+        return Err(format!("film header tables ({min_bytes} bytes) exceed file size ({actual_len} bytes)"));
+    }
+    Ok(())
+}
+
+/// Append interleaved PCM samples into `queue` without exceeding [`MAX_SOUND_SAMPLES`]
+/// or splitting a multi-channel sample frame. Returns `true` if any samples were dropped.
+#[cfg(any(feature = "intro-video", test))]
+fn push_sound_samples(queue: &mut VecDeque<i16>, samples: &[i16], channels: usize) -> bool {
+    let ch = channels.max(1);
+    let free = MAX_SOUND_SAMPLES.saturating_sub(queue.len());
+    let take = (free - (free % ch)).min(samples.len());
+    queue.extend(&samples[..take]);
+    take < samples.len()
+}
+
 /// Open a loose film file for decoding.
 #[cfg(feature = "intro-video")]
 fn open_film(data: Option<&GameData>, file: &str) -> Result<(std::path::PathBuf, BikStreamingDecoder<std::io::BufReader<std::fs::File>>), String> {
+    use std::io::{Read, Seek, SeekFrom};
     let path = data.ok_or_else(|| "no game data".to_string())?.vfs.loose_path(file).ok_or_else(|| "not a loose file in the game's Data folder".to_string())?;
-    let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+    let actual_len = f.metadata().map_err(|e| e.to_string())?.len();
+    let mut hdr = [0u8; BIK_HEADER_BYTES];
+    f.read_exact(&mut hdr).map_err(|e| format!("failed to read film header: {e}"))?;
+    validate_bik_header(&hdr, actual_len)?;
+    f.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let name = path.file_name().map_or_else(|| file.to_string(), |n| n.to_string_lossy().into_owned());
-    let d = BikStreamingDecoder::new(std::io::BufReader::with_capacity(1 << 20, f), &name).map_err(|e| e.to_string())?.with_output_format(BikOutputFormat::Rgba);
+    let d = nvf_assets::guard::guarded(|| {
+        BikStreamingDecoder::new(std::io::BufReader::with_capacity(1 << 20, f), &name)
+            .map(|dec| dec.with_output_format(BikOutputFormat::Rgba))
+            .map_err(|e| e.to_string())
+    })?;
     // A broken header's size would ask the GPU for a texture it refuses (Bevy then closes
     // the game) or for gigabytes of frame: such a film is not played.
     let (w, h) = (d.width(), d.height());
-    if !(1..=8192).contains(&w) || !(1..=8192).contains(&h) {
+    if !(1..=MAX_BIK_DIM).contains(&w) || !(1..=MAX_BIK_DIM).contains(&h) {
         return Err(format!("film size {w}x{h} out of range"));
     }
     Ok((path, d))
@@ -925,6 +1006,7 @@ fn start(
         .name("nvf-film".into())
         .spawn(move || {
             let mut i = 0u32;
+            let mut audio_overflow_logged = false;
             while !s.stop.load(Ordering::Relaxed) {
                 // A panic in the decoder (a broken film) ends the film, logged, rather
                 // than the game (guard.rs).
@@ -934,8 +1016,14 @@ fn start(
                             if let Ok(mut f) = s.format.lock() {
                                 f.get_or_insert((a.channels, a.sample_rate));
                             }
-                            if let Ok(mut q) = s.sound.lock() {
-                                q.extend(a.samples);
+                            let dropped = if let Ok(mut q) = s.sound.lock() {
+                                push_sound_samples(&mut q, &a.samples, usize::from(a.channels))
+                            } else {
+                                false
+                            };
+                            if dropped && !audio_overflow_logged {
+                                audio_overflow_logged = true;
+                                warn!("film: audio buffer full ({MAX_SOUND_SAMPLES} samples); dropping excess PCM samples");
                             }
                         }
                         if let BikPixels::Rgba(px) = fr.video.pixels {
@@ -1328,6 +1416,96 @@ mod tests {
         tx.send((0, vec![11, 22, 33, 255])).unwrap(); app.update();
         assert!(app.world().resource::<Intro>().frame_ready());
         assert_eq!(app.world().resource::<Assets<Image>>().get(&image).unwrap().data.as_deref(), Some([11, 22, 33, 255].as_slice()));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn bik_header(sig: &[u8; 4], declared_minus_8: u32, frames: u32, max_frame: u32, w: u32, h: u32, fps_num: u32, fps_den: u32, tracks: u32) -> [u8; BIK_HEADER_BYTES] {
+        let mut hdr = [0u8; BIK_HEADER_BYTES];
+        hdr[0x00..0x04].copy_from_slice(sig);
+        hdr[0x04..0x08].copy_from_slice(&declared_minus_8.to_le_bytes());
+        hdr[0x08..0x0C].copy_from_slice(&frames.to_le_bytes());
+        hdr[0x0C..0x10].copy_from_slice(&max_frame.to_le_bytes());
+        hdr[0x10..0x14].copy_from_slice(&frames.to_le_bytes());
+        hdr[0x14..0x18].copy_from_slice(&w.to_le_bytes());
+        hdr[0x18..0x1C].copy_from_slice(&h.to_le_bytes());
+        hdr[0x1C..0x20].copy_from_slice(&fps_num.to_le_bytes());
+        hdr[0x20..0x24].copy_from_slice(&fps_den.to_le_bytes());
+        hdr[0x28..0x2C].copy_from_slice(&tracks.to_le_bytes());
+        hdr
+    }
+
+    #[test]
+    fn validate_bik_header_accepts_valid_bink_v1_headers_and_missing_sentinel() {
+        for sig in [b"BIKb", b"BIKf", b"BIKg", b"BIKh", b"BIKi"] {
+            let hdr = bik_header(sig, 1000, 10, 128, 1280, 720, 30, 1, 1);
+            assert!(validate_bik_header(&hdr, 1008).is_ok(), "{sig:?}");
+        }
+        // Zero audio tracks and exact table size without the optional +4 sentinel byte.
+        let hdr = bik_header(b"BIKi", 500, 5, 32, 320, 240, 24, 1, 0);
+        assert!(validate_bik_header(&hdr, (BIK_HEADER_BYTES + 5 * 4) as u64).is_ok());
+        // Small declared-length difference is tolerated when max_frame_size and tables fit.
+        let hdr = bik_header(b"BIKi", 992, 2, 100, 64, 64, 30, 1, 1);
+        assert!(validate_bik_header(&hdr, 1024).is_ok());
+        let hdr = bik_header(b"BIKi", 1200, 2, 100, 64, 64, 30, 1, 1);
+        assert!(validate_bik_header(&hdr, 1024).is_ok());
+        // Exact boundary limits.
+        let hdr = bik_header(b"BIKi", 100, 1, 64, MAX_BIK_DIM, MAX_BIK_DIM, 1, 1, MAX_BIK_AUDIO_TRACKS);
+        assert!(validate_bik_header(&hdr, (BIK_HEADER_BYTES as u64) + u64::from(MAX_BIK_AUDIO_TRACKS) * 12 + 4).is_ok());
+    }
+
+    #[test]
+    fn validate_bik_header_rejects_invalid_and_oversized_fields() {
+        assert!(validate_bik_header(&bik_header(b"KB2i", 1000, 1, 64, 64, 64, 30, 1, 0), 1008).is_err(), "bad signature");
+        assert!(validate_bik_header(&bik_header(b"BIKk", 1000, 1, 64, 64, 64, 30, 1, 0), 1008).is_err(), "BIKk 48-byte header unsupported");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 0, 64, 30, 1, 0), 1008).is_err(), "width 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, MAX_BIK_DIM + 1, 64, 30, 1, 0), 1008).is_err(), "width too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 0, 30, 1, 0), 1008).is_err(), "height 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, MAX_BIK_DIM + 1, 30, 1, 0), 1008).is_err(), "height too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 0, 64, 64, 64, 30, 1, 0), 1008).is_err(), "frame_count 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 8_000_000, MAX_BIK_FRAMES + 1, 64, 64, 64, 30, 1, 0), 8_000_008).is_err(), "frame_count too large");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, MAX_BIK_AUDIO_TRACKS + 1), 10_000).is_err(), "tracks 65");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, u32::MAX), 10_000).is_err(), "tracks u32::MAX");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 600, 64, 64, 30, 1, 0), 500).is_err(), "max_frame_size > actual_len");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 400, 1, 500, 64, 64, 30, 1, 0), 1000).is_err(), "max_frame_size > declared_len");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 100 << 20, 1, (MAX_BIK_FRAME_BYTES as u32) + 1, 64, 64, 30, 1, 0), 100 << 20).is_err(), "max_frame_size > 64 MiB");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 0, 1, 0), 1008).is_err(), "fps_num 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 0, 0), 1008).is_err(), "fps_den 0");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 10, 64, 64, 64, 30, 1, 2), (BIK_HEADER_BYTES + 2 * 12 + 10 * 4 - 1) as u64).is_err(), "truncated tables");
+        assert!(validate_bik_header(&bik_header(b"BIKi", 1000, 1, 64, 64, 64, 30, 1, 1), (BIK_HEADER_BYTES + 12 - 1) as u64).is_err(), "truncated track table");
+    }
+
+    #[test]
+    fn push_sound_samples_is_bounded_channel_aligned_and_fifo() {
+        let mut q = VecDeque::new();
+        assert!(!push_sound_samples(&mut q, &[1, 2, 3, 4], 2));
+        assert_eq!(q.iter().copied().collect::<Vec<_>>(), vec![1, 2, 3, 4]);
+
+        // Fill to exactly MAX_SOUND_SAMPLES.
+        q.clear();
+        q.extend(std::iter::repeat_n(7i16, MAX_SOUND_SAMPLES - 4));
+        assert!(!push_sound_samples(&mut q, &[10, 20, 30, 40], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES);
+
+        // Partial stereo fit with odd free slots must not enqueue half a frame.
+        q.clear();
+        q.extend(std::iter::repeat_n(0i16, MAX_SOUND_SAMPLES - 3));
+        assert!(push_sound_samples(&mut q, &[11, 22, 33, 44], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+        assert_eq!(q.iter().rev().take(2).copied().collect::<Vec<_>>(), vec![22, 11]);
+
+        // Full queue and repeated overflow drop without growing.
+        assert!(push_sound_samples(&mut q, &[55, 66], 2));
+        assert!(push_sound_samples(&mut q, &[77, 88], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+
+        // Draining frees capacity and preserves FIFO order.
+        for _ in 0..4 {
+            q.pop_front();
+        }
+        assert!(!push_sound_samples(&mut q, &[91, 92, 93, 94], 2));
+        assert_eq!(q.len(), MAX_SOUND_SAMPLES - 1);
+        let tail: Vec<i16> = q.iter().rev().take(6).copied().collect();
+        assert_eq!(tail, vec![94, 93, 92, 91, 22, 11]);
     }
 
 }

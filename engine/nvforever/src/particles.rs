@@ -56,7 +56,7 @@
 //!   draws, lifetimes and clean-up run every frame for every system as before; only the
 //!   geometry build and the mesh write are left out for a system whose live particles'
 //!   box ([`particle_bounds`]) lies outside every active 3D camera that draws its layers
-//!   (the main camera, the water reflection camera while it is on, a scope's lens camera;
+//!   (the main camera, the water reflection camera while it is on, a code mod's;
 //!   [`FrameViews`]). Its render entity is hidden meanwhile (its emitter is not touched),
 //!   so its old mesh cannot draw. When in doubt it is built and shown: no box (no finite
 //!   particle), an entity without a placement, no active camera, a camera drawing its
@@ -80,8 +80,8 @@
 //!   unchanged [design: Bevy's sorted phases sort by distance only].
 //! - **The world camera** is found by its marker (`FlyCam`, main.rs `setup`), not as the
 //!   only 3D camera other than the reflection's. Before, the draw stopped (every system
-//!   froze where it was, shown or hidden) whenever another 3D camera existed: a 2D scope's,
-//!   a 3D scope's lens camera, a menu view's. Particles now keep animating, and keep being
+//!   froze where it was, shown or hidden) whenever another 3D camera existed: a
+//!   scope's, a menu view's. Particles now keep animating, and keep being
 //!   culled and shown again, while a scope is up [design: an intended change, issue
 //!   #1417 review]. Without the world camera (none spawned) nothing is built, shown or
 //!   hidden.
@@ -439,6 +439,9 @@ struct Live {
     geometry: ParticleGeometry,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// What `entity` hangs under: the world root it was last served in ([`Live::follow`]),
+    /// or its camera overlay's holder.
+    root: Entity,
     /// Emitters served this frame.
     served: usize,
     /// The part of a particle owed from earlier frames. Kept by the system, not by the
@@ -459,6 +462,19 @@ struct Live {
 }
 
 impl Live {
+    /// An emitter under `root` is about to be served: draw the system there. A seamless
+    /// crossing swaps the two world roots, and a system shared by every emitter of its kind
+    /// (an add-on node's) stayed under the one it was made in: the place left, drawn on
+    /// layers of its own, so the fires of the place entered burnt unseen (#10966). The
+    /// particles it still has are the place left's, and go.
+    fn follow(&mut self, root: Entity, commands: &mut Commands) {
+        if self.root != root {
+            self.root = root;
+            self.particles.clear();
+            commands.entity(self.entity).try_insert((ChildOf(root), crate::place_layers::Retag));
+        }
+    }
+
     /// The placed model this system is of now stands at `now`: the particles inside a
     /// spherical collider of its own go with it, place, speed and colliders, as the water
     /// in a snow globe takes its flakes along [design, #9481; hypothesis for the
@@ -846,6 +862,7 @@ pub(crate) fn seed_test_system(
             geometry: ParticleGeometry::default(),
             mesh,
             entity,
+            root: Entity::PLACEHOLDER,
             served: 0,
             owed: 0.0,
             camera_local: false,
@@ -1106,7 +1123,7 @@ fn systems_of<'a>(
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, root, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
                 })
                 .collect()
         });
@@ -1310,6 +1327,9 @@ fn emit(
         let log_first = placed.is_some_and(|r| !p.placed_emitted.contains(&r)) && *scale_radius_with_holder && (holder - 1.0).abs() > 1e-3;
         let Some(systems) = systems_of(p, key, sfx.as_deref(), &mut models, &mut commands, sr, key.instance.and_then(|e| idle_rigs.get(e).ok()), layer.as_ref(), space_root.is_some()) else { continue };
         let node = places[i];
+        for live in systems.iter_mut() {
+            live.follow(sr, &mut commands);
+        }
         if key.instance.is_some() {
             for live in systems.iter_mut() {
                 live.sort_at = Some(node.translation.into());
@@ -1720,8 +1740,8 @@ impl ParticleViews<'_, '_> {
 /// Every active `Camera3d` whose layers meet the particle entity's counts (layer 0 when
 /// it has none, as the particle entities are spawned) [design: main.rs `setup` layers 0,
 /// water, arms, body, decals; reflection.rs `setup_reflection` layers 0, arms, body,
-/// active only while water is reflected; scope_view.rs's lens camera layers 0, water,
-/// decals while a 3D scope is up; the menu views' cameras draw their own layers and are
+/// active only while water is reflected; codemod_render_fx.rs's cameras the world's
+/// layers while a code mod has one on; the menu views' cameras draw their own layers and are
 /// left out by the layer test, which errs toward drawing should one draw layer 0].
 pub struct FrameViews {
     /// The cameras whose frusta are set.
@@ -2511,6 +2531,40 @@ pub(crate) mod tests {
         Quat::from_rotation_y(std::f32::consts::PI)
     }
 
+    /// #10966: a system every emitter of its kind shares, made outdoors, is drawn in the place
+    /// a seamless crossing enters once a fire burns there, without the particles of the place
+    /// left; crossing back brings it back.
+    #[test]
+    fn a_shared_system_is_drawn_in_the_place_a_crossing_enters() {
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        s.world.get_mut::<ModelEmitter>(emitter).unwrap().placed = None;
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let (mut key, systems) = p.systems.drain().next().unwrap();
+            key.instance = None;
+            p.systems.insert(key, systems);
+        }
+        for _ in 0..5 {
+            s.frame(0.05);
+        }
+        let left = s.live().particles.len();
+        assert!(left > 3, "{left} burn in the place left");
+        let outside = s.world.query_filtered::<Entity, With<WorldRoot>>().single(&s.world).unwrap();
+        let t = crate::world::game_to_bevy();
+        let inside = s.world.spawn((crate::world::StagedRoot, t, GlobalTransform::from(t))).id();
+        s.world.spawn((ModelEmitter::new("test.nif"), Transform::from_translation(AHEAD), ChildOf(inside)));
+        for (from, to) in [(outside, inside), (inside, outside)] {
+            s.world.entity_mut(from).remove::<WorldRoot>().insert(crate::world::StagedRoot);
+            s.world.entity_mut(to).remove::<crate::world::StagedRoot>().insert(WorldRoot);
+            s.frame(0.05);
+            assert_eq!(s.world.get::<ChildOf>(s.system).map(ChildOf::parent), Some(to));
+            assert!(s.world.get::<crate::place_layers::Retag>(s.system).is_some(), "its layers are the place's");
+            let ages: Vec<f32> = s.live().particles.iter().map(|q| q.age).collect();
+            assert!(!ages.is_empty() && ages.iter().all(|a| *a < 0.075), "{ages:?}: this frame's births alone (one frame old, 0.05 s)");
+        }
+    }
+
     fn moving_particles() -> Vec<Particle> {
         (0..6)
             .map(|i| {
@@ -2529,12 +2583,12 @@ pub(crate) mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.insert_resource(Time::<()>::default());
             let root_t = crate::world::game_to_bevy();
-            world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t)));
+            let root = world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t))).id();
             let main = Scene::camera(&mut world, main, true, None, Role::World);
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
@@ -2735,8 +2789,8 @@ pub(crate) mod tests {
         assert_eq!(s.mesh_positions(), before, "no world camera: not rebuilt");
     }
 
-    /// A scope raised beside the world camera (a 2D scope's camera on its own layer, a 3D
-    /// scope's lens camera on the world's) no longer stops the draw: a system culled when
+    /// A scope raised beside the world camera (the scope's own camera on its own layer, or a
+    /// code mod's on the world's) no longer stops the draw: a system culled when
     /// the scope comes up is rebuilt and shown in the frame the player turns to it.
     #[test]
     fn a_system_culled_when_a_scope_is_raised_comes_back_when_turned_to() {
@@ -2750,8 +2804,8 @@ pub(crate) mod tests {
             s.frame(0.1);
             assert!(!s.shown(), "scope up, still out of view: culled (lens {lens})");
             assert_eq!(s.mesh_positions(), before);
-            // The player turns to the system with the scope up (the lens camera turns with
-            // the world camera it hangs from).
+            // The player turns to the system with the scope up (a mod's camera turned with
+            // the world camera).
             let main = s.main;
             s.turn(main, Quat::IDENTITY);
             if lens {
@@ -2855,7 +2909,7 @@ pub(crate) mod tests {
     fn a_flake_at_the_glass_is_not_rounded_through_it() {
         use nvf_assets::particles::Collider;
         let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
-        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
         live.def.colliders = vec![glass];
         let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
         live.carry_to(at.compute_affine());
@@ -2999,7 +3053,7 @@ pub(crate) mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };

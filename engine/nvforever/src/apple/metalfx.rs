@@ -105,6 +105,13 @@ fn raw_texture(texture: &wgpu::Texture) -> Option<Retained<ProtocolObject<dyn MT
 impl Scaler {
     pub(crate) fn new(device: &wgpu::Device, mode: Mode, render: UVec2, output: UVec2) -> Result<Self, String> {
         let mtl = raw_device(device).ok_or("the render device is not Metal")?;
+        // SAFETY: `mtl` is a valid retained `MTLDevice` from `raw_device(device)`. Each branch
+        // checks `supportsDevice(&mtl)` before building a fresh descriptor through the typed
+        // `objc2_metal_fx` bindings (matching Objective-C selectors and signatures) with explicit
+        // pixel formats (`RGBA16Float` colour/output, plus `Depth32Float` depth and `RG16Float`
+        // motion for temporal), `render`/`output` dimensions, and mode flags (`autoExposureEnabled`
+        // / `HDR`). `newTemporalScalerWithDevice` / `newSpatialScalerWithDevice` return an owned
+        // `Option<Retained<_>>` scaler, and nil returns are rejected with `ok_or`.
         let raw = unsafe {
             match mode {
                 Mode::Temporal => {
@@ -140,6 +147,8 @@ impl Scaler {
                 }
             }
         };
+        // SAFETY: `raw` holds a valid, freshly created MetalFX scaler object; querying its
+        // texture usage flags has no aliasing or lifetime preconditions.
         let usages = unsafe {
             match &raw {
                 Raw::Temporal(s) => (s.colorTextureUsage(), s.outputTextureUsage()),
@@ -215,17 +224,21 @@ impl Scaler {
                     })
                 }
             }
-            Raw::Spatial(scaler) => unsafe {
-                scaler.setColorTexture(Some(&color));
-                scaler.setOutputTexture(Some(&out));
-                scaler.setInputContentWidth(render.x as usize);
-                scaler.setInputContentHeight(render.y as usize);
-                encoder.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal| {
-                    let buffer = hal?.raw_command_buffer()?;
-                    scaler.encodeToCommandBuffer(buffer);
-                    Some(())
-                })
-            },
+            Raw::Spatial(scaler) => {
+                // SAFETY: the encoder holds no wgpu commands; MetalFX encodes onto its open
+                // command buffer and neither commits nor ends it.
+                unsafe {
+                    scaler.setColorTexture(Some(&color));
+                    scaler.setOutputTexture(Some(&out));
+                    scaler.setInputContentWidth(render.x as usize);
+                    scaler.setInputContentHeight(render.y as usize);
+                    encoder.as_hal_mut::<wgpu::hal::api::Metal, _, _>(|hal| {
+                        let buffer = hal?.raw_command_buffer()?;
+                        scaler.encodeToCommandBuffer(buffer);
+                        Some(())
+                    })
+                }
+            }
         };
         encoded.ok_or_else(|| "wgpu gave no Metal command buffer".to_string())?;
         Ok(encoder.finish())

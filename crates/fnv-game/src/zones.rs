@@ -156,7 +156,8 @@ impl<'a> Game<'a> {
     /// leveled list speaks with the voice of the entry picked for it (the one whose race
     /// and sex it shows; docs/spec-notes/voice.md §7). `base` itself for a talking
     /// activator or an actor without such a template. `GetIsVoiceType` reads the same
-    /// source (`Game::traits_def`), so a line chosen for a voice is played in that voice.
+    /// source (`Game::traits_def`), so a line chosen for a voice is played in that voice; a
+    /// voice a script gave the actor goes before both ([`Game::script_voice`]).
     pub fn voice_base(&self, base: FormId, r: FormId) -> FormId {
         self.voice_base_in(&self.world, base, r)
     }

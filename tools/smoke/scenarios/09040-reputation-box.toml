@@ -9,8 +9,8 @@ run_seconds = 38
 expect = [
   { re = 'quest message on screen: You have discovered: GOODSPRINGS', label = "the start's town found" },
   { re = 'compass: \d+ actors \(\d+ hostile\), [1-9]\d* map markers \([1-9]\d* found\)', label = "the found town's marker on the compass" },
-  "reputation: Goodsprings Neutral -> Trusted (fame 12, infamy 0)",
-  { re = 'reputation: Powder Gangers \S.* -> Reviled', label = "the Powder Gangers' last box at infamy level 3 (Reviled)" },
+  "reputation: Goodsprings Neutral -> Liked (fame 12, infamy 0)",
+  { re = 'reputation: Powder Gangers \S.* -> Vilified', label = "the Powder Gangers' last box at infamy level 3 (Vilified)" },
   { re = 'pipboy stats: .* 2 reputations', label = "both reputations in the Pip-Boy's list" },
   { re = 'pipboy stats: LVL 1, .*, XP 10/', label = "the discovery's 10 XP" },
 ]

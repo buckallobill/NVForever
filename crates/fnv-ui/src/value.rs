@@ -91,6 +91,23 @@ pub fn sym_number(name: &str) -> Option<f64> {
     })
 }
 
+/// The number a constant stands for where a file uses it as one: the end of a trait name
+/// (`_name_<n>`, menu-xml.md §4.4) and `eq`/`neq` against a plain number other than 0
+/// ([`Value::same`]). [`sym_number`]'s, and for the three directions [hypothesis: `&left;`
+/// 1, `&center;` 2, `&right;` 4. Vanilla UI Plus (New Vegas) 9.48 copies one of the three
+/// and then a trait whose name ends in `_`, from a tile that has that name ending in 1, 2
+/// and 4 only, and tests the same value with `eq 1`; menu-xml.md §2.3]. Arithmetic,
+/// truthiness, `justify` and a comparison with 0 (so with a trait the tile lacks, which
+/// reads 0) do not read this: there the three stay as they were.
+pub fn named_number(name: &str) -> Option<f64> {
+    sym_number(name).or(match name {
+        "left" => Some(1.0),
+        "center" => Some(2.0),
+        "right" => Some(4.0),
+        _ => None,
+    })
+}
+
 /// If `s` is a standalone XML entity token (`&name` or `&name;`, trimmed, ASCII
 /// identifier), return its lower-case entity name. Game-string placeholders (`&-sName;`)
 /// and mixed text return `None`.
@@ -185,11 +202,16 @@ impl Value {
         }
     }
 
-    /// `eq`: constants (including standalone XML entity strings) by name, text by text,
-    /// otherwise by number.
+    /// `eq` (and `neq`, its opposite): constants (including standalone XML entity strings)
+    /// by name, text by text, otherwise by number; a constant against a plain number other
+    /// than 0 by [`named_number`]. Against 0 a constant is its [`Value::num`], as before the
+    /// directions named a number: a trait a tile lacks reads 0, and a file that tests its
+    /// absent `justify` with `eq &left;` gets what it got [design: the narrowest reading
+    /// that serves the `eq 1` of menu-xml.md §2.3; what the original answers is not known].
     pub fn same(&self, other: &Value) -> bool {
         match (self, other) {
             (Value::Sym(a), Value::Sym(b)) => a == b,
+            (Value::Sym(a), Value::Num(n)) | (Value::Num(n), Value::Sym(a)) if *n != 0.0 => named_number(a).unwrap_or(0.0) == *n,
             (Value::Str(a), Value::Sym(b)) | (Value::Sym(b), Value::Str(a)) => {
                 entity_name(a).as_deref() == Some(b.as_str())
                     || (sym_number(b).is_some()
@@ -241,6 +263,31 @@ mod tests {
         for name in ["center", "nosound", "pipboymenu", "does_not_stack", "unknown"] {
             assert_eq!(sym_number(name), None);
         }
+    }
+
+    #[test]
+    fn the_directions_have_a_number_only_as_a_name_ending_and_against_a_number_not_zero() {
+        for (name, n) in [("left", 1.0), ("center", 2.0), ("right", 4.0)] {
+            let sym = Value::Sym(name.into());
+            assert_eq!(named_number(name), Some(n));
+            assert!(sym.same(&Value::Num(n)) && Value::Num(n).same(&sym));
+            assert!(!sym.same(&Value::Num(3.0)) && !sym.same(&Value::Num(-n)), "{name} is no other number");
+            // Against 0, so against a trait the tile lacks, as before: equal either way round.
+            assert!(sym.same(&Value::Num(0.0)) && Value::Num(0.0).same(&sym), "{name} against 0");
+            // The same constant as a script's text is text: 0 against a number, as before.
+            for text in [format!("&{name}"), format!("&{name};")] {
+                assert!(!Value::Str(text.clone()).same(&Value::Num(n)) && Value::Str(text).same(&Value::Num(0.0)), "{name} as text");
+            }
+            // As before: no number of its own, 0 in sums, not true, itself by name.
+            assert_eq!((sym_number(name), sym.num(), sym.truthy()), (None, 0.0, false));
+            assert!(sym.same(&Value::Sym(name.into())) && Value::Str(format!("&{name};")).same(&sym));
+            assert_eq!(Value::Str(format!("&{name}")).num(), 0.0);
+        }
+        assert!(!Value::Sym("left".into()).same(&Value::Sym("right".into())));
+        // The other constants: [`sym_number`]'s, or none.
+        assert_eq!((named_number("true"), named_number("false"), named_number("hudalt")), (Some(1.0), Some(0.0), Some(2.0)));
+        assert_eq!((named_number("scale"), named_number("nvfunknown")), (None, None));
+        assert!(Value::Sym("scale".into()).same(&Value::Num(0.0)) && Value::Sym("true".into()).same(&Value::Num(1.0)));
     }
 
     #[test]

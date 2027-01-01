@@ -31,7 +31,7 @@
 //!
 //! Log lines start `vigor view:`.
 
-use crate::imagespace::{black_over, ImageSpaceGrade, LensGrade};
+use crate::imagespace::{black_over, ImageSpaceGrade};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
@@ -240,8 +240,8 @@ fn show(
 }
 
 /// The room behind the machine. After `Update`: `update_grade` writes every grade afresh
-/// there, so nothing stays when the menu goes. A 3D scope's lens keeps its own grade.
-fn room(fade: Res<Fade>, mut grades: Query<&mut ImageSpaceGrade, Without<LensGrade>>) {
+/// there, so nothing stays when the menu goes.
+fn room(fade: Res<Fade>, mut grades: Query<&mut ImageSpaceGrade>) {
     if fade.0 <= 0.0 {
         return;
     }

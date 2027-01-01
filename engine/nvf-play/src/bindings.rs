@@ -65,7 +65,7 @@ use bevy::prelude::*;
 use crate::pad::binding::PadBinding;
 use crate::pad::resolver::VirtualButton;
 use crate::pad::PadInput;
-use fnv_install::{guard_write, ini_get, ini_set};
+use fnv_install::{ini_get, ini_set};
 use std::path::Path;
 
 /// The game's controls, in the INI's order.
@@ -1947,16 +1947,8 @@ fn store(world: &World) {
 }
 
 fn write(path: &Path, b: &Bindings) -> Result<(), String> {
-    guard_write(path, None).map_err(|e| e.to_string())?;
-    let old = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => return Err(format!("{}: {e}", path.display())),
-    };
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    std::fs::write(path, with_controls(&old, b)).map_err(|e| format!("{}: {e}", path.display()))
+    let b = b.clone();
+    crate::ini_file::edit(path, "controls", move |old| with_controls(old, &b))
 }
 
 /// A text field has the keyboard this frame (the settings page's search while it is open,

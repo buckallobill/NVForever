@@ -42,6 +42,8 @@ pub(super) struct KnockRun {
     frames: u32,
     secs: f32,
     travel: f32,
+    /// The travel already made when it was last renewed ([`renew`]).
+    before: f32,
     /// `PhysWorld::steps` when it began.
     steps_from: u64,
     /// The feet and the steps at the last [`KnockRun::trace_line`].
@@ -113,7 +115,7 @@ impl KnockRun {
     /// net ground travel against the distance asked, and what the frames and the physics
     /// steps did meanwhile.
     pub fn report(&self, to: [f32; 3], alive: bool, steps_now: u64) -> String {
-        let (asked, got) = (self.k.distance(), ground_distance(self.from, to));
+        let (asked, got) = (self.before + self.k.distance(), ground_distance(self.from, to));
         let (along, lateral) = self.along_lateral(self.from, to);
         format!(
             "knockback: {} alive={} moved={} walked={} pushed back {got:.3} units of {asked:.3} ({:.2} %) along={along:.3} lateral={lateral:.3} push={}, from ({:.3}, {:.3}, {:.3}) to ({:.3}, {:.3}, {:.3}), frames={} secs={:.4} travel={:.3} steps={}",
@@ -141,11 +143,19 @@ fn ground_distance(a: [f32; 3], b: [f32; 3]) -> f32 {
     (b[0] - a[0]).hypot(b[1] - a[1])
 }
 
+/// A held blade's contact goes on: the same blow's push begins again from now, as one with
+/// what it did so far. False when that blow pushes nobody now.
+pub(super) fn renew(runs: &mut HashMap<u32, KnockRun>, k: &Knockback) -> bool {
+    let Some(run) = runs.get_mut(&k.form_id).filter(|r| k.blow != 0 && (r.k.blow, r.k.attacker) == (k.blow, k.attacker) && !r.over()) else { return false };
+    (run.before, run.k, run.left) = (run.travel, *k, k.secs);
+    true
+}
+
 /// Begin `k` with the feet where they are now. One still going on that actor is replaced
 /// [design], and handed back: the new blow's distance is measured from here, not from where
 /// the first began, which would divide several blows' travel by the last one's request.
 pub(super) fn begin(runs: &mut HashMap<u32, KnockRun>, k: Knockback, feet: [f32; 3], steps: u64) -> Option<KnockRun> {
-    let run = KnockRun { k, left: k.secs, from: feet, moved: false, walked: false, frames: 0, secs: 0.0, travel: 0.0, steps_from: steps, traced: (feet, steps) };
+    let run = KnockRun { k, left: k.secs, from: feet, moved: false, walked: false, frames: 0, secs: 0.0, travel: 0.0, before: 0.0, steps_from: steps, traced: (feet, steps) };
     runs.insert(k.form_id, run)
 }
 
@@ -172,6 +182,27 @@ mod tests {
         let line = run.report([0.0, 47.0, 0.0], true, 100);
         assert!(line.contains("blow=2 attacker=00000014 target=00000007 power=1 alive=1 moved=0 walked=0 pushed back 17.000 units of 17.000 (100.00 %) along=17.000 lateral=0.000 push=along,"), "{line}");
         assert!(line.ends_with("frames=0 secs=0.0000 travel=0.000 steps=60"), "{line}");
+    }
+
+    /// A held blade renews its push every frame: a steady speed, the same at every frame
+    /// rate, one run and one report for the hold; another blow replaces it as ever.
+    #[test]
+    fn a_held_blades_push_is_renewed_as_one() {
+        for fps in [20u32, 60, 144] {
+            let mut runs = HashMap::new();
+            let k = blow(1, 32.0);
+            assert!(!renew(&mut runs, &k), "none goes on yet");
+            begin(&mut runs, k, [0.0; 3], 0);
+            for _ in 0..fps {
+                assert!(renew(&mut runs, &k));
+                runs.get_mut(&7).unwrap().advance(1.0 / fps as f32, false);
+            }
+            let run = &runs[&7];
+            assert!((run.travel - 32.0).abs() < 1.0, "{fps}: {}", run.travel);
+            assert_eq!(run.from, [0.0; 3]);
+            assert!((run.before + run.k.distance() - (run.travel + 16.0)).abs() < 2.0, "asked: what it did and what is left");
+            assert!(!renew(&mut runs, &blow(2, 32.0)), "another blow");
+        }
     }
 
     #[test]

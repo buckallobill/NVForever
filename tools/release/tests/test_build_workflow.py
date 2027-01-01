@@ -186,7 +186,8 @@ class SharedBuild(unittest.TestCase):
         self.assertIn("if: inputs.engine_features != ''", step)
         self.assertIn("shell: bash", step)
         self.assertIn('cargo build --release --locked -p nvf-viewer\n', step)
-        self.assertIn('cargo build --release --locked -p nvforever --features "${{ inputs.engine_features }}"', step)
+        self.assertIn('ENGINE_FEATURES: ${{ inputs.engine_features }}', step)
+        self.assertIn('cargo build --release --locked -p nvforever --features "$ENGINE_FEATURES"', step)
         self.assertEqual(re.findall(r"cargo build .*-p nvforever .*-p nvf-viewer", step), [], "never in one invocation")
         self.assertIn('*tracy*) export TRACY_CLIENT_SYS_CXXFLAGS="-DTRACY_NO_CRASH_HANDLER"', step)
         self.assertEqual(engine.count("TRACY_CLIENT_SYS_CXXFLAGS"), 2, "only in that step (and its comment)")
@@ -200,7 +201,7 @@ class SharedBuild(unittest.TestCase):
         self.assertIn("if: inputs.bundle_tracy\n        shell: bash\n        run: python tools/release/build_tracy_capture.py --out engine/target/release", engine)
         self.assertIn("name: bin-tracy-${{ matrix.target }}\n          path: engine/target/release/tracy-capture${{ matrix.exe }}\n"
                       "          if-no-files-found: error\n          retention-days: 1", engine)
-        self.assertIn('--nvforever-features "${{ inputs.engine_features }}" ${{ inputs.bundle_tracy && \'--bundle-tracy\' || \'\' }}', engine)
+        self.assertIn('ENGINE_FEATURES: ${{ inputs.engine_features }}\n        run: python tools/release/third_party_licenses.py --target "${{ matrix.target }}" --out "engine/target/release/THIRD-PARTY-LICENSES.txt" --nvforever-features "$ENGINE_FEATURES" ${{ inputs.bundle_tracy && \'--bundle-tracy\' || \'\' }}', engine)
         self.assertIn("if: inputs.bundle_tracy\n        with:\n          name: bin-tracy-${{ matrix.target }}\n          path: engine/target/release", package)
         self.assertEqual(package.count("BUNDLE_TRACY: ${{ inputs.bundle_tracy }}"), 3, "glibc floor, signing, package")
         self.assertIn("engine/target/release/tracy-capture\"; fi", package)
@@ -270,6 +271,86 @@ class ProfilerWorkflow(unittest.TestCase):
         self.assertNotIn("secrets: inherit", build)
         self.assertIn("      WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}\n", build)
         self.assertIn("      WINDOWS_CERT_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}\n", build)
+
+
+class ReleaseAndArchiveValidation(unittest.TestCase):
+    def test_release_validates_tag_before_building(self):
+        release = jobs(read("release.yml"))
+        self.assertEqual(list(release)[:2], ["validate", "build"])
+        validate = release["validate"]
+        build = release["build"]
+        self.assertIn("needs: validate", build)
+        self.assertIn("LC_ALL=C", validate)
+        m = re.search(r'\[\[ ! "\$TAG" =~ \^(.+?)\$ \]\]', validate)
+        self.assertIsNotNone(m, "release.yml validate job must check $TAG with an anchored regex")
+        tag_re = re.compile(m.group(1), re.ASCII)
+
+        for good in (
+            "v0.10.1",
+            "v1.2.3",
+            "v0.10.1-rc.1",
+            "v1.2.3-rc.1",
+            "v1.0.0-beta.2",
+            "v1.2.3-alpha-beta",
+            "v0.7.0-android-r10",
+            "v1.2.3-0",
+            "v1.2.3-0a",
+        ):
+            self.assertIsNotNone(tag_re.fullmatch(good), f"expected valid tag: {good!r}")
+        for bad in (
+            "",
+            "-bad",
+            "v01.2.3",
+            "v1.02.3",
+            "v1.2.03",
+            "v1.2.3-01",
+            "v1.2.3-rc.01",
+            "v1.2.3+build.5",
+            "v0.10.1/../../x",
+            "v0.10.1\\x",
+            "v0.10.1..1",
+            "v0.10.1;id",
+            "v0.10.1-rc.",
+            "v0.10.1-",
+            "v0.10.1\n",
+        ):
+            self.assertIsNone(tag_re.fullmatch(bad), f"expected invalid tag: {bad!r}")
+
+    def test_build_validates_archive_name_before_packaging(self):
+        package = jobs(read("build.yml"))["package"]
+        step = package.split("- name: Package\n", 1)[1].split("\n      - ", 1)[0]
+        self.assertIn("LC_ALL=C", step)
+        name_pos = step.index('name="${ARCHIVE_NAME}-${{ matrix.target }}"')
+        m = re.search(
+            r'\[\[ ! "\$ARCHIVE_NAME" =~ \^(.+?)\$ \|\| "\$ARCHIVE_NAME" == \*\.\.\* \]\]',
+            step,
+        )
+        self.assertIsNotNone(m, "build.yml Package step must validate ARCHIVE_NAME")
+        self.assertLess(m.start(), name_pos)
+        archive_re = re.compile(m.group(1), re.ASCII)
+
+        def valid_archive_name(value: str) -> bool:
+            return archive_re.fullmatch(value) is not None and ".." not in value
+
+        for good in (
+            "NVForever-v0.10.1",
+            "NVForever-v0.10.1-rc.1",
+            "NVForever-nightly-20261230.1",
+            "NVForever-profiler-20261230.2",
+        ):
+            self.assertTrue(valid_archive_name(good), f"expected valid archive_name: {good!r}")
+        for bad in (
+            "",
+            "-bad",
+            "v0.10.1/../../x",
+            "v0.10.1\\x",
+            "v0.10.1..1",
+            "v0.10.1;id",
+            "NVForever-..bad",
+            "NVForever bad",
+            "NVForever-v0.10.1\n",
+        ):
+            self.assertFalse(valid_archive_name(bad), f"expected invalid archive_name: {bad!r}")
 
 
 if __name__ == "__main__":

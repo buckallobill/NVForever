@@ -131,4 +131,6 @@ textures come from a Texture Set (TXST) the record names per shape. ESM gap audi
 - What the original draws with a list over a replaced mesh (§2): observer check
   9323-texture-swap-on-a-replaced-mesh.
 - Scripts' SwapTexture (`engine/nvforever/src/texture_swap.rs`) is separate and works on
-  drawn materials; it is unchanged.
+  drawn materials; it is unchanged. Each swap copies the shape's own first material with the
+  new diffuse, so that material is held while a copy of it is worn (`Swapped::original`): on a
+  shape that alone had it, it was dropped with the first swap and no later one landed [design].

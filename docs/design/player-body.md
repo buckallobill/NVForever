@@ -283,7 +283,11 @@ itself turns exactly as the mouse says.
   still world places: none while the pose holds, and with a pose that breathes about 0.005
   units (root mean square; 0.013 at most) at the end of a made-up chain of 14 bones, about
   0.3 px at 1080 lines [design: a stand-alone f32 copy of the chain against f64, no game
-  run]. Only drawing the arms relative to the camera would take that away.
+  run]. Since #5055 the vertex shaders of the arms, the weapon and the Pip-Boy take each place
+  from the eye before anything is multiplied or weighted (engine/vendor/README.md "Eye-relative
+  vertices"); through world coordinates the raised Pip-Boy jumped by 0.3 to 0.9 px across at 1080
+  lines, west of Goodsprings (x = -82233), while the eye settled by 0.03 units after a walk
+  [observed: NVForever, 24 screenshots over 2.4 s]. The bones' own rounding is left.
 - Bob: a dip at each footfall and one sideways swing a stride, at the phase of the
   movement clips (the footstep keys), growing with the ground speed to a run's
   (300 units/s): 0.9 units down, 0.6 across, 1.2° of tilt. Sneaking 60 %, down the sights
@@ -757,8 +761,8 @@ fade (at most about a second) is over [design]:
 | The stance cross-over | `pose_rig` | Movement Inertia |
 
 Not Advanced Movement, each on its own row: the weapon lowered at a wall or a friend
-(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights and a 3D scope
-(`iron_sights.rs`, `scope_view.rs`), the viewmodel field of view. `Layer::aligned` (the
+(`weapon_lower.rs`, "Lower weapon near walls"), true iron sights
+(`iron_sights.rs`), the viewmodel field of view. `Layer::aligned` (the
 blend keeping a rotation on its side of the sphere) is a fix of the shared blend, not an
 effect, and the turn clips (`_1stperson\mtturnleft.kf`, `Blend: 9`) are the original's:
 they key `Bip01 Translate` and `Bip01 Rotate` where the hold clips do (0, 0, −118 and

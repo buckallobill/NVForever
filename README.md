@@ -128,7 +128,7 @@ cargo build --release --locked -p nvf-launcher
 
 The program is `target/release/nvforever-launcher` (`nvforever-launcher.exe` on Windows).
 
-Experimental Android source builds: [docs/android.md](docs/android.md) (device qualification pending).
+Experimental Android source and fork GitHub Actions APK builds: [docs/android.md](docs/android.md) (device qualification pending).
 
 More: [docs/development.md](docs/development.md) (build, test, options, tools) ·
 [docs/status.md](docs/status.md) (what's built and what's left) ·

@@ -301,8 +301,8 @@ fn tell_view(kd: Res<PlayerKnockdown>, mut control: ResMut<PlayerControl>) {
 }
 
 /// Start, carry on and end the player's knockdown.
-#[allow(clippy::too_many_arguments)]
-fn watch(
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+pub(crate) fn watch(
     mut commands: Commands,
     real: Res<Time<Real>>,
     mut script: Option<ResMut<ScriptState>>,
@@ -311,7 +311,7 @@ fn watch(
     data: Option<Res<GameData>>,
     mut ragdolls: ResMut<Ragdolls>,
     (mut phys, mut player, death): (Option<ResMut<PhysState>>, ResMut<Player>, Res<crate::death_cam::DeathCam>),
-    (globals, cams): (Query<&GlobalTransform>, Query<&Transform, With<PlayerCamera>>),
+    (globals, cams, live): (Query<&GlobalTransform>, Query<&Transform, With<PlayerCamera>>, Option<Res<crate::codemod_ui_live_camera::LiveVehicleCamera>>),
     mut kd: ResMut<PlayerKnockdown>,
     mut pushes: MessageWriter<nvf_play::combat::ActorPush>,
     actor_world: Option<Res<crate::actors::ActorWorld>>,
@@ -393,8 +393,9 @@ fn watch(
             }
         );
         kd.shown += 1;
-        // The camera as the player fell (the eye in first person): it stays there.
-        let held = cams.single().ok().copied();
+        // The camera as the player fell (the eye in first person): it stays there. Under a
+        // mod panel's live vehicle view, the game's own camera and not the view.
+        let held = live.as_deref().and_then(|l| l.placed_camera()).or_else(|| cams.single().ok().copied());
         // A co-op revive: followed from the side the camera already looks from.
         let reviving = std::mem::take(&mut kd.reviving);
         let from_camera = || {
@@ -782,12 +783,9 @@ mod tests {
         }
     }
 
-    /// The real systems over a game without data (so without a body): the player's view while
-    /// down, and the one they have in the frame they are up, the controls still held in it.
-    fn views(pov: Pov, scene_cam: bool) -> (PlayerControl, PlayerControl) {
-        use fnv_game::unconscious::{Cause, KnockOut};
+    /// The real systems over a game without data (so without a body).
+    fn game_app(pov: Pov, scene_cam: bool) -> App {
         use nvf_play::control::{enforce_locks, ControlLocks, LockStats};
-        let me = FormId::PLAYER_REF;
         let mut app = App::new();
         app.add_plugins(PlayerKnockdownPlugin)
             .add_systems(Update, enforce_locks)
@@ -803,12 +801,23 @@ mod tests {
             .insert_resource(PlayerControl { pov, scene_cam, ..default() })
             .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
             .insert_resource(ScriptState::over_plugins(&[]));
+        app
+    }
+
+    fn knock(app: &mut App, rising: Option<f64>) {
+        use fnv_game::unconscious::{Cause, KnockOut};
+        let mut script = app.world_mut().resource_mut::<ScriptState>();
+        let knocked = KnockOut { cause: Cause::Pushed, at: 0.0, facing_up: None, left_up: None, held: false, rising, pushed: true, shove: None };
+        script.rt.as_mut().unwrap().game.extra.entry(FormId::PLAYER_REF).or_default().knocked_out = Some(knocked);
+    }
+
+    /// The player's view while down, and the one they have in the frame they are up, the
+    /// controls still held in it.
+    fn views(pov: Pov, scene_cam: bool) -> (PlayerControl, PlayerControl) {
+        use nvf_play::control::ControlLocks;
+        let me = FormId::PLAYER_REF;
+        let mut app = game_app(pov, scene_cam);
         app.update();
-        let knock = |app: &mut App, rising: Option<f64>| {
-            let mut script = app.world_mut().resource_mut::<ScriptState>();
-            let knocked = KnockOut { cause: Cause::Pushed, at: 0.0, facing_up: None, left_up: None, held: false, rising, pushed: true, shove: None };
-            script.rt.as_mut().unwrap().game.extra.entry(me).or_default().knocked_out = Some(knocked);
-        };
         knock(&mut app, None);
         app.world_mut().resource_mut::<PlayerControl>().scene_cam = false;
         *app.world_mut().resource_mut::<ControlLocks>() = ControlLocks::ALL;
@@ -831,6 +840,44 @@ mod tests {
         for scene_cam in [false, true] {
             let (_, up) = views(Pov::First, scene_cam);
             assert!(up.pov == Pov::First && !up.third_person_view(), "{up:?}");
+        }
+    }
+
+    /// Knocked down behind a mod's panel with a live vehicle view: in that same frame the
+    /// view is dropped, and the camera is held where the game had it, not where the view was.
+    #[test]
+    fn a_fall_takes_the_camera_from_a_live_vehicle_view() {
+        use crate::codemod_ui_live_camera::{self, LiveVehicleCamera};
+        use nvf_codemods::codemod_p2b::{BodyVisibility, CameraLayerState};
+        let [eye, behind, shot] = [1.0, 2.0, 3.0].map(|x| Transform::from_xyz(x, 0.0, 0.0));
+        let mut app = game_app(Pov::First, false);
+        app.add_plugins(bevy::state::app::StatesPlugin)
+            .init_state::<nvf_play::PlayState>()
+            .init_resource::<PhysState>()
+            .init_resource::<CameraLayerState>();
+        codemod_ui_live_camera::install(&mut app);
+        // The game's own camera leaves the eye once the player is down.
+        let place = move |kd: Res<PlayerKnockdown>, mut cams: Query<&mut Transform, With<PlayerCamera>>| {
+            *cams.single_mut().unwrap() = if kd.active() { behind } else { eye };
+        };
+        app.add_systems(Update, place.in_set(nvf_play::player::BodySet).before(follow).before(codemod_ui_live_camera::live_vehicle_camera_system));
+        let camera = app.world_mut().spawn((PlayerCamera, eye, Projection::Perspective(PerspectiveProjection::default()))).id();
+        app.update();
+        app.world_mut().resource_mut::<LiveVehicleCamera>().show_for_test(shot);
+        app.update();
+        assert_eq!(*app.world().get::<Transform>(camera).unwrap(), shot);
+        assert!(!app.world().resource::<CameraLayerState>().is_empty());
+
+        app.world_mut().resource_mut::<LiveVehicleCamera>().show_for_test(shot);
+        knock(&mut app, None);
+        for _ in 0..2 {
+            app.update();
+            assert!(app.world().resource::<PlayerKnockdown>().active());
+            assert_eq!(*app.world().get::<Transform>(camera).unwrap(), eye);
+            let layers = app.world().resource::<CameraLayerState>();
+            assert!(layers.is_empty() && !layers.locks_player_movement());
+            assert_eq!(layers.resolved_body_visibility(), BodyVisibility::Inherit);
+            assert!(!app.world().resource::<LiveVehicleCamera>().has_shot());
         }
     }
 

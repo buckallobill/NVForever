@@ -11,16 +11,20 @@ use serde::Serialize;
 pub enum EventKind {
     QuestStarted { quest: FormId },
     QuestStopped { quest: FormId },
-    QuestCompleted { quest: FormId },
-    QuestFailed { quest: FormId },
+    /// `silent`: suppressed by `SuppressQuestMessages` at creation time; not serialised.
+    QuestCompleted { quest: FormId, #[serde(skip)] silent: bool },
+    /// `silent`: suppressed by `SuppressQuestMessages` at creation time; not serialised.
+    QuestFailed { quest: FormId, #[serde(skip)] silent: bool },
     /// `SetStage` took effect; `entries` lists the stage entries whose conditions passed
     /// (their result scripts ran, in this order).
     StageSet { quest: FormId, stage: i32, entries: Vec<usize> },
     /// `SetStage` had no effect, and why.
     StageIgnored { quest: FormId, stage: i32, reason: &'static str },
-    ObjectiveDisplayed { quest: FormId, index: i32, on: bool },
-    /// `silent`: no "COMPLETED" line, the objective was not displayed or the quest was
-    /// already completed [documented: GECK wiki SetObjectiveCompleted]; not serialised.
+    /// `silent`: suppressed by `SuppressQuestMessages` at creation time; not serialised.
+    ObjectiveDisplayed { quest: FormId, index: i32, on: bool, #[serde(skip)] silent: bool },
+    /// `silent`: no "COMPLETED" line, the objective was not displayed, the quest was
+    /// already completed [documented: GECK wiki SetObjectiveCompleted], or
+    /// `SuppressQuestMessages` was active; not serialised.
     ObjectiveCompleted { quest: FormId, index: i32, on: bool, #[serde(skip)] silent: bool },
     /// A script variable was written: `owner` names the instance (`quest:…`,
     /// `ref:…`, `item:…@…`), `index` and `name` the variable.

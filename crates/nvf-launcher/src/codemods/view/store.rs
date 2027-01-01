@@ -1032,15 +1032,18 @@ fn draw_card(
     }
     let p = theme::p();
     let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let lit = response.has_focus() || (card.opens && response.hovered());
+    let lit = if response.has_focus() {
+        1.0
+    } else if card.opens {
+        crate::motion::of(ui, &response, false).lit
+    } else {
+        0.0
+    };
     painter.rect(
         rect,
         p.radius(6),
         theme::box_fill(ui, p.card),
-        Stroke::new(
-            if lit { 2.0 } else { 1.0 },
-            if lit { p.gold } else { p.line },
-        ),
+        Stroke::new(1.0 + lit, p.line.lerp_to_gamma(p.gold, lit)),
         StrokeKind::Inside,
     );
     let area = rect.shrink(10.0);

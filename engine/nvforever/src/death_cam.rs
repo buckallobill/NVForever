@@ -142,6 +142,12 @@ impl DeathCam {
         self.down.is_some()
     }
 
+    #[cfg(test)]
+    pub(crate) fn down_for_test() -> Self {
+        let down = Down { third: false, real: 0.0, game: 0.0, body: None, view: None, last: None, rested: false, off_body: None, fading: false, black: false };
+        DeathCam { down: Some(down), ..default() }
+    }
+
     /// The player died in third person.
     pub fn third_person(&self) -> bool {
         self.down.as_ref().is_some_and(|d| d.third)
@@ -412,7 +418,7 @@ pub(crate) fn clear(phys: &mut PhysState, from: Vec3, to: Vec3) -> Vec3 {
 
 /// Hold the camera on the dead player's head or body.
 #[allow(clippy::too_many_arguments)]
-fn follow(
+pub(crate) fn follow(
     real: Res<Time<Real>>,
     mut cam: ResMut<DeathCam>,
     player: Option<Res<Player>>,

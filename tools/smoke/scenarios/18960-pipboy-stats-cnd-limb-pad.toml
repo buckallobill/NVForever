@@ -1,15 +1,17 @@
 [[scenario]]
 name = "pipboy-stats-cnd-limb-pad"
-source = "[design] #1898: controller X on hand-built Status CND cycles the Stimpak target through the existing pad key routing; the middle hint uses sSwitchLimbs (engine/nvf-play/src/pipboy/stats/mod.rs, pad.rs, test_aid.rs; docs/spec-notes/pipboy.md 5.1)"
+source = "[observed: #10068] with a controller X on Status CND goes into the limbs, the left stick moves the choice round the body, B goes back to the body and the Pip-Boy stays up; [hypothesis] the head is first and the torso under it (docs/handoff/observer-checks/10068-limbs-on-a-controller.md); the hand-built page (engine/nvf-play/src/pipboy/stats/mod.rs, pad.rs, test_aid.rs; docs/spec-notes/pipboy.md 5.1)"
 areas = ["pipboy", "controller"]
 paths = ["engine/nvf-play/src/pipboy.rs", "engine/nvf-play/src/pipboy/stats/*", "engine/nvf-play/src/pad.rs", "engine/nvf-play/src/test_aid.rs"]
-env = { NVF_PLAY_TEST_TILE_MENUS = "", NVFOREVER_HOME = "pipboy-stats-cnd-limb-pad-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_PIPBOY = "20:open,21:page=stats,22:tab=0,27:close", NVF_PLAY_TEST_PIPBOY_STATS = "23:sub=0", NVF_PLAY_TEST_KEYS = "24:pad-X,25:pad-X" }
+env = { NVF_PLAY_TEST_TILE_MENUS = "", NVFOREVER_HOME = "pipboy-stats-cnd-limb-pad-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_PIPBOY = "20:open,21:page=stats,22:tab=0,28:close", NVF_PLAY_TEST_PIPBOY_STATS = "23:sub=0", NVF_PLAY_TEST_KEYS = "24:pad-X,25:pad-Left Stick Down,26:pad-B,27:pad-Left Stick Right" }
 args = ["--cell", "GSGeneralStore", "--play", "--hour", "12", "--no-voice", "--no-messages"]
-run_seconds = 29
+run_seconds = 30
 expect = [
-  { text = "test aid: real input Pad(West) pressed", count = 2, label = "two controller X presses" },
+  { text = "test aid: real input Pad(West) pressed", count = 1, label = "one controller X press" },
   "pipboy stats: Status CND (head chosen)",
   "pipboy stats: Status CND (torso chosen)",
+  { re = 'pipboy stats: Status CND$', min = 2, label = "B: back to the body, the page still up" },
+  { text = "pipboy: STATS S.P.E.C.I.A.L.", label = "the tabs step again" },
 ]
 forbid = ["pipboy stats: used", "pipboy stats: Status RAD", "pipboy stats: General"]
-order = [["test aid: real input Pad(West) pressed", "pipboy stats: Status CND (head chosen)", "pipboy stats: Status CND (torso chosen)"]]
+order = [["test aid: real input Pad(West) pressed", "pipboy stats: Status CND (head chosen)", "pipboy stats: Status CND (torso chosen)", "pipboy: STATS S.P.E.C.I.A.L."]]

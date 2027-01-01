@@ -83,7 +83,7 @@ each English text another file here has (#5956): a line added to one language is
 to all of them.
 
 The HUD (`HP`, `AP`, `CND`, the sneak words), the prompt under the crosshair (`Open`,
-`Take`, `Steal`, `Locked (Easy)`, `[Empty]` …), the container and barter menus (their
+`Take`, `Steal`, `[Locked - Easy]`, `[Empty]` …), the container and barter menus (their
 list titles, `Take All`, `Accept`, `Exit`) and the dialogue box's Goodbye hint show the
 install's own word first: a localized install's language plugin defines a game setting
 for most of them (`sStatsCNDAbbrev`, `sTargetTypeOpen`, `sSneakDetected`, `sTakeAll` …),

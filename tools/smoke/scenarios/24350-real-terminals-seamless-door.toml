@@ -1,0 +1,19 @@
+[[scenario]]
+name = "real-terminals-seamless-door"
+source = "engine/nvforever/src/terminal_view/world.rs, engine/nvforever/src/place_layers.rs (docs/design/seamless-doors.md §4): with Seamless doors and Use real terminal screens on, a desk terminal behind a seamless door shows its menu on its own screen (player report: the view went to the screen and the menu could be heard, but its picture was not drawn)"
+note = "from the REPCONN basement (RocketLabBasement), with the key the door 0x0007FD64 asks for, into the offices (RocketLabMid), then the desk terminal 0x000982BA used from in front of it. The menu is darker than the idle glass it is drawn over, so the picture's mean colour tells them apart: its lower band has a mean green of about 18 with the menu and 42 when only the idle glass shows (measured at 1280x720 with the fix and without it)"
+areas = ["terminal", "activation"]
+paths = ["engine/nvforever/src/terminal_view/world.rs", "engine/nvforever/src/place_layers.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GIVE = "000810E8", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_START_SETTINGS = "seamless-doors,real-terminals", NVF_PLAY_TEST_WAIT_READY = "1", NVF_PLAY_TEST_WAIT_CROSSING = "1", NVF_PLAY_TEST_SHOT_LEVELS = "1", NVF_PLAY_TEST_ACTIVATE = "1", NVF_PLAY_TEST_GOTO = "3:997:645:60", NVF_PLAY_TEST_LOOK = "3.2:70:-10", NVF_PLAY_TEST_TERMINAL = "5:open:000982BA,9:exit", NVF_PLAY_TEST_SHOTS = "4.5:real_terminal_door_before.png,7:real_terminal_door_on.png,11:real_terminal_door_after.png" }
+args = ["--play", "--cell", "RocketLabBasement", "--pos=-2625,-672,8624", "--heading", "270", "--pitch", "0", "--hour", "12", "--no-voice", "--no-messages", "--no-npc-packages", "--size", "1280x720"]
+run_seconds = 13
+expect = [
+  { re = 'seamless: crossed 0x0007FD64 into ', label = "through the seamless door (real terminal)" },
+  { re = 'real_terminal_door_on\.png: levels .* ground \([\d.]+, (?P<n>[\d.]+),', range = [8, 28], label = "the menu shows on the terminal's own screen, not the idle glass" },
+]
+order = [[
+  { re = 'seamless: crossed 0x0007FD64 into ', label = "through the door" },
+  'terminal zoom: 0x000982BA on its own screen',
+  'terminal zoom: at the glass',
+  'terminal: closed',
+]]

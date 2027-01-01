@@ -200,7 +200,10 @@ fn sync(mut st: ResMut<LevelUpMenu>, script: Option<ResMut<ScriptState>>, sim: O
     st.text_most = None;
     if !open {
         st.open = None;
-        with_game(&mut script, &mut sim, |g| g.showoff.b5.levelup = Default::default());
+        with_game(&mut script, &mut sim, |g| {
+            g.showoff.b5.levelup = Default::default();
+            g.set_menu_picks(fnv_game::game::menus::LEVEL_UP, Default::default());
+        });
         info!("levelup: menu closed");
         sounds.write(UiSound { menu: UiMenu::LevelUp, event: UiEvent::Closed });
         return;
@@ -265,7 +268,13 @@ fn publish_levelup_state(m: &LevelUp, g: &mut fnv_game::Game) -> (u8, Option<u8>
     let l = &mut g.showoff.b5.levelup;
     l.page = Some(page);
     l.points = points;
-    (page, l.page_request.take())
+    let ask = l.page_request.take();
+    // GetMenuTargetRef 1027: the perk under the mouse [documented: ext-menus.md §1]. The
+    // pointer selects the row it is on; the keys' selection counts too [design].
+    let perk = m.perks.as_ref().filter(|_| page == 1).and_then(|p| p.perks.get(m.selected)).copied();
+    let target = perk.map(fnv_game::game::MenuPick::Form);
+    g.set_menu_picks(fnv_game::game::menus::LEVEL_UP, fnv_game::game::MenuPicks { target, selected: None });
+    (page, ask)
 }
 
 /// Each frame the menu is open: the page and the points go to the game (ShowOff's
@@ -812,6 +821,27 @@ mod tests {
                 other => panic!("{expr}: {other:?}"),
             }
         };
+
+        // The perks page tells the scripts the perk selected (GetMenuTargetRef 1027), the
+        // skills page none.
+        {
+            use fnv_game::game::{menus, MenuPick};
+            let level = g.player_level() as i32;
+            let mut m = LevelUp::open(&mut g, level);
+            let menu = g.menu.replace(menus::LEVEL_UP);
+            let _ = publish_levelup_state(&m, &mut g);
+            assert_eq!(g.menu_picks(menus::LEVEL_UP).target, None);
+            let two = [fnv_sim::FormId(0x0F01), fnv_sim::FormId(0x0F02)];
+            m.to_perks(rules::PerkSheet { perks: two.to_vec(), available: vec![true, false], chosen: Default::default(), count: 1 });
+            for (i, perk) in two.into_iter().enumerate() {
+                m.selected = i;
+                let _ = publish_levelup_state(&m, &mut g);
+                assert_eq!(g.menu_picks(menus::LEVEL_UP).target, Some(MenuPick::Form(perk)));
+            }
+            g.set_menu_picks(menus::LEVEL_UP, Default::default());
+            g.menu = menu;
+            g.showoff.b5.levelup = Default::default();
+        }
 
         // 1. Normal level-up open control (no ShowSkillMenu override).
         let mut st = LevelUpMenu { open: Some(open_levelup_model(&mut g)), ..Default::default() };

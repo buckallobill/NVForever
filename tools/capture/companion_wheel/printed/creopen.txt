@@ -1,0 +1,13 @@
+companion.button.press         menu aggr long dflt rang mele wait icon words
+near_far.open1                    1    0    0    1    1    0    0    0
+near_far.press1                   1    0    0    1    1    0    0    0 Stay Close
+near_far.after1                package 0011C213
+near_far.open2                    1    0    0    1    1    0    0    0
+near_far.press2                   1    0    0    1    1    0    0    0 Stay Close
+near_far.after2                package 0011C213
+aggressive.open1                  1    0    0    1    1    0    0    0
+aggressive.press1                 1    1    0    1    1    0    0    0 Be Passive
+aggressive.after1              package 0011C213
+aggressive.open2                  1    1    0    1    1    0    0    1
+aggressive.press2                 1    0    0    1    1    0    0    1 Be Aggressive
+aggressive.after2              package 0011C212

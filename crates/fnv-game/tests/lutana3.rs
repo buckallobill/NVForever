@@ -177,7 +177,9 @@ fn record_setters_read_back() {
     assert!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]").is_nan(), "NaN must be stored verbatim");
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"g\"]"), 123.5);
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 45.0);
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\a.dds");
     q(&mut g, "SetLoadScreenTexture TestLoadScreen \"interface\\loading\\b.dds\"");
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\b.dds");
     // Race, template and template flag on the base.
     q(&mut g, "SetRace TestNpcA TestRaceB");
     assert_eq!(n(&mut g, "GetRace TestNpcA"), f64::from(RACE_B));

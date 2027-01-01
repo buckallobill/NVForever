@@ -121,6 +121,17 @@ fn position_world_to_clip(world_pos: vec3<f32>) -> vec4<f32> {
     return clip_pos;
 }
 
+/// NVForever eye-relative: convert a place measured from the view's eye, along the world's axes,
+/// to clip space, without the world's coordinates.
+fn position_from_eye_to_clip(from_eye: vec3<f32>) -> vec4<f32> {
+    let turn = mat3x3<f32>(
+        view_bindings::view.view_from_world[0].xyz,
+        view_bindings::view.view_from_world[1].xyz,
+        view_bindings::view.view_from_world[2].xyz,
+    );
+    return view_bindings::view.clip_from_view * vec4(turn * from_eye, 1.0);
+}
+
 /// Convert a view space position to clip space
 fn position_view_to_clip(view_pos: vec3<f32>) -> vec4<f32> {
     let clip_pos = view_bindings::view.clip_from_view * vec4(view_pos, 1.0);

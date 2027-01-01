@@ -219,7 +219,7 @@ pub fn drop_me(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, String> {
         note_created(g, r);
     }
     if g.world.item_count(holder, item).unwrap_or(0) == 0 {
-        g.instances.remove(&key);
+        g.scripted_item_removed(key);
     }
     g.request_return();
     none()

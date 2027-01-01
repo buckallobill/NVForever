@@ -1,17 +1,20 @@
 [[scenario]]
 name = "ultra-luxe-comps-each-level"
-source = "issue #7219 (player report: the Ultra-Luxe floor manager gave no winnings comps), docs/spec-notes/blackjack.md §4 \"The winnings quest\": each comp line's end script stops VCasinoCompsUltraLuxe (0x00160301) and no script starts it again, so the engine starts the casino's winnings quest (CSNO DATA casino_winnings_quest) while the winnings level is 1 or more (fnv_game::casino::start_winnings_quest): the White Glove floor manager comes with Small Fry at 3,750 net chips and again with Big Winner at 7,500"
-note = "SetCasinoWinnings (JohnnyGuitar) on UltraLuxeCasinoData (max winnings 15000) sets the level as a round would: 3750 is level 1, 7500 level 2. The quest script (SCPT 0x001614D4) gives the floor manager (VMS18WhiteGloveFloorManagerREF) his Dialogue package UltraLuxeFloorManagerDialoguePackage at each level; the comp lines are GREETING INFOs 001602FB (Small Fry) and 001602FC (Big Winner)"
+source = "issue #7219 (player report: the Ultra-Luxe floor manager gave no winnings comps), docs/spec-notes/blackjack.md §4 \"The winnings quest\": each comp line's end script stops VCasinoCompsUltraLuxe (0x00160301) and no script starts it again, so the engine starts the casino's winnings quest (CSNO DATA casino_winnings_quest) with the first round won at each winnings level (measured in the original at two other casinos, jobs p395, p398 and p402, 2026-12-31; fnv_game::casino::add_earnings): the White Glove floor manager comes with Small Fry at 3,750 net chips and again with Big Winner at 7,500"
+note = "SetCasinoWinnings (JohnnyGuitar) on UltraLuxeCasinoData (max winnings 15000) sets the level: 3750 is level 1, 7500 level 2 (set to 7600, so that a lost chip stays in it), and starts no quest. The quest is Start Game Enabled, so it runs for level 1; for level 2 it needs a round won: a slot machine's menu is opened by the test aid with the casino's chips, one spin lost, one won. The quest script (SCPT 0x001614D4) gives the floor manager (VMS18WhiteGloveFloorManagerREF) his Dialogue package UltraLuxeFloorManagerDialoguePackage at each level; the comp lines are GREETING INFOs 001602FB (Small Fry) and 001602FC (Big Winner)"
 areas = ["casino", "dialogue", "quests", "scripts"]
 paths = ["crates/fnv-game/src/casino.rs", "crates/fnv-extender/src/nvse_itr1.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:setcasinowinnings UltraLuxeCasinoData 3750;6.3:close;70:setcasinowinnings UltraLuxeCasinoData 7500;70.3:close" }
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:setcasinowinnings UltraLuxeCasinoData 3750;6.3:close;70:setcasinowinnings UltraLuxeCasinoData 7600;70.3:close", NVF_PLAY_TEST_SLOTS = "72:chips:50:00144C40,74:open:00144C40,75:help,75.5:bet:1,76:reels:1-2-3,76.5:spin,86:reels:6-6-6,86.5:spin,98:exit" }
 args = ["--cell", "ULCasino", "--play", "--hour", "21", "--no-voice", "--no-messages"]
-run_seconds = 140
+run_seconds = 170
 expect = [
   { re = 'VMS18WhiteGloveFloorManagerREF says \[GREETING\] 0x001602FB ', label = "the floor manager comes with the Small Fry comp at level 1" },
-  { re = 'casino: UltraLuxeCasinoData at winnings level 2: its winnings quest VCasinoCompsUltraLuxe starts', label = "level 2 starts the winnings quest again after the Small Fry line stopped it" },
   { re = 'VMS18WhiteGloveFloorManagerREF says \[GREETING\] 0x001602FC ', label = "he comes again with the Big Winner comp at level 2" },
 ]
+order = [[
+  { re = 'slots: the reels stop on .*: nothing, net -1; .*\(level 2\)', label = "a round is lost at level 2" },
+  { re = 'casino: UltraLuxeCasinoData at winnings level 2: its winnings quest VCasinoCompsUltraLuxe starts', label = "the round won at level 2 starts the winnings quest again after the Small Fry line stopped it" },
+]]
 forbid = [
   { text = "panicked", label = "a panic" },
 ]

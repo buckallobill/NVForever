@@ -30,6 +30,7 @@ fn independent_sizes_use_actual_settings_write_reload_and_keep_other_settings() 
                 let path = self.0.join(file);
                 if path.is_file() { std::fs::remove_file(path).unwrap(); }
             }
+            std::fs::remove_dir_all(self.0.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
             std::fs::remove_dir(&self.0).unwrap();
         }
     }

@@ -530,31 +530,21 @@ fn newly_spawned_water_material_gets_current_sky_in_same_frame() {
 }
 
 #[test]
-fn lens_camera_and_hdr_emissive_restore_sync_with_underwater_fog_in_same_frame() {
+fn hdr_emissive_restores_with_underwater_fog_in_the_same_frame() {
     let (mut a, camera, _dir) = fog_setup();
     let mut screen = crate::imagespace::ScreenModifiers::default();
     let mut graded_hdr = fnv_world::imagespace::Hdr::default();
     graded_hdr.v[fnv_world::imagespace::HDR_EMISSIVE_MULT] = 2.0;
     screen.set_hdr_for_test(fnv_world::imagespace::Hdr::default(), graded_hdr);
-    a.insert_resource(screen)
-        .add_systems(
-            PostUpdate,
-            crate::scope_view::sync_lens_fog.after(crate::underwater::underwater_fog),
-        );
-    let lens = a
-        .world_mut()
-        .spawn((crate::scope_view::LensCamera, DistanceFog::default()))
-        .id();
+    a.insert_resource(screen);
 
     a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 50.0;
     a.update();
     let main_under = a.world().get::<DistanceFog>(camera).unwrap().clone();
-    let lens_under = a.world().get::<DistanceFog>(lens).unwrap().clone();
     assert!(matches!(
         main_under.falloff,
         bevy::pbr::FogFalloff::Linear { start: 7.0, end: 321.0 }
     ));
-    assert_falloff(&lens_under, &main_under);
 
     a.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = 200.0;
     a.update();
@@ -566,7 +556,6 @@ fn lens_camera_and_hdr_emissive_restore_sync_with_underwater_fog_in_same_frame()
         ..Default::default()
     };
     assert_falloff(a.world().get::<DistanceFog>(camera).unwrap(), &expected);
-    assert_falloff(a.world().get::<DistanceFog>(lens).unwrap(), &expected);
 }
 
 /// The ripples' and reflection's surface for a loaded cell: the distant one where there is
@@ -632,7 +621,6 @@ fn plugin_schedules_order_water_materials_and_auxiliary_camera_fog_handoffs() {
     let mut app = App::new();
     // Register consumers BEFORE producers so order comes strictly from schedule constraints.
     app.add_plugins((
-        crate::scope_view::ScopeViewPlugin,
         crate::extra_camera::ExtraCameraPlugin,
         crate::reflection::ReflectionPlugin,
         crate::ripples::RipplesPlugin,
@@ -653,7 +641,6 @@ fn plugin_schedules_order_water_materials_and_auxiliary_camera_fog_handoffs() {
     let p_at = |n: &str| p_names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {p_names:?}"));
     let fog = p_at("underwater::underwater_fog");
     assert!(fog < p_at("reflection::update_reflection"), "{p_names:?}");
-    assert!(fog < p_at("scope_view::sync_lens_fog"), "{p_names:?}");
     assert!(fog < p_at("extra_camera::sync"), "{p_names:?}");
 }
 

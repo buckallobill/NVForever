@@ -33,8 +33,9 @@
 //! **Hand-outs** are not rewards: the items a quest's or a dialogue line's result script
 //! gives the player along the way (Sunny Smiles' varmint rifle and its rounds, Ringo's
 //! Caravan deck) go to every player [design]. The ledger keeps
-//! them ([`RewardLedger::hand_out`], not caps), unless the same script took caps from the
-//! player (a purchase); each run of a result script is one batch, which names the quest
+//! them ([`RewardLedger::hand_out`], not caps), unless the same script took money from the
+//! player: caps, a faction's money or casino chips (a purchase, or an exchange at a casino's
+//! cashier, #10935); each run of a result script is one batch, which names the quest
 //! (and stage) whose script gave it ([`Gift`]). Quest items are hand-outs too [design: a
 //! guest on a fresh save gets every item the host's quests hand out]. A guest takes them with
 //! [`Game::take_coop_gift`]:
@@ -48,6 +49,8 @@
 //! - anything else, quest items included, only if it has none of it yet (no second rifle,
 //!   no second key).
 //!
+//! What a quest lent and takes back goes from the other players too (`crate::coop_loans`).
+//!
 //! A quest's own script (its GameMode and other blocks) and an object's script that
 //! names a quest hand out too (a fresh guest gets every
 //! quest item, also those a quest's script gives) [design]: [`RewardLedger::open_script`]
@@ -60,6 +63,7 @@
 //! and a run that takes anything from the player (an exchange such as Old World Blues'
 //! or Lonesome Road's book and junk chutes, a purchase) keeps its items the host's.
 
+use crate::coop_loans::{Loan, LoanNote};
 use crate::game::Game;
 use fnv_sim::FormId;
 use serde::{Deserialize, Serialize};
@@ -170,9 +174,14 @@ pub struct RewardLedger {
     paying: Option<FormId>,
     /// Gains a quest's result scripts gave, waiting for that quest's completion.
     held: Vec<HeldGain>,
-    /// Hand-outs of the result script running now: (item, count, quest, stage), the quest
-    /// and stage whose script gave it (a stage's script may set another quest's stage).
-    giving: Vec<(FormId, i32, Option<FormId>, Option<i32>)>,
+    /// Hand-outs of the result script running now.
+    giving: Vec<Given>,
+    /// Its `RemoveItem` calls on the player (`crate::coop_loans`).
+    taking: Vec<Loan>,
+    /// The run that ended last, until [`Game::coop_settle_run`] takes it.
+    closed: Option<ClosedRun>,
+    /// Loans to tell the guests of, each with the last batch of hand-outs before it.
+    loans: Vec<(u32, LoanNote)>,
     /// The quest stage whose result script runs now (`Game::set_stage`): (quest, stage).
     pub stage: Option<(FormId, i32)>,
     /// Hand-outs ready for the guests.
@@ -203,6 +212,9 @@ impl Default for RewardLedger {
             paying: None,
             held: Vec::new(),
             giving: Vec::new(),
+            taking: Vec::new(),
+            closed: None,
+            loans: Vec::new(),
             stage: None,
             gifts: Vec::new(),
             ended: Vec::new(),
@@ -221,7 +233,59 @@ struct ScriptRun {
     quest: Option<(FormId, Option<i32>)>,
     /// It took something from the player (an exchange, a purchase).
     took: bool,
-    giving: Vec<(FormId, i32)>,
+    giving: Vec<Given>,
+    /// Its `RemoveItem` calls on the player (`crate::coop_loans`).
+    taking: Vec<Loan>,
+}
+
+/// One item a running script gave the player.
+#[derive(Debug, Clone, Copy)]
+struct Given {
+    item: FormId,
+    count: i32,
+    /// The quest and stage whose script gave it (a stage's script may set another quest's
+    /// stage).
+    quest: Option<FormId>,
+    stage: Option<i32>,
+    /// The guest whose talk the host runs got it (`crate::coop_party`): its alone.
+    to: Option<u8>,
+}
+
+impl Given {
+    fn loan(&self) -> Loan {
+        Loan { item: self.item, count: self.count, quest: self.quest }
+    }
+}
+
+/// What a script run that ended did with the player's items (`crate::coop_loans`).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ClosedRun {
+    /// The last batch of hand-outs before this run's.
+    pub after: u32,
+    pub taken: Vec<Loan>,
+    /// Handed to every player.
+    pub shared: Vec<Loan>,
+    /// Given to the guest whose talk it was.
+    pub lent: Vec<Loan>,
+}
+
+/// What the host's scripts have for the guests, in order ([`RewardLedger::outgoing`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Outgoing {
+    Gift(Gift),
+    Loan(LoanNote),
+}
+
+/// Takes `count` of `item` out of `giving`, the newest first: a run that takes what it gave
+/// gave nothing. What is left to take.
+fn ungive(giving: &mut Vec<Given>, item: FormId, mut count: i32) -> i32 {
+    for g in giving.iter_mut().rev().filter(|g| g.item == item) {
+        let n = g.count.min(count);
+        g.count -= n;
+        count -= n;
+    }
+    giving.retain(|g| g.count > 0);
+    count
 }
 
 impl RewardLedger {
@@ -255,35 +319,97 @@ impl RewardLedger {
 
     /// A result script gave the player `count` of `item` (not caps).
     pub fn hand_out(&mut self, item: FormId, count: i32) {
-        if self.on && self.paying.is_none() && count > 0 {
+        self.hand_out_to(item, count, None);
+    }
+
+    /// [`Self::hand_out`], or with `to` a gain of that guest alone, whose talk the script
+    /// runs for.
+    pub(crate) fn hand_out_to(&mut self, item: FormId, count: i32, to: Option<u8>) {
+        if !self.on || count <= 0 {
+            return;
+        }
+        if self.paying.is_none() {
             if let Some(r) = self.scripted.as_mut() {
-                r.giving.push((item, count));
+                r.giving.push(Given { item, count, quest: None, stage: None, to });
             }
             return;
         }
-        if self.on && self.paying.is_some() && count > 0 {
-            // A stage's script may say another quest's line: that line's hand-outs name
-            // no stage.
-            let stage = self.stage.filter(|(q, _)| Some(*q) == self.paying).map(|(_, s)| s);
-            self.giving.push((item, count, self.paying, stage));
+        // A stage's script may say another quest's line: that line's hand-outs name
+        // no stage.
+        let stage = self.stage.filter(|(q, _)| Some(*q) == self.paying).map(|(_, s)| s);
+        self.giving.push(Given { item, count, quest: self.paying, stage, to });
+    }
+
+    /// Whether a script whose hand-outs count runs now.
+    pub(crate) fn running(&self) -> bool {
+        self.on && (self.paying.is_some() || self.scripted.is_some())
+    }
+
+    /// The running script asked the player for `count` of `item`.
+    pub(crate) fn take_back(&mut self, item: FormId, count: i32) {
+        let quest = self.paying;
+        let (giving, taking) = match (quest, self.scripted.as_mut()) {
+            (Some(_), _) => (&mut self.giving, &mut self.taking),
+            (None, Some(r)) => (&mut r.giving, &mut r.taking),
+            (None, None) => return,
+        };
+        let count = ungive(giving, item, count);
+        crate::coop_loans::lend(taking, Loan { item, count, quest });
+    }
+
+    /// The last run that ended, once.
+    pub(crate) fn take_closed(&mut self) -> Option<ClosedRun> {
+        self.closed.take()
+    }
+
+    /// A loan to tell the guests of, after batch `after`.
+    pub(crate) fn tell_loan(&mut self, after: u32, loan: Loan, lent: bool, who: u8) {
+        let id = self.next_award();
+        self.loans.push((after, LoanNote { id, loan, lent, who }));
+    }
+
+    /// The hand-outs and loans for the guests, in the order the scripts made them: what a
+    /// run takes back goes before what it gives.
+    pub fn outgoing(&mut self) -> Vec<Outgoing> {
+        let mut loans = std::mem::take(&mut self.loans).into_iter().peekable();
+        let mut out = Vec::new();
+        for g in std::mem::take(&mut self.gifts) {
+            while let Some((_, l)) = loans.next_if(|(after, _)| *after < g.batch) {
+                out.push(Outgoing::Loan(l));
+            }
+            out.push(Outgoing::Gift(g));
         }
+        out.extend(loans.map(|(_, l)| Outgoing::Loan(l)));
+        out
+    }
+
+    /// A run ended: `given` is one batch for the guests, but for what one guest got.
+    fn close_run(&mut self, taken: Vec<Loan>, given: Vec<Given>) -> usize {
+        if taken.is_empty() && given.is_empty() {
+            return 0;
+        }
+        let after = self.batch;
+        let (lent, shared): (Vec<Given>, Vec<Given>) = given.into_iter().partition(|g| g.to.is_some());
+        if !shared.is_empty() {
+            self.batch = self.batch.wrapping_add(1);
+        }
+        let batch = self.batch;
+        self.gifts.extend(shared.iter().map(|g| Gift { batch, item: g.item, count: g.count, quest: g.quest, stage: g.stage }));
+        let n = shared.len();
+        let loans = |g: Vec<Given>| g.iter().map(Given::loan).collect();
+        self.closed = Some(ClosedRun { after, taken, shared: loans(shared), lent: loans(lent) });
+        n
     }
 
     /// The result script that ran ended: its hand-outs become one batch for the guests,
-    /// unless it took caps from the player (`bought`: a purchase is the buyer's).
+    /// unless it took money from the player (`bought`: a purchase is the buyer's).
     pub fn handed_out(&mut self, bought: bool) -> usize {
-        if self.giving.is_empty() {
-            return 0;
-        }
-        let given = std::mem::take(&mut self.giving);
+        let mut given = std::mem::take(&mut self.giving);
+        let taken = std::mem::take(&mut self.taking);
         if bought {
-            return 0;
+            given.clear();
         }
-        self.batch = self.batch.wrapping_add(1);
-        let n = given.len();
-        let batch = self.batch;
-        self.gifts.extend(given.into_iter().map(|(item, count, quest, stage)| Gift { batch, item, count, quest, stage }));
-        n
+        self.close_run(taken, given)
     }
 
     /// A quest's or an object's script starts running outside any result script, for
@@ -323,7 +449,7 @@ impl RewardLedger {
     /// (`crate::coop_quest_tools::Supply`).
     pub fn not_handed_out(&mut self, items: &std::collections::BTreeSet<FormId>) {
         if let Some(r) = self.scripted.as_mut() {
-            r.giving.retain(|(item, _)| !items.contains(item));
+            r.giving.retain(|g| !items.contains(&g.item));
         }
     }
 
@@ -331,12 +457,13 @@ impl RewardLedger {
     /// for the guests if it is for a quest and took nothing from the player. The count.
     pub fn close_script(&mut self) -> usize {
         let Some(r) = self.scripted.take() else { return 0 };
-        let Some((quest, stage)) = r.quest.filter(|_| !r.took && !r.giving.is_empty()) else { return 0 };
-        self.batch = self.batch.wrapping_add(1);
-        let batch = self.batch;
-        let n = r.giving.len();
-        self.gifts.extend(r.giving.into_iter().map(|(item, count)| Gift { batch, item, count, quest: Some(quest), stage }));
-        n
+        let quest = r.quest.map(|(q, _)| q);
+        let taken = r.taking.into_iter().map(|l| Loan { quest, ..l }).collect();
+        let given = match r.quest {
+            Some((_, stage)) if !r.took => r.giving.into_iter().map(|g| Given { quest, stage, ..g }).collect(),
+            _ => Vec::new(),
+        };
+        self.close_run(taken, given)
     }
 
     /// A result script of `quest` starts running (`Some`), or the one that ran before it
@@ -355,10 +482,17 @@ impl RewardLedger {
     /// last [`BEFORE`] frames (held for another quest or not: a result script may pay,
     /// move one quest on and complete another), and those of the next [`AFTER`].
     pub fn completed(&mut self, frame: u64, quest: FormId) {
+        if self.on {
+            self.ended.push((quest, false));
+        }
+        self.completion_gains(frame, quest);
+    }
+
+    /// A reversible completion still shares what its script gave the player.
+    pub(crate) fn completion_gains(&mut self, frame: u64, quest: FormId) {
         if !self.on {
             return;
         }
-        self.ended.push((quest, false));
         let mut r = QuestReward { quest, award: self.next_award(), xp: 0.0, caps: 0 };
         self.held.retain(|h| {
             let mine = h.quest == quest || h.frame.saturating_add(BEFORE) >= frame;
@@ -551,7 +685,7 @@ struct Paid {
 /// Finished awards remembered at most, the first finished forgotten first: as many as a
 /// host's stream can bring before a catch-up repeats them (nvf-coop `rel::MAX_UNACKED`)
 /// [design].
-const AWARDS_MAX: usize = 4096;
+pub(crate) const AWARDS_MAX: usize = 4096;
 
 /// What a co-op guest's character was paid of the awards its hosts numbered
 /// ([`QuestReward::award`], #8652). Not by the host's quest stage: story pages travel apart
@@ -582,6 +716,20 @@ impl CoopAwards {
 }
 
 impl Game<'_> {
+    /// The money the player carries: caps, faction money and casino chips, each with its
+    /// count.
+    pub(crate) fn coop_money(&self) -> Vec<(FormId, i32)> {
+        let Some(inv) = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref()) else { return Vec::new() };
+        let money = |item: FormId| item == CAPS || self.world.forms.item(item).is_some_and(|i| matches!(i.kind, fnv_sim::forms::ItemKind::CaravanMoney | fnv_sim::forms::ItemKind::CasinoChip));
+        inv.iter().filter(|(item, _)| money(*item)).collect()
+    }
+
+    /// Whether the player has less of any money than in `before` ([`Self::coop_money`]).
+    pub(crate) fn coop_paid(&self, before: &[(FormId, i32)]) -> bool {
+        let inv = self.world.peek(FormId::PLAYER_REF).and_then(|s| s.inventory.as_ref());
+        before.iter().any(|(item, n)| inv.map_or(0, |i| i.count(*item)) < *n)
+    }
+
     /// Whether this guest leaves out the host's completion reward of `quest`: its own game
     /// completed it already and [`REPEAT_DONE_REWARDS`] is off. Script XP no completion
     /// claimed ([`SCRIPT_XP`]) names no quest and is always taken.
@@ -737,13 +885,19 @@ impl Game<'_> {
         // varmint rifle on the host): handed out too, it is this player's to keep.
         // An add-on checkpoint's gear stays that checkpoint's until the way out: what the
         // host's story takes off inside (the collar) goes from here too.
+        let mut worn_first = false;
         if let Some(lent) = self.coop_story_gear.get_mut(&item).filter(|l| **l) {
             *lent = false;
+            worn_first = true;
             if let Some(c) = held_in {
                 self.coop_checkpoint_gear.entry(c).or_default().push((item, 1));
             }
         }
         if !give {
+            // The copy it wears is the hand-out: the quest may take it back.
+            if worn_first {
+                self.coop_note_loan(0, Loan { item, count: 1, quest: gift.quest });
+            }
             return Ok(0);
         }
         // A card joins the collection as its script's AddCardToPlayer does on the host;
@@ -775,6 +929,7 @@ impl Game<'_> {
         let added = self.world.add_item(FormId::PLAYER_REF, item, n).map_err(|e| e.to_string())?;
         for (item, count) in added {
             record(&mut self.coop_story, item, count, crate::coop_story::HandOutKind::Item);
+            self.coop_note_loan(0, Loan { item, count, quest: gift.quest });
             self.emit(crate::trace::EventKind::ItemAdded { to: FormId::PLAYER_REF, item, count, silent: false });
         }
         if let Some(c) = held_in {
@@ -803,6 +958,34 @@ pub fn gift_given(kind: Option<fnv_sim::forms::ItemKind>, had_cards: Option<bool
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What a run takes back goes to the guests before what it, or a later run, gives, and
+    /// after what earlier runs gave.
+    #[test]
+    fn loans_and_hand_outs_go_out_in_the_order_of_their_runs() {
+        let mut l = ledger();
+        let give = |l: &mut RewardLedger, item| {
+            l.hand_out(FormId(item), 1);
+        };
+        l.paying(Some(Q1));
+        give(&mut l, 1);
+        assert_eq!(l.handed_out(false), 1);
+        assert_eq!(l.take_closed().map(|r| (r.after, r.shared.len())), Some((0, 1)));
+        // This run takes 1 back and gives 2; what it gave and took itself is neither.
+        l.take_back(FormId(1), 1);
+        give(&mut l, 2);
+        give(&mut l, 3);
+        l.take_back(FormId(3), 1);
+        assert_eq!(l.handed_out(false), 1);
+        let run = l.take_closed().unwrap();
+        let loan = Loan { item: FormId(1), count: 1, quest: Some(Q1) };
+        assert_eq!((run.after, &run.taken), (1, &vec![loan]));
+        l.tell_loan(run.after, loan, false, 0);
+        l.tell_loan(2, loan, false, 0);
+        let order: Vec<Option<u32>> = l.outgoing().into_iter().map(|o| if let Outgoing::Gift(g) = o { Some(g.item.0) } else { None }).collect();
+        assert_eq!(order, vec![Some(1), None, Some(2), None]);
+        assert!(l.outgoing().is_empty() && l.take_closed().is_none());
+    }
 
     const Q1: FormId = FormId(0x0010_4C1D);
     const Q2: FormId = FormId(0x0010_4C1E);

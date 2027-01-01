@@ -1230,18 +1230,18 @@ impl Game<'_> {
     /// Very Aggressive enemy lying knocked down. Never a teammate, a fixture, a
     /// combat-disabled actor or another player's actor.
     pub fn attacks_player_on_sight(&mut self, actor: FormId) -> bool {
-        self.on_sight_rule(actor).is_some()
+        self.on_sight_rule(actor, FormId::PLAYER_REF).is_some()
     }
 
     /// [`Game::attacks_player_on_sight`]'s Aggression and relation, when they make
-    /// `actor` attack the player on sight.
-    pub(crate) fn on_sight_rule(&mut self, actor: FormId) -> Option<(i64, i64)> {
+    /// `actor` attack the target player on sight, accounting for that player's disguise.
+    pub(crate) fn on_sight_rule(&mut self, actor: FormId, target: FormId) -> Option<(i64, i64)> {
         let player = FormId::PLAYER_REF;
         if actor == player || self.is_coop_actor(actor) || self.has_teammate_flag(actor) || self.is_fixture(actor) || self.combat_disabled(actor) {
             return None;
         }
         let of_actor = self.aggression_kept(actor);
-        match self.by_aggression(actor, player, &|r| (r == actor).then_some(of_actor), None) {
+        match self.by_aggression(actor, player, &|r| (r == actor).then_some(of_actor), self.standing_lens(target)) {
             Some(Hostile::Aggression { aggression, relation }) => Some((aggression, relation)),
             _ => None,
         }
@@ -2776,14 +2776,28 @@ impl Game<'_> {
     /// alike; a Sorrow in it alone took up a White Leg's fight against the player
     /// (observed: fnvtool esm decode, a run of 2026-12-18)].
     pub fn kin_takes_no_side(&self, a: FormId, b: FormId) -> bool {
-        if !self.kin(a, b) {
+        // `Game::kin`'s own exceptions, then each actor's facts once, as the round keeps them
+        // while it keeps its hostility (`Game::kin_in_round`), else worked out here.
+        if a == b || self.as_player(a) == FormId::PLAYER_REF || self.as_player(b) == FormId::PLAYER_REF {
             return false;
         }
-        let (fa, fb) = (self.kin_facts(a), self.kin_facts(b));
-        if (fa.base.is_some() && fa.base == fb.base) || fa.fights == fb.fights {
-            return false;
+        let kept = self.detection_round.as_ref().filter(|r| r.hostile.is_some()).map(|r| (r.kin.get(&a), r.kin.get(&b)));
+        match kept {
+            Some((Some(fa), Some(fb))) => self.no_side_with(a, b, fa, fb),
+            _ => self.no_side_with(a, b, &self.kin_facts(a), &self.kin_facts(b)),
         }
-        fa.factions.iter().filter(|f| fb.factions.contains(f)).all(|f| self.data.divided_faction(*f))
+    }
+
+    /// [`Game::kin_takes_no_side`] from both actors' facts. All of it only reads, so the
+    /// order of the questions is free: whether just one of the two has a faction that names
+    /// reactions costs nothing and says no for most pairs (allies in a battle are usually
+    /// both of a faction with enemies); whether they are kin at all compares every faction
+    /// of the one with every faction of the other, both ways, and comes last.
+    fn no_side_with(&self, a: FormId, b: FormId, fa: &KinFacts, fb: &KinFacts) -> bool {
+        fa.fights != fb.fights
+            && !(fa.base.is_some() && fa.base == fb.base)
+            && fa.factions.iter().filter(|f| fb.factions.contains(f)).all(|f| self.data.divided_faction(*f))
+            && self.kin_with(a, b, fa, fb)
     }
 
     fn kin_with(&self, a: FormId, b: FormId, fa: &KinFacts, fb: &KinFacts) -> bool {
@@ -3081,13 +3095,14 @@ impl Game<'_> {
 
     /// A departed stand-in can neither be detected nor raise a deferred alarm.
     pub fn forget_guest_detection(&mut self, guest: FormId) {
+        self.coop_standing.exposed.retain(|&(actor, _), _| actor != guest);
         self.awareness.found_out.retain(|&(_, of)| of != guest);
         self.provocations.held_alarms.retain(|&(_, of)| of != guest);
     }
 
     /// Whether a StartCombat set `actor` on `player`: the player, or a guest's stand-in,
     /// which an order on the player covers too (`Game::hostility`).
-    fn ordered_against(&self, actor: FormId, player: FormId) -> bool {
+    pub(crate) fn ordered_against(&self, actor: FormId, player: FormId) -> bool {
         self.awareness.forced.contains(&(actor, player)) || (self.is_coop_actor(player) && self.awareness.forced.contains(&(actor, FormId::PLAYER_REF)))
     }
 

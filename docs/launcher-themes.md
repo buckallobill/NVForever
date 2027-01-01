@@ -1,6 +1,6 @@
 # Make your own launcher look
 
-The launcher comes with three themes and three styles, and lets you make your own themes. Nothing here changes the game
+The launcher comes with three themes and four styles, and lets you make your own themes. Nothing here changes the game
 itself: its menus keep their own colours.
 
 ## The built-in themes
@@ -21,13 +21,14 @@ The built-in themes never change: your own themes are copies.
 
 [design: `docs/design/launcher-custom-themes.md` "Phase 4", #6949] A theme is colours. A style is a look:
 metal, enamel, neon, frames and icons. **Styles** in the theme
-dropdown offers three by the artist Certified Unlucky:
+dropdown offers four by the artist Certified Unlucky:
 
 - **Riveted Metal**: rusty riveted plates and a dark screen in a metal frame.
 - **Atomic Radio**: teal and cream enamel, chrome lines and glowing tubes.
 - **Desert Dusk**: teal rust, neon and the desert at dusk behind the page.
+- **Roman Crimson**: crimson marble, fluted columns, aged bronze and a worn mosaic behind the page.
 
-Tick one to turn it on and click it again to turn it off. None is on until you pick one. All three were
+Tick one to turn it on and click it again to turn it off. None is on until you pick one. All four were
 made to match **Mojave amber** and work with every theme, your own too: theme and style meet half way. The
 style's lines and icons take on your theme's accent, and your theme's colours lean a little to the style
 while it is on. Glowing tubes, bulbs and neon signs keep their own colours. Your theme itself is not changed:

@@ -194,6 +194,33 @@ const GROUND_NORMAL_Z: f32 = 0.7;
 /// Surfaces a rolling grenade slides along in one step at most [design].
 const MAX_SLIDES: u32 = 4;
 
+/// The share of a speed a contact keeps, from a value the load order gives: from none to
+/// all of it, and none for one that is no number [design: a contact never adds speed]. A
+/// mod may set `fGrenadeRestitution` far below 0 [observed: -1000 in the GMST record of the
+/// mod Vanilla SWEEP's plugin, its bytes read with a small script of ours], perhaps meaning
+/// no bounce at all [hypothesis]; taken as it is, every contact drove the grenade into the
+/// ground faster than it came.
+pub fn speed_share(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+/// How many times faster than in the base game a roll loses its speed under the
+/// `fGrenadeFriction` the load order gives: 1 at its own 5, and for a value that is no number;
+/// none below 0. Vanilla SWEEP.esp sets 2000 beside a restitution of -1000 [observed: a direct
+/// read of the GMSTs], meant to keep a grenade where it lands [hypothesis]. That the loss
+/// grows in proportion is [design].
+pub fn friction_scale(v: f32) -> f32 {
+    if v.is_finite() {
+        v.max(0.0) / crate::tuning::GRENADE_FRICTION
+    } else {
+        1.0
+    }
+}
+
 impl Projectile {
     /// Its speed times `mult` (a mod's "Increase Projectile Speed"); a hitscan projectile is
     /// unaffected ("Requires a Projectile with the Hitscan box unticked" [documented: GECK
@@ -238,7 +265,7 @@ impl Projectile {
             // name; taken as the share of speed kept, it was 1.0 for the frag grenade and
             // the frag mine and they bounced at full speed until their fuse ran out or for
             // ever, so a thrown mine never came to rest].
-            bounce: t.default_bounce * if p.bouncy_mult > 0.0 { p.bouncy_mult } else { 1.0 },
+            bounce: speed_share(t.default_bounce * if p.bouncy_mult > 0.0 { p.bouncy_mult } else { 1.0 }),
             landed: false,
             alive: true,
             mine,
@@ -248,9 +275,9 @@ impl Projectile {
             first_contact: None,
             rolls,
             rolling: false,
-            restitution: t.grenade_restitution,
-            roll_keep: t.grenade_roll_keep,
-            roll_friction: t.grenade_roll_friction,
+            restitution: speed_share(t.grenade_restitution),
+            roll_keep: speed_share(t.grenade_roll_keep),
+            roll_friction: t.grenade_roll_friction * friction_scale(t.grenade_friction),
         }
     }
 

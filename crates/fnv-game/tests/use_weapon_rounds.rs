@@ -17,6 +17,8 @@ use fnv_sim::{FormId, FormStore, RefTable, SimConfig, World};
 
 const CELL_ID: FormId = FormId(0x200);
 const STAT_BASE: u32 = 0x810;
+/// The race of the actor aimed at.
+const TARGET_RACE: u32 = 0x820;
 /// The practice target (a placed STAT) and the one actor a package aims at.
 const TARGET_OBJ: FormId = FormId(0x320);
 const TARGET_NPC: FormId = FormId(0x321);
@@ -25,10 +27,13 @@ const TARGET_NPC: FormId = FormId(0x321);
 const P_RANGE: u32 = 0x900;
 const P_DAILY: u32 = 0x901;
 const P_AT_ACTOR: u32 = 0x902;
+/// As the last, but Always Hit and with damage: a scripted kill.
+const P_KILL: u32 = 0x903;
 /// One shooter per package, each of its own base.
 const SHOOTER_RANGE: FormId = FormId(0x300);
 const SHOOTER_DAILY: FormId = FormId(0x301);
 const SHOOTER_AT_ACTOR: FormId = FormId(0x302);
+const SHOOTER_KILL: FormId = FormId(0x303);
 
 struct Fixture {
     data: GameData,
@@ -38,9 +43,10 @@ struct Fixture {
 
 /// A Use Weapon package (PKDT type 16): target 1 the object type 23 ("Weapons: None",
 /// as the Citadel's practice packages), target 2 `target`, PKW3 Volley Fire with
-/// Number of Bursts 1 of 2 shots, Do No Damage (xEdit PACK PKW3 field order).
-fn use_weapon_pack(id: u32, general: u32, target: FormId) -> Vec<u8> {
-    let pkw3 = [&0x0000_0100u32.to_le_bytes()[..], &[1, 0], &1u16.to_le_bytes(), &2u16.to_le_bytes(), &2u16.to_le_bytes(), &0.5f32.to_le_bytes(), &0.5f32.to_le_bytes(), &[0; 4]].concat();
+/// Number of Bursts 1 of 2 shots and the behaviour flags `behaviour` (bit 0 Always Hit, bit
+/// 8 Do No Damage; xEdit PACK PKW3 field order).
+fn use_weapon_pack(id: u32, general: u32, target: FormId, behaviour: u32) -> Vec<u8> {
+    let pkw3 = [&behaviour.to_le_bytes()[..], &[1, 0], &1u16.to_le_bytes(), &2u16.to_le_bytes(), &2u16.to_le_bytes(), &0.5f32.to_le_bytes(), &0.5f32.to_le_bytes(), &[0; 4]].concat();
     record(
         b"PACK",
         0,
@@ -61,6 +67,9 @@ fn fixture() -> Fixture {
     let npc = |id: u32, edid: &str, package: Option<u32>| {
         let mut subs = vec![sub(b"EDID", z(edid))];
         subs.extend(package.map(|p| sub(b"PKID", p.to_le_bytes().to_vec())));
+        if id == 0x803 {
+            subs.push(sub(b"RNAM", TARGET_RACE.to_le_bytes().to_vec()));
+        }
         record(b"NPC_", 0, id, &subs)
     };
     let placed = |sig: &[u8; 4], id: FormId, base: u32| record(sig, 0, id.0, &[sub(b"NAME", u32s(&[base])), sub(b"DATA", vec![0; 24])]);
@@ -69,6 +78,7 @@ fn fixture() -> Fixture {
         placed(b"ACHR", SHOOTER_RANGE, 0x800),
         placed(b"ACHR", SHOOTER_DAILY, 0x801),
         placed(b"ACHR", SHOOTER_AT_ACTOR, 0x802),
+        placed(b"ACHR", SHOOTER_KILL, 0x804),
         placed(b"ACHR", TARGET_NPC, 0x803),
         placed(b"REFR", TARGET_OBJ, STAT_BASE),
     ]
@@ -78,9 +88,9 @@ fn fixture() -> Fixture {
         top(b"STAT", &record(b"STAT", 0, STAT_BASE, &[sub(b"EDID", z("TestPracticeTarget"))])),
         top(
             b"NPC_",
-            &[player, npc(0x800, "TestInitiateRange", Some(P_RANGE)), npc(0x801, "TestInitiateDaily", Some(P_DAILY)), npc(0x802, "TestInitiateAtActor", Some(P_AT_ACTOR)), npc(0x803, "TestPartner", None)].concat(),
+            &[player, npc(0x800, "TestInitiateRange", Some(P_RANGE)), npc(0x801, "TestInitiateDaily", Some(P_DAILY)), npc(0x802, "TestInitiateAtActor", Some(P_AT_ACTOR)), npc(0x803, "TestPartner", None), npc(0x804, "TestExecutioner", Some(P_KILL))].concat(),
         ),
-        top(b"PACK", &[use_weapon_pack(P_RANGE, 0, TARGET_OBJ), use_weapon_pack(P_DAILY, flags::ONCE_PER_DAY, TARGET_OBJ), use_weapon_pack(P_AT_ACTOR, 0, TARGET_NPC)].concat()),
+        top(b"PACK", &[use_weapon_pack(P_RANGE, 0, TARGET_OBJ, 0x100), use_weapon_pack(P_DAILY, flags::ONCE_PER_DAY, TARGET_OBJ, 0x100), use_weapon_pack(P_AT_ACTOR, 0, TARGET_NPC, 0x100), use_weapon_pack(P_KILL, 0, TARGET_NPC, 1)].concat()),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, group(CELL_ID.0.to_le_bytes(), 6, &group(CELL_ID.0.to_le_bytes(), 9, &children))].concat()))),
     ]
     .concat();
@@ -166,6 +176,52 @@ fn a_spent_package_at_an_actor_once_per_day_or_at_a_target_gone_stays_done() {
     assert_eq!(g.update_package(SHOOTER_RANGE), Some(FormId(P_RANGE)));
     assert!(g.extra[&SHOOTER_RANGE].package_goal_met);
     assert!(!g.take_ai_reset(SHOOTER_RANGE));
+}
+
+/// #10965: a scripted kill (Always Hit, with damage) whose volleys left its target alive
+/// fires on at the next choice, from where it stands and without beginning afresh, until the
+/// target is dead; not at one no shot kills: a ghost or an essential actor.
+#[test]
+fn a_spent_scripted_kill_fires_on_while_its_target_lives() {
+    let f = fixture();
+    let mut g = game(&f);
+    spend_a_round(&mut g, SHOOTER_KILL, P_KILL);
+    let spent = g.weapon_use(SHOOTER_KILL).unwrap().seq;
+    g.extra.entry(TARGET_NPC).or_default().ghost = true;
+    assert_eq!(g.update_package(SHOOTER_KILL), Some(FormId(P_KILL)));
+    assert!(g.weapon_use(SHOOTER_KILL).unwrap().done, "not at a ghost");
+    g.extra.entry(TARGET_NPC).or_default().ghost = false;
+    g.extra.entry(TARGET_NPC).or_default().essential = Some(true);
+    assert_eq!(g.update_package(SHOOTER_KILL), Some(FormId(P_KILL)));
+    assert!(g.weapon_use(SHOOTER_KILL).unwrap().done, "not at an essential actor: knocked out, never dead");
+    g.extra.entry(TARGET_NPC).or_default().essential = None;
+    for _ in 0..2 {
+        assert_eq!(g.update_package(SHOOTER_KILL), Some(FormId(P_KILL)));
+        let w = g.weapon_use(SHOOTER_KILL).unwrap();
+        assert!(!w.done && w.in_place && w.fired == 0 && w.seq > spent, "its volleys again, from where it stands");
+        assert!(g.extra[&SHOOTER_KILL].package_goal_met, "its goal stays met: no script of it runs again");
+        assert!(!g.take_ai_reset(SHOOTER_KILL), "not taken up anew");
+        for _ in 0..2 {
+            if g.weapon_uses.get_mut(&SHOOTER_KILL).unwrap().shot(0.0) == After::Done {
+                g.end_weapon_use(SHOOTER_KILL);
+            }
+        }
+    }
+    g.extra.entry(TARGET_NPC).or_default().dead = true;
+    assert_eq!(g.update_package(SHOOTER_KILL), Some(FormId(P_KILL)));
+    assert!(g.weapon_use(SHOOTER_KILL).unwrap().done, "its target is dead");
+}
+
+/// The same at a child, whom no shot hurts either: its one volley stays the only one.
+#[test]
+fn a_spent_scripted_kill_does_not_go_on_at_a_child() {
+    let mut f = fixture();
+    f.data.child_races.insert(FormId(TARGET_RACE));
+    let mut g = game(&f);
+    assert!(g.is_immune(TARGET_NPC));
+    spend_a_round(&mut g, SHOOTER_KILL, P_KILL);
+    assert_eq!(g.update_package(SHOOTER_KILL), Some(FormId(P_KILL)));
+    assert!(g.weapon_use(SHOOTER_KILL).unwrap().done);
 }
 
 #[test]

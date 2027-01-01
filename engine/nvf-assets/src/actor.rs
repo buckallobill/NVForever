@@ -512,6 +512,13 @@ fn fetch(data: &GameData, path: &str) -> Fetched {
 }
 
 impl ActorParts {
+    /// Supply an authored clip to downstream tests without reading a KF file.
+    #[cfg(feature = "test-support")]
+    #[doc(hidden)]
+    pub fn insert_test_clip(&mut self, path: &str, clip: Clip) {
+        self.clips.insert(fnv_vfs::normalize(path), Some(Arc::new(clip)));
+    }
+
     /// Take in what worker threads finished: parts prepared (their assets into `models`'
     /// stores, the part into the cache) and skeletons read; drop skeletons nobody took in
     /// time. The number taken in.
@@ -1956,7 +1963,8 @@ pub fn drop_missing_skin_bones(
 /// and k > 0 a severed piece, and `side[j]` is the side joint j lies on. Every triangle
 /// gets vertices of its own whose weights on joints of other sides are dropped and the
 /// rest scaled back up to 1; a vertex left with no weight on its side is carried whole by
-/// `fallback[k]`, or keeps its weights when there is none. For the body, a vertex carried
+/// `fallback[k]`, or by the shape's first joint of that side when there is none (#10964: it
+/// kept its weights, and stretched). For the body, a vertex carried
 /// only by pieces goes to `above[s]`, the body's joint above the cut of the piece `s`
 /// carrying most of it, else to `fallback[0]` (a torso cap weighted to the gone limb's
 /// own bones stays at the cut it covers). So no triangle is stretched between a piece and
@@ -1999,6 +2007,7 @@ pub fn sever_mesh(cpu: &Mesh, groups: &[(u8, Vec<u32>)], side: &[u8], fallback: 
         let carrier = |s: usize| (0..4).filter(|&c| side_of(orig[c]) as usize == s).map(|c| w[c]).sum::<f32>();
         let body_above = || (1..above.len()).filter(|&s| carrier(s) > 0.0).max_by(|&a, &b| carrier(a).total_cmp(&carrier(b))).and_then(|s| above[s]);
         let to = if k == 0 { body_above().or(fallback.first().copied().flatten()) } else { fallback.get(k as usize).copied().flatten() };
+        let to = to.or_else(|| side.iter().position(|&s| s == k).map(|j| j as u16));
         if sum > 1e-4 {
             *w = kept.map(|x| x / sum);
         } else if let Some(f) = to {
@@ -2280,7 +2289,7 @@ mod tests {
         let mut blend = NifMaterial::default();
         blend.base.alpha_mode = AlphaMode::Blend;
         let image = Handle::<Image>::default();
-        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false });
+        blend.extension.solid_core = Some(crate::nif_material::SolidCoreSource { texture: "textures\\armor\\a.dds".into(), image: image.id(), animated: false, shiny: false });
         blend.base.base_color_texture = Some(image);
         let (a, b) = (materials.add(blend.clone()), materials.add(blend));
         let first = shared_core(&mut cores, &mut materials, &a, SolidTexels::Whole).expect("a core");
@@ -2586,6 +2595,40 @@ mod tests {
         assert_eq!((j[3], w[3]), ([0, 1, 0, 0], [0.0, 1.0, 0.0, 0.0]));
         assert_eq!((j[4], w[4]), ([1, 2, 0, 0], [0.6, 0.4, 0.0, 0.0]));
         assert_eq!((j[5], w[5]), ([1, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+    }
+
+    /// #10964: no triangle of a cut mesh is held by joints of both the body and a piece,
+    /// whatever joints the caller could name to carry a vertex: with a joint above the cut
+    /// or none, with anchors or none.
+    #[test]
+    fn no_triangle_of_a_cut_mesh_is_held_by_both_sides() {
+        // Joints: 0 a collar bone and 1 the chest (body), 2 the neck and 3 the head (piece
+        // 1). Every pair of joints holds one vertex, half and half, and each triangle takes
+        // three vertices in a row, to the body and to the piece alike.
+        let pairs: Vec<[u16; 4]> = (0..4).flat_map(|a| (0..4).map(move |b| [a, b, 0, 0])).collect();
+        let n = pairs.len() as u32;
+        let mut m = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+        m.insert_attribute(Mesh::ATTRIBUTE_POSITION, vec![[0.0f32; 3]; pairs.len()]);
+        m.insert_attribute(Mesh::ATTRIBUTE_JOINT_INDEX, VertexAttributeValues::Uint16x4(pairs));
+        m.insert_attribute(Mesh::ATTRIBUTE_JOINT_WEIGHT, vec![[0.5f32, 0.5, 0.0, 0.0]; n as usize]);
+        let tris: Vec<u32> = (0..n - 2).flat_map(|k| [k, k + 1, k + 2]).collect();
+        let side = [0, 0, 1, 1];
+        for fallback in [[Some(1), Some(2)], [None, None]] {
+            for above in [vec![None, Some(1)], vec![None, None], vec![]] {
+                for anchors in [vec![None, None, Some(4), Some(5)], vec![]] {
+                    let out = sever_mesh(&m, &[(0, tris.clone()), (1, tris.clone())], &side, &fallback, &above, &anchors);
+                    let (j, w) = skin_weights(&out).unwrap();
+                    for v in 0..out.count_vertices() {
+                        let piece = v >= tris.len();
+                        for c in (0..4).filter(|&c| w[v][c] > 0.0) {
+                            let held_by_piece = side.get(j[v][c] as usize) == Some(&1);
+                            assert_eq!(held_by_piece, piece, "vertex {v}: joints {:?} weights {:?} (fallback {fallback:?}, above {above:?}, anchors {anchors:?})", j[v], w[v]);
+                        }
+                        assert!((w[v].iter().sum::<f32>() - 1.0).abs() < 1e-5);
+                    }
+                }
+            }
+        }
     }
 
     /// A part's tangents (read from its file, `crate::tangents`, since they are given

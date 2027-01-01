@@ -18,6 +18,13 @@ the crosshair. The game does not stop for it.
 | Wait (T) | opens the full container or pickpocket menu, as Activate would without Quick Loot |
 | mouse wheel | moves the selection (up moves it up) |
 
+The keys are the player's own bindings. A press that takes never opens the menu too, on any
+key: only the next press, on the emptied container, does. With Activate moved off E the
+container and pickpocket menus also close on the player's Activate key, as they do on E and
+Tab [design, #10963], so a press too many opens and closes the menu as it does by default. A
+key those menus use themselves (W, A, S, D, R, Space, Enter, the arrows and the like) keeps
+its use there, and with a controller B closes them (`menu.rs::activate_closes`).
+
 Empty containers, bodies and pockets are not shown in Quick Loot; they fall back to the
 native crosshair prompt (`[Empty]` on containers and bodies via `activate::holds_nothing`;
 pockets show the plain pickpocket prompt without `[Empty]`), so Activate still opens an
@@ -83,7 +90,9 @@ Fallout 3's `VendorMerchantContainerScript` fills a vendor trunk only once its l
 so the full menu opens it, lid first. A perk's activate choices on a body (Cannibal and the like) are
 not offered by E or R; T's full menu path offers them as before. Not under the weapon wheel, VATS, the character
 creator, a kill camera, an idle that holds the camera, or a script's DisablePlayerControls
-(movement or rollover text). Not while the HUD is hidden (its keys then do what they always do).
+(movement or rollover text). Not while the Hide HUD key hides a part of the HUD (its keys then do what they always do); with
+none of the key's four parts chosen it hides nothing and the list shows, after a load under
+Hidden After Loading too (#11172).
 Not while a scripted HUD quick-loot mod is active (`quick_loot::mod_quick_loot_active` [design]):
 for Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` / `menus/prefabs/JLM/JLM.xml`,
 injected into `HUDMainMenu/JLM`; no DLL or source consulted), NVForever suppresses its own list

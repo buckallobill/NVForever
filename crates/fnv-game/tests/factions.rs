@@ -775,6 +775,77 @@ fn allies_join_the_same_fights_with_the_rounds_kept_facts_and_without() {
     assert!(joins > 1000 && cowards > 100 && dangers > 10, "too little happened: {joins} joins, {cowards} cowards, {dangers} dangers");
 }
 
+/// Who takes no side for whom (`Game::kin_takes_no_side`) is the same from the facts a
+/// detection round keeps, after the round dropped them and outside a round: every two of the
+/// fixture's actors, with random factions given to them. It is what it is defined as: kin that
+/// share no base, of whom just one has a faction that names reactions, by divided factions only.
+#[test]
+fn kin_take_no_side_alike_from_kept_facts_and_fresh_ones() {
+    const ACTORS: [u32; 16] = [
+        LEADER_REF, MEMBER_REF, SECOND_REF, OWN_REF, SPAWN_REF, SPAWN_HIGH_REF, LIST_REF, HELPER_REF, BANDIT_REF, WATCHMAN_REF, LOAFER_REF, GANGER_A_REF, GANGER_B_REF, COWARD_REF, LURKER_REF,
+        HOUND_REF,
+    ];
+    let f = fixture();
+    let (mut without, mut kin) = (0, 0);
+    for seed in 0..100u64 {
+        let mut state = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
+        let mut below = |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 16) % n
+        };
+        let mut g = game(&f);
+        only_near(&mut g, &ACTORS);
+        for r in ACTORS {
+            if below(3) == 0 {
+                let faction = [RAIDERS, RATS, IDLERS, IDLERS, GANG_A, GANG_B, HOUNDS][below(7) as usize];
+                call(&mut g, ADD_TO_FACTION, r, &[form(faction), ArgValue::Value(Value::Num(0.0))]);
+            }
+        }
+        let everyone: Vec<FormId> = ACTORS.iter().map(|r| FormId(*r)).chain([FormId::PLAYER_REF]).collect();
+        let pairs: Vec<(FormId, FormId)> = everyone.iter().flat_map(|a| everyone.iter().map(move |b| (*a, *b))).collect();
+        let no_side = |g: &Game| -> Vec<bool> { pairs.iter().map(|&(a, b)| g.kin_takes_no_side(a, b)).collect() };
+        let outside = no_side(&g);
+        g.begin_detection_round();
+        g.prepare_round_hostility(&everyone);
+        let kept = no_side(&g);
+        g.end_detection_hostility();
+        assert_eq!(kept, no_side(&g), "seed {seed}: after the round dropped its facts");
+        g.end_detection_round();
+        assert_eq!(kept, outside, "seed {seed}: outside a round");
+        for (&(a, b), &no) in pairs.iter().zip(&kept) {
+            assert_eq!(no, g.kin_takes_no_side(b, a), "seed {seed}: both ways");
+            assert!(!no || g.kin(a, b), "seed {seed}: only kin");
+            kin += usize::from(g.kin(a, b));
+            without += usize::from(no);
+        }
+    }
+    assert!(without > 0 && kin > without, "too little happened: {kin} kin, {without} without a side");
+}
+
+/// An actor in Combat ignores a detection event however well it hears it, and nothing of it
+/// is kept: the engine casts no line of sight for it.
+#[test]
+fn a_fighter_ignores_an_event_whatever_it_hears_of_it() {
+    use fnv_game::awareness::{DetectionEvent, EventType};
+    let f = fixture();
+    let mut g = game(&f);
+    let (own, player) = (FormId(OWN_REF), FormId::PLAYER_REF);
+    assert!(g.attacked_by(own, player), "an enemy of the player's");
+    let heard = [(90.0, Band::Detected), (5.0, Band::Detected), (-10.0, Band::Noticed), (-50.0, Band::Hidden)].map(|(value, band)| Detection { value, band, ..Default::default() });
+    let events = [false, true].map(|scripted| DetectionEvent { owner: player, at: [100.0, 0.0, 0.0], level: 50.0, kind: EventType::Bullet, scripted });
+    assert!(g.hear_event(own, &events[0], &heard[0]), "not fighting yet, it hears it");
+    fighting(&mut g, OWN_REF, PLAYER);
+    let before = (g.awareness.actors.clone(), g.detection.pairs.clone());
+    for ev in &events {
+        for det in &heard {
+            assert!(!g.hear_event(own, ev, det));
+        }
+    }
+    assert_eq!(before, (g.awareness.actors.clone(), g.detection.pairs.clone()));
+}
+
 #[test]
 fn a_faction_friend_that_helps_friends_joins_a_fight_against_the_player() {
     // #2927 (combat-groups.md §4) [observed, base game: Gibson's dogs, Helps Friends and

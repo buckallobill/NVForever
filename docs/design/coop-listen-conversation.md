@@ -3,8 +3,8 @@
 Co-op [design]: while a player talks to an NPC, the others' normal interact prompt on that
 NPC (and on the player) turns to "Listen to Conversation". A listener watches from the
 speaker's perspective, with the zoomed-in dialogue camera and its blur, sees the line and the
-choices, and votes on what to pick with a Vault Boy head and their name under it, shown to
-the speaker. The pick is the speaker's. While someone listens, their skills count as the
+choices, and votes on what to pick. The regular and native touch menus show the votes
+(§6). The pick is the speaker's. While someone listens, their skills count as the
 speaker's: any skill they have higher counts in the speaker's skill checks.
 
 Code: `engine/nvf-play/src/coop_listen.rs` (wire, both sides, view, camera),
@@ -30,7 +30,8 @@ script reads the guest's own values), and when a listener comes or goes the
 guest asks for its list again (`Request::Refresh`, `Game::party_refresh`), which the host
 builds from the same line with the new values, saying nothing and running no script. The
 choices stay on screen and can be picked meanwhile; a refresh the host was too busy for or
-did not answer is asked again. The
+did not answer is asked again. The guest sends the same request before it says a trade or a
+service line of its own, and the host refuses when the speaker died or fights (#10630). The
 host's own listeners lend to the host's own conversation only: a guest's run on the host
 sets the host's boost and offered line aside (`Game::party_swap`).
 
@@ -110,8 +111,8 @@ checked with its other party requests (`Party`). Tests in the same file.
 [design] While listening, chat takes input first. A shortcut bound to active
 push-to-talk stays with voice. Other keys can still vote while talking.
 Listeners stay in play and use the regular choice buttons even with touch
-enabled. While a speaker has listeners, the tile menu yields to the menu
-that draws voters. The native touch menu uses the same voter pictures.
+enabled. While a speaker has listeners, the tile menu yields to the regular
+menu. Touch speakers use their selected theme (§6).
 
 ### Each player's switch
 
@@ -147,6 +148,8 @@ Not a big change. The zoom (`dialogue_zoom::track`) and the depth of field
 - `coop_listen::place_camera` runs after `control::place_camera` and `free_cam::fly`. It
   moves the camera to the eye and aims it at the face, eased by `zoom.blend()` both ways,
   so going in and coming out look the way the speaker's own do.
+- The face framed is the actor's drawn head, as in a conversation of the player's own: the
+  top of the hit volume is not where a seated or leaning actor's head is.
 - The DOF focus is the distance from the camera to the face, so it follows on its own.
 - The speaker's puppet is not drawn on the listener's screen while the camera stands at its
   eye (`ListenCamera.last`, held while the zoom eases out and empty without a zoom; nvforever
@@ -160,11 +163,34 @@ activation is off (`coop_listen::holds_input`).
 
 ## 6. Votes and heads
 
-`ChoiceRow::votes` (`dialogue_menu.rs`). Each vote is drawn at the right end of its row: the
-plain Vault Boy head (the same picture for every voter), three quarters of the row high and at
-least 34 units, with the name under it in font 3. Several voters stand side by side, leftward.
-Every screen showing the list shows the heads: the speaker's, and every listener's own
-copy. Only the speaker's choice is made. The listener's cursor is its own and is never sent.
+[design] The regular menu shows each vote to the right of the box, level with its choice,
+on the band's shade (`ChoiceRow::votes` and `vote_spots` in `dialogue_menu.rs`). Each
+voter has the same plain Vault Boy head, as high as a single-line row, followed by their
+name in font 3. Voters stand side by side. If the names do not fit, only heads appear.
+
+[design] When the heads cannot all fit beside the box, or on native touch, the list
+reserves space at the right end of each row before wrapping the words. Moving a vote
+between rows keeps the same wrapping. Adding or withdrawing votes can change it.
+Heads and gaps shrink together if they would take more than half the text width.
+
+[observed: `dialogue_touch/native.rs` (`uses_normal`), `dialogue_touch/appearance.rs`,
+`dialogue_touch.rs`, `dialogue_touch/classic_presenter.rs` and `dialogue_touch/device_canvas.rs`]
+Only the native touch presenter draws votes for a speaker. Normal uses it directly.
+Classic and the two device themes fall back to it when their own display is unavailable.
+
+| Speaker's touch theme | Heads with theme ready | Heads with theme unavailable |
+|---|---|---|
+| Normal | Yes | Yes |
+| Classic | No | Yes |
+| Field Notes | No | No |
+| Retro Console | No | Yes |
+| Wrist Terminal | No | Yes |
+
+Where the speaker has "[Tab] Goodbye", a listener has the menu key and "Leave" (the same
+setting hides it).
+
+[design] Each listener sees votes in the regular menu, regardless of the speaker's theme.
+Only the speaker's choice is made. The listener's cursor is its own and is never sent.
 
 ## 7. Shared skills (`fnv_game::coop_listen`)
 

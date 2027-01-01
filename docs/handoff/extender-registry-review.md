@@ -102,10 +102,10 @@ The registry marks 29 commands implemented and nine partial.
 | --- | --- |
 | IsRefInList, ListGetFormIndex | Both use the [list reader](../../crates/fnv-game/src/functions/refs.rs) with the [temporary clone limitation](#temporary-form-lists). On an authored list, [reference lookup tests](../../crates/fnv-game/tests/jip8.rs) distinguish an exact match from a base-form fallback. |
 | IsReference | The [VM](../../crates/fnv-script/src/vm.rs) always checks the form signature. The [forms spec](../spec-notes/ext-forms.md#1-validity-and-kind) documents a constant true result in compiler-override blocks. The exception still needs a native comparison. |
-| GetWaterImmersionPerc | [Motion tests](../../crates/fnv-game/tests/critical_player_state.rs) cover the two results. The [handler](../../crates/fnv-extender/src/nvse_jip2.rs) reads only a swimming flag, so scripts cannot distinguish depths. |
+| GetWaterImmersionPerc | [Motion tests](../../crates/fnv-game/tests/critical_player_state.rs) cover the two results. The [handler](../../crates/fnv-extender/src/nvse_jip2.rs) answers the share of the actor's height under the surface, measured from the feet; the original's own measure is not observed. |
 | SetImageSpaceModTrait | [Script writes](../../crates/fnv-game/tests/functions.rs) reach the override table. The [renderer](../../engine/nvforever/src/imagespace.rs) applies traits 1–63 only to nonanimated modifiers. [Renderer tests](../../engine/nvforever/src/imagespace_live_trait_tests.rs) cover the animated case. |
 | GetINIFloatOrCreate_Cached | [Cache tests](../../crates/fnv-game/tests/small_libs.rs) check the first value survives later calls. The [handler](../../crates/fnv-game/src/mod_files.rs) never reads the comment argument. |
-| SetActorVoiceType | [Script readback](../../crates/fnv-game/tests/voice_gate.rs) sees the override. [Dialogue voice selection](../../crates/fnv-game/src/voice.rs) still reads actor data and player defaults. |
+| SetActorVoiceType | [Script readback](../../crates/fnv-game/tests/voice_gate.rs) sees the override, and so does [dialogue voice selection](../../crates/fnv-game/src/voice.rs). That a line's files are looked for in that voice alone is a hypothesis. |
 | SetBaseKarma | [Actor base tests](../../crates/fnv-game/tests/jip8.rs) check the script getter. [Actor values](../../crates/fnv-game/src/actor_values.rs) and [crime calculations](../../crates/fnv-game/src/crime.rs) read the actor definition directly. |
 | ToggleHardcoreTracking | [Player state tests](../../crates/fnv-game/tests/critical_player_state.rs) check the reported flag. Only GetHardcoreTracking reads the flag set by the handler. Needs accumulation does not consult it. |
 
@@ -173,7 +173,7 @@ The remaining 603 commands in the scan account for 4,578 references.
 
 | Command | What a mod can observe |
 | --- | --- |
-| IsInWater | The [motion query](../../crates/fnv-extender/src/nvse_jip2.rs) uses the swimming flag. The [motion test](../../crates/fnv-game/tests/is_in_air.rs) covers swimming, but shallow water can go undetected. |
+| IsInWater | The [motion query](../../crates/fnv-extender/src/nvse_jip2.rs) answers for a swimmer and for feet under the surface. The [motion test](../../crates/fnv-game/tests/critical_player_state.rs) covers both; the original's threshold is not observed. |
 | IsAnimPlayingAlt | The [group check](../../crates/fnv-extender/src/nvse_anim.rs) sees one locomotion group and the [player's Pip-Boy sequence](../../crates/fnv-game/tests/first_person_menu_clock.rs). Concurrent groups can be missed. |
 | RemoveMeIRAlt | The [inventory handler](../../crates/fnv-extender/src/nvse_jip3.rs) removes a base item count and optionally adds that count to a target. It ignores the ownership argument and loses per-stack data. |
 | SetAttackDamage | The [field override](../../crates/fnv-extender/src/nvse.rs) reaches [calculated damage](../../crates/fnv-extender/src/nvse_gaps.rs). The [simulation override path](../../crates/fnv-game/src/armor_overrides.rs) does not update the [loaded base damage](../../crates/fnv-sim/src/forms.rs). |
@@ -208,7 +208,7 @@ remaining commands in the scan account for 3,628 references.
 | Command | Evidence |
 | --- | --- |
 | GetWeaponRefModFlags | [Tests](../../crates/fnv-game/tests/showoff5.rs) read back mod bits on a temporary reference. The [lookup](../../crates/fnv-extender/src/nvse_jip.rs) takes the first group matching the base item and returns zero outside temporary inventory references. |
-| GetPlayerCurrentAmmo | The [script query](../../crates/fnv-extender/src/nvse_items.rs) selects the first carried compatible type or the first listed type. [Combat](../../engine/nvf-play/src/combat.rs) can remember a different choice. |
+| GetPlayerCurrentAmmo | The [script query](../../crates/fnv-extender/src/nvse_items.rs) answers the type [combat](../../engine/nvf-play/src/combat.rs) has loaded, the player's selection included, and without it the first carried compatible type. |
 | PlayAnimSequence | The [animation handler](../../crates/fnv-game/src/anims.rs) requests an object sequence by name. It ignores the node parameter and cannot play actor KF paths or door sequences. |
 
 ### Other behavior checks
@@ -241,7 +241,7 @@ The scan still contains 526 unreviewed commands with 2,807 references.
 | --- | --- |
 | ClearArmorAltTexture | The [handler](../../crates/fnv-extender/src/nvse_plugins.rs) only tests for a form, a model selector from 1 to 4 and index -1. It can return success without changing any textures. |
 | SendStealingAlarm, GetInventoryWeight | The [handlers](../../crates/fnv-extender/src/nvse_gaps.rs) skip alarms in scan mode or for non-player thieves and ignore the playable-only weight filter. [Crime tests](../../crates/fnv-game/tests/itr_crime_events.rs) cover the player alarm. |
-| SetWeaponAmmo, GetCurrentAmmo | The [script lookup](../../crates/fnv-extender/src/nvse_items.rs) reads the NAM0 override and picks the first carried choice or the first listed one. [Combat](../../engine/nvf-play/src/combat.rs) has its own loaded choices and remembered selection. |
+| SetWeaponAmmo, GetCurrentAmmo | The [script lookup](../../crates/fnv-extender/src/nvse_items.rs) reads the NAM0 override. For the player's weapon in hand it answers the type [combat](../../engine/nvf-play/src/combat.rs) has loaded; for others the first carried choice or the first listed one. |
 | GetAllItemRefs, GetItemRefCurrentHealth, GetCurrentHealth | [Inventory references](../../crates/fnv-extender/src/nvse_amata.rs) group copies by base form. Both health queries can read the first matching group. Only [GetCurrentHealth](../../crates/fnv-game/tests/item_ref_health.rs) reads a placed item's condition. |
 | HasScriptCommand | The [opcode search](../../crates/fnv-extender/src/nvse_other.rs) reads the original base script directly, bypassing the runtime script override used by GetScript. |
 | ActivateAnim | The [animation handler](../../crates/fnv-extender/src/nvse_anim.rs) rejects a nonempty synchronization sequence. [Path tests](../../crates/fnv-game/tests/anim_folders.rs) cover ordinary activation. |

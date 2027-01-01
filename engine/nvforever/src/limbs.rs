@@ -112,7 +112,15 @@ pub struct LimbsPlugin;
 
 impl Plugin for LimbsPlugin {
     fn build(&self, app: &mut App) {
-        app.init_resource::<BoneRadii>().add_systems(Update, (rig_limbs, crate::weapons::drop_broken).run_if(resource_exists::<Combat>)).add_systems(
+        app.init_resource::<BoneRadii>().add_systems(Update, (
+                rig_limbs,
+                // In the frame the combat rules drop the weapon, so the parts published at
+                // its end show the empty hand and no later hit finds the weapon (#10999).
+                crate::weapons::drop_broken.after(nvf_play::PlaySet::Activation),
+            )
+                .run_if(resource_exists::<Combat>),
+        )
+        .add_systems(
             PostUpdate,
             publish_limbs.after(bevy::transform::TransformSystems::Propagate).run_if(resource_exists::<ActorParts>),
         );
@@ -497,6 +505,26 @@ fn publish_limbs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #10999: a weapon the combat rules drop is out of the drawn hand by the end of the
+    /// same frame, whatever order the systems were added in, so the published parts never
+    /// offer it to the next frame's shots.
+    #[test]
+    fn a_weapon_dropped_by_the_rules_leaves_the_hand_in_the_same_frame() {
+        use nvf_play::combat::WeaponBroken;
+        const REF: u32 = 0x900;
+        const GUN: FormId = FormId(0x901);
+        let mut app = App::new();
+        app.add_plugins(LimbsPlugin)
+            .insert_resource(Combat::from_forms(Default::default()))
+            .add_message::<WeaponBroken>()
+            .add_systems(Update, (|mut out: MessageWriter<WeaponBroken>| {
+                out.write(WeaponBroken { form_id: REF, weapon: GUN, dropped: None });
+            }).in_set(nvf_play::PlaySet::Activation));
+        let held = app.world_mut().spawn(HeldWeapon { reference: REF, weapon: GUN }).id();
+        app.update();
+        assert!(app.world().get_entity(held).is_err(), "still drawn in the hand a frame after it fell");
+    }
 
     /// A small biped as the game's skeletons are laid out: the scene root, Bip01 and Bip01
     /// NonAccum at the feet, then Pelvis → (L Thigh → L Calf → L Foot), Spine → Neck →

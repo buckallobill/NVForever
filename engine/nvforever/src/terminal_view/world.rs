@@ -31,6 +31,9 @@
 //! - The picture is drawn on a copy of that shape [`LIFT`] in front of the placed one,
 //!   which is left alone. The glass is seldom as wide for its height as the canvas (1.33),
 //!   so all of the canvas is fitted in and the rest is the screen's own colour ([`Fit`]).
+//! - The picture on a desk terminal hangs under no place's root, so it is marked
+//!   [`InCurrentPlace`]: after a seamless door the camera sees another render layer than the
+//!   plain one, and the picture was not drawn there.
 //! - The picture comes in over the idle screen as the view goes up to it, and goes again on
 //!   the way back ([`fade`]).
 //! - The mouse pointer is not shown and lights nothing before the view has come to the glass
@@ -41,6 +44,7 @@
 use super::{map_cursor_to_viewport, publish_projected_scale};
 use crate::doors::DoorRig;
 use crate::pipboy_arm::Posed;
+use crate::place_layers::InCurrentPlace;
 use crate::split::view::{split_vertical_fov, HalfAspect};
 use bevy::light::{NotShadowCaster, NotShadowReceiver};
 use bevy::math::{Affine2, Affine3A};
@@ -451,7 +455,7 @@ fn put_up(commands: &mut Commands, models: &mut ModelCtx, (path, shape): (&str, 
     let lifted = Affine3A::from_translation(frame.out() * LIFT) * world;
     let at = if node.is_some() { world.inverse() * lifted } else { lifted };
     let entity = commands
-        .spawn((Name::new("Terminal screen in the world"), Mesh3d(mesh), MeshMaterial3d(material.clone()), Transform::from_matrix(Mat4::from(at)), NotShadowCaster, NotShadowReceiver))
+        .spawn((Name::new("Terminal screen in the world"), Mesh3d(mesh), MeshMaterial3d(material.clone()), Transform::from_matrix(Mat4::from(at)), NotShadowCaster, NotShadowReceiver, InCurrentPlace))
         .id();
     if let Some(node) = node {
         commands.entity(entity).insert(ChildOf(node));
@@ -867,6 +871,36 @@ mod tests {
         w.flush();
         assert_eq!(w.get::<MeshMaterial3d<NifMaterial>>(card).unwrap().0, own);
         assert_eq!(w.resource::<Assets<NifMaterial>>().get(&own).unwrap().base.base_color.alpha(), 0.8);
+    }
+
+    /// After a seamless door the player's camera sees another render layer than the plain one:
+    /// the picture is drawn there too, on a desk terminal (under no root) and on a wall one
+    /// (under its drawn node).
+    #[test]
+    fn the_picture_is_drawn_in_the_place_a_seamless_door_led_to() {
+        use crate::place_layers::{twin, PlaceLayersPlugin, PlaceRoot, PlaceSlots, Slot};
+        use bevy::camera::visibility::RenderLayers;
+        use bevy::ecs::system::RunSystemOnce;
+        for (slot, slides) in Slot::ALL.into_iter().flat_map(|s| [(s, false), (s, true)]) {
+            let (mut app, _files) = crate::outfits::tests::asset_fixture();
+            app.add_plugins(PlaceLayersPlugin).insert_resource(PlaceSlots { current: slot, staged: None });
+            let w = app.world_mut();
+            let root = w.spawn(PlaceRoot { slot }).id();
+            let node = w.spawn(ChildOf(root)).id();
+            let picture = TerminalImage { image: default(), camera: Entity::PLACEHOLDER, scale: 1.0 };
+            // The fixture's square stands for the glass, which faces -Z.
+            let entity = w
+                .run_system_once(move |mut commands: Commands, mut models: ModelCtx| {
+                    let on = if slides { On::Node { node, at: Affine3A::IDENTITY, cards: Vec::new() } } else { On::Place(Affine3A::IDENTITY) };
+                    let view = GlobalTransform::from(Transform::from_xyz(0.5, 0.5, -40.0).looking_at(Vec3::ZERO, Vec3::Y));
+                    put_up(&mut commands, &mut models, ("meshes\\armour.nif", "armour"), 1, on, &view, &picture).map(|m| m.entity)
+                })
+                .unwrap()
+                .expect("the picture is up");
+            app.update();
+            let drawn = app.world().get::<RenderLayers>(entity).cloned().unwrap_or_default();
+            assert!(drawn.intersects(&twin(slot, &RenderLayers::default())), "{slot:?}, slides {slides}: the camera does not see {drawn:?}");
+        }
     }
 
     /// The pointer waits until the view has come to the glass, and again on the way back.

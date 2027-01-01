@@ -41,6 +41,28 @@ fn skin_model(
         + weights.w * joint_matrices.data[skin_index + indexes.w];
 }
 
+// NVForever eye-relative: `skin_model` with its translation measured from `eye`. Each joint's
+// is taken from the eye before the weights, so no large number is weighted.
+@if(SKINNED && NVF_EYE_RELATIVE)
+fn skin_from_eye(
+    indexes: vec4<u32>,
+    weights: vec4<f32>,
+    instance_index: u32,
+    eye: vec3<f32>,
+) -> mat4x4<f32> {
+    var first = 0u;
+@if(!SKINS_USE_UNIFORM_BUFFERS) {
+    first = mesh[instance_index].current_skin_index;
+}
+    var from_eye = mat4x4<f32>();
+    for (var i = 0u; i < 4u; i++) {
+        var joint = joint_matrices.data[first + indexes[i]];
+        joint[3] = vec4(joint[3].xyz - eye, joint[3].w);
+        from_eye += weights[i] * joint;
+    }
+    return from_eye;
+}
+
 /// Returns the skinned position of a vertex with the given weights from the
 /// previous frame.
 ///

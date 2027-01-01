@@ -294,6 +294,24 @@ fn a_guests_shot_runs_the_procedure_in_its_game_and_the_blast_in_the_hosts() {
 }
 
 #[test]
+fn a_returned_strike_creates_no_live_explosion() {
+    let f = fixture();
+    let mut h = host(&f);
+    let at = h.party.spots[&1].1;
+    h.explode_alone(FormId(BLAST), at);
+    assert!(h.combat_requests.is_empty());
+    let mut g = guest(&f, set_up(&f));
+    let before = g.world.created().count();
+    g.explode_alone(FormId(OTHER_BLAST), at);
+    g.explode_alone(FormId(BLAST), [f32::NAN; 3]);
+    assert!(g.combat_requests.is_empty());
+    g.explode_alone(FormId(BLAST), at);
+    assert_eq!(g.combat_requests.len(), 1);
+    assert!(!matches!(g.combat_requests[0], CombatRequest::Explode { .. }));
+    assert_eq!(g.world.created().count(), before);
+}
+
+#[test]
 fn a_shot_before_the_host_set_the_weapon_up_does_nothing() {
     let f = fixture();
     let story = host(&f).story_view();

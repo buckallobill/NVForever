@@ -7,7 +7,7 @@ use fnv_script::vm::{ArgValue, Value, XVal};
 use fnv_sim::FormId;
 
 pub(crate) fn handles(name: &str) -> bool {
-    ["AdvancePCLevel", "AdvLevel", "ModPCAttribute", "RemoveReputationExact", "SetPCExpelled", "ShowNameMenu", "KillAllActors", "KillAll"]
+    ["AdvancePCLevel", "AdvLevel", "ModPCAttribute", "RemoveReputationExact", "SetPCExpelled", "ShowNameMenu", "KillAllActors", "KillAll", "TriggerHUDShudder"]
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name))
 }
@@ -16,6 +16,7 @@ pub(crate) fn call(g: &mut Game, ctx: &Ctx, receiver: Option<Value>, name: &str,
     let (min_args, max_args) = match name {
         "advancepclevel" | "advlevel" | "shownamemenu" => (0, 0),
         "killallactors" | "killall" => (0, 1),
+        "triggerhudshudder" => (0, 4),
         "modpcattribute" | "setpcexpelled" => (2, 2),
         "removereputationexact" => (3, 3),
         _ => return None,
@@ -39,6 +40,15 @@ pub(crate) fn call(g: &mut Game, ctx: &Ctx, receiver: Option<Value>, name: &str,
             } else {
                 format!("{name} expects {min_args}..={max_args} arguments")
             });
+        }
+        if name == "triggerhudshudder" {
+            if !values.iter().all(|v| matches!(v, XVal::Num(_))) {
+                return Err("TriggerHUDShudder expects numeric arguments".into());
+            }
+            // No visible effect in original FNV 1.4.0.525 with any tested values
+            // [observed: p145_hud_shudder_values_10321, p147_hud_shudder_with_control_10321];
+            // accept as a no-op so calling scripts keep running (docs/spec-notes/hud.md).
+            return Ok(XVal::Num(0.0));
         }
         let args: Vec<ArgValue> = values.iter().map(|v| match v {
             XVal::Num(n) if n.is_finite() => Ok(ArgValue::Value(Value::Num(*n))),

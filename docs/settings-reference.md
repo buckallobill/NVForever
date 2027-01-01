@@ -45,6 +45,8 @@ Pip-Boy's hotkey panel and the weapon wheel take an item in slot 2; the ammo is 
 with Double-Tap Reload Changes Ammo or in the Pip-Boy); the flashlight's
 own rows, on that tab too, are listed here (Tweaks › Flashlight).
 
+- **Casino Speed** (`tweak-casino-speed`), under Tweaks › Quality of Life › Minigames and Machines. Choose 1x (default), 1.5x, 2x or 3x. Each time you open blackjack, roulette or slots, the game uses your local setting for its animations, timed sounds and results. Shared roulette and slots always run at 1x for players and spectators so everyone follows the host's pace. The choice is saved in `NVForever.ini` under `[Settings]`.
+
 The [Android settings supplement](settings-reference-android.md) covers the mobile performance presets, Android-specific rows and HUD compatibility.
 
 ## Gameplay › Game
@@ -1057,6 +1059,16 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   (`docs/spec-notes/location-load-screens.md`, #3844).
 - Registered in `engine/nvf-play/src/loading.rs`
 
+### `native-mcm`: Native MCM
+
+- On the page: On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.
+- In full: Default Off (`0`, vanilla unchanged). Persisted in `NVForever.ini` under `[UI] NativeMCM`
+  (not `[Settings]`) so existing `.ini` files keep working seamlessly; `true`/`yes`/`on` and
+  `false`/`no`/`off` are accepted too. The environment variable `NVF_PLAY_NATIVE_MCM` overrides
+  this key for a single run. Unifies legacy MCM mods, MCM Extender `Data/MCM/*.json` configs, and
+  Code Mod settings in one pause-menu screen (`docs/spec-notes/mcm.md` §7).
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `ui-scale`: HUD scale
 
 - On the page: Size of the in-game HUD, independent of menu scale. Takes effect at the next start.
@@ -1931,7 +1943,7 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
   are drawn. High draws them into a buffer of two
   fifths of the render size, Normal a third, Performance a quarter; Normal and Performance
   also look for cloud along each ray at twice the spacing. A prototype. The water's
-  reflection, the scope's lens and a mod's extra cameras keep the weather's flat clouds while
+  reflection and a mod's extra cameras keep the weather's flat clouds while
   it is drawn. With Cloud shadows on, switching it rebuilds the world's material pipelines.
   Off in every preset; not in the original. Outdoors only.
 - Shown as a list since 2026-11-23; an INI written while it was an on/off switch (`1`/`0`,
@@ -3191,8 +3203,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `quick-loot`: Enabled
 
-- On the page: On: a container, body or (sneaking) pocket under the crosshair lists its items
-  without pausing. Activate takes, Ready Item takes all, Wait opens the menu.
+- On the page: Look at a container, body or (sneaking) pocket to list its items. Activate takes,
+  Ready Item takes all, Wait opens the menu. Off while Hide HUD hides a part.
 - In full: a Fallout 4 style list beside the crosshair for whatever the crosshair is on that
   holds items. Activate (E by default) takes the selected stack, Ready Item (R) takes everything
   (not from a pocket), Wait (T) opens the usual container or pickpocket menu, the mouse wheel
@@ -3229,6 +3241,12 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 - On the page: Quick Loot lists each item's value divided by its weight.
 - Greyed while Quick Loot is off. Off by default.
 - Registered in `engine/nvf-play/src/quick_loot.rs`
+
+## Tweaks › Prompts and Subtitles
+
+[design] In the HUD group, **Subtitle Distance** (`tweak-subtitle-distance`) sets the
+range for general subtitles in game units. Zero keeps the default. Intercoms in the
+listener's interior or worldspace ignore this limit, including shared intercoms in co-op.
 
 ## Tweaks › Pip-Boy Items
 
@@ -3592,11 +3610,11 @@ when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
 
 ## [UI]
 
-INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
-part of the `KNOWN` registry.
+INI keys under `[UI]` in `NVForever.ini`:
 
 - **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
   ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
   `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
-  (`0`): MCM's own XML files and scripts run as before. The environment variable
-  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.
+  (`0`): MCM's own XML files and scripts run as before. Exposed in both the in-game settings menu
+  and the launcher as `native-mcm` under **Display › Interface** (persisted here rather than in
+  `[Settings]`). The environment variable `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

@@ -11,6 +11,8 @@
 //! the games, and no trademark as a theme's name (LEGAL.md).
 
 #[cfg(feature = "desktop")]
+use crate::motion::{self, Motion};
+#[cfg(feature = "desktop")]
 use eframe::egui::{self, Color32, CornerRadius, FontId, Stroke, TextStyle};
 #[cfg(feature = "desktop")]
 use std::cell::Cell;
@@ -707,15 +709,15 @@ pub fn contrast(a: Color32, b: Color32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// The theme's soft glow around `rect`: widening strokes of the accent at falling alpha.
+/// The theme's soft glow around `rect`, `strength` (0 to 1) of it: widening strokes of the accent at falling alpha.
 #[cfg(feature = "desktop")]
-pub fn glow(painter: &egui::Painter, rect: egui::Rect) {
+pub fn glow(painter: &egui::Painter, rect: egui::Rect, strength: f32) {
     let p = p();
     if !p.glow {
         return;
     }
     for (grow, alpha) in [(1.0, 70u8), (2.5, 40), (4.0, 18)] {
-        let c = Color32::from_rgba_unmultiplied(p.gold.r(), p.gold.g(), p.gold.b(), alpha);
+        let c = Color32::from_rgba_unmultiplied(p.gold.r(), p.gold.g(), p.gold.b(), alpha).gamma_multiply(strength);
         painter.rect_stroke(rect.expand(grow), CornerRadius::same(p.corner), Stroke::new(1.0, c), egui::StrokeKind::Outside);
     }
 }
@@ -1529,6 +1531,92 @@ mod tests {
         }
     }
 
+    /// What one frame draws for `add` in a page after the mouse was on it for `frames` more of them: where it is, the
+    /// boxes it stands on, and where its words are.
+    #[cfg(feature = "desktop")]
+    fn under_the_mouse(frames: usize, add: impl Fn(&mut egui::Ui) -> egui::Response) -> (egui::Rect, Vec<egui::epaint::RectShape>, egui::Pos2) {
+        let ctx = egui::Context::default();
+        apply(&ctx);
+        let mut at = egui::Rect::NOTHING;
+        let mut shapes = Vec::new();
+        for i in 0..frames + 2 {
+            let events = if i > 0 && frames > 0 { vec![egui::Event::PointerMoved(at.center())] } else { Vec::new() };
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 200.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| at = add(ui).rect);
+            });
+            out.textures_delta.clear();
+            shapes = out.shapes;
+        }
+        let (mut boxes, mut words) = (Vec::new(), egui::Pos2::ZERO);
+        for c in shapes {
+            match c.shape {
+                egui::Shape::Rect(r) if at.expand(8.0).contains_rect(r.rect) && (r.fill != Color32::TRANSPARENT || !r.stroke.is_empty()) => boxes.push(r),
+                egui::Shape::Text(t) => words = t.pos,
+                _ => {}
+            }
+        }
+        (at, boxes, words)
+    }
+
+    /// egui moves a button at once from one of these looks to the next; the launcher's go there in a moment.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_plain_button_lights_up_in_every_theme() {
+        for t in THEMES {
+            set_palette(t.palette);
+            let p = t.palette;
+            let make = |ui: &mut egui::Ui| ui.add(button(Kind::Regular, "Save"));
+            let looks = |frames| {
+                let (at, boxes, words) = under_the_mouse(frames, make);
+                let [one] = &boxes[..] else { panic!("{}: one box after {frames} frames, not {boxes:?}", t.id) };
+                (at, words, one.rect, one.fill, one.stroke)
+            };
+            let (at, words, rect, fill, line) = looks(0);
+            assert_eq!((rect, fill, line), (at, p.button, Stroke::new(1.0, p.line)), "{}", t.id);
+            // On the way it is between the two, and it neither moves its words nor takes more room.
+            let (on_the_way, there) = (looks(3), looks(30));
+            assert!(on_the_way.3 != p.button && on_the_way.3 != p.button_hover, "{}: {on_the_way:?}", t.id);
+            assert_eq!((there.2, there.3, there.4), (at.expand(1.0), p.button_hover, Stroke::new(1.0, p.gold_dim)), "{}", t.id);
+            for (now, its_words, ..) in [on_the_way, there] {
+                assert_eq!((now, its_words), (at, words), "{}", t.id);
+            }
+        }
+        set_palette(CLASSIC);
+    }
+
+    /// A button with a colour of its own, which egui leaves alone, answers the mouse too, and reads as well as before.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn a_gold_and_a_red_button_light_up_and_stay_readable() {
+        for t in THEMES {
+            set_palette(t.palette);
+            let p = t.palette;
+            for (own, ink) in [(p.gold, p.on_gold), (p.bad, p.on_bad)] {
+                let fill = |frames| under_the_mouse(frames, |ui| ui.add(button(Kind::Own, "Save").fill(own))).1[0].fill;
+                assert_eq!(fill(0), own, "{}", t.id);
+                assert_ne!(fill(30), own, "{}", t.id);
+                assert!(contrast(ink, fill(30)) >= contrast(ink, own).min(4.5), "{}: {:?}", t.id, fill(30));
+            }
+        }
+        set_palette(CLASSIC);
+    }
+
+    /// Words alone and a choice that is not made stand on nothing until the mouse is on them.
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn words_alone_and_a_choice_get_a_ground_under_the_mouse() {
+        let p = CLASSIC;
+        set_palette(p);
+        let makes: [fn(&mut egui::Ui) -> egui::Response; 2] = [|ui| ui.add(button(Kind::Regular, "Close").frame(false)), |ui| ui.add(selectable(Kind::Regular, false, "One"))];
+        for make in makes {
+            let ((at, none, words), (now, boxes, its_words)) = (under_the_mouse(0, make), under_the_mouse(30, make));
+            assert!(none.is_empty(), "{none:?}");
+            assert!(matches!(&boxes[..], [one] if one.fill == p.button_hover && one.rect.contains_rect(at)), "{boxes:?}");
+            assert_eq!((now, its_words), (at, words), "and takes no more room");
+        }
+    }
+
     #[cfg(feature = "desktop")]
     #[test]
     fn dark_letters_get_a_bright_outline() {
@@ -1612,8 +1700,9 @@ pub fn is_scoped() -> bool {
 }
 
 /// A launcher button: built by [`button`] / [`selectable`], added with `ui.add`. Without a
-/// picture for its kind it is `egui::Button` as it was built (same calls, same drawing); with
-/// one, the picture, a hover or pressed look and a label plate are drawn under the label.
+/// picture for its kind it is `egui::Button` as it was built (same calls, same drawing), but for its
+/// frame while the mouse is on it or it opens or closes ([`motion`]); with one, the picture, a hover or
+/// pressed look and a label plate are drawn under the label.
 #[cfg(feature = "desktop")]
 pub struct ThemedButton<'a> {
     kind: Kind,
@@ -1627,8 +1716,31 @@ pub struct ThemedButton<'a> {
     frame: Option<bool>,
     #[allow(dead_code)]
     on: bool,
+    open: Option<Ground>,
     #[allow(dead_code)]
     ink: Option<Color32>,
+}
+
+/// What a button without a picture stands on: its fill and its line.
+#[cfg(feature = "desktop")]
+type Ground = (Color32, Stroke);
+
+/// `t` (0 to 1) of the way from `a` to `b`.
+#[cfg(feature = "desktop")]
+fn between(a: Ground, b: Ground, t: f32) -> Ground {
+    (a.0.lerp_to_gamma(b.0, t), Stroke::new(egui::lerp(a.1.width..=b.1.width, t), a.1.color.lerp_to_gamma(b.1.color, t)))
+}
+
+/// The fill `c` of a button that brings its own colour, under the mouse: the palette's for that, or a little
+/// further from its words, which so read no worse.
+#[cfg(feature = "desktop")]
+fn lit_fill(c: Color32) -> Color32 {
+    let p = p();
+    match c {
+        _ if c == p.gold => p.gold_hover,
+        _ if c == p.bad => c.lerp_to_gamma(if luminance(p.on_bad) < luminance(c) { Color32::WHITE } else { Color32::BLACK }, 0.15),
+        _ => c,
+    }
 }
 
 #[cfg(feature = "desktop")]
@@ -1716,6 +1828,12 @@ impl<'a> ThemedButton<'a> {
         self
     }
 
+    /// What a tab without a picture stands on while its page is open, on or not: it fades to that and back.
+    pub fn open(mut self, fill: Color32, stroke: Stroke) -> Self {
+        self.open = Some((fill, stroke));
+        self
+    }
+
     /// The colour of the label, when the caller sets it (the plate keeps 4.5:1 with it).
     pub fn ink(mut self, ink: Color32) -> Self {
         self.ink = Some(ink);
@@ -1726,19 +1844,75 @@ impl<'a> ThemedButton<'a> {
 #[cfg(feature = "desktop")]
 impl egui::Widget for ThemedButton<'_> {
     fn ui(self, ui: &mut egui::Ui) -> egui::Response {
-        #[cfg(feature = "desktop")]
-        if self.frame != Some(false) {
-            if let Some(look) = self.look(ui) {
-                return self.with_look(ui, look, |b, ui| egui::Widget::ui(b, ui));
-            }
-        }
-        self.thinned(ui).plain().ui(ui)
+        self.put(ui, |b, ui| egui::Widget::ui(b, ui))
     }
 }
 
 #[cfg(feature = "desktop")]
 #[allow(clippy::disallowed_methods)]
 impl ThemedButton<'_> {
+    /// Puts egui's button into the window with `add`, over its picture if it wears one.
+    fn put(self, ui: &mut egui::Ui, add: impl FnOnce(egui::Button, &mut egui::Ui) -> egui::Response) -> egui::Response {
+        let m = motion::next(ui, self.on || self.selected == Some(true) || self.marked == Some(true));
+        match self.look(ui).filter(|_| self.frame != Some(false)) {
+            Some(look) => self.with_look(ui, look, m, add),
+            None => self.without_look(ui, m, add),
+        }
+    }
+
+    /// The button without a picture. At rest it is egui's own. Under the mouse, pressed, and on its way from off to on
+    /// it stands on a ground that is drawn here, and egui adds its words.
+    fn without_look(self, ui: &mut egui::Ui, m: Motion, add: impl FnOnce(egui::Button, &mut egui::Ui) -> egui::Response) -> egui::Response {
+        if m.rests() {
+            return add(self.thinned(ui).plain(), ui);
+        }
+        let m = if self.on { m.of_tab() } else { m };
+        let ((fill, line), mut b) = (self.ground(ui, m), self.thinned(ui));
+        let usual = ui.visuals().widgets.inactive;
+        // Words alone have no room of their own round them.
+        let mut past = egui::vec2(3.0, 1.0);
+        if b.frame != Some(false) {
+            past = egui::Vec2::ZERO;
+            // The line is part of the button's size, so it stays, unseen.
+            b.stroke = Some(Stroke::new(b.stroke.map_or(usual.bg_stroke.width, |s| s.width), Color32::TRANSPARENT));
+            b.fill = Some(Color32::TRANSPARENT);
+        }
+        let slot = ui.painter().add(egui::Shape::Noop);
+        let r = add(b.plain(), ui);
+        let reach = m.reach(ui.pixels_per_point());
+        let ground = egui::epaint::RectShape::new(r.rect.expand2(past).expand(reach), usual.corner_radius, fill, line, egui::StrokeKind::Inside);
+        motion::painter(ui, reach + past.x).set(slot, ground);
+        r
+    }
+
+    /// What it stands on as far on its way as `m` says: between what egui draws at rest, under the mouse, pressed and on.
+    fn ground(&self, ui: &egui::Ui, m: Motion) -> Ground {
+        let v = ui.visuals();
+        let [rest, mut lit, mut down] = [&v.widgets.inactive, &v.widgets.hovered, &v.widgets.active].map(|w| (w.weak_bg_fill, w.bg_stroke));
+        let mut off = rest;
+        // A tab says what it stands on now; while it is closed that is what any button stands on.
+        if let Some(own) = self.fill.filter(|_| self.open.is_none()) {
+            (off.0, lit.0, down.0) = (own, lit_fill(own), own);
+        }
+        // A choice that is not made, a tab without a line and words alone stand on nothing until the mouse comes.
+        if self.selected.is_some() || self.frame == Some(false) || self.stroke.is_some_and(|s| s.is_empty()) {
+            off = (Color32::TRANSPARENT, Stroke::NONE);
+        }
+        if self.frame == Some(false) {
+            (lit.1, down.1) = (Stroke::NONE, Stroke::NONE);
+        }
+        // egui draws one that has the keyboard's focus as if it were pressed.
+        if ui.ctx().read_response(ui.next_auto_id()).is_some_and(|r| r.has_focus()) {
+            (off, lit) = (down, down);
+        }
+        let under = |rest: Ground| between(between(rest, lit, m.lit), down, m.sunk);
+        let (fill, line) = self.open.unwrap_or((self.fill.unwrap_or(v.selection.bg_fill), self.stroke.unwrap_or(under(rest).1)));
+        let thin = button_fill(ui, fill);
+        // As in `thinned`: a ground that may be thin has a line of its own.
+        let line = if thin != fill && (self.open.is_none() || line.is_empty()) { Stroke::new(1.0, p().gold) } else { line };
+        between(under(off), (thin, line), m.on)
+    }
+
     /// The pictures it wears. A choice has to show that it is made: where a regular button has no picture
     /// for that and would only look pressed in, it wears a page button's, on or off.
     fn look(&self, ui: &egui::Ui) -> Option<crate::button_look::Look> {
@@ -1751,9 +1925,10 @@ impl ThemedButton<'_> {
 
     /// The button over its picture: egui's button with no fill or stroke of its own, between a
     /// slot kept for the picture, the tint and the plate. `add` puts that button into the window.
-    fn with_look(self, ui: &mut egui::Ui, look: crate::button_look::Look, add: impl FnOnce(egui::Button, &mut egui::Ui) -> egui::Response) -> egui::Response {
+    fn with_look(self, ui: &mut egui::Ui, look: crate::button_look::Look, m: Motion, add: impl FnOnce(egui::Button, &mut egui::Ui) -> egui::Response) -> egui::Response {
         let visuals = ui.visuals();
-        let on = self.on || self.selected == Some(true) || self.marked == Some(true);
+        let m = if self.on { m.of_tab() } else { m };
+        let on = m.is_on();
         let (plate, ink) = match (self.kind, on) {
             (Kind::Play, _) => (p().gold, p().on_gold),
             (_, true) => (visuals.selection.bg_fill, visuals.selection.stroke.color),
@@ -1794,37 +1969,20 @@ impl ThemedButton<'_> {
         if let Some(style) = style {
             ui.set_style(style);
         }
-        let state = look_state(&r, on);
-        let shapes = crate::button_look::shapes(&look, state, r.rect, plate, ink, ui.pixels_per_point());
-        ui.painter().set(slot, egui::Shape::Vec(shapes));
+        let reach = m.reach(ui.pixels_per_point());
+        let shapes = crate::button_look::moving(&look, r.enabled(), m, r.rect.expand(reach), plate, ink, ui.pixels_per_point());
+        motion::painter(ui, reach).set(slot, egui::Shape::Vec(shapes));
         focus_ring(ui, r.rect, &r);
         r
-    }
-}
-
-/// How a button with a picture is drawn: disabled, on, pressed, hovered, or at rest.
-#[cfg(feature = "desktop")]
-fn look_state(r: &egui::Response, on: bool) -> crate::button_look::State {
-    use crate::button_look::State;
-    if !r.enabled() {
-        State::Disabled
-    } else if on {
-        State::Selected
-    } else if r.is_pointer_button_down_on() {
-        State::Pressed
-    } else if r.hovered() {
-        State::Hover
-    } else {
-        State::Normal
     }
 }
 
 /// Draws the picture of `kind` under a button that paints itself (`big_button`) in `rect`, and
 /// says whether there was one (then it draws no fill or stroke of its own).
 #[cfg(feature = "desktop")]
-pub fn paint_look(ui: &egui::Ui, kind: Kind, rect: egui::Rect, r: &egui::Response, plate: Color32, ink: Color32) -> bool {
+pub fn paint_look(ui: &egui::Ui, kind: Kind, rect: egui::Rect, r: &egui::Response, m: Motion, plate: Color32, ink: Color32) -> bool {
     let Some(look) = crate::button_look::look_for(ui, kind) else { return false };
-    let shapes = crate::button_look::shapes(&look, look_state(r, false), rect, plate, ink, ui.pixels_per_point());
+    let shapes = crate::button_look::moving(&look, r.enabled(), m, rect, plate, ink, ui.pixels_per_point());
     ui.painter().extend(shapes);
     focus_ring(ui, rect, r);
     true
@@ -1858,17 +2016,18 @@ pub fn focus_ring(ui: &egui::Ui, rect: egui::Rect, r: &egui::Response) {
 #[cfg(feature = "desktop")]
 #[allow(clippy::disallowed_methods)]
 pub fn menu_button<'a>(ui: &mut egui::Ui, text: impl egui::IntoAtoms<'a>, content: impl FnOnce(&mut egui::Ui)) -> egui::Response {
-    match crate::button_look::look_for(ui, Kind::Regular) {
-        Some(look) => button(Kind::Regular, text).with_look(ui, look, |b, ui| egui::containers::menu::MenuButton::from_button(b).ui(ui, content).0),
-        None => ui.menu_button(text, content).response,
+    if ui.layer_id().order != egui::Order::Background {
+        // It may be in a menu itself, where egui has another one.
+        return ui.menu_button(text, content).response;
     }
+    button(Kind::Regular, text).put(ui, |b, ui| egui::containers::menu::MenuButton::from_button(b).ui(ui, content).0)
 }
 
 /// Every launcher button is built here, never with `egui::Button` or `ui.button` directly
 /// (`clippy.toml` refuses those). Without a picture it draws the same as `egui::Button::new`.
 #[cfg(feature = "desktop")]
 pub fn button<'a>(kind: Kind, atoms: impl egui::IntoAtoms<'a>) -> ThemedButton<'a> {
-    ThemedButton { kind, atoms: atoms.into_atoms(), selected: None, marked: None, small: false, min_size: None, fill: None, stroke: None, frame: None, on: false, ink: None }
+    ThemedButton { kind, atoms: atoms.into_atoms(), selected: None, marked: None, small: false, min_size: None, fill: None, stroke: None, frame: None, on: false, open: None, ink: None }
 }
 
 /// A button that shows whether it is on, like `ui.selectable_label`. Without a picture it draws

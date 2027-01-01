@@ -68,6 +68,38 @@ impl Phase3aHost for RecordingPhase3aHost {
     }
 }
 
+#[test]
+fn visual_timeout_does_not_retire_the_mod_on_peers() {
+    let recorder = RecordingPhase3aHost::host_connected();
+    let mut host = super::tests::host();
+    host.set_phase3a_host(recorder.clone()).unwrap();
+    let mut manifest = super::tests::visual_manifest("hello");
+    manifest.api = "0.3".into();
+    manifest.permissions.insert("net.sync".into());
+    let wasm = super::tests::fixture("", "", "", "", "(loop br 0)");
+    host.load(&manifest, &wasm).unwrap();
+    let gameplay = host.scope_owner("hello", TierKind::Gameplay).unwrap();
+    assert!(host.visual_active("hello"));
+
+    // Expire on entry, then loop through the renewed deadline.
+    host.set_visual_epochs(0);
+    host.visual_frame_with_clock(0.016, Duration::from_millis(2), || Duration::ZERO);
+    assert!(!host.visual_active("hello"));
+    assert!(host.gameplay_active("hello"));
+    assert!(recorder.snapshot().is_empty());
+
+    host.shutdown();
+    assert_eq!(
+        recorder.snapshot(),
+        [Phase3aAction::Scope(ScopeEvent::OwnerRetired {
+            owner: gameplay,
+            reason: RetireReason::Shutdown,
+            targets: vec![],
+            released: vec![],
+        })]
+    );
+}
+
 #[derive(Clone, Copy, Debug)]
 enum GuestKind {
     Rust,

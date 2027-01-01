@@ -116,10 +116,11 @@ covered.
   the program that opens them, never its own path in the mount, which goes away at exit and
   could later hold another user's program. A launcher in a mount without a known file registers
   nothing. As with two release folders, the launcher started last is the one links open.
-- The Stable / Nightly switch is off and says why: a nightly is installed beside the launcher
-  (nightly-channel.md), which the mount cannot take, and nightly.yml publishes no AppImage. When
-  a `.tar.gz` launcher has written `Channel=Nightly` in the shared INI, the AppImage's launcher
-  has no nightly beside it to hand over to, so it opens itself, Stable.
+- The Stable / Nightly switch works from a mounted AppImage (#9871): the nightly is the regular
+  Linux `.tar.gz` unpacked into the per-user local data folder (`~/.local/share/nvforever/nightly`,
+  or `$XDG_DATA_HOME/nvforever/nightly`), never inside the read-only mount. An unpacked
+  `--appimage-extract` tree keeps the switch off and says why. See "Nightly channel from the
+  AppImage" below.
 - `[Launcher] Exe=` naming a program outside the AppImage: the launcher's NVForever.ini card
   says another NVForever build starts (R15). Saving a program inside the running AppImage's
   mount is refused: the mount path goes away when the AppImage closes, and is readable in
@@ -198,6 +199,31 @@ the thing replaced (`update::Place`).
   in the AppImage's folder (plus the download in the cache). Across chained updates, the new
   launcher inherits the runtime's `fd 1023`, keeping the old mount alive until it closes (see
   "Later" below).
+
+## Nightly channel from the AppImage (#9871)
+
+`crates/nvf-launcher/src/channel.rs` (`Here`, `Build`) and `crates/fnv-install/src/home_location.rs`:
+
+- **Where it lives.** The AppImage cannot write beside itself inside the read-only mount, so its
+  nightly is unpacked into `~/.local/share/nvforever/nightly` (or `$XDG_DATA_HOME/nvforever/nightly`),
+  even when the AppImage itself sits in a read-only folder. Moving the home folder (`copy_home`)
+  skips the top-level `nightly/` directory so the nightly is neither copied nor lost.
+- **Finding each other (`stable-appimage.txt` and `returns-to-appimage.txt`).** At start, the
+  AppImage writes its own path byte-for-byte into `<nightly>/stable-appimage.txt` (updating it if
+  the AppImage was moved or renamed). When a nightly that has a noted AppImage starts, it writes
+  its manifest version into `<nightly>/returns-to-appimage.txt` (skipped when no manifest exists).
+  The AppImage hands over at start only when `returns-to-appimage.txt` matches the installed
+  nightly's manifest version, so an older nightly that cannot return to the AppImage is not
+  entered automatically (the Game folder page switch still opens it).
+- **Hand-over and broken-nightly retry.** `update::appimage::start` strips `APPDIR`, `APPIMAGE`,
+  `ARGV0` and `OWD` before launching the other build so the nightly never mistakes itself for the
+  AppImage. `update::appimage::came_up` waits synchronously up to 2 s for the launched build to
+  stay alive; if it exits with an error before that, the current launcher stays open and reports
+  why, and `why_not` tells the player whether the AppImage moved, the nightly has not opened yet,
+  or the nightly is missing at its data-folder path.
+- **Remove Nightly** checks `busy_program`, refuses a home inside `nightly/`, calls `guard_write`
+  on both `nightly/` and the nightly cache folder, and deletes them while leaving `saves/Nightly`
+  intact.
 
 ## Later
 

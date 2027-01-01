@@ -116,6 +116,9 @@ pub enum Shared {
     /// `what` for player `to` alone: the host's catch-up for a player that came back
     /// ([`Returns`]; nvf-coop `progress::Progress::For`).
     For { to: u8, what: Box<Shared> },
+    /// What the host's quest lent player `who`, or takes back from everyone but `who`
+    /// (`fnv_game::coop_loans::LoanNote`; `quest` 0: none).
+    Loan { id: u64, item: u32, count: u32, quest: u32, who: u8, lent: bool },
 }
 
 /// The mailbox between this module and nvforever's `coop`.
@@ -150,6 +153,11 @@ pub struct CoopProgress {
     /// A guest: the host's proven key as hex (nvforever `coop` sets it), whose sync choice is
     /// remembered with the character; `None` when it joined by address.
     pub host_key: Option<String>,
+    /// Session peer key for private loot only. Never grants quest sync trust.
+    pub loot_peer: Option<String>,
+    /// A guest: the host's clock was heard this session (nvforever `coop` sets it), so this
+    /// world's clock is the host's.
+    pub host_clock: bool,
     /// A guest: the corner line saying whether quest sync is on was shown this join.
     pub joint_told: bool,
     /// A guest: this join's choice came from what was remembered for the host.
@@ -294,7 +302,13 @@ impl Returns {
         let quest = match what {
             Shared::Stage { quest, .. } | Shared::QuestEnded { quest, .. } => Some(*quest),
             Shared::Reward { quest, .. } | Shared::Gift { quest, .. } => Some(*quest).filter(|q| *q != 0),
+            Shared::Loan { quest, lent: false, .. } => Some(*quest).filter(|q| *q != 0),
             _ => return Vec::new(),
+        };
+        // Taken back from whoever is away, too: its number may be `who`'s when it is back.
+        let what = &match what {
+            Shared::Loan { id, item, count, quest, .. } => Shared::Loan { id: *id, item: *item, count: *count, quest: *quest, who: 0, lent: false },
+            w => w.clone(),
         };
         let mut warn = Vec::new();
         for a in self.away.values_mut() {
@@ -605,6 +619,12 @@ fn say(corner: &mut Option<ResMut<crate::corner_messages::CornerMessages>>, n: S
     }
 }
 
+/// Exercise the real progress mailboxes in combat tests without the save and UI systems.
+#[cfg(test)]
+pub(crate) fn add_credit_systems(app: &mut App) {
+    app.add_message::<LoadRequest>().add_systems(Update, (take_inbox, rewards).chain());
+}
+
 /// What the other players sent: rewards taken, saves to follow, the reload.
 fn take_inbox(
     mut p: ResMut<CoopProgress>,
@@ -769,6 +789,39 @@ fn take_inbox(
                     Err(e) => warn!("co-op: the hand-out {name} could not be given: {e}"),
                 }
             }
+            Shared::Loan { id: note, item, count, quest, who, lent } if p.role == Role::Guest && id == 0 => {
+                let mine = me == Some(who);
+                if lent != mine {
+                    continue;
+                }
+                let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else {
+                    warn!("co-op: a quest's loan came before the scripts run: {count} of {} not noted", FormId(item));
+                    continue;
+                };
+                let name = item_label(&rt.game.data.full_names, FormId(item), || rt.game.data.name(FormId(item)));
+                let quest = (quest != 0).then_some(FormId(quest));
+                let loan = fnv_game::coop_loans::Loan { item: FormId(item), count: count.min(i32::MAX as u32) as i32, quest };
+                if lent {
+                    if rt.game.coop_note_loan(note, loan) {
+                        info!("co-op: {name} ({count}) is lent to this player");
+                    }
+                    continue;
+                }
+                if !rt.game.coop_takes_quest(quest) {
+                    info!("co-op: the host's quest took {name} back ({count}): not from this player, it does not sync {}", quest.map_or_else(String::new, |q| rt.game.data.name(q)));
+                    continue;
+                }
+                let taken = match sim.as_deref_mut() {
+                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.coop_take_back(note, loan)),
+                    None => Err("no simulation world".to_string()),
+                };
+                match taken {
+                    Ok(0) => info!("co-op: the host's quest took {name} back ({count}): this player has none that was lent"),
+                    // The "removed" line shows as for any item a script takes.
+                    Ok(n) => info!("co-op: the host's quest took {name} back: {n} gone from this player"),
+                    Err(e) => warn!("co-op: {name} could not be taken back: {e}"),
+                }
+            }
             // The host's quest completed or failed: listed as done, and its line, in the
             // order the host's quests ended (design: the host showed 10
             // failed quests, the guest none; another: VMS39, completed and failed a second
@@ -926,7 +979,11 @@ fn take_inbox(
                     critical,
                     crippled,
                 };
-                rt.game.take_coop_hit_credit(&h);
+                // Challenge victim filters need the live base of a spawned actor.
+                match sim.as_deref_mut() {
+                    Some(sim) => crate::script::with_world(rt, sim, |rt| rt.game.take_coop_hit_credit(&h)),
+                    None => rt.game.take_coop_hit_credit(&h),
+                }
             }
             other => debug!("co-op: dropped {other:?} from player {}", id + 1),
         }
@@ -1210,6 +1267,11 @@ fn holds_script_xp(p: &CoopProgress) -> bool {
     p.returns.away_sitting_out() || p.joint_peers.iter().any(|(id, &(_, on))| on && p.joint_sat_out.get(id).copied().unwrap_or(0) != 0)
 }
 
+/// The host's word about a loan, to send.
+fn shared_loan(l: &fnv_game::coop_loans::LoanNote) -> Shared {
+    Shared::Loan { id: l.id, item: l.loan.item.0, count: l.loan.count.max(0) as u32, quest: l.loan.quest.map_or(0, |q| q.0), who: l.who, lent: l.lent }
+}
+
 /// A new run's ledger. Its award numbers start at a random one: a guest remembers those of
 /// other hosts and of this one's earlier runs.
 fn host_ledger() -> fnv_game::coop_rewards::RewardLedger {
@@ -1320,7 +1382,15 @@ fn rewards(mut p: ResMut<CoopProgress>, script: Option<ResMut<ScriptState>>, mut
         credits.push(Shared::HitCredit { to, target: h.target.0, weapon: h.weapon.map_or(0, |w| w.0), part: h.part.unwrap_or(u32::MAX), dealt: h.dealt.max(0.0).round() as u32, critical: h.critical, crippled: h.crippled });
     }
     p.outbox.extend(credits);
-    for g in std::mem::take(&mut rt.game.coop_rewards.gifts) {
+    for o in rt.game.coop_rewards.outgoing() {
+        let g = match o {
+            fnv_game::coop_rewards::Outgoing::Gift(g) => g,
+            fnv_game::coop_rewards::Outgoing::Loan(l) => {
+                info!("co-op: a quest {} {} ({}), player {}'s script", if l.lent { "lent" } else { "took back" }, rt.game.data.name(l.loan.item), l.loan.count, l.who + 1);
+                p.outbox.push(shared_loan(&l));
+                continue;
+            }
+        };
         let of = match (g.quest, g.stage) {
             (Some(q), Some(s)) => format!(" by {} stage {s}", rt.game.data.name(q)),
             (Some(q), None) => format!(" by {}", rt.game.data.name(q)),
@@ -1879,6 +1949,31 @@ mod tests {
         let off: BTreeMap<u8, (u64, bool)> = [(3, (0xAAAA, false))].into();
         let (_, back) = r.track(&off, &[3].into(), &names2, t0);
         assert_eq!(back[0].items, vec![to3(Shared::QuestEnded { quest: 0x21A, failed: false })]);
+    }
+
+    /// What a quest takes back while a player is away goes from it when it is back, whoever's
+    /// talk took it and whatever number the player has then; what that talk's guest was lent
+    /// is that guest's alone.
+    #[test]
+    fn a_returning_player_gives_back_what_a_quest_took_while_it_was_away() {
+        use std::collections::{BTreeMap, BTreeSet};
+        let t0 = std::time::Instant::now();
+        let mut r = Returns::default();
+        let joint: BTreeMap<u8, (u64, bool)> = [(1, (0xAAAA, true)), (2, (0xBBBB, true))].into();
+        let none = BTreeMap::new();
+        r.track(&joint, &BTreeSet::from([1]), &none, t0);
+        assert_eq!(r.away(), 1);
+        let note = |id: u64, lent: bool, who: u8| {
+            shared_loan(&fnv_game::coop_loans::LoanNote { id, loan: fnv_game::coop_loans::Loan { item: FormId(0x500), count: 2, quest: Some(FormId(0x21A)) }, lent, who })
+        };
+        assert_eq!(note(7, false, 1), Shared::Loan { id: 7, item: 0x500, count: 2, quest: 0x21A, who: 1, lent: false });
+        let warned = r.record(&note(7, false, 1), |_| Some("Q".to_string()), t0);
+        assert_eq!(warned.len(), 1, "the host is told the quest went on");
+        r.record(&note(8, true, 1), |_| None, t0);
+        // Back under the number of the player whose talk it was.
+        let (_, back) = r.track(&BTreeMap::from([(1, (0xBBBB, true))]), &BTreeSet::from([1]), &none, t0);
+        let mine = back.iter().find(|b| b.id == 1).expect("back");
+        assert_eq!(mine.items, vec![Shared::For { to: 1, what: Box::new(note(7, false, 0)) }]);
     }
 
     /// A guest that left while it sat out a questline is caught up under the quest that paid,

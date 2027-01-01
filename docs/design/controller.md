@@ -210,6 +210,28 @@ and the setter's press cancellation rather than reading hardware independently.
 | `engine/nvf-play/src/pipboy/stats/mod.rs:663` | Pure helper receives a filtered keyboard snapshot. |
 | `engine/nvf-play/src/pause.rs:2054` | `Pressed` helper receives the filtered keyboard snapshot from `choose`. |
 
+### 1b. The window without the focus, a controller that goes (#10909)
+
+[design, #10909] When the last window of the game loses the focus, every controller's
+buttons, triggers and sticks are let go, as Bevy lets go of the keyboard's keys
+(`engine/nvf-play/src/pad/focus.rs`). The backends report changes, and Windows Gaming Input
+has none for a program without the focus [documented: gilrs 0.11 lib.rs], so what was held
+as the player tabbed out could stay held. Each input counts again from its next change. The
+actions waiting for a release (§1's table) are cancelled first, so letting go is no tap; a
+controller unplugged with something held cancels them too, and comes back at rest.
+
+Left alone: a run that test aids drive, split screen's second game (the first lets go of
+the controller it relays, unless player 2's own window took the focus), and a platform with
+a cover of its own (`PlatformInputGate`). On Linux a controller still reports without the
+focus, and what it reports then counts as before.
+
+The log says `window: lost the focus, let go: ...`, `window: has the focus`, and
+`controller: <name> [vendor:product] connected (<entity>), <n> connected` (`disconnected`
+the same way). The count shows a controller that came back as a second one while the first
+never went. gilrs's `No mapping found for UUID 00000000-...` is not by itself a fault: a
+controller Windows knows as a gamepad has no identity there and names its own buttons
+(gilrs-core 0.6 `windows_wgi/gamepad.rs`).
+
 ## 2. Defaults are the game's
 
 Each control's controller input comes from the game's own `[Controls]` byte `JJ`
@@ -364,13 +386,13 @@ modifier; each is taken once every button is up. A stick direction is taken at o
 
   | Menu | Buttons |
   |------|---------|
-  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount, LT / RT by ten [design, #1827] |
+  | Container | X Take All; LT / RT pick the player's list / the container's, "LT)" and "RT)" drawn under them (LT in the file's square at the left end of the player's half, RT at the right end of the container's, their letters in the room between the list and the footer line, clear of the line [design, #8948]); D-pad left / right the picked list's category [observed: the original, #1827; documented: `CM_Items_TitleButton`, `CM_Container_TitleButton`]; while "How many?" is up its own buttons rest: the D-pad steps the amount by one, RT / LT raise / lower it by 25 % of the most and RB / LB by 10 % [observed: #10070, the reporter's play of the original; the D-pad: design, #1827] |
   | Barter | X Accept; LT / RT and the D-pad as the container menu's [documented: `BM_Items_TitleButton`, `BM_Container_TitleButton`; the D-pad: hypothesis, #1827] |
   | Pip-Boy (every page) | LT / RT the previous / next page (STATS, ITEMS, DATA, round again); D-pad left / right the tabs [design: owner 2026-11-02] |
   | Pip-Boy ITEMS | X Drop (`pipboy::items`, not while "How many?" is up), Y Repair, LB Mod; RB Hotkey [design, #2312] |
-  | Pip-Boy STATS | status tab: A Stimpak, Y Doctor's Bag, X Rad-X; General tab: X switch lists |
+  | Pip-Boy STATS | status tab: A Stimpak, Y Doctor's Bag, X into the limbs, where the left stick chooses the part and B goes back [observed: #10068]; General tab: X switch lists |
   | Pip-Boy DATA | Y Challenges (Notes tab); A Fast Travel on the World Map's marker, Set Active on Quests, Tune on Radio; X Place Marker (the custom marker's question, #1954), Show Location, the notes' filter (`pipboy::data`, #1897) |
-  | Crafting | X Accept |
+  | Crafting | X Accept; "How many?" as over the container menu [observed: #10070] |
   | Repair services | X Repair All |
   | Level up, traits | Y Reset, X Continue, B Back |
   | Tag skills | Y Reset, X Done |
@@ -400,7 +422,7 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   [design, #2312; `pad::menu_buttons`, `pipboy::hotkey_panel`] On ITEMS the triggers
   change pages, LB is Mod and RB opens the hotkey panel for the selected item. The
   D-pad normally steps rows/tabs; while the panel is open it owns all pad menu input.
-  On the STATS status tab X is Rad-X, which only acts on the RAD view; on CND and EFF it
+  On the STATS status tab's RAD view X is Rad-X, on CND the limbs' (#10068); on EFF it
   does nothing.
 
   [documented: #2312's supplied `menus\main\inventory_menu.xml` facts] The Hotkey

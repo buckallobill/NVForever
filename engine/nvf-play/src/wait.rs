@@ -935,24 +935,12 @@ struct SliderTrack;
 #[derive(Component, Clone, Copy)]
 struct WaitButton(Command);
 
-/// The HUD's colour (`crate::interface::AMBER`) [documented: `&hudmain;`]. The first
-/// colour, the slider's line in the screenshot (179, 140, 65), was the HUD colour dimmed
-/// by the screenshot's own brightness [observed: the HP bar of the owner's screenshots is
-/// (255, 182, 66)].
-const AMBER: Color = Color::srgb(crate::interface::AMBER[0], crate::interface::AMBER[1], crate::interface::AMBER[2]);
-
-/// The menu's colour: with the Menu Font row at Sharp the one the settings give the HUD
-/// (`crate::interface::amber`), as the other menus draw in [observed: a playtest shot of
-/// 2026-11-27, the HUD white and this menu amber]; the game's font keeps upstream's
-/// [`AMBER`].
-fn colour(sharp: bool) -> Color {
-    if sharp { hud() } else { AMBER }
-}
-
-/// The HUD's colour as the settings give it (Sharp, [`colour`]).
+/// The menu's colour: the one the settings give the HUD (`crate::interface::amber`), whatever
+/// the Menu Font row is at [documented: the menu file's `&hudmain;`].
 fn hud() -> Color {
     crate::interface::amber(255.0)
 }
+
 /// The fonts by the number the menu file gives them [documented: Fallout_default.ini].
 const TITLE_FONT: usize = 1;
 const HOURS_FONT: usize = 6;
@@ -1004,7 +992,7 @@ fn u(px: f32) -> Val {
 }
 
 fn shade(part: f32) -> Color {
-    colour(crate::vector_menu::on()).with_alpha(part)
+    hud().with_alpha(part)
 }
 
 /// The menu's fonts, read when it is first drawn.
@@ -1096,7 +1084,7 @@ fn spawn_menu(commands: &mut Commands, images: &mut Assets<Image>) {
                 // The outline: a line along the top and the bottom, and at each corner a
                 // short side that fades out.
                 for y in [0.0, BOX.y - 1.5] {
-                    b.spawn((at(0.0, y, BOX.x, 1.5), BackgroundColor(AMBER)));
+                    b.spawn((at(0.0, y, BOX.x, 1.5), BackgroundColor(hud())));
                 }
                 for x in [0.0, BOX.x - 1.5] {
                     for (i, part) in [0.85, 0.55, 0.25].into_iter().enumerate() {
@@ -1106,14 +1094,14 @@ fn spawn_menu(commands: &mut Commands, images: &mut Assets<Image>) {
                     }
                 }
                 // The slider: the line, the hour marks on it and the two end marks.
-                b.spawn((at(65.0, LINE_Y, 516.0, 3.0), BackgroundColor(AMBER)));
+                b.spawn((at(65.0, LINE_Y, 516.0, 3.0), BackgroundColor(hud())));
                 for k in 1..=MAX_HOURS {
-                    b.spawn((at(MARK_X0 + MARK_STEP * k as f32 - 1.0, LINE_Y - 6.0, 2.0, 6.0), BackgroundColor(AMBER)));
+                    b.spawn((at(MARK_X0 + MARK_STEP * k as f32 - 1.0, LINE_Y - 6.0, 2.0, 6.0), BackgroundColor(hud())));
                 }
                 let last = MARK_X0 + MARK_STEP * (MAX_HOURS + 1) as f32;
                 for (x, foot) in [(MARK_X0, -7.0), (last, 2.5)] {
-                    b.spawn((at(x - 1.25, LINE_Y - 12.0, 2.5, 12.0), BackgroundColor(AMBER)));
-                    b.spawn((at(x + foot - 1.25, LINE_Y - 4.0, 7.0, 4.0), BackgroundColor(AMBER)));
+                    b.spawn((at(x - 1.25, LINE_Y - 12.0, 2.5, 12.0), BackgroundColor(hud())));
+                    b.spawn((at(x + foot - 1.25, LINE_Y - 4.0, 7.0, 4.0), BackgroundColor(hud())));
                 }
             }
             b.spawn((TitleText, Glyphs::new(TITLE_FONT, false), line(61.0)));
@@ -1130,7 +1118,7 @@ fn spawn_menu(commands: &mut Commands, images: &mut Assets<Image>) {
                 b.spawn((Marker, Node { overflow: Overflow::clip(), ..marker })).with_children(|m| {
                     m.spawn((
                         at((MARKER.x - side) / 2.0, -side / 2.0, side, side),
-                        BackgroundColor(AMBER),
+                        BackgroundColor(hud()),
                         UiTransform::from_rotation(Rot2::degrees(45.0)),
                     ));
                 });
@@ -1517,11 +1505,11 @@ mod tests {
     }
 
     #[test]
-    fn the_sharp_menu_takes_the_hud_colour_and_its_buttons_stay_in_the_box() {
+    fn the_menu_takes_the_hud_colour_and_its_sharp_buttons_stay_in_the_box() {
         let _colours = crate::interface::colours_at([255, 255, 255], [26, 255, 128]);
-        assert_eq!(colour(true), Color::srgb(1.0, 1.0, 1.0));
-        // The game's font keeps upstream's amber and buttons whatever the HUD's colour.
-        assert_eq!(colour(false), AMBER);
+        assert_eq!(hud(), Color::srgb(1.0, 1.0, 1.0));
+        assert_eq!(shade(0.5), Color::srgba(1.0, 1.0, 1.0, 0.5));
+        // The game's font keeps its own buttons.
         assert_eq!(button_right(false), -5.0);
         // The labels end inside the box's right edge, as far in as the other menus'.
         assert_eq!(button_right(true), BUTTON_RIGHT);

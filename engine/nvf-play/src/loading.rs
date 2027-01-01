@@ -33,7 +33,8 @@
 //!   As the original lays it out [observed: loading-screens.md §4]: the picture stretched
 //!   to the window, the text at the top on its band and the turning emblem at the bottom
 //!   (`crate::loading_look`). The original's picture stage, objective, stats and level bar
-//!   are not built.
+//!   are not built. A picture a script gave the record comes before the record's own
+//!   (`picture_path`).
 //! - A [`CoverRequest`] brings the same screen up with no trip: it holds the game as
 //!   above and stays until an [`Uncover`]. nvforever puts it up while loading a save or
 //!   going back to the main menu, which start the program again behind it
@@ -66,6 +67,8 @@ use crate::{Location, PlaySet, PlayState, PlayWorld, Travel};
 use bevy::image::CompressedImageFormatSupport;
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use fnv_script::vm::XVal;
+use fnv_sim::FormId;
 use fnv_world::loadscreen::{choose_with, load_screens, Destination, LoadScreen, TipStyle};
 use nvf_assets::{GameData, TextureCache};
 
@@ -329,7 +332,20 @@ struct Art<'w> {
     images: Option<ResMut<'w, Assets<Image>>>,
     formats: Option<Res<'w, CompressedImageFormatSupport>>,
     prefer_location: Option<Res<'w, LocationLoadScreens>>,
+    /// Absent, or with no runtime yet, under the start's screen: the records' pictures then.
+    script: Option<Res<'w, crate::script::ScriptState>>,
     look: ResMut<'w, Look>,
+}
+
+/// The picture of `screen`: the path a script gave its record [documented: GECK wiki,
+/// SetLoadScreenTexture], else the record's. Read as the screen comes up, so the last path
+/// set counts. An empty path counts as none set [design].
+fn picture_path<'a>(screen: &'a LoadScreen, script: Option<&'a crate::script::ScriptState>) -> Option<&'a str> {
+    let set = script.and_then(|s| s.rt.as_ref()).and_then(|rt| rt.game.field_overrides.get(&(FormId(screen.form_id), "ICON/".to_string())));
+    match set {
+        Some(XVal::Str(path)) if !path.is_empty() => Some(path.as_str()),
+        _ => screen.texture.as_deref(),
+    }
 }
 
 /// The run starts in the world ([`StartCover`]): bring the screen up in its first frame
@@ -516,14 +532,16 @@ fn spawn_screen(commands: &mut Commands, loading: &mut Loading, art: &mut Art, t
     if plain {
         info!("loading screen: out of an interior, no picture (tweak)");
     }
-    let picture = match (screen.and_then(|s| s.texture.as_deref()), art.data.as_deref(), art.textures.as_mut(), art.images.as_mut()) {
+    let script = art.script.as_deref();
+    let path = screen.and_then(|s| picture_path(s, script));
+    let picture = match (path, art.data.as_deref(), art.textures.as_mut(), art.images.as_mut()) {
         (Some(path), Some(data), Some(textures), Some(images)) => textures.get(path, true, data, images, art.formats.as_deref()),
         _ => None,
     };
     info!(
         "loading screen up: {} ({}) for {}",
         screen.map_or("none".to_string(), |s| s.edid.clone().unwrap_or_else(|| format!("{:08X}", s.form_id))),
-        match (screen.and_then(|s| s.texture.as_deref()), picture.is_some()) {
+        match (path, picture.is_some()) {
             (Some(p), true) => p.to_string(),
             (Some(p), false) => format!("{p}: not shown"),
             (None, _) => "no picture".to_string(),
@@ -1376,6 +1394,53 @@ mod tests {
             assert_eq!(app.world_mut().query::<&LoadingRoot>().iter(app.world()).count(), 1);
             assert_eq!(app.world_mut().query::<&look::Tip>().iter(app.world()).count(), tips, "{text:?}");
         }
+    }
+
+    /// SetLoadScreenTexture: a screen shows the picture a script gave its record, the last one
+    /// set, and its own again with an empty path; one given to another record changes nothing.
+    #[test]
+    fn a_screen_shows_the_picture_a_script_gave_its_record() {
+        use crate::interface::{font_tex_tests::OwnedFontFiles, tests::authored_rgba_dds};
+        const SCREEN: u32 = 0x801;
+        // Three pictures told apart by their width.
+        let files = OwnedFontFiles::with_extra_files(
+            &[],
+            &[
+                ("textures/interface/loading/test_own.dds", authored_rgba_dds(4, 4)),
+                ("textures/interface/loading/test_first.dds", authored_rgba_dds(8, 4)),
+                ("textures/interface/loading/test_second.dds", authored_rgba_dds(16, 4)),
+            ],
+        );
+        let mut app = app();
+        app.init_resource::<Assets<Image>>().init_resource::<TextureCache>().insert_resource(files.data()).insert_resource(crate::script::ScriptState::over_no_plugins());
+        let screen = LoadScreen { form_id: SCREEN, edid: None, texture: Some("interface\\loading\\test_own.dds".into()), text: String::new(), locations: Vec::new(), main_menu: false, tip: None };
+        app.insert_resource(Screens(vec![screen]));
+        app.update();
+        let give = |app: &mut App, form: u32, path: &str| {
+            let mut script = app.world_mut().resource_mut::<crate::script::ScriptState>();
+            script.rt.as_mut().unwrap().game.field_overrides.insert((FormId(form), "ICON/".to_string()), XVal::Str(path.to_string()));
+        };
+        // Bring a screen up, read its picture's width, and take it down again.
+        let shown = |app: &mut App| -> u32 {
+            app.world_mut().write_message(CoverRequest { to: None });
+            app.update();
+            let image = app.world_mut().query::<&ImageNode>().iter(app.world()).next().expect("a picture").image.clone();
+            let width = app.world().resource::<Assets<Image>>().get(&image).expect("its image").width();
+            app.world_mut().write_message(Uncover);
+            app.update();
+            app.update();
+            assert!(!app.world().resource::<Loading>().active());
+            width
+        };
+        assert_eq!(shown(&mut app), 4, "nothing set: the record's");
+        give(&mut app, SCREEN + 1, "interface\\loading\\test_first.dds");
+        assert_eq!(shown(&mut app), 4, "another record's");
+        give(&mut app, SCREEN, "interface\\loading\\test_first.dds");
+        assert_eq!(shown(&mut app), 8, "the script's");
+        give(&mut app, SCREEN, "interface\\loading\\test_second.dds");
+        assert_eq!(shown(&mut app), 16, "the last one set");
+        give(&mut app, SCREEN, "");
+        assert_eq!(shown(&mut app), 4, "an empty path: the record's [design]");
     }
 
     /// A travel sent, its screen up.

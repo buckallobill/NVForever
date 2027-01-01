@@ -1,0 +1,46 @@
+naturals.py luck_full1.log ... luck_full5.log luck_bj1.log ... luck_bj5.log luck_bjfinal1.log ... luck_bjfinal3.log luck_nat1.log --cards TABLE.csv
+(2026-12-28 and 29, luck_nat1.log 2026-12-30; the pictures are those of luck_bjcards1.log and luck_bjcards2.log)
+
+hands whose line and chips disagree: 0
+bet 1, double: 22220 hands: -2 11790, -1 1239, +0 1353, +2 7838
+  lost the bet undoubled: 1239 (5.6%)
+bet 1, stay: 3040 hands: -1 1896, +0 157, +1 761, +2 226
+  naturals: 226, each +2 (2 times the bet)
+bet 2, double: 15840 hands: -4 8181, -2 996, +0 981, +3 1124, +4 4558
+  lost the bet undoubled: 996 (6.3%)
+  naturals: 1124, each +3 (1.5 times the bet)
+bet 2, hit1: 5940 hands: -2 3345, +0 387, +2 1790, +3 418
+  naturals: 418, each +3 (1.5 times the bet)
+bet 2, stay: 25740 hands: -2 15282, +0 1432, +2 7175, +3 1851
+  naturals: 1851, each +3 (1.5 times the bet)
+bet 3, stay: 180 hands: -3 71, +0 13, +3 72, +5 24
+  naturals: 24, each +5 (1.66667 times the bet)
+bet 5, stay: 180 hands: -5 75, +0 17, +5 55, +8 33
+  naturals: 33, each +8 (1.6 times the bet)
+bet 25, stay: 180 hands: -25 75, +0 11, +25 63, +38 31
+  naturals: 31, each +38 (1.52 times the bet)
+
+3128 pictures of the end of a hand; who had a natural, the way played, the cards the player held:
+  both, double: 2 cards 5
+  both, hit1: 2 cards 5
+  both, stay: 2 cards 3
+  dealer, double: 2 cards 74
+  dealer, hit1: 2 cards 69
+  dealer, stay: 2 cards 86
+  nobody, double: 3 cards 879
+  nobody, hit1: 3 cards 890
+  nobody, stay: 2 cards 857
+  player, double: 2 cards 86
+  player, hit1: 2 cards 80
+  player, stay: 2 cards 94
+the dealer's natural alone: ace first 102, ten-card first 127
+the line of the hands with a natural:
+  both, double: 'You break even' 5
+  both, hit1: 'You break even' 5
+  both, stay: 'You break even' 3
+  dealer, double: 'You lose 2 chip(s)' 74
+  dealer, hit1: 'You lose 2 chip(s)' 69
+  dealer, stay: 'You lose 2 chip(s)' 86
+  player, double: 'You win 3 chip(s)' 86
+  player, hit1: 'You win 3 chip(s)' 80
+  player, stay: 'You win 3 chip(s)' 94

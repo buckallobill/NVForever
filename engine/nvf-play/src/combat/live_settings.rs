@@ -47,6 +47,9 @@ fn reread(world: &SimWorld, c: &mut Combat) -> Vec<(&'static str, f32)> {
         if let Some(v) = c.forms.setting(GRENADE_RESTITUTION) {
             c.tuning.grenade_restitution = v;
         }
+        if let Some(v) = c.forms.setting(GRENADE_FRICTION) {
+            c.tuning.grenade_friction = v;
+        }
         c.settings_revision += 1;
     }
     changed
@@ -54,6 +57,8 @@ fn reread(world: &SimWorld, c: &mut Combat) -> Vec<(&'static str, f32)> {
 
 /// A thrown grenade's restitution (combat-rules.md §5).
 pub(super) const GRENADE_RESTITUTION: &str = "fGrenadeRestitution";
+/// What a thrown grenade's roll is slowed by (combat-rules.md §5).
+pub(super) const GRENADE_FRICTION: &str = "fGrenadeFriction";
 
 /// Copy into `forms` each setting combat reads whose value in `world` is another one.
 fn apply(world: &SimWorld, forms: &mut CombatForms) -> Vec<(&'static str, f32)> {

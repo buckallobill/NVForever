@@ -837,7 +837,7 @@ fn host(
                 actor,
                 info,
                 with_world(rt, sim, |rt| {
-                    rt.game.coop_companion_line(ch, FormId(actor), FormId(info))
+                    rt.game.coop_companion_line_from(Some(from), ch, FormId(actor), FormId(info))
                 })
                 .map(|joined| if joined { Answer::Joined } else { Answer::Left }),
             ),

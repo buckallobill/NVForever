@@ -308,6 +308,16 @@ impl Range {
         r
     }
 
+    /// The range bounding both `self` and `other` (used across animated states/frames).
+    pub fn union(self, other: Range) -> Range {
+        Range {
+            lo: [self.lo[0].min(other.lo[0]), self.lo[1].min(other.lo[1]), self.lo[2].min(other.lo[2])],
+            hi: [self.hi[0].max(other.hi[0]), self.hi[1].max(other.hi[1]), self.hi[2].max(other.hi[2])],
+            alpha_lo: self.alpha_lo.min(other.alpha_lo),
+            alpha_hi: self.alpha_hi.max(other.alpha_hi),
+        }
+    }
+
     /// The darkest and the brightest colour the picture can show drawn over the opaque `back`
     /// (its see-through parts let `back` through): each channel's least premultiplied value plus
     /// `back` behind the most opaque pixel, and its greatest plus `back` behind the least opaque

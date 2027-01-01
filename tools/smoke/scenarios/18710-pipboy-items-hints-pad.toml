@@ -4,7 +4,7 @@ source = "#1896 (docs/spec-notes/pipboy.md §4): with Controller as the Input De
 note = "a home of its own keeps the Controller choice away from the other scenarios (as controller-menu-hints); the pause menu's settings aid picks the device before the Pip-Boy steps"
 areas = ["pipboy"]
 paths = ["engine/nvf-play/src/pipboy/items.rs", "engine/nvf-play/src/pipboy/item_mod.rs", "engine/nvf-play/src/pipboy/repair.rs", "engine/nvf-play/src/pipboy/frame.rs", "engine/nvf-play/src/pipboy/labels.rs", "engine/nvf-base/src/labels.rs"]
-env = { NVF_PLAY_TEST_TILE_MENUS = "", NVFOREVER_HOME = "pipboy-items-hints-pad-home", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "9:call:player:AddItem:Weap10mmPistol:1,9.3:call:player:EquipItem:Weap10mmPistol,9.6:call:player:AddItem:ModNV10mmPistolExtMags:1,9.8:call:player:AddItem:Stimpak:2,10:call:player:AddItem:Ammo10mm:24", NVF_PLAY_TEST_PIPBOY = "12:open,13:page=items,13.5:tab=0,15:tab=1,16:tab=2,17.5:tab=3,18.5:tab=4,19.5:tab=0,20.5:mod=open,21.5:mod=down,23:close", NVF_PLAY_TEST_SHOTS = "14.5:pipboy_items_hints_pad_weapons.png,17:pipboy_items_hints_pad_aid.png,22.5:pipboy_items_hints_pad_mod.png" }
+env = { NVF_PLAY_TEST_TILE_MENUS = "", NVFOREVER_HOME = "pipboy-items-hints-pad-home", NVF_PLAY_TEST_PAUSE = "1:4", NVF_PLAY_TEST_SETTINGS = "2:device:Controller", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "9:call:player:AddItem:Weap10mmPistol:1,9.3:call:player:EquipItem:Weap10mmPistol,9.6:call:player:AddItem:ModNV10mmPistolExtMags:1,9.8:call:player:AddItem:Stimpak:2,10:call:player:AddItem:Ammo10mm:24", NVF_PLAY_TEST_PIPBOY = "12:open,13:page=items,13.5:tab=0,15:tab=1,16:tab=2,17.5:tab=3,18.5:tab=4,19.5:tab=0,20.5:mod=open,23:close", NVF_PLAY_TEST_SHOTS = "14.5:pipboy_items_hints_pad_weapons.png,17:pipboy_items_hints_pad_aid.png,22.5:pipboy_items_hints_pad_mod.png" }
 args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--size", "1280x720"]
 run_seconds = 26
 expect = [
@@ -15,8 +15,8 @@ expect = [
   { re = 'pipboy hints: items Aid: Use A\), Drop X\), Repair Y\) \(dim\), Hotkey RB\)$', label = "Aid: Use; Repair dim" },
   { re = 'pipboy hints: items Misc: Equip A\) \(dim\), Drop X\)( \(dim\))?, Repair Y\) \(dim\), Hotkey RB\) \(dim\)$', label = "Misc: Equip, Repair and Hotkey dim" },
   { re = 'pipboy hints: items Ammo: Equip A\) \(dim\), Drop X\), Repair Y\) \(dim\), Hotkey RB\) \(dim\)$', label = "Ammo: Equip, Repair and Hotkey dim" },
-  { text = "pipboy hints: mod menu: Mod A) (dim), Exit B)", label = "the mod menu on the weapon's row: Mod dim, and Exit under it" },
-  { re = 'pipboy hints: mod menu: Mod A\)(?! \(dim), Exit B\)', label = "the mod menu on a mod: Mod bright" },
+  { text = "pipboy hints: mod menu: Mod A) (dim)", count = 0, label = "Mod is as bright as Exit (#10094)" },
+  { re = 'pipboy hints: mod menu: Mod A\)(?! \(dim), Exit B\)', label = "the mod menu: Mod, and Exit under it" },
   { re = 'pipboy items: 10mm Pistol Mod LB\)(?! \(dim)', label = "the pistol's own Mod LB) line, bright" },
 ]
-order = [["controls: input device Controller", "pipboy hints: items Weapons", "pipboy hints: items Aid", "pipboy hints: items Ammo", "pipboy hints: mod menu: Mod A) (dim), Exit B)"]]
+order = [["controls: input device Controller", "pipboy hints: items Weapons", "pipboy hints: items Aid", "pipboy hints: items Ammo", "pipboy hints: mod menu: Mod A), Exit B)"]]

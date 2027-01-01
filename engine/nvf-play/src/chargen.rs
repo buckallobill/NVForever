@@ -282,7 +282,7 @@ impl Plugin for ChargenPlugin {
         app.init_resource::<ChargenMenus>()
             .insert_resource(ChargenAid(aid))
             .add_plugins(vigor::VigorPlugin)
-            .add_systems(Update, (sync, input, draw_menus).chain().in_set(ChargenSet).in_set(PlaySet::Ui));
+            .add_systems(Update, (sync, input, publish_trait, draw_menus).chain().in_set(ChargenSet).in_set(PlaySet::Ui));
     }
 }
 
@@ -598,6 +598,25 @@ fn input(
             break;
         }
     }
+}
+
+/// The trait selected in the open trait menu.
+fn selected_trait(open: Option<&OpenMenu>) -> Option<FormId> {
+    match open {
+        Some(OpenMenu::List(m)) => match &m.sheet {
+            lists::Sheet::Traits { now, .. } => now.traits.get(m.selected).copied(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// GetMenuTargetRef 1084: the trait under the mouse [documented: ext-menus.md §1]. The
+/// pointer selects the row it is on; the keys' selection counts too [design].
+fn publish_trait(st: Res<ChargenMenus>, script: Option<ResMut<ScriptState>>) {
+    let Some(rt) = script.and_then(|s| s.into_inner().rt.as_mut()) else { return };
+    let target = selected_trait(st.open.as_ref()).map(fnv_game::game::MenuPick::Form);
+    rt.game.set_menu_picks(menus::TRAITS, fnv_game::game::MenuPicks { target, selected: None });
 }
 
 /// The tag-skill or the trait menu, for its sounds.
@@ -1051,6 +1070,35 @@ mod tests {
         assert_eq!((m.text_scroll, m.scroll), (2, 2), "the wheel over the list scrolls the list");
         move_in(&mut m, &Op::Select(5), most);
         assert_eq!(m.text_scroll, 0, "another trait's text starts at its top");
+    }
+
+    /// GetMenuTargetRef 1084: the trait selected while the trait menu is open, nothing on
+    /// another page and nothing once it is closed.
+    #[test]
+    fn the_trait_menu_tells_the_scripts_the_trait_selected() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::MenuPick;
+        let traits: Vec<FormId> = (0x0F01..=0x0F03).map(FormId).collect();
+        let sheet = rules::TraitSheet { traits: traits.clone(), chosen: Default::default(), max: 2, free: None };
+        let list = |sheet| ListMenu { code: menus::TRAITS, sheet, selected: 0, scroll: 0, text_scroll: 0, hover: None };
+        let mut w = World::new();
+        w.insert_resource(ScriptState::over_plugins(&[]));
+        w.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.open_menu(menus::TRAITS);
+        w.insert_resource(ChargenMenus { open: Some(OpenMenu::List(list(lists::Sheet::Traits { now: sheet.clone(), start: sheet, allowed: vec![true; 3] }))), ..Default::default() });
+        let told = |w: &mut World| {
+            w.run_system_once(publish_trait).unwrap();
+            w.resource::<ScriptState>().rt.as_ref().unwrap().game.menu_picks(menus::TRAITS).target
+        };
+        for (i, &t) in traits.iter().enumerate() {
+            let Some(OpenMenu::List(m)) = w.resource_mut::<ChargenMenus>().into_inner().open.as_mut() else { unreachable!() };
+            m.selected = i;
+            assert_eq!(told(&mut w), Some(MenuPick::Form(t)));
+        }
+        let tags = rules::TagSheet { skills: vec![41], tagged: Default::default(), locked: Default::default(), count: 3 };
+        w.resource_mut::<ChargenMenus>().open = Some(OpenMenu::List(list(lists::Sheet::Tags { now: tags.clone(), start: tags })));
+        assert_eq!(told(&mut w), None, "the tag skills' page has no trait");
+        w.resource_mut::<ChargenMenus>().open = None;
+        assert_eq!(told(&mut w), None);
     }
 
     /// #9265: Tag! and Intense Training taken at one level-up (Perks per Level 2): the

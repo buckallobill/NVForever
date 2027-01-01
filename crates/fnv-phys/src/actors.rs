@@ -437,6 +437,15 @@ impl PhysWorld {
         Some(widest.map_or_else(|| a.volume.center(), PartCapsule::center))
     }
 
+    /// Highest submitted part centre, as if taking the last maximum in
+    /// `actor_part_centers` (narrower first on a height tie, then later in the list).
+    pub fn actor_highest_part_center(&self, form_id: u32) -> Option<[f32; 3]> {
+        self.actors.get(&form_id)?.parts.iter()
+            .filter(|p| p.part != WHOLE)
+            .max_by(|a, b| a.center()[2].total_cmp(&b.center()[2]).then_with(|| b.radius.total_cmp(&a.radius)))
+            .map(PartCapsule::center)
+    }
+
     /// The centres of an actor's body part capsules, widest first (none without parts),
     /// game units.
     pub fn actor_part_centers(&self, form_id: u32) -> Vec<[f32; 3]> {
@@ -478,6 +487,7 @@ mod tests {
             // the submitted capsule midpoints rather than the unflushed `feet` origin.
             w.set_actor_parts(0x10, vol, &[head, torso, arm]);
             assert_eq!(w.actor_aim_point(0x10), Some([150.0, -2.0, 100.0]), "standalone={standalone}: widest (tie -> first)");
+            assert_eq!(w.actor_highest_part_center(0x10), Some(head.center()));
             assert_eq!(
                 w.actor_part_centers(0x10),
                 vec![[150.0, -2.0, 100.0], [150.0, 12.0, 100.0], [148.0, 4.0, 120.0]],
@@ -493,10 +503,18 @@ mod tests {
             assert_eq!(w.actor_aim_point(0x10), Some([160.0, 0.0, 130.0]), "standalone={standalone}: moved widest part");
             assert_eq!(w.actor_part_center(0x10, 0), Some([160.0, 0.0, 130.0]));
 
+            // Equal heights used to be resolved by the stable widest-first sort, then max_by.
+            let narrow = PartCapsule { radius: 5.0, ..arm };
+            w.set_actor_parts(0x10, vol, &[narrow, torso]);
+            assert_eq!(w.actor_highest_part_center(0x10), Some(narrow.center()));
+            w.set_actor_parts(0x10, vol, &[torso, arm]);
+            assert_eq!(w.actor_highest_part_center(0x10), Some(arm.center()));
+
             // Reverting to a whole-actor volume clears parts and falls back to volume center.
             w.set_actor_volume(0x10, vol);
             assert_eq!(w.actor_aim_point(0x10), Some(vol.center()));
             assert!(w.actor_part_centers(0x10).is_empty());
+            assert_eq!(w.actor_highest_part_center(0x10), None);
             assert_eq!(w.actor_part_center(0x10, 0), None);
         }
     }

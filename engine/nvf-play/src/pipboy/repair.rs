@@ -896,7 +896,7 @@ mod tests {
                 item: FormId(1), extra: at(0.4), name: "Synthetic weapon".into(), icon: None,
                 choices: vec![Choice { item: FormId(2), slot: 1, name: "Synthetic mod".into(), count: 1, icon: None, attached: false, effect: None }],
             },
-            first: 0, selected: 1,
+            first: 0, selected: 0,
         });
         app.world_mut().resource_scope(|world, mut active: Mut<ActiveMenu>| {
             let mut sim = world.resource_mut::<SimState>();

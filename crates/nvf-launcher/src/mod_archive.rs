@@ -575,12 +575,13 @@ const SEVEN_DECODED: &[&[u8]] = {
 #[cfg(feature = "desktop")]
 const SEVEN_MEMORY_KB: usize = 1600 * 1024;
 
-/// Whether a 7z entry is a link: its Windows attributes mark a reparse point, or the Unix mode
-/// 7-Zip keeps in their high 16 bits (when bit 0x8000 says it is there) is a symbolic link
+/// Whether a 7z entry is not a regular file or folder: its Windows attributes mark a
+/// reparse point, or the Unix mode 7-Zip keeps in their high 16 bits (when bit 0x8000 says
+/// it is there) has a nonzero file type other than regular file or directory
 /// [hypothesis: 7-Zip's attribute layout as its `-slt` listings show it; the launcher's own
 /// reading of 7z listings, `fomod::entries_7z`, takes links the same way].
 #[cfg(feature = "desktop")]
-fn seven_is_link(e: &sevenz_rust2::ArchiveEntry) -> bool {
+fn seven_not_file_or_folder(e: &sevenz_rust2::ArchiveEntry) -> bool {
     if !e.has_windows_attributes {
         return false;
     }
@@ -588,8 +589,28 @@ fn seven_is_link(e: &sevenz_rust2::ArchiveEntry) -> bool {
     const REPARSE_POINT: u32 = 0x400;
     const UNIX_EXTENSION: u32 = 0x8000;
     const S_IFMT: u32 = 0o170000;
-    const S_IFLNK: u32 = 0o120000;
-    a & REPARSE_POINT != 0 || (a & UNIX_EXTENSION != 0 && (a >> 16) & S_IFMT == S_IFLNK)
+    const S_IFDIR: u32 = 0o040000;
+    const S_IFREG: u32 = 0o100000;
+    if a & REPARSE_POINT != 0 {
+        return true;
+    }
+    if a & UNIX_EXTENSION != 0 {
+        let kind = (a >> 16) & S_IFMT;
+        return !matches!(kind, 0 | S_IFREG | S_IFDIR);
+    }
+    false
+}
+
+/// Classify an error from `ArchiveReader::new_with_memory_limit`. Typed resource-limit
+/// errors are `Refused` so callers do not fall back to an uncapped external extractor.
+#[cfg(feature = "desktop")]
+fn classify_seven_open_error(err: &sevenz_rust2::Error, bad: &impl Fn(&dyn std::fmt::Display) -> String) -> ReadFail {
+    use sevenz_rust2::Error;
+    match err {
+        Error::MaxMemLimited { .. } | Error::EntryLimitExceeded { .. } | Error::TotalSizeLimitExceeded { .. } => ReadFail::Refused(bad(err)),
+        Error::PasswordRequired | Error::MaybeBadPassword(_) => ReadFail::Unreadable(bad(&"it is encrypted, which the launcher's own reader does not open")),
+        other => ReadFail::Unreadable(bad(other)),
+    }
 }
 
 /// Unpack a `.7z` into `dest`, as `extract_zip_with` unpacks a zip: every entry's name goes
@@ -597,18 +618,15 @@ fn seven_is_link(e: &sevenz_rust2::ArchiveEntry) -> bool {
 /// the declared total must fit within `limit`, and the bytes written are counted against it
 /// as they come. An archive packed with a coder this reader does not decode, or encrypted, is
 /// `Unreadable` before anything is written, so an installed 7-Zip may still read it
-/// (`fomod::extract_external`). A damaged one is `Refused`: the caller removes what was
-/// written.
+/// (`fomod::extract_external`). A resource-limit breach or damaged archive is `Refused`: the
+/// caller stops instead of falling back and removes what was written.
 #[cfg(feature = "desktop")]
 pub fn extract_7z_with(archive: &Path, dest: &Path, limit: u64, hooks: &mut impl UnpackHooks) -> Result<(), ReadFail> {
-    use sevenz_rust2::{ArchiveReader, EncoderMethod, EntryDecision, Error, Password};
+    use sevenz_rust2::{ArchiveReader, EncoderMethod, EntryDecision, Password};
     let bad = |e: &dyn std::fmt::Display| format!("{}: {e}", archive.display());
     let refused = |e: &dyn std::fmt::Display| ReadFail::Refused(bad(e));
     let f = std::fs::File::open(archive).map_err(|e| ReadFail::Unreadable(bad(&e)))?;
-    let mut reader = ArchiveReader::new_with_memory_limit(f, Password::empty(), SEVEN_MEMORY_KB).map_err(|e| match e {
-        Error::PasswordRequired | Error::MaybeBadPassword(_) => ReadFail::Unreadable(bad(&"it is encrypted, which the launcher's own reader does not open")),
-        other => ReadFail::Unreadable(bad(&other)),
-    })?;
+    let mut reader = ArchiveReader::new_with_memory_limit(f, Password::empty(), SEVEN_MEMORY_KB).map_err(|e| classify_seven_open_error(&e, &bad))?;
     let a = reader.archive();
     for block in &a.blocks {
         for coder in &block.coders {
@@ -626,7 +644,7 @@ pub fn extract_7z_with(archive: &Path, dest: &Path, limit: u64, hooks: &mut impl
         if e.is_anti_item() {
             return Err(refused(&format!("entry {name} deletes a file instead of holding one")));
         }
-        if seven_is_link(e) {
+        if seven_not_file_or_folder(e) {
             // The words of the outside tools' listings (`fomod::not_file_or_folder`).
             return Err(refused(&format!("entry {name} is not a file or folder")));
         }
@@ -846,5 +864,50 @@ mod seven_tests {
             other => panic!("{other:?}"),
         }
         let _ = std::fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn seven_open_errors_refuse_resource_limits_and_leave_other_errors_unreadable() {
+        use sevenz_rust2::Error;
+        let bad = |e: &dyn std::fmt::Display| format!("Mod.7z: {e}");
+        for err in [
+            Error::MaxMemLimited { max_kb: 1024, actaul_kb: 2048 },
+            Error::EntryLimitExceeded { max: 10, actual: 11 },
+            Error::TotalSizeLimitExceeded { max: 1024, actual: 4096 },
+        ] {
+            let expected = bad(&err);
+            assert_eq!(classify_seven_open_error(&err, &bad), ReadFail::Refused(expected));
+        }
+        assert_eq!(
+            classify_seven_open_error(&Error::PasswordRequired, &bad),
+            ReadFail::Unreadable("Mod.7z: it is encrypted, which the launcher's own reader does not open".to_string())
+        );
+        let bad_sig = Error::BadSignature(*b"000000");
+        assert_eq!(classify_seven_open_error(&bad_sig, &bad), ReadFail::Unreadable(bad(&bad_sig)));
+    }
+
+    #[test]
+    fn seven_not_file_or_folder_checks_reparse_and_unix_mode_types() {
+        let cases = [
+            ("no windows attrs even with link bits", false, 0x400 | 0x8000 | (0o120777 << 16), false),
+            ("reparse point", true, 0x400 | 0x20, true),
+            ("unix extension absent with arbitrary upper bits", true, 0o120777 << 16, false),
+            ("unix extension unspecified type with perms", true, 0x8000 | (0o000644 << 16), false),
+            ("unix extension regular file with perms", true, 0x8000 | (0o100644 << 16) | 0x20, false),
+            ("unix extension directory with perms", true, 0x8000 | (0o040755 << 16) | 0x10, false),
+            ("unix symlink", true, 0x8000 | (0o120777 << 16), true),
+            ("unix fifo", true, 0x8000 | (0o010644 << 16), true),
+            ("unix char device", true, 0x8000 | (0o020600 << 16), true),
+            ("unix block device", true, 0x8000 | (0o060600 << 16), true),
+            ("unix socket", true, 0x8000 | (0o140755 << 16), true),
+            ("unix unknown nonzero type", true, 0x8000 | (0o160000 << 16), true),
+            ("reparse point combined with regular file", true, 0x400 | 0x8000 | (0o100644 << 16), true),
+        ];
+        for (label, has_windows_attributes, windows_attributes, expected) in cases {
+            let mut e = file("Data/entry");
+            e.has_windows_attributes = has_windows_attributes;
+            e.windows_attributes = windows_attributes;
+            assert_eq!(seven_not_file_or_folder(&e), expected, "{label}");
+        }
     }
 }

@@ -53,6 +53,29 @@ pub struct CodemodVehiclesRenderState {
     next_ref_seq: u32,
 }
 
+impl CodemodVehiclesRenderState {
+    #[cfg(test)]
+    pub(crate) fn preview_fixture(token: HandleToken, root: Entity, node: Entity) -> Self {
+        let mut state = Self::default();
+        state.vehicles.insert(token, RenderedVehicle {
+            root,
+            asset: "assets/a.glb".into(),
+            parts: BTreeMap::from([("hood".into(), (node, Transform::IDENTITY))]),
+            ref_id: 0,
+            last_collider_pos: [0.0; 3],
+        });
+        state
+    }
+
+    pub(crate) fn preview_target(&self, token: HandleToken, node: Option<&str>) -> Option<Entity> {
+        let vehicle = self.vehicles.get(&token)?;
+        match node {
+            Some(name) => vehicle.parts.get(name).map(|part| part.0),
+            None => Some(vehicle.root),
+        }
+    }
+}
+
 fn view_rotation(q: [f32; 4]) -> Quat {
     let raw = Quat::from_xyzw(q[0], q[1], q[2], q[3]);
     let game_q = if raw.length_squared() > 1e-8 {

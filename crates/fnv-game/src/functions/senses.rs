@@ -29,6 +29,9 @@ pub struct Motion {
     pub swimming: bool,
     /// Its character is airborne (physics: not grounded and not swimming; `IsInAir`).
     pub in_air: bool,
+    /// How much of its height is under the water it is in: 0 dry, 1 wholly under
+    /// (GetWaterImmersionPerc).
+    pub immersion: f32,
 }
 
 /// What the engine told the scripts, and the switches scripts set for it.

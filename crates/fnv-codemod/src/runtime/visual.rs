@@ -78,6 +78,7 @@ pub(super) struct State {
     next: u32,
     outstanding: usize,
     pub(super) in_tick: bool,
+    pub(super) epoch_grace: Option<u64>,
     wrote_override: bool,
 }
 
@@ -97,12 +98,14 @@ impl State {
             next: 0,
             outstanding: 0,
             in_tick: false,
+            epoch_grace: None,
             wrote_override: false,
         }
     }
 
     pub(super) fn end_call(&mut self) {
         self.in_tick = false;
+        self.epoch_grace = None;
         // A retained canonical handle may still be dropped by the guest.
         // Its rep must never alias a new view. Tokens remain bounded.
         self.views.clear();

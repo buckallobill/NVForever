@@ -147,6 +147,9 @@ mod win {
         // Ctrl+C and Ctrl+Break: Bevy's handler, next, closes the game normally.
         if let Some(o) = Outside::of_console(kind).filter(|o| !matches!(o, Outside::CtrlC | Outside::CtrlBreak)) {
             note(o);
+            // The settings on their way to the disk (#10911): Windows gives a closed console's
+            // program 5 s [documented: "HandlerRoutine callback function"].
+            nvf_play::ini_file::finish(std::time::Duration::from_secs(2));
         }
         // FALSE: the next handler, in the end Windows' own, ends the process as before.
         0
@@ -159,6 +162,7 @@ mod win {
             WM_ENDSESSION => {
                 if wparam != 0 {
                     note(Outside::of_end_session(lparam));
+                    nvf_play::ini_file::finish(std::time::Duration::from_secs(2));
                 }
                 0
             }

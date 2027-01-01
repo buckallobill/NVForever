@@ -30,6 +30,7 @@ macro_rules! eprintln {
 }
 
 pub mod home_location;
+pub mod home_lock;
 pub mod mo2;
 pub mod mod_order;
 pub mod mod_tags;
@@ -190,7 +191,7 @@ pub const PROFILER_CACHE: &str = "profiler";
 /// `%LOCALAPPDATA%\NVForever` (the Local AppData known folder), macOS
 /// `~/Library/Application Support/NVForever`, other Unix `$XDG_DATA_HOME/nvforever` or
 /// `~/.local/share/nvforever`. The home of earlier builds on Windows.
-pub(crate) fn local_data_dir() -> Option<PathBuf> {
+pub fn local_data_dir() -> Option<PathBuf> {
     let name = if cfg!(any(windows, target_os = "macos")) { "NVForever" } else { "nvforever" };
     directories::BaseDirs::new().map(|d| d.data_local_dir().join(name))
 }
@@ -662,16 +663,23 @@ impl Config {
 /// switched off, #1982). The caller has passed `path` through [`guard_write`].
 pub fn write_whole(path: &Path, bytes: &[u8]) -> Result<(), InstallError> {
     use std::io::Write;
+    replace_whole(path, |f| f.write_all(bytes))
+}
+
+/// [`write_whole`] with the new file filled by `fill`. The file beside it goes again when
+/// that, the flush or the change of names fails.
+fn replace_whole(path: &Path, fill: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> Result<(), InstallError> {
     let mut name = path.file_name().unwrap_or_default().to_os_string();
     name.push(".tmp");
     let tmp = path.with_file_name(name);
     let io = |e| InstallError::Io(path.to_path_buf(), e);
-    {
-        let mut f = std::fs::File::create(&tmp).map_err(io)?;
-        f.write_all(bytes).map_err(io)?;
-        f.sync_all().map_err(io)?;
-    }
-    std::fs::rename(&tmp, path).map_err(io)
+    let mut f = std::fs::File::create(&tmp).map_err(io)?;
+    let filled = fill(&mut f).and_then(|()| f.sync_all());
+    drop(f);
+    filled.and_then(|()| std::fs::rename(&tmp, path)).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        io(e)
+    })
 }
 
 /// The name of an INI line's `[section]`, if it is one.
@@ -923,6 +931,21 @@ pub fn read_launcher_profile_archives(profile_dir: &Path) -> Option<(Vec<String>
 
 #[cfg(test)]
 mod tests {
+    /// #10911: a write that fails half way (a full disk) leaves the old file and nothing beside it.
+    #[test]
+    fn a_write_that_fails_half_way_leaves_the_old_file() {
+        use std::io::Write;
+        let dir = std::env::temp_dir().join(format!("nvf-write-whole-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("NVForever.ini");
+        write_whole(&path, b"[Game]\nPath=x\n").unwrap();
+        let full = replace_whole(&path, |f| f.write_all(b"[Ga").and(Err(std::io::ErrorKind::StorageFull.into())));
+        assert!(full.is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[Game]\nPath=x\n");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the cut file beside it is gone");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// The smoke runner starts every game launch without a home of its own from the INI a
     /// fresh install gets (tools/smoke/smoke/player.py, #7903): its fixture is this, with an
     /// empty `Path=` the runner fills in.

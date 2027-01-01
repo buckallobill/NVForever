@@ -11,7 +11,10 @@
 //! When neither modular folder exists or contains `.ini` files, vanilla and single-INI
 //! (`nvse_stewie_tweaks.ini`) behavior is unchanged.
 
-use crate::{mod_files::ModFiles, tweaks::Tweaks};
+use crate::{
+    mod_files::ModFiles,
+    tweaks::{SkillTags, Tweaks},
+};
 use fnv_sim::{settings::Setting, FormStore, World};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -299,7 +302,10 @@ pub fn apply_modular_tweaks_to_game(overrides: &StewieIniMap, tweaks: &mut Tweak
     bool_tweak!("Tweaks", "bAllowAidAtMaxHealth", aid_at_full_health);
     bool_tweak!("Tweaks", "bGrabbingItemsIsCrime", grabbing_is_theft);
     bool_tweak!("Tweaks", "bLockNeedsKeyShowName", lock_needs_key_name);
-    bool_tweak!("Tweaks", "bNoSkillTags", no_skill_tags);
+    if let Some(on) = overrides.get_bool("Tweaks", "bNoSkillTags") {
+        tweaks.skill_tags = SkillTags::from_switch(on);
+        applied += 1;
+    }
     bool_tweak!("Tweaks", "bPreventNPCAddiction", no_npc_addiction);
     bool_tweak!("Tweaks", "bPickpocketFleeingActors", pickpocket_fleeing);
     bool_tweak!("Tweaks", "bReloadingWithFullClipSwitchesAmmoType", full_reload_swaps_ammo);
@@ -752,6 +758,7 @@ mod tests {
              bCritChanceIgnoresFireRate=1\n\
              bMenuSearch=1\n\
              bNoLockEncounterZoneLevels=1\n\
+             bNoSkillTags=1\n\
              bHardcoreTweaks=1\n\
              iPerksPerLevel=3\n\
              iMaxCharacterLevel=50\n\
@@ -767,7 +774,8 @@ mod tests {
 
         let mut tweaks = Tweaks::default();
         let count = apply_modular_tweaks_to_game(&map, &mut tweaks);
-        assert_eq!(count, 10);
+        assert_eq!(count, 11);
+        assert_eq!(tweaks.skill_tags, SkillTags::Hidden, "the plugin's switch hides the tags");
         assert!(tweaks.crit_ignores_fire_rate);
         assert!(tweaks.menu_search);
         assert!(tweaks.no_lock_encounter_zone_levels);

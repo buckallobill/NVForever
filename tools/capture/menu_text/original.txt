@@ -1,0 +1,159 @@
+What menu_text_probe.py printed for the original, 2026-12-30: Steam's exe 1.4.0.525, xNVSE 6.4.8,
+JIP LN 57.30 (all patches 0), UIO 2.30 in the jobs uio and mod, 1280 x 720. The tables only.
+Vanilla UI Plus 9.48 in the job mod. STOCK, UIO and VUI stand for the folders.
+The script printed "script box with a title" for BOX 2, whose title isn't shown (visible 0); since then
+it calls that box "script box, words between ^ first".
+
+== menu_text_probe.py COPY --stock STOCK --uio UIO --mod VUI        (commit 40f098cc9, four starts)
+RUN stock 6.48 57.3
+  NVFP_Plain: brightness 255 alpha 255
+  NVFP_Dim: brightness 204 alpha 255
+  NVFP_Dim40: brightness 102 alpha 255
+  NVFP_Dim40Copy: brightness 102 alpha 255
+  NVFP_Sub: brightness 200 alpha 255
+  NVFP_Fade: brightness 255 alpha 102
+  NVFP_FadeCopy: brightness 255 alpha 102
+  NVFP_Image: brightness 204 alpha 102
+  NVFP_Rect: brightness 40 alpha 40
+  NVFP_Other: _mul 0 _add 5 _nest 15
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own75: zoom 75 width 70 height 32
+  NVFP_Own50: zoom 50 width 70 height 32
+  NVFP_Own200: zoom 200 width 84 height 32
+  NVFP_Own0_1: zoom 0.1 width 79 height 32
+  NVFP_Target50: zoom none width 108 height 32
+  NVFP_Target0_1: zoom none width 117 height 32
+  NVFP_Made50: zoom none width none height none
+BOX 0 Hardcore question
+  MM_Title: justify 1 x 60 y -10 width 219 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 1 x 40 y 43 width 618 height 487 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 698
+BOX 1 script box without a title
+  MM_Title: justify 2 x 106.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 106.5 y 43 width 129 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 213
+BOX 2 script box with a title
+  MM_Title: justify 2 x 186.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 186.5 y 43 width 293 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 373
+DONE
+RUN bare 6.48 57.3
+  NVFP_Plain: brightness 255 alpha 255
+  NVFP_Dim: brightness 204 alpha 255
+  NVFP_Dim40: brightness 102 alpha 255
+  NVFP_Dim40Copy: brightness 102 alpha 255
+  NVFP_Sub: brightness 200 alpha 255
+  NVFP_Fade: brightness 255 alpha 102
+  NVFP_FadeCopy: brightness 255 alpha 102
+  NVFP_Image: brightness 204 alpha 102
+  NVFP_Rect: brightness 40 alpha 40
+  NVFP_Other: _mul 0 _add 5 _nest 15
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own75: zoom 75 width 70 height 32
+  NVFP_Own50: zoom 50 width 70 height 32
+  NVFP_Own200: zoom 200 width 84 height 32
+  NVFP_Own0_1: zoom 0.1 width 79 height 32
+  NVFP_Target50: zoom none width 108 height 32
+  NVFP_Target0_1: zoom none width 117 height 32
+  NVFP_Made50: zoom none width none height none
+BOX 0 Hardcore question
+  MM_Title: justify 1 x 60 y -10 width 219 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 1 x 40 y 43 width 618 height 487 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 698
+BOX 1 script box without a title
+  MM_Title: justify 2 x 106.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 106.5 y 43 width 129 height 32 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 213
+BOX 2 script box with a title
+  MM_Title: justify 2 x 186.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 186.5 y 43 width 293 height 32 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 373
+DONE
+RUN uio 6.48 57.3
+  NVFP_Plain: brightness 255 alpha 255
+  NVFP_Dim: brightness 204 alpha 255
+  NVFP_Dim40: brightness 102 alpha 255
+  NVFP_Dim40Copy: brightness 102 alpha 255
+  NVFP_Sub: brightness 200 alpha 255
+  NVFP_Fade: brightness 255 alpha 102
+  NVFP_FadeCopy: brightness 255 alpha 102
+  NVFP_Image: brightness 204 alpha 102
+  NVFP_Rect: brightness 40 alpha 40
+  NVFP_Other: _mul 0 _add 5 _nest 15
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own75: zoom 75 width 52 height 24
+  NVFP_Own50: zoom 50 width 35 height 16
+  NVFP_Own200: zoom 200 width 168 height 64
+  NVFP_Own0_1: zoom 0.1 width 0 height 0
+  NVFP_Target50: zoom 50 width 54 height 16
+  NVFP_Target0_1: zoom 0.1 width 0 height 0
+  NVFP_Made50: zoom 50 width 42 height 16
+BOX 0 Hardcore question
+  MM_Title: justify 1 x 60 y -10 width 219 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 1 x 40 y 43 width 618 height 487 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 698
+BOX 1 script box without a title
+  MM_Title: justify 2 x 106.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 106.5 y 43 width 129 height 32 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 213
+BOX 2 script box with a title
+  MM_Title: justify 2 x 186.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 186.5 y 43 width 293 height 32 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 373
+DONE
+RUN mod 6.48 57.3
+BOX 0 Hardcore question
+  MM_Title: justify 1 x 60 y -11 width 219 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 1 x 40 y 47 width 609 height 501 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 698
+BOX 1 script box without a title
+  MM_Title: justify 2 x 106.5 y -11 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 106.5 y 47 width 144 height 36 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 213
+BOX 2 script box with a title
+  MM_Title: justify 2 x 186.5 y -11 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 186.5 y 47 width 328 height 36 wrapwidth 620 brightness 204 alpha 255 visible 1
+  MM_MainRect: width 373
+DONE
+
+== menu_text_probe.py COPY stock --stock STOCK --message 0009D95F --message 0015ECC5 --message 00134B66        (437f09e50; boxes 3 to 5)
+BOX 3 message 0009D95F
+  MM_Title: justify 1 x 60 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 1 x 40 y 43 width 619 height 102 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 699
+BOX 4 message 0015ECC5
+  MM_Title: justify 2 x 135 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 135 y 43 width 190 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 270
+BOX 5 message 00134B66
+  MM_Title: justify 2 x 285.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 285.5 y 43 width 491 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 571
+DONE
+
+== menu_text_probe.py COPY stock --stock STOCK --text "First line%rsecond line" --text "One%rtwo%rthree" --text "This probe text is long enough to need a second line here." --text "This probe text is wide and still fits one line." --message 000B1608 --message 0015F238        (6fbeef56c; boxes 3 to 8)
+BOX 3 text of 22 letters, 1 breaks
+  MM_Title: justify 1 x 60 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 1 x 40 y 43 width 140 height 67 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 220
+BOX 4 text of 13 letters, 2 breaks
+  MM_Title: justify 1 x 60 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 1 x 40 y 43 width 68 height 102 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 213
+BOX 5 text of 58 letters, 0 breaks
+  MM_Title: justify 1 x 60 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 1 x 40 y 43 width 582 height 67 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 662
+BOX 6 text of 48 letters, 0 breaks
+  MM_Title: justify 2 x 318.5 y -10 width 14 height 38 wrapwidth none brightness 255 alpha 255 visible 0
+  MM_MessageText: justify 2 x 318.5 y 43 width 557 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 637
+BOX 7 message 000B1608
+  MM_Title: justify 2 x 178 y -10 width 256 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 2 x 178 y 43 width 188 height 32 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 356
+BOX 8 message 0015F238
+  MM_Title: justify 1 x 60 y -10 width 492 height 38 wrapwidth none brightness 255 alpha 255 visible 1
+  MM_MessageText: justify 1 x 40 y 43 width 568 height 67 wrapwidth 620 brightness 255 alpha 255 visible 1
+  MM_MainRect: width 648
+DONE

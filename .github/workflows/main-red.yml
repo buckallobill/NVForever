@@ -1,7 +1,7 @@
 name: main-red
 
-# The alarm that stands in for a merge queue (#7891; tools/release/main_red.py says why
-# there is no queue). After every `ci` run for a push to main it opens the issue
+# The alarm behind the merge queue (#7891, #9647; tools/release/main_red.py says what can
+# still turn main red). After every `ci` run for a push to main it opens the issue
 # "CI: main is red …" on the first failed run, with the failed jobs and main's
 # first-parent commits since the last green run, comments on it while main stays red and
 # closes it on the next green run. While that issue is open only the fix is merged
@@ -43,6 +43,7 @@ jobs:
           # The first-parent history since the last green run, without file contents.
           fetch-depth: 0
           filter: blob:none
+          persist-credentials: false
       - name: Alarm
         env:
           GH_TOKEN: ${{ github.token }}

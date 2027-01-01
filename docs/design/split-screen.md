@@ -37,6 +37,10 @@ host's). They are fresh templates, so each session rewrites them. Their file nam
 with `Premade - `, which player 2's own saves (`Save <n>`, `quicksave`, `autosave`, or a name
 its player typed) do not, so a generated save never overwrites one of theirs.
 
+They go into the saves folder that player 2's game lists, `fnv_install::EngineHome::saves` of
+its home: `saves` for a stable build, `saves\Nightly` for a nightly and `saves\Profiler` for
+a profiler build (nightly-channel.md §6), so each channel makes and lists its own [design].
+
 Player 2's own saves stay where they are, across sessions, and show on its Load Game page
 next to the five. A save made from a premade is one of them: it keeps its progress, and the
 next session does not touch it.

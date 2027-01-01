@@ -80,7 +80,8 @@ pub(crate) fn with_edits(mut text: String, changes: &std::collections::BTreeMap<
         text = fnv_install::ini_set(&text, "Settings", FREED_MARK, "1");
     }
     for (key, value) in changes {
-        text = fnv_install::ini_set(&text, "Settings", key, value);
+        let (section, ini_key) = nvf_settings_layout::ini_location(key);
+        text = fnv_install::ini_set(&text, section, ini_key, value);
     }
     text
 }
@@ -515,6 +516,13 @@ pub fn stored_rows(text: &str) -> std::collections::BTreeMap<String, String> {
     if freed_rows_off(text) {
         rows.extend(nvf_settings_layout::FREED_ROWS.map(|key| (key.to_string(), "0".to_string())));
     }
+    for &(row_key, section, ini_key) in nvf_settings_layout::EXTERNAL_INI_KEYS {
+        rows.remove(row_key);
+        if let Some(raw) = fnv_install::ini_get(text, section, ini_key) {
+            let value = nvf_settings_layout::parse_switch(&raw).map_or(raw, |on| if on { "1" } else { "0" }.to_string());
+            rows.insert(row_key.to_string(), value);
+        }
+    }
     rows
 }
 
@@ -931,5 +939,44 @@ mod tests {
         assert!(read("nvf-play/src/settings.rs").contains("nvf_settings_layout::parse_switch(v)"), "the game's parse_switch no longer hands on to nvf_settings_layout's, which stored_rows uses");
         let graphics = read("nvforever/src/graphics.rs");
         assert!(graphics.contains("pub const AUTHORED_REFLECTIONS_KEY: &str = \"authored-reflections\";") && graphics.contains("Reflections::Scene => \"Scene\""));
+    }
+
+    #[test]
+    fn native_mcm_reads_and_writes_ui_section_in_launcher() {
+        // Absent: not present in stored_rows, so the launcher uses default "0" (Off).
+        assert_eq!(stored_rows("[Settings]\ngrass=1\n").get("native-mcm"), None);
+        // Stray [Settings] native-mcm must not shadow an absent [UI] NativeMCM.
+        assert_eq!(stored_rows("[Settings]\nnative-mcm=1\n").get("native-mcm"), None);
+        // Existing [UI] NativeMCM spellings normalize cleanly to "1"/"0".
+        for (raw, want) in [("1", "1"), ("true", "1"), ("On", "1"), ("YES", "1"), ("0", "0"), ("false", "0"), ("off", "0"), ("No", "0")] {
+            let ini = format!("[UI]\nNativeMCM={raw}\n");
+            assert_eq!(stored_rows(&ini).get("native-mcm").map(String::as_str), Some(want), "{ini}");
+        }
+        // Edits round-trip to [UI] NativeMCM without duplicating under [Settings].
+        let base = "[UI]\nOtherKey=keep\n\n[Settings]\ngrass=1\n".to_string();
+        let saved = with_edits(base, &std::collections::BTreeMap::from([("native-mcm".to_string(), "1".to_string())]));
+        assert_eq!(fnv_install::ini_get(&saved, "UI", "NativeMCM").as_deref(), Some("1"), "{saved}");
+        assert_eq!(fnv_install::ini_get(&saved, "UI", "OtherKey").as_deref(), Some("keep"), "{saved}");
+        assert_eq!(fnv_install::ini_get(&saved, "Settings", "native-mcm"), None, "{saved}");
+        assert_eq!(stored_rows(&saved).get("native-mcm").map(String::as_str), Some("1"));
+
+        let off = with_edits(saved, &std::collections::BTreeMap::from([("native-mcm".to_string(), "0".to_string())]));
+        assert_eq!(fnv_install::ini_get(&off, "UI", "NativeMCM").as_deref(), Some("0"), "{off}");
+        assert_eq!(fnv_install::ini_get(&off, "Settings", "native-mcm"), None, "{off}");
+
+        // take_edit drops a change reverted to the default "0".
+        let mut edits = std::collections::BTreeMap::new();
+        let stored = std::collections::BTreeMap::new();
+        take_edit(&mut edits, &stored, Some("0"), "native-mcm", "1".to_string());
+        assert_eq!(edits.get("native-mcm").map(String::as_str), Some("1"));
+        take_edit(&mut edits, &stored, Some("0"), "native-mcm", "0".to_string());
+        assert!(edits.is_empty());
+
+        // Built-in catalog exposes native-mcm under Display > Interface.
+        let c = Catalog::built_in();
+        let row = c.rows.iter().find(|r| r.key == "native-mcm").expect("native-mcm in built-in catalog");
+        assert_eq!((row.tab.as_str(), row.heading.as_deref()), ("Display", Some("Interface")));
+        assert_eq!(row.kind, Some(menu::Kind::Switch));
+        assert_eq!(row.start_value(), Some("0"));
     }
 }

@@ -1,0 +1,14 @@
+[[scenario]]
+name = "item-moved-in-from-another-cell"
+source = "#10902: an item a script moves in from a cell that is not loaded falls and can be touched"
+note = "A garden gnome (0x0005B634) is made in Doc Mitchell's house, the player goes to TestTraps, the house unloads, and the gnome is moved 40 units over the bear trap there (0x00165274): it falls into it. Before, it was drawn where it was put and hung there"
+areas = ["physics", "scripts"]
+paths = ["engine/nvf-play/src/phys.rs", "engine/nvf-play/src/dropped.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "6:player.placeatme 0005B634 1;7:player.moveto 00165268 -600 120 10;8:close;16:ff000000.moveto 00165274 0 0 40;16.3:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages"]
+run_seconds = 24
+order = [[
+  { re = 'collision of dropped 0xFF000000 .*added', label = "made in the house" },
+  { re = 'collision of dropped 0xFF000000 .*added', label = "and given collision again where it is moved to" },
+  { re = 'script: .*FF000000\S* entered trigger .*00165274', label = "it falls into the trap" },
+]]

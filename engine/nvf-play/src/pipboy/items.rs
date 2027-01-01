@@ -552,7 +552,7 @@ pub fn info_of(r: &Row, combat: Option<&crate::combat::Combat>, sim: &mut SimSta
         // The player's Show Weapon Poison Effects tweak: a poisoned weapon's poison, its hits
         // left and its effects after the weapon's own (`fnv_game::weapon_poison`) [design:
         // docs/design/tweaks.md, our own words].
-        let poison = script.as_ref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.show_poison_effects && r.kind == Some(ItemKind::Weapon)).and_then(|rt| rt.game.poison_on(r.item).map(|(p, hits)| (rt.game.data.name(p), p, hits)));
+        let poison = script.as_ref().and_then(|s| s.rt.as_ref()).filter(|rt| rt.game.tweaks.show_poison_effects && r.kind == Some(ItemKind::Weapon)).and_then(|rt| rt.game.poison_on(r.item).map(|(p, hits)| (model::display_name(&sim.world, p), p, hits)));
         if let Some((name, p, hits)) = poison {
             let e = forms.live_ench(script.as_ref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game), p.0);
             let changes: Vec<super::stats::model::Change> = e.changes.iter().map(|&(code, amount, detrimental)| super::stats::model::Change { value: forms.short_name(code), amount, detrimental }).collect();
@@ -784,10 +784,9 @@ pub fn draw(
     }
     // The mod menu in place of the page's body (`super::item_mod`).
     if let Some(s) = modding.0.as_ref() {
-        let chosen = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i));
-        let desc = chosen.zip(forms.as_mut()).map(|(ch, f)| f.text(ch.item.0).description.clone());
+        let desc = forms.as_mut().and_then(|f| super::item_mod::description(s, |id| f.text(id.0).description.clone()));
         let mut c = Ctx::new(&mut kit, data.as_deref(), &mut images, formats.as_deref(), &glyphs);
-        let line = format!("mod menu: {}", frame::hints_line(&super::item_mod::menu_hints(s)));
+        let line = format!("mod menu: {}", frame::hints_line(&super::item_mod::menu_hints()));
         if *logged != line {
             info!("pipboy hints: {line}");
             *logged = line;

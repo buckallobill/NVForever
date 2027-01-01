@@ -344,6 +344,36 @@ fn message_flags_time_and_disabling() {
     assert!(g.crafting_messages_shown());
 }
 
+/// The text SetFormDescription gives a message is the one ShowMessage shows, in a corner
+/// message and in a box; another message keeps its record's.
+#[test]
+fn a_message_shows_the_text_a_script_gave_it() {
+    let f = fixture();
+    let mut g = game(&f);
+    let shown = |g: &Game, id: u32| {
+        g.events
+            .iter()
+            .rev()
+            .find_map(|e| match &e.kind {
+                EventKind::MessageShown { message, text, .. } if message.0 == id => Some(text.clone()),
+                _ => None,
+            })
+            .flatten()
+    };
+    q(&mut g, "ShowMessage TestNote");
+    assert_eq!(shown(&g, MESG).as_deref(), Some("A note"));
+    q(&mut g, "SetFormDescription TestNote \"Another note\"");
+    assert_eq!(s(&mut g, "GetFormDescription TestNote"), "Another note");
+    assert_eq!(g.message_text(FormId(MESG)).as_deref(), Some("Another note"));
+    q(&mut g, "ShowMessage TestNote");
+    assert_eq!(shown(&g, MESG).as_deref(), Some("Another note"));
+    q(&mut g, "ShowMessage TestBoxMessage");
+    assert_eq!(shown(&g, MESG2).as_deref(), Some("A box"), "another message keeps its own");
+    q(&mut g, "SetFormDescription TestBoxMessage \"Another box\"");
+    q(&mut g, "ShowMessage TestBoxMessage");
+    assert_eq!(shown(&g, MESG2).as_deref(), Some("Another box"));
+}
+
 /// Session `SetDestructionDataHealth` must update `Game::destruction` (resolving placed
 /// references to their base), ignore non-destructible forms and non-finite inputs, reach
 /// live `damage_object` thresholds, reset on fresh-run restore, and survive same-run

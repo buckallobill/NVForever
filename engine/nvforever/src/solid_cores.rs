@@ -6,7 +6,12 @@
 //! its triangles are drawn in their stored order, so the water tank's hatch was drawn over the
 //! tank; the original's tank hides it, as its Gomorrah lanterns hide their own far side
 //! [observed, 2026-11-25; that the original writes depth there
-//! is a hypothesis, the core an engineering choice]. Every other candidate has its core under the
+//! is a hypothesis, the core an engineering choice]. A shape its file marks as one with an environment map has the core of
+//! its solid texels alone (`nif_spawn::SOLID_CORE_CUT_THIN`) at all times, however few they are: the
+//! glass lid of the virtual reality pod (`furniture\tlpod01.nif`, one shape of glass and ribs) drew
+//! its far ribs over its near ones (#10908) [engineering choice]; one whose texture is nearly all
+//! solid writes its depth itself (`nif_spawn::blend_writes_depth`) and needs none. Every other
+//! candidate has its core under the
 //! light in the air alone (#3032): an engineering choice of
 //! NVForever's own for the enhanced look [design], never a parity item and never used to
 //! explain a difference from the original; none of those is drawn while the light in the air is
@@ -21,7 +26,7 @@
 //! tank by Goodsprings, `nv_watertank.nif`, flags 4333, reference 00106B5E:
 //! docs/design/volumetric-medium.md, "Solid cores of blended shapes").
 //!
-//! **What.** At all times for a texture three quarters solid or more without an environment map, else while [`AirDraws`] is true, a placed shape whose material can have one
+//! **What.** At all times for a texture three quarters solid or more without an environment map and for a shape marked for one, else while [`AirDraws`] is true, a placed shape whose material can have one
 //! (`nif_spawn::solid_core_rules` at the material's build, `nif_spawn::solid_core` of the
 //! material as it stands now, and a base texture with a solid texel,
 //! `texture::alpha_solidity`) gets a second draw, its solid core: a loose entity (nobody's
@@ -98,7 +103,7 @@ use bevy::tasks::{futures::check_ready, AsyncComputeTaskPool, Task};
 use bevy::transform::TransformSystems;
 use nvf_assets::morph::PlayingMorph;
 use nvf_assets::nif_material::MaterialOverride;
-use nvf_assets::nif_spawn::{solid_core, SOLID_CORE_CUT};
+use nvf_assets::nif_spawn::{solid_core, SOLID_CORE_CUT, SOLID_CORE_CUT_THIN};
 use nvf_assets::texture::SolidTexels;
 use nvf_assets::nif_surface_blend::{BlendShape, NifBlendMaterial};
 use nvf_assets::{GameData, NifMaterial, TextureCache};
@@ -184,8 +189,7 @@ struct Source {
     core: Option<Handle<NifMaterial>>,
     /// As it was last seen; `None` until it is in the store.
     outline: Option<Outline>,
-    /// Its core is drawn whether or not the light in the air is ([`SolidTexels::core_at_all_times`] and no
-    /// environment map).
+    /// Its core is drawn whether or not the light in the air is ([`core_for`]).
     always: bool,
 }
 
@@ -217,6 +221,36 @@ pub struct SolidCores {
     /// The aid's reference was logged.
     said_reference: bool,
     said_terrain: bool,
+}
+
+/// The core of a shape whose base texture is `solid`: its alpha cut, and whether it is drawn at
+/// all times, not under the light in the air (`light`) alone; `None` for no core now.
+///
+/// A texture three quarters solid or more has it at all times where nothing reflects
+/// ([`SolidTexels::core_at_all_times`]). A shiny shape has it with any solid texel: glass with
+/// ribs or a frame in one shape, whose far ribs its stored order may draw over the near ones
+/// (#10908). Outside the light that core is of the texels solid beyond doubt alone
+/// ([`SOLID_CORE_CUT_THIN`]), so nothing see-through hides what is behind it [engineering choice].
+fn core_for(solid: SolidTexels, shine: Shine, light: bool) -> Option<(f32, bool)> {
+    let cut = solid.cut()?;
+    let mostly = solid.core_at_all_times() && !shine.reflects;
+    let always = mostly || (shine.shiny || shine.reflects) && !shine.writes_depth;
+    match (light || mostly, always) {
+        (true, _) => Some((cut, always)),
+        (false, true) => Some((SOLID_CORE_CUT_THIN, true)),
+        (false, false) => None,
+    }
+}
+
+/// How a shape shines, for [`core_for`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Shine {
+    /// Its file marks it as one with an environment map ([`SolidCoreSource`](nvf_assets::nif_material::SolidCoreSource)).
+    shiny: bool,
+    /// It has the map.
+    reflects: bool,
+    /// Its blended draw writes depth itself (`nif_spawn::blend_writes_depth`).
+    writes_depth: bool,
 }
 
 /// Seconds the count rests before it is logged [design].
@@ -608,9 +642,10 @@ fn follow(
                     }
                     source.outline = Some(outline);
                     // How the texture's alpha is, asked only for a material that can have a core.
-                    // Glass and gleaming metal reflect: theirs is the light's alone.
+                    // Glass and gleaming metal reflect; a shiny shape may name no map to reflect.
                     let reflects = m.extension.env_cube.is_some();
-                    let able = (want || !reflects) && !st.animated.contains(&id) && solid_core(m, SOLID_CORE_CUT).is_some();
+                    let writes_depth = m.extension.depth_write;
+                    let able = (want || !reflects || !writes_depth) && !st.animated.contains(&id) && solid_core(m, SOLID_CORE_CUT).is_some();
                     let solid = able
                         .then(|| match st.verdicts.get(&s.texture) {
                             Some(answer) => *answer,
@@ -623,11 +658,11 @@ fn follow(
                                 SolidTexels::None
                             }
                         })
-                        .filter(|&t| {
-                            always = t.core_at_all_times() && !reflects;
-                            want || always
-                        })
-                        .and_then(SolidTexels::cut);
+                        .and_then(|t| {
+                            let (cut, at_all_times) = core_for(t, Shine { shiny: s.shiny, reflects, writes_depth }, want)?;
+                            always = at_all_times;
+                            Some(cut)
+                        });
                     (true, solid.and_then(|cut| solid_core(m, cut)))
                 }
             },
@@ -837,7 +872,7 @@ pub(crate) mod tests {
     pub(crate) fn tank() -> NifMaterial {
         let image = Handle::<Image>::default();
         let mut m = nif_material(StandardMaterial { alpha_mode: AlphaMode::Blend, base_color_texture: Some(image.clone()), ..default() });
-        m.extension.solid_core = Some(SolidCoreSource { texture: TEXTURE.into(), image: image.id(), animated: false });
+        m.extension.solid_core = Some(SolidCoreSource { texture: TEXTURE.into(), image: image.id(), animated: false, shiny: false });
         m
     }
 
@@ -966,8 +1001,8 @@ pub(crate) mod tests {
         app.world_mut().resource_mut::<SolidCores>().verdicts.insert(TEXTURE.into(), SolidTexels::Whole);
         app.world_mut().resource_mut::<SolidCores>().verdicts.insert("thin.dds".into(), SolidTexels::Mostly);
         app.insert_resource(AirDraws(false)).insert_resource(AirOpen(false));
-        // A reflecting shape has none of its own: a drinking glass on a mostly solid atlas.
-        let mut glass = tank();
+        // A reflecting shape that writes its depth itself has none of its own.
+        let mut glass = writing(tank());
         glass.extension.env_cube = Some(Handle::default());
         let glass = add(&mut app, glass);
         place(&mut app, &glass);
@@ -1025,13 +1060,6 @@ pub(crate) mod tests {
             let core = app.world().resource::<Assets<NifMaterial>>().get(&core).unwrap();
             assert_eq!(core.base.alpha_mode, AlphaMode::Mask(SOLID_CORE_CUT), "the pane stays out");
         }
-        // With an environment map it would be the light's alone, as a `Whole` one's.
-        let mut glass = tank();
-        glass.extension.env_cube = Some(Handle::default());
-        let glass = add(&mut app, glass);
-        place(&mut app, &glass);
-        app.update();
-        assert_eq!(count(&mut app), 1, "an environment map");
     }
 
     #[test]
@@ -1285,12 +1313,71 @@ pub(crate) mod tests {
         }
     }
 
-    /// A reflecting shape of a nearly whole texture has its core under the light alone. (That its texture is
-    /// not read before is not seen here: there are no files.)
+    /// #10908: the virtual reality pod's lid (`tlpod01.nif`, `PodLid01:1`: glass and ribs in one
+    /// blended shape marked for an environment map whose file it does not name, 11.6 % of its
+    /// texture's texels solid). The ribs have
+    /// their core with no light in the air as well, of the solid texels alone, so the near ones
+    /// hide the far ones and the glass stays the blend's.
     #[test]
-    fn a_reflecting_shape_has_its_core_under_the_light_alone() {
+    fn a_reflecting_lid_has_the_core_of_its_ribs_at_all_times() {
         let mut app = app(None);
-        let mut glass = tank();
+        app.world_mut().resource_mut::<SolidCores>().verdicts.insert(TEXTURE.into(), SolidTexels::Some);
+        app.insert_resource(AirDraws(false)).insert_resource(AirOpen(false));
+        let mut lid = tank();
+        lid.extension.solid_core.as_mut().unwrap().shiny = true;
+        let lid = add(&mut app, lid);
+        let shape = place(&mut app, &lid);
+        app.world_mut().entity_mut(shape).insert(InheritedVisibility::VISIBLE);
+        for on in [false, true, false] {
+            app.insert_resource(AirDraws(on)).insert_resource(AirOpen(on));
+            app.update();
+            let now = cores(&mut app);
+            assert_eq!(now.len(), 1, "the light {on}");
+            assert!(app.world().get::<InheritedVisibility>(now[0]).unwrap().get(), "never hidden");
+            let core = app.world().get::<MeshMaterial3d<NifMaterial>>(now[0]).unwrap().0.clone();
+            let core = app.world().resource::<Assets<NifMaterial>>().get(&core).unwrap();
+            assert_eq!(core.base.alpha_mode, AlphaMode::Mask(SOLID_CORE_CUT_THIN), "the glass stays out");
+        }
+    }
+
+    /// Which shapes have a core, when and of which texels (#4290, #8960, #10908).
+    #[test]
+    fn who_has_a_core_and_when() {
+        use SolidTexels::{Mostly, None as Clear, Some as Few, Surface, Whole};
+        let (cut, thin) = (SOLID_CORE_CUT, SOLID_CORE_CUT_THIN);
+        for (solid, dark, light) in [(Clear, None, None), (Few, None, Some((thin, false))), (Mostly, None, Some((cut, false))), (Surface, Some((cut, true)), Some((cut, true))), (Whole, Some((cut, true)), Some((cut, true)))] {
+            let plain = Shine::default();
+            assert_eq!((core_for(solid, plain, false), core_for(solid, plain, true)), (dark, light), "{solid:?}, no environment map");
+        }
+        // Marked for a map and naming none: a mostly solid one keeps the core it has without the mark.
+        for (solid, dark, light) in [(Clear, None, None), (Few, Some((thin, true)), Some((thin, true))), (Mostly, Some((thin, true)), Some((cut, true))), (Surface, Some((cut, true)), Some((cut, true)))] {
+            let shiny = Shine { shiny: true, ..default() };
+            assert_eq!((core_for(solid, shiny, false), core_for(solid, shiny, true)), (dark, light), "{solid:?}, marked");
+        }
+        let whole = Shine { shiny: true, writes_depth: true, ..default() };
+        assert_eq!((core_for(Whole, whole, false), core_for(Whole, whole, true)), (Some((cut, true)), Some((cut, true))), "marked, writes its depth");
+        for (solid, dark, light) in [(Clear, None, None), (Few, Some((thin, true)), Some((thin, true))), (Mostly, Some((thin, true)), Some((cut, true))), (Surface, Some((thin, true)), Some((cut, true)))] {
+            let glass = Shine { shiny: true, reflects: true, writes_depth: false };
+            assert_eq!((core_for(solid, glass, false), core_for(solid, glass, true)), (dark, light), "{solid:?}, an environment map");
+        }
+        let metal = Shine { shiny: true, reflects: true, writes_depth: true };
+        assert_eq!((core_for(Whole, metal, false), core_for(Whole, metal, true)), (None, Some((cut, false))), "it writes its depth itself");
+    }
+
+    /// `m` as a shape that writes its depth while it blends (`nif_spawn::blend_writes_depth`).
+    fn writing(mut m: NifMaterial) -> NifMaterial {
+        m.extension.depth_write = true;
+        m.extension.alpha_cut = nvf_assets::nif_spawn::BLEND_DEPTH_CUT;
+        m
+    }
+
+    /// A reflecting shape of a nearly whole texture, which writes its depth itself, has its core
+    /// under the light alone. (That its texture is not read before is not seen here: there are no
+    /// files.)
+    #[test]
+    fn a_reflecting_shape_that_writes_depth_has_its_core_under_the_light_alone() {
+        let mut app = app(None);
+        let mut glass = writing(tank());
         glass.extension.env_cube = Some(Handle::default());
         let glass = add(&mut app, glass);
         place(&mut app, &glass);

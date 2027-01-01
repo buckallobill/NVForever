@@ -218,6 +218,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   required feature 5574, a gas cloud and whether it is set alight), the ammunition of a shot, the
   explosion a blast's hit is, the weapon poison the hit gave, and where it struck with the way
   it was going. Nothing is carried that the host can read from its own records.
+- [design] The host rolls [Knockdown Chance](../spec-notes/coop-guest-knockdown.md)
+  for a guest's qualifying direct hits on surviving NPCs, using the guest's
+  reported perks at rank one and the weapon that made the hit.
 - What the host does with it, as its own hit would: the weapon's object effect (or, for a blow
   with no weapon, the attacker's unarmed attack effect), the weapon's critical effect on a
   critical hit, a blast's object effect, the ammunition's fatigue damage (a bean bag takes
@@ -239,12 +242,23 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
   target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
   is dropped; a point that is too far off is dropped and the hit still lands.
+  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds.
 - An effect is only given by a weapon that can give it: a blast's effect only for a weapon
   that can set that explosion off (`blast_effect`), a poison only on a weapon that takes one
   (melee and unarmed, not a gun).
 - Not carried [design]: the hit's projectile, the base weapon damage the scripts' getter
   reads, and an unarmed effect that needs a power attack. Those hits still land with their
   damage and their other effects.
+- [design] A guest's hit on the weapon an NPC holds (#11002, `HitView::WEAPON`) goes to the
+  host the same way, with the damage that comes off the weapon, and the guest's own game wears
+  and drops nothing. The host checks it as any hit (the target an actor in reach, the damage
+  within what the guest's weapon can do), wears the weapon its NPC holds, and drops it once
+  when it breaks. For an NPC the host does not draw it is the weapon its simulation has
+  equipped. A weapon that falls out of a living hand on the host, broken by anyone or let go
+  with a crippled arm, is then every player's, as a death drop is (`RefState::player_drop`),
+  and the guests near the NPC are told whose hand it left (coop-anim-sync.md, "A weapon out of
+  the hand"). Another player's weapon is that player's own: a hit on it, a guest's,
+  the host's player's or an NPC's in the host's world, does nothing, with Friendly Fire on or off.
 - [design] The host tells a guest who hit it: a player by its puppet's reference (its id,
   the host's 0, added to 0xFE00C000; `attacker_out`), since the host's own number for a player, or for a
   stand-in, means another or nobody in the guest's game; anyone else by reference; 0 for
@@ -344,8 +358,9 @@ The host's **Shared loot** row on the Lobby menu's Gameplay tab (`shared-loot`, 
 (`Effect::Lobby`), so a guest sees it greyed ("Set by the host.") and follows it until the session
 ends. Issue #7762 (superseding #6567).
 
-- **Off** (the default): each player loots their own copy of the world, as before. Nothing below
-  runs, and the host ignores a guest's shared-loot messages.
+- **Off** (the default) gives each player their own copy. The host ignores shared
+  opens and refuses outstanding container moves with the existing `Loot::Result`.
+  The guest closes shared views and applies late answers only to the player's inventory.
 - **On**: loot is no longer per player, for three kinds of thing, and what one player takes is gone
   for everyone while what one player puts in is there for everyone:
   1. **Items lying in the world** (placed items, a player's drops as before): a guest's pickup is
@@ -358,6 +373,8 @@ ends. Issue #7762 (superseding #6567).
   2. **Items on bodies** (NPC and creature corpses): the host's body is the one copy
      (`nvf_coop::loot`, item kind 0x17, `nvforever`'s `coop::loot`).
   3. **Items in containers**: the same, the host's container is the one copy.
+     [design] Stock and changes split large counts into steps of at most 65,535 before
+     paging. Repeated rows for one item add up, even across pages.
 - **Opening a container or a body.** A guest's game opens its menu on its own copy at once and tells
   the host (`Loot::Open`); the host checks it (a loaded container that is not locked, or an actor that
   is dead, in the guest's space within `LOOT_REACH`) and answers with what it holds now (`Loot::Stock`),
@@ -402,7 +419,8 @@ ends. Issue #7762 (superseding #6567).
   remain local to its game, a forged guest could still inject up to `PUT_MAX` items per request within
   that rate limit.
 - **Wire.** One new reliable item, kind 0x17 (`nvf_coop::loot::Loot`); the setting itself needs no
-  wire change. Negotiated games require feature 7762 revision 2 (see coop-net-core.md).
+  wire change. Negotiated games require feature 7762 revision 3. The pickup grant carries
+  the remaining count after a partial sale (see [guest services](../spec-notes/coop-guest-services.md)).
 
 ## How a staked darts or pool match ends (#5457) [design]
 

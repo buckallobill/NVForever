@@ -1,6 +1,7 @@
 use super::{Engine, EPOCH_PERIOD};
 use anyhow::{Context, Result};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Instant;
 
@@ -10,19 +11,31 @@ pub(super) struct TickerPool(Mutex<Option<SharedTicker>>);
 
 struct SharedTicker {
     hosts: usize,
-    state: Arc<(Mutex<Activity>, Condvar)>,
+    state: Arc<TickerState>,
     worker: JoinHandle<()>,
 }
 
-#[derive(Default)]
-struct Activity {
-    ticks: usize,
-    shutdown: bool,
+struct TickerState {
+    ticks: AtomicUsize,
+    shutdown: AtomicBool,
+    gate: Mutex<()>,
+    wake: Condvar,
+}
+
+impl Default for TickerState {
+    fn default() -> Self {
+        Self {
+            ticks: AtomicUsize::new(0),
+            shutdown: AtomicBool::new(false),
+            gate: Mutex::new(()),
+            wake: Condvar::new(),
+        }
+    }
 }
 
 impl TickerPool {
     pub(super) fn acquire(&self, engine: &Engine) -> Result<TickerLease<'_>> {
-        let mut shared = self.0.lock().unwrap();
+        let mut shared = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.is_none() {
             *shared = Some(SharedTicker::start(engine.clone())?);
         }
@@ -39,28 +52,36 @@ impl SharedTicker {
     fn start(engine: Engine) -> Result<Self> {
         // The Luau engine enables exceptions; its stores have a separate epoch counter.
         let script_engine = super::script_host_engine()?.clone();
-        let state = Arc::new((Mutex::new(Activity::default()), Condvar::new()));
+        let state = Arc::new(TickerState::default());
         let worker_state = Arc::clone(&state);
         let (ready, started) = std::sync::mpsc::sync_channel(0);
         let worker = std::thread::Builder::new()
             .name("codemod-epoch".into())
             .spawn(move || {
-                let (activity, wake) = &*worker_state;
                 if ready.send(()).is_err() {
                     return;
                 }
                 loop {
-                    let ready = wake
-                        .wait_while(activity.lock().unwrap(), |state| {
-                            state.ticks == 0 && !state.shutdown
-                        })
-                        .unwrap();
-                    if ready.shutdown {
+                    {
+                        let guard = worker_state
+                            .gate
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner);
+                        let _guard = worker_state
+                            .wake
+                            .wait_while(guard, |_| {
+                                worker_state.ticks.load(Ordering::Acquire) == 0
+                                    && !worker_state.shutdown.load(Ordering::Acquire)
+                            })
+                            .unwrap_or_else(PoisonError::into_inner);
+                    }
+                    if worker_state.shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    drop(ready);
                     let mut next = Instant::now() + EPOCH_PERIOD;
-                    while activity.lock().unwrap().ticks != 0 {
+                    while worker_state.ticks.load(Ordering::Acquire) != 0
+                        && !worker_state.shutdown.load(Ordering::Acquire)
+                    {
                         let now = Instant::now();
                         if now >= next {
                             engine.increment_epoch();
@@ -86,27 +107,38 @@ impl SharedTicker {
 
 pub(super) struct TickerLease<'a> {
     pool: &'a TickerPool,
-    state: Arc<(Mutex<Activity>, Condvar)>,
+    state: Arc<TickerState>,
 }
 
 impl TickerLease<'_> {
     pub(super) fn enter(&self) -> EpochGuard<'_> {
-        let (activity, wake) = &*self.state;
-        activity.lock().unwrap().ticks += 1;
-        wake.notify_one();
-        EpochGuard(&self.state.0)
+        let prev = self.state.ticks.fetch_add(1, Ordering::AcqRel);
+        if prev == 0 {
+            let _guard = self.state.gate.lock().unwrap_or_else(PoisonError::into_inner);
+            self.state.wake.notify_one();
+        }
+        EpochGuard(&self.state)
     }
 }
 
 impl Drop for TickerLease<'_> {
     fn drop(&mut self) {
-        let mut shared = self.pool.0.lock().unwrap();
-        let ticker = shared.as_mut().unwrap();
-        ticker.hosts -= 1;
+        let mut shared = self.pool.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(ticker) = shared.as_mut() else {
+            return;
+        };
+        ticker.hosts = ticker.hosts.saturating_sub(1);
         if ticker.hosts == 0 {
             let ticker = shared.take().unwrap();
-            ticker.state.0.lock().unwrap().shutdown = true;
-            ticker.state.1.notify_one();
+            ticker.state.shutdown.store(true, Ordering::Release);
+            {
+                let _guard = ticker
+                    .state
+                    .gate
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                ticker.state.wake.notify_one();
+            }
             // Keep the pool locked until the old worker exits. A concurrent host
             // can then start a new worker without overlapping epoch sources.
             if ticker.worker.join().is_err() {
@@ -116,11 +148,11 @@ impl Drop for TickerLease<'_> {
     }
 }
 
-pub(super) struct EpochGuard<'a>(&'a Mutex<Activity>);
+pub(super) struct EpochGuard<'a>(&'a TickerState);
 
 impl Drop for EpochGuard<'_> {
     fn drop(&mut self) {
-        self.0.lock().unwrap().ticks -= 1;
+        self.0.ticks.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -140,7 +172,7 @@ mod tests {
         assert!(worker.upgrade().is_some());
         {
             let _tick = second.enter();
-            assert_eq!(second.state.0.lock().unwrap().ticks, 1);
+            assert_eq!(second.state.ticks.load(Ordering::Acquire), 1);
         }
         drop(second);
         assert!(
@@ -149,6 +181,6 @@ mod tests {
         );
         assert!(pool.0.lock().unwrap().is_none());
         let again = pool.acquire(&engine).unwrap();
-        assert_eq!(again.state.0.lock().unwrap().ticks, 0);
+        assert_eq!(again.state.ticks.load(Ordering::Acquire), 0);
     }
 }

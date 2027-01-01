@@ -543,10 +543,11 @@ pub fn tab_boxes(widths: &[f32]) -> (Vec<Rect>, f32) {
 
 /// The tab line along the foot: a vertical line rising at each end, the tabs' names in
 /// font 2 joined by lines at their middle, the tab shown boxed and filled; the tabs as the
-/// page shows them (the DATA page's Social tab in a co-op session, [`Page::order`]).
-fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usize, social: bool) {
+/// page shows them (the DATA page's Social tab in a co-op session, [`Page::order`]); `dim` while
+/// a controller chooses among STATS' limbs (#10068).
+fn tab_line(p: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, current: usize, social: bool, dim: bool) {
     let line = amber(LINE);
-    let bright = c.bright();
+    let bright = if dim { amber(DIMMED) } else { c.bright() };
     let order = page.order(social);
     let names: Vec<&str> = order.iter().map(|&t| page.tab_name(t)).collect();
     let text_h = c.line_height(2);
@@ -614,7 +615,7 @@ pub fn hover_boxes(mut pip: ResMut<PipBoy>, mut boxes: Query<(&TabHoverBox, &mut
     }
 }
 
-type ShownFrame = (Page, usize, Frame, bool, bool, u32, u32, bool);
+type ShownFrame = (Page, usize, Frame, bool, bool, u32, u32, bool, bool);
 
 /// Rebuild the frame (and with it every page's body) when the Pip-Boy's page or tab
 /// changed, or it came up, or a page went over to its tiles or back, or the screen
@@ -638,7 +639,7 @@ pub fn draw(
     inventory: Option<Res<crate::tiles::inventory_menu::InventoryTiles>>,
     repair_tiles: Option<Res<crate::tiles::repair_menu::RepairTiles>>,
     map_tiles: Option<Res<crate::tiles::map_menu::MapTiles>>,
-    item_mod_tiles: Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>,
+    (item_mod_tiles, stats): (Option<Res<crate::tiles::item_mod_menu::ItemModTiles>>, Option<Res<super::stats::StatsView>>),
     mut shown: Local<Option<ShownFrame>>,
 ) {
     // Laid out in the Pip-Boy's screen texture, at its size whatever the UI scale (#1631).
@@ -669,7 +670,7 @@ pub fn draw(
     } else {
         false
     };
-    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled, lifted, crate::cjk_font::revision(), fnv_util::words::generation(), pip.social));
+    let want = pip.shown().then(|| (pip.page, pip.tab(), pip.frame, tiled, lifted, crate::cjk_font::revision(), fnv_util::words::generation(), pip.social, super::choosing_limb(&pip, stats.as_deref())));
     if want == *shown && (want.is_none() || !roots.is_empty()) {
         return;
     }
@@ -677,7 +678,7 @@ pub fn draw(
     for e in &roots {
         commands.entity(e).despawn();
     }
-    let Some((page, tab, frame, tiled, lifted, .., social)) = want else { return };
+    let Some((page, tab, frame, tiled, lifted, .., social, dim)) = want else { return };
     // The screen menu is plain, as the barter menu is: the device's own screen around the
     // pages is `device_screen.rs`'s, on the device only (docs/design/screen-menu.md §2).
     let device = frame == Frame::Device;
@@ -690,14 +691,14 @@ pub fn draw(
             header(r, &mut c, page, lifted);
         }
         if !tiled {
-            hand_built_page(r, &mut c, page, tab, social);
+            hand_built_page(r, &mut c, page, tab, social, dim);
         }
     });
 }
 
 /// What a hand-built page has inside the shell: the tab line and the body its module fills.
-fn hand_built_page(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, tab: usize, social: bool) {
-    tab_line(r, c, page, tab, social);
+fn hand_built_page(r: &mut ChildSpawnerCommands, c: &mut Ctx, page: Page, tab: usize, social: bool, dim: bool) {
+    tab_line(r, c, page, tab, social, dim);
     r.spawn((at(0.0, 0.0, CANVAS.x, CANVAS.y), PageBody { page, tab }, Pickable::IGNORE));
 }
 

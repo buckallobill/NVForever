@@ -44,7 +44,7 @@ mod tray_layout_regressions {
         assert_eq!(app.world().resource::<super::super::super::Layout>().config.tray.scale,1.3);
         let saved:serde_json::Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(saved["tray"]["scale"],serde_json::json!(1.3_f32));
-        std::fs::remove_file(ini).unwrap();std::fs::remove_file(path).unwrap();std::fs::remove_dir(dir).unwrap();
+        std::fs::remove_file(ini).unwrap();std::fs::remove_file(path).unwrap();std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();std::fs::remove_dir(dir).unwrap();
     }
     #[test]
     fn legacy_pin_writes_preserve_unknowns_and_refuse_future_schema_without_touching_reserved_slot() {

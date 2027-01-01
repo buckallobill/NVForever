@@ -251,10 +251,13 @@ being modded (Inventory Reference)"]. NVForever counts it among the Pip-Boy's co
   the selected row. Rows (`IMM_ItemModListTemplate`): 32 in, 393 wide, the name in font 2
   at (40, 20) wrapped at 270, the equipped square 25 x 25 at (15, 17.5); rows make no
   sound on pointer or click (`&nosound;`). A row trait `_IsItemModItem` is true for "this
-  item" [documented; hypothesis: as the repair list, the first row is the weapon and the
-  others the mods].
+  item" [documented]. The rows are the mods alone: with none on the weapon and none carried
+  the list is empty, the weapon only the heading's name, its picture and its condition and
+  damage cards still shown, and the Mod button as bright as Exit [observed: #10094, the
+  reporter's screenshot of the original with a controller]. That a row is "this item" at all
+  is not seen [hypothesis: the trait is a copy of the repair menu's].
 - The picture `IMM_ItemIcon` 200 square at (450, 20) [hypothesis: the chosen row's
-  picture, the weapon's on the first row]; `IMM_ModDesc` at (450, 220), wrapped at 350,
+  picture] and the weapon's with none [observed: #10094]; `IMM_ModDesc` at (450, 220), wrapped at 350,
   100 high: the mod's description (IMOD DESC) [hypothesis: "Desc"].
 - The comparison `IMM_CompareRect` from x 415 (the list's right edge), y 400, 427 x 180:
   two cards half its width, 60 high, at the top (condition with a 60 x 16 meter 15 from
@@ -268,20 +271,21 @@ being modded (Inventory Reference)"]. NVForever counts it among the Pip-Boy's co
 
 **NVForever's menu** [design unless tagged]:
 
-- The first row is the weapon (boxed always), then one row per mod on it (marked with
-  the equipped square) and per carried mod that fits a slot whose mod is not on yet, by
+- One row per mod on the weapon (marked with the equipped square [hypothesis: that the
+  original lists them]) and per carried mod that fits a slot whose mod is not on yet, by
   name, with the count in brackets when more than one is carried. Under each mod's name
   its effect in words ("Ammunition capacity + 4", "Weight - 1.5", "Rate of fire + 20%",
   "Silenced": `item_mod::effect_text`) [design: the owner's picture of a modded menu,
   2026-10-27]. The Mod button's hint "Mod Enter)" first and "Exit E)" 46 under it, the
   words right-aligned at 855 with the keys after them (with a controller "Mod A)" and
-  "Exit B)"; `sInventoryMod`, `sExit`, else "Mod", "Exit"), Mod dim on the weapon's own
-  row and clickable on a mod [observed: "Mod" over "Exit" on the original's screenshot on
+  "Exit B)"; `sInventoryMod`, `sExit`, else "Mod", "Exit"), as bright as each other; with an
+  empty list Mod does nothing [observed: #10094 for the brightness; "Mod" over "Exit" on the original's screenshot on
   issue #1896, taken with a controller; hypothesis: the same two with the keyboard and
   mouse] (#1896; until 2026-11-08 "Attach Enter)" or "Remove Enter)" on a mod
   only, and until 2026-11-09 under "Exit E)").
-- On the weapon's row: its picture and the top cards (its condition, and DAM). On a mod's
-  row: the mod's picture and description, the top cards for the weapon as it is (CND and
+- The first mod is chosen as the menu opens [hypothesis: observer check
+  10094-weapon-mod-list]. With an empty list: the weapon's picture and the top cards (its
+  condition, and DAM). On a mod: the mod's picture and description, the top cards for the weapon as it is (CND and
   the figure the effect changes: DAM, Clip, Spread, WG, CND max, Rate, Zoom, Beams), the
   arrow, the change in font 4 at three quarters ("+3"), and the bottom cards after
   attaching the mod, or after removing it for one that is on.
@@ -329,19 +333,19 @@ open the ITEMS page drawn from its file (`InventoryMenu`) gives way, as for the 
 | `WMM_Background` `visible` | 0: the Pip-Boy's own backing | [design, as RM_Background] |
 | a row's `ListItemText` `string` | name, count, and under a mod's name its effect on a second line | the record's name; "(n)" and the effect words are ours (`item_mod::effect_text`) |
 | a row's `ListItemText` `alpha` | 255 | the file leaves it to code [hypothesis: no row dims] |
-| a row's `_IsItemModItem` | 1 on the weapon's row | [design: as `_IsRepairItem`]; `user0`, `user1` not written |
-| `IMM_Template_ItemMarker` `visible` | the weapon worn, or the mod on it | the model |
-| `IMM_LeftBracket` `y`, `height` | on the weapon's row, scrolled with it, one less than the row | as the repair page (repair.md §5.1) |
-| the list's highlight | the model's chosen row | the model |
-| `IMM_ItemIcon` | the chosen mod's picture, the weapon's on its row | the records |
-| `IMM_ModDesc` `string` | the chosen mod's description; empty on the weapon's row | the record (IMOD DESC) |
+| a row's `_IsItemModItem` | 0: no row is the weapon's | [hypothesis]; `user0`, `user1` not written |
+| `IMM_Template_ItemMarker` `visible` | the mod is on the weapon | the model |
+| `IMM_LeftBracket`, `IMM_RightBracket` `visible` | 0: they frame the item's row on the repair page, and the weapon has none here | [hypothesis] |
+| the list's highlight | the model's chosen row; none with an empty list | the model |
+| `IMM_ItemIcon` | the chosen mod's picture, the weapon's with none | the records |
+| `IMM_ModDesc` `string` | the chosen mod's description; empty with none | the record (IMOD DESC) |
 | `IMM_ItemHealth`, `IMM_ModItemHealth` | the weapon's condition (`user0`), both sides alike | the model |
 | their `_Title` | the file's; only where the file has none | `sInventoryCondition` |
 | `IMM_ItemStat`, `IM_ModItemStat` | the figure the chosen mod changes (else DAM), as the model words it: whole ("11"), decimal ("0.40") or words ("Silent") | `item_mod::compare` |
 | `IMM_StatImprovementText` | the gain, "+3" or "-0.50"; hidden for words | `item_mod::gain_text` |
 | `IMM_HealthImprovementText` | hidden: a mod does not change the condition | the model |
 | `IMM_ChooseItemText` | hidden, empty | [design: the hand-built menu has none and the original's was not seen] |
-| `IMM_ItemModButton` `target` | 1 on a mod's row; `visible` stays the file's (shown on a controller only) | the model |
+| `IMM_ItemModButton` `target` | 1, with an empty list too [observed: #10094, as bright as Exit]; `visible` stays the file's (shown on a controller only) | the model |
 | `IMM_CancelButton` `_PCButtonText` | hint | `sPCMenuHintE` (a controller's button name, `pad::game_hint`) |
 
 The card values are words, not numbers [design: `repair_cards::CardValues`]: the repair pages'

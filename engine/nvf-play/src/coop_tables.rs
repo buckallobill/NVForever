@@ -12,7 +12,7 @@
 
 use fnv_util::words::{tr, trf};
 use bevy::prelude::*;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A view not heard again for this long is dropped (seconds; they come every
 /// [`VIEW_EVERY`]).
@@ -197,15 +197,27 @@ pub struct Tables {
     /// This game hosts the session.
     pub host: bool,
     pub names: HashMap<u8, String>,
+    /// Guest slots whose old seats and views the host must forget before the next spin.
+    pub slot_resets: std::collections::BTreeSet<u8>,
+    /// The reliable stream restarted. Refresh the machines without evicting a player.
+    pub slot_refresh: bool,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Host real time of each guest's last accepted quest weapon blast, for this session.
+    pub quest_blasts: HashMap<u8, f64>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link
     /// (for a host, host supports chat; for a guest, host agreed on feature 8124).
     pub chat: bool,
     /// The host: players in the session that negotiated text chat (the host too).
     pub chat_peers: Vec<u8>,
+    /// Links with shared mechanisms (on a guest, the host's id only).
+    pub mechanism_peers: Vec<u8>,
+    /// The host: the objects of pending mechanism requests that it draws.
+    pub mechanisms_drawn: HashSet<u32>,
+    /// The host: guests whose game joined, left or started again since this was last read.
+    pub started_over: Vec<u8>,
     /// Negotiated Listen to Conversation (`nvf_coop::net::LISTEN_FEATURE`) is active with our
     /// peer link (as [`Tables::chat`]).
     pub listen: bool,

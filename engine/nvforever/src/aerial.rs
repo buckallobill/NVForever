@@ -563,11 +563,13 @@ impl Plugin for AerialPlugin {
     }
 }
 
-/// The plugin's systems (apart from its shader handle, for the scheduling test). The 3D
-/// scope's lens camera copies the main camera's fog after the fog's writers (fog.rs
-/// `FogWriters`: this and the desert haze; scope_view.rs `ScopeViewPlugin`), and the
-/// reflection camera in PostUpdate (reflection.rs), so neither shows a frame with the sun's
-/// side not yet turned at a horizon crossing, or without the haze.
+/// The plugin's systems (apart from its shader handle). The water
+/// reflection's and the extender functions' cameras (reflection.rs, extra_camera.rs) copy the
+/// main camera's fog in PostUpdate, after the fog's writers (fog.rs `FogWriters`: this and the
+/// desert haze), so neither shows a frame with the sun's side not yet turned at a horizon
+/// crossing, or without the haze. The Code Mods' cameras copy it in Update, in no fixed order
+/// against the writers (codemod_render_fx.rs `sync_world_rtt_views`): their fog can be a
+/// frame behind.
 fn add_systems(app: &mut App) {
     app.add_systems(PreUpdate, patch_aerial_system.after(crate::haze::patch_haze)).add_systems(Update, update_aerial.after(crate::sky::update_sky).in_set(crate::fog::FogWriters));
 }
@@ -1160,26 +1162,6 @@ mod tests {
             let old: [f32; 3] = std::array::from_fn(|i| [0.2, 0.15, 0.1][i] + (fog[i] - [0.2, 0.15, 0.1][i]) * f);
             assert!(c.iter().zip(old).all(|(a, b)| (a - b).abs() < 1e-6));
         }
-    }
-
-    /// The cameras that clone the main camera's fog do so after it got this frame's aerial
-    /// terms and haze: at a horizon crossing the lens shows no frame with the lobe on the moon's
-    /// side, and never the aerial fog without the haze. (The scope's systems are added first,
-    /// so the order comes from the constraint.)
-    #[test]
-    fn the_fog_copies_follow_the_aerial_terms() {
-        let mut app = App::new();
-        app.add_plugins(crate::scope_view::ScopeViewPlugin);
-        add_systems(&mut app);
-        crate::haze::add_systems(&mut app);
-        app.world_mut().resource_scope(|world, mut schedules: Mut<bevy::ecs::schedule::Schedules>| {
-            let update = schedules.get_mut(Update).expect("Update");
-            update.initialize(world).expect("the Update schedule builds");
-            let names: Vec<String> = update.systems().expect("initialized").map(|(_, s)| s.name().to_string()).collect();
-            let at = |n: &str| names.iter().position(|s| s.ends_with(n)).unwrap_or_else(|| panic!("{n} not in {names:?}"));
-            assert!(at("aerial::update_aerial") < at("scope_view::lens_camera"), "{names:?}");
-            assert!(at("haze::update_haze") < at("scope_view::lens_camera"), "the haze's density restored first: {names:?}");
-        });
     }
 
     #[test]

@@ -1698,6 +1698,9 @@ fn door_script_admits_reads_the_guards_of_activate() {
         let s = sim_with_locked_m1(&f, &[]);
         assert_eq!(s.game.door_script_admits(traveller, FormId(M1)), t, "traveller: {body}");
         assert_eq!(s.game.door_script_admits(lodger, FormId(M1)), l, "lodger: {body}");
+        // Whom the script could admit at all takes in whoever it does.
+        let may = fnv_game::npc_doors::MayAdmit::read(&f.data, FormId(SCRIPT_DOOR_BASE));
+        assert!((may.covers(traveller) || !t) && (may.covers(lodger) || !l), "{may:?}: {body}");
     }
 }
 
@@ -6884,6 +6887,23 @@ fn knife_fighter(f: &Fixture, weapon: u32, offset: [f32; 3], target: [f32; 3], s
     s
 }
 
+/// Weapons ranked for one actor one after another rank as each does alone.
+#[test]
+fn weapons_ranked_together_rank_as_each_does_alone() {
+    let f = with_arms(fixture());
+    let mut s = sim(&f, &[R_SB_NOTHING, R_HOUND]);
+    s.run(1.0);
+    for actor in [R_SB_NOTHING, R_HOUND].map(FormId) {
+        let mut holder = fnv_game::rearm::Holder::default();
+        for weapon in [ROUNDS, KNIFE, PISTOL, AXE, FLAMER, INCINERATOR, CLEAVER, PISTOL].map(FormId) {
+            for (condition, ammo) in [(1.0, true), (0.4, false), (0.0, true)] {
+                let alone = s.game.weapon_rank(actor, weapon, condition, ammo);
+                assert_eq!(s.game.weapon_rank_by(actor, &mut holder, weapon, condition, ammo), alone, "{actor}: {weapon} at {condition}");
+            }
+        }
+    }
+}
+
 /// #7228: a knife fighter with its target beside it fights on, though a better melee
 /// weapon lies near a floor below (225 units under it, as the axe of the report); an
 /// unarmed one goes for that weapon all the same.
@@ -6941,6 +6961,93 @@ fn an_armed_fighter_drops_its_fetch_when_its_target_comes_near() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::FetchDropped { why: "its target is near", .. })), "{ev:?}");
     assert!(!s.game.rearms.fetches.contains_key(&me));
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+}
+
+/// A dead actor 200 units from `s`'s fighter, carrying `items`.
+fn body_with(s: &mut Sim, items: &[u32]) -> FormId {
+    let feet = s.feet(R_SB_NOTHING);
+    let body = lay(s, N_HOUND_MAN, [feet[0] + 200.0, feet[1], 0.0]);
+    for &i in items {
+        s.game.world.add_item(body, FormId(i), 1).unwrap();
+    }
+    s.game.extra.entry(body).or_default().dead = true;
+    body
+}
+
+/// #10132 (owner 2027-01-01): a companion keeps its own weapon, whether the better one lies
+/// on the ground or on a body; anybody else goes for it.
+#[test]
+fn a_teammate_keeps_its_own_weapon_and_another_fighter_goes_for_the_better_one() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    for on_body in [false, true] {
+        for teammate in [true, false] {
+            let mut s = sim(&f, &[R_SB_NOTHING]);
+            s.run(1.0);
+            s.game.world.add_item(me, FormId(KNIFE), 1).unwrap();
+            assert!(s.game.world.outfit(me).unwrap());
+            s.game.extra.entry(me).or_default().teammate = teammate;
+            let feet = s.feet(R_SB_NOTHING);
+            if on_body {
+                body_with(&mut s, &[AXE]);
+            } else {
+                lay(&mut s, AXE, [feet[0] + 200.0, feet[1], 0.0]);
+            }
+            fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+            s.run(6.0);
+            let ev = s.events(R_SB_NOTHING);
+            let case = format!("on a body {on_body}, teammate {teammate}: {ev:?}");
+            assert_eq!(ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), !teammate, "{case}");
+            assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(if teammate { KNIFE } else { AXE })), "{case}");
+        }
+    }
+}
+
+/// #10132: a companion with no usable weapon still goes for one, but never for a body's
+/// ammunition: a gun whose rounds only a body carries is left, one with rounds on the
+/// ground is taken. Anybody else copies the body's.
+#[test]
+fn an_unarmed_teammate_takes_a_gun_but_no_ammunition_from_a_body() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    for (teammate, loose_rounds, armed) in [(true, false, false), (true, true, true), (false, false, true)] {
+        let mut s = sim(&f, &[R_SB_NOTHING]);
+        s.run(1.0);
+        s.game.extra.entry(me).or_default().teammate = teammate;
+        let feet = s.feet(R_SB_NOTHING);
+        let body = body_with(&mut s, &[PISTOL, ROUNDS]);
+        if loose_rounds {
+            lay(&mut s, ROUNDS, [feet[0] + 300.0, feet[1], 0.0]);
+        }
+        fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+        s.run(8.0);
+        let ev = s.events(R_SB_NOTHING);
+        let case = format!("teammate {teammate}, rounds on the ground {loose_rounds}: {ev:?}");
+        assert_eq!(s.game.held_weapon(me).map(|w| w.0), armed.then_some(FormId(PISTOL)), "{case}");
+        let from_body = ev.iter().any(|e| matches!(e, AiEvent::FetchGot { item, from, got: true, .. } if *item == FormId(ROUNDS) && *from == body));
+        assert_eq!(from_body, !teammate, "{case}");
+    }
+}
+
+/// #10132: a companion handed a weapon on its way to another stops and keeps it.
+#[test]
+fn a_teammate_given_a_weapon_gives_its_fetch_up() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    s.game.extra.entry(me).or_default().teammate = true;
+    let feet = s.feet(R_SB_NOTHING);
+    let axe = lay(&mut s, AXE, [feet[0] - 700.0, feet[1], 0.0]);
+    fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+    s.ai.update(&mut s.game, &s.nav, 0.5);
+    assert!(s.game.rearms.fetches.contains_key(&me), "{:?}", s.events(R_SB_NOTHING));
+    s.game.world.add_item(me, FormId(KNIFE), 1).unwrap();
+    assert!(s.game.world.outfit(me).unwrap());
+    s.run(8.0);
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)), "{:?}", s.events(R_SB_NOTHING));
+    assert!(s.game.present(axe));
 }
 
 #[test]

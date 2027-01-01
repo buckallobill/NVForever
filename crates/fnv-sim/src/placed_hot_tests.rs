@@ -145,3 +145,64 @@ fn warmed_hot_cache_tracks_parent_slot_moves_across_remove_and_reinsert() {
     assert!(world.is_enabled(leaf).unwrap());
     assert!(world.present(leaf));
 }
+
+/// [`World::open_refs`] is what looking through every materialised reference finds, in the
+/// same order, whatever was opened, shut, made and taken away before, asked often or seldom.
+#[test]
+fn open_refs_are_those_a_look_through_every_reference_finds() {
+    const BASE: FormId = FormId(0x100);
+    let mut refs = RefTable::default();
+    for id in 1..=40 {
+        let mut r = placement(FormId(id), 0, None);
+        r.open_by_default = id % 7 == 0;
+        refs.refs.insert(FormId(id), r);
+    }
+    let mut forms = FormStore::default();
+    forms.sigs.insert(BASE, *b"MISC");
+    let mut most = 0;
+    for seed in 0..60u32 {
+        let mut state = seed;
+        let mut draw = |n: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 16) % n
+        };
+        let mut world = World::new(&forms, &refs, SimConfig::default());
+        let mut made: Vec<FormId> = Vec::new();
+        // Seldom asked, more is noted than there are references.
+        let ask_one_in = [1, 4, 90][seed as usize % 3];
+        for _ in 0..400 {
+            let placed = FormId(1 + draw(40));
+            let one = if made.is_empty() || draw(2) == 0 { placed } else { made[draw(made.len() as u32) as usize] };
+            match draw(12) {
+                0 => made.push(world.place(BASE, None, [0.0; 3], [0.0; 3], 1).unwrap()),
+                1 if one != placed => {
+                    assert!(world.remove_created(one));
+                    made.retain(|m| *m != one);
+                }
+                2 if one != placed => {
+                    world.set_deleted(one, true).unwrap();
+                    assert!(world.retire_deleted(one));
+                    made.retain(|m| *m != one);
+                }
+                3 => world.set_deleted(one, draw(2) == 0).unwrap(),
+                // A deleted one refuses it.
+                4 => {
+                    let _ = world.set_default_open(placed, draw(2) == 0);
+                }
+                5..=8 => world.get(one).unwrap().open = draw(2) == 0,
+                _ => world.get(one).unwrap().pos[0] += 1.0,
+            }
+            if draw(ask_one_in) == 0 {
+                let plain: Vec<FormId> = world.changed().filter(|(_, s)| s.open).map(|(id, _)| id).collect();
+                assert_eq!(world.open_refs(), plain, "seed {seed}");
+                assert_eq!(world.open_refs(), plain, "seed {seed}, asked again");
+                most = most.max(plain.len());
+            }
+        }
+        // A restored world starts a set of its own.
+        let again = World::restore(&forms, &refs, &world.snapshot()).unwrap();
+        let plain: Vec<FormId> = again.changed().filter(|(_, s)| s.open).map(|(id, _)| id).collect();
+        assert_eq!(again.open_refs(), plain, "seed {seed}, restored");
+    }
+    assert!(most > 5, "at most {most} stood open");
+}

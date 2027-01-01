@@ -903,10 +903,6 @@ pub struct Args {
     /// (iron_sights.rs); a switch of the settings page.
     #[arg(long, requires = "play")]
     pub no_true_iron_sights: bool,
-    /// 3D scopes: a scoped gun shows the zoomed world in its scope's lens instead of the
-    /// full-screen picture (scope_view.rs, a test version); a switch of the settings page.
-    #[arg(long, requires = "play")]
-    pub scope_3d: bool,
     /// Do not turn actors' heads to the player and to NPCs near them (head_look.rs,
     /// docs/spec-notes/actors.md §12).
     #[arg(long)]

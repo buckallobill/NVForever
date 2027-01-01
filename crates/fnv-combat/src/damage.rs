@@ -386,6 +386,17 @@ pub trait HitSteps {
     fn after_armour(&mut self, _run: &mut Running) {}
 }
 
+/// What DR and then DT leave of `damage`, and the least that a hit deals: DR (percent)
+/// takes its share first, DT comes off the rest, and DR does not cut the floor, which is
+/// `floor_share` of `floor_base` [observed 2026-12-29, the game without JIP LN's patches,
+/// the player at DR 20, 30, 40 or 70 as the target: a radscorpion's and a deathclaw's
+/// blows, 10mm and laser hits, docs/spec-notes/damage-armour.md §2; hypothesis: every other
+/// weapon, target and DR]. Returns (what is left, the floor); the hit deals the greater.
+/// Explosions keep a rule of their own ([`blast_hit`]).
+pub fn dr_then_dt(damage: f32, floor_base: f32, dt: f32, dr: f32, floor_share: f32) -> (f32, f32) {
+    (damage * (1.0 - dr / 100.0) - dt, floor_base * floor_share)
+}
+
 /// Nothing looks into the hit.
 pub struct NoSteps;
 impl HitSteps for NoSteps {}
@@ -487,16 +498,16 @@ pub fn hit_with_steps<S: HitSteps>(
     // Resistance" [observed 2026-12-07: tools/capture/nvse/catalogs/wave6d14_named_resist_cap.json,
     // w6d14_named_resist_cap & w6d14_energy_resist_cap; docs/spec-notes/weapon-data-fields.md §3].
     let resist = if resistance_of(w).is_none() { 0.0 } else { target.resist.clamp(0.0, 100.0) };
-    // DT subtracts, DR scales what is left; normal armour (DT + DR) never deals less than
-    // the floor's share of its damage before the ammunition's Damage Mod, and DR does not
-    // cut the floor [observed 2026-11-21, docs/spec-notes/damage-armour.md §1-2; observed:
+    // DR scales the hit, then DT subtracts ([`dr_then_dt`]); normal armour (DR + DT) never
+    // deals less than the floor's share of its damage before the ammunition's Damage Mod,
+    // and DR does not cut the floor [observed 2026-11-21 and 2026-12-29,
+    // docs/spec-notes/damage-armour.md §1-2; observed:
     // w6d6_02_pure_dr_85_floor_and_armour_penetrated]. Named resistance applies after the
     // armour floor so >= 100% resistance deals 0 damage and `armour_penetrated` is false
     // (`ap100=0` at DT=0, DR=0, Resist=100 in unpatched FNV with `bIgnoreDTDRFix=0`)
     // [observed 2026-12-07: w6d14_named_resist_cap, w6d14_energy_resist_cap]. The body
     // part's multiplier comes last.
-    let through_armour = (raw - dt) * (1.0 - dr / 100.0);
-    let floor = run.floor_base * t.dt_floor;
+    let (through_armour, floor) = dr_then_dt(raw, run.floor_base, dt, dr, t.dt_floor);
     let armour_penetrated = !target.child && !miss && resist < 100.0 && through_armour > floor;
     run.damage = through_armour.max(floor);
     if armour_penetrated {
@@ -629,10 +640,12 @@ pub struct BlastHit {
 }
 
 /// What a blast of `damage` (after its falloff) deals through the target's `dt` and `dr`:
-/// the entry points and the armour steps of [`hit`], in its order, and none of the weapon
-/// formula's: an explosion has its own damage, so no skill, condition, critical or body
-/// part (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original
-/// runs these entries in this order].
+/// the entry points of [`hit`], in its order, and none of the weapon formula's: an
+/// explosion has its own damage, so no skill, condition, critical or body part
+/// (docs/spec-notes/perk-entry-points.md §2) [design; hypothesis: that the original runs
+/// these entries in this order]. Its armour is not a hit's: DT comes off first, and DR cuts
+/// what is left, the floor too [design: no blast on a target with both was measured,
+/// docs/spec-notes/damage-armour.md §5].
 pub fn blast_hit(r: &Rules, t: &CombatTuning, damage: f32, dt: f32, dr: f32, attacker: &dyn PerkHooks, target: &dyn PerkHooks) -> BlastHit {
     blast_hit_with_steps(r, t, damage, (dt, dr), attacker, target, &mut NoSteps)
 }

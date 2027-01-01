@@ -166,4 +166,6 @@ permission failures, and fuel exhaustion.
 with `game.read` and `refs.place_at(base, at, count)` with `game.write`.
 After the engine creates a reference at its next sync, `refs`, `actors` and
 `inventory` accept the `ref_id` from `content.spawn_world_ref` (#8461).
+The owner can also [queue equipment changes before
+placement](api-0.3.md#equipping-a-spawned-actor).
 API 0.4 tables such as `nvf.events_v04` and `nvf.world_builder_v04` are fields of `nvf`.

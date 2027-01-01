@@ -28,7 +28,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Clone bare
-        run: git clone --bare "https://github.com/${{ github.repository }}.git" repo.git
+        run: git clone --bare "https://github.com/${GITHUB_REPOSITORY}.git" repo.git
 
       - name: Push main and tags to GitLab
         working-directory: repo.git
@@ -39,6 +39,8 @@ jobs:
             echo "::error::The GITLAB_TOKEN secret is not set."
             exit 1
           fi
-          git remote add gitlab "https://oauth2:${GITLAB_TOKEN}@gitlab.com/LootJunkieAzza/NVForever.git"
-          git push --force gitlab 'refs/heads/main:refs/heads/main'
-          git push --force gitlab 'refs/tags/*:refs/tags/*'
+          auth=$(printf 'oauth2:%s' "$GITLAB_TOKEN" | base64 -w 0)
+          echo "::add-mask::$auth"
+          git remote add gitlab "https://gitlab.com/LootJunkieAzza/NVForever.git"
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://gitlab.com/LootJunkieAzza/NVForever.git.extraheader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git push --force gitlab 'refs/heads/main:refs/heads/main'
+          GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://gitlab.com/LootJunkieAzza/NVForever.git.extraheader GIT_CONFIG_VALUE_0="Authorization: Basic $auth" git push --force gitlab 'refs/tags/*:refs/tags/*'

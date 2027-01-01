@@ -250,6 +250,18 @@ impl Prompt {
         if t.crime && matches!(t.action, Action::Take { .. }) {
             action = crate::pipboy::labels::verb("sSteal", "Steal").into();
         }
+        // A terminal still to hack and a sink say "Activate" [observed:
+        // screen-strings-observed.md, `screens3`]; so do a tap and a valve to drink from
+        // [hypothesis]. Open water has no shot of its own yet (observer check
+        // 8372-open-water-drink).
+        let activator = sim.base_of(t.form_id).and_then(|b| sim.forms.get(b)).filter(|b| matches!(b.data, BaseData::Activator));
+        if activator.is_some_and(|b| match t.action {
+            Action::Locked { .. } => &b.sig == b"TERM",
+            Action::Drink => t.source != crate::activate::pick::Source::Water && fnv_game::drink_table::piece_of(fnv_sim::FormId(t.form_id)).is_none(),
+            _ => false,
+        }) {
+            action = Action::Activate.label();
+        }
         // Quick Use (`bQuickUse` / `bRealtimeQuickUse`): holding Shift on a quick-usable
         // world item previews Equip / Use in the crosshair prompt [design].
         if matches!(t.action, Action::Take { .. }) && crate::activate::quick_use_held() {
@@ -272,7 +284,7 @@ impl Prompt {
         let figures = item_figures(sim, t.form_id, &t.action);
         // A localized install's language plugin names it (`sEmpty`) [observed: a Russian
         // install, 2026-12-05, #5956]; else ours in the language shown.
-        let mut note = t.empty.then(|| crate::pipboy::labels::word("sEmpty", EMPTY).to_string());
+        let mut note = t.empty.then(|| crate::pipboy::labels::word("sEmpty", EMPTY).to_string()).or_else(|| outcome::lock_line(&t.action));
         // A co-op revive with nothing to revive with says so, greyed [design: as the game
         // shows a missing key].
         let grey = matches!(t.action, Action::Revive { with: None });
@@ -872,7 +884,7 @@ fn draw(
     (combat, hostile, bar, camera, time, dynamic, control): (Option<Res<crate::combat::Combat>>, Option<Res<crate::hud_target::AimHostile>>, Option<Res<crate::hud_target::HudTarget>>, Query<&Projection, With<crate::PlayerCamera>>, Res<Time>, Option<Res<DynamicCrosshair>>, Option<Res<crate::control::PlayerControl>>),
     (mut spread, mut tile_logged, mut info_logged): (Local<f32>, Local<Option<bool>>, Local<Option<bool>>),
     mut logged: Local<(bool, i32, bool, Option<String>, Option<bool>, Option<String>, Option<CrosshairStyle>, Option<bool>)>,
-    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats): (
+    (locks, bindings, creator, sights, scope, driven, kill_cam, tweaks, vats, menus): (
         Option<Res<ControlLocks>>,
         Option<Res<crate::bindings::Bindings>>,
         Option<Res<crate::creator::CreatorMenu>>,
@@ -882,6 +894,7 @@ fn draw(
         Option<Res<crate::camera_hooks::KillCamState>>,
         Option<Res<crate::tweaks::TweakSettings>>,
         Option<Res<crate::vats_mode::VatsMode>>,
+        Option<Res<crate::hud::MenuHidesHud>>,
     ),
     data: Option<Res<GameData>>,
     mut images: ResMut<Assets<Image>>,
@@ -932,7 +945,7 @@ fn draw(
     let targeting = vats.is_some_and(|v| v.classic_target().is_some() || v.playing_back());
     // Nor while this player listens to another's conversation (`crate::coop_listen`): the
     // dialogue menu has the screen, as in a conversation of its own.
-    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input() && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !wheel.is_some_and(|w| w.is_open());
+    let playing = *state.get() == PlayState::Playing && !crate::coop_listen::holds_input() && !creator.is_some_and(|c| c.is_open()) && !held && !killcam && !targeting && !menus.is_some_and(|m| m.0) && !wheel.is_some_and(|w| w.is_open());
     // What the idle keeps off the screen, once per target.
     let kept = held.then(|| target.0.as_ref().map(|t| t.name.clone())).flatten();
     if kept != logged.3 {

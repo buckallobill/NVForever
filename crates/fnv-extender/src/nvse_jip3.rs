@@ -134,12 +134,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [documented: FailQuest; the completed flag as `Game::set_stage` sets it].
         "failquest" => {
             if let Some(q) = form(args, 0) {
+                g.scripted_quest_outcome(q, true);
                 let s = g.quest(q);
                 let first = !s.failed;
                 s.failed = true;
                 s.completed = true;
                 if first {
-                    g.emit(fnv_game::trace::EventKind::QuestFailed { quest: q });
+                    let silent = g.ui.suppress_quest_messages;
+                    g.emit(fnv_game::trace::EventKind::QuestFailed { quest: q, silent });
                 }
             }
             zero
@@ -265,12 +267,14 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // `menu`: the reference the open menu is about [documented: GetMenuTargetRef]: the
         // dialogue menu's speaker (1009); the container (1008), the merchant (1053), the
         // item being repaired (1035) and the weapon being modded (1061, an inventory
-        // reference), as the engine reports them (`Game::set_menu_picks`). The other codes
-        // read 0 [hypothesis: not kept yet].
+        // reference), the perk or trait highlighted (1027, 1084) and the Caravan opponent
+        // (1083), as the engine reports them (`Game::set_menu_picks`); the companion whose
+        // wheel is open (1075). The other codes read 0 [hypothesis: not kept yet].
         "getmenutargetref" => {
             let code = num(args, 0, 0.0) as u16;
             match code {
                 fnv_game::game::menus::DIALOGUE => XVal::Ref(g.dialogue.as_ref().map(|d| d.actor).filter(|_| g.menu_open(code)).map_or(0, |r| r.0)),
+                fnv_game::companion_wheel::MENU_CODE => XVal::Ref(g.wheel_companion().map_or(0, |r| r.0)),
                 _ => pick_val(g, g.menu_picks(code).target),
             }
         }

@@ -53,8 +53,18 @@
 //!   (`player_body.rs`, the lens), so it is magnified as the world is. The hand and
 //!   forearm, below and beside the line of sight, leave the frame, so the hand only needs
 //!   to be 3 units ahead of the eye: the Cowboy Repeater's ring then fills about a third of
-//!   the view's height (smoke `sights-cowboy-repeater`). Not with a 3D scope (its own eye
-//!   point and lens).
+//!   the view's height (smoke `sights-cowboy-repeater`). Not with a scope a code mod draws
+//!   (its own eye point).
+//! - **The arm out of the picture** [design: #10924, a player's picture of the Caravan Shotgun
+//!   down its sights: the right arm across the bottom of the view]: 3 units is right for the
+//!   Cowboy Repeater and the Trail Carbine, whose zoom leaves the hand at the very bottom
+//!   of the view. A gun that zooms less, or whose sights lie lower over the hand, showed
+//!   the arm over its stock at the same distance: the Caravan, Hunting, Lever-Action and Single
+//!   Shotguns [observed: NVForever, the game's own models and clip]. Moving the gun out does not
+//!   help, for the arm then lies nearer the line of sight as seen; moving it nearer takes the arm
+//!   out below. So where the arm would show ([`arm_seen_at`]) the hand comes nearer the eye, as
+//!   far behind it as clears the view ([`grip_ahead`]). The aim clip alone, with the
+//!   gun low as it has it, shows no arm there [observed: NVForever, `--no-true-iron-sights`].
 //! - **During a shot** [design: #4960; the owner, 2026-11-29, the plain way, "close to
 //!   original"]: while an attack's, a reload's or a jam's clip is in, the sights line up
 //!   the gun as it was last only held ([`to_line_up`]), not the gun the clip moves. The
@@ -114,10 +124,9 @@ pub(crate) fn alignment(
     true_sights: bool,
     has_node: bool,
     has_lens: bool,
-    native_lens: bool,
     custom_scope: bool,
 ) -> Alignment {
-    if (native_lens || custom_scope) && has_lens {
+    if custom_scope && has_lens {
         Alignment::Lens
     } else if has_node && (true_sights || custom_scope) {
         Alignment::Node
@@ -132,7 +141,7 @@ pub const SIGHTS_IN_SECONDS: f32 = 0.35;
 pub const SIGHTS_OUT_SECONDS: f32 = 0.3;
 
 /// The least the gripping hand lies ahead of the eye down the sights, units (the Varmint
-/// Rifle's own is 14.8) [design: 12 at first (2026-11-17); 3 since the arms zoom with the
+/// Rifle's own is 14.8), where its arm does not show ([`grip_ahead`]) [design: 12 at first (2026-11-17); 3 since the arms zoom with the
 /// view (the owner, 2026-11-30: the Cowboy Repeater's sights sat too far from the eye)].
 pub const MIN_GRIP_AHEAD: f32 = 3.0;
 
@@ -142,12 +151,54 @@ pub const MIN_GRIP_AHEAD: f32 = 3.0;
 /// Rifle's rear sight came through the camera on each shot down the sights].
 pub const KICK_BACK: f32 = 0.5;
 
+/// The top of the arm that shows over the stock down the sights, from the right hand's bone:
+/// this far on along the barrel and this far up, units [observed: NVForever, measured in
+/// pictures of the Caravan Shotgun, the Hunting Shotgun and the Cowboy Repeater with the hand
+/// 1.5 to 12 units ahead of the eye; the three give 5.4 to 6.2 and 3.6 to 3.8, and the
+/// Lever-Action Shotgun and the Trail Carbine come out where the pictures have them. All hold
+/// the pose of `2hraimis.kf`].
+const ARM_TOP: (f32, f32) = (6.0, 3.7);
+
+/// Where the top of the arm lies below the middle of the view, as a share of half the view's
+/// height, from which on it is at the bottom edge and left alone, and up to which the hand comes
+/// all the way nearer; eased between [design: the Cowboy Repeater and the Trail Carbine lie at
+/// 0.85 and 0.87, the four shotguns of #10924 at 0.49 to 0.68].
+const ARM_LOW: (f32, f32) = (0.82, 0.72);
+
+/// The same share for an arm brought out of the view: past the edge (1) by enough for a sleeve
+/// [design: checked with bare arms, Reinforced Leather Armor and Lightweight Metal Armor].
+const ARM_CLEAR: f32 = 1.4;
+
+/// Where the top of the arm shows ([`ARM_LOW`]'s share) with the hand `ahead` of the eye and
+/// `drop` below the line of sight, in a view whose half height is `half_view` at a distance of 1.
+fn arm_seen_at(ahead: f32, drop: f32, half_view: f32) -> f32 {
+    (drop - ARM_TOP.1) / ((ahead + ARM_TOP.0).max(1e-3) * half_view)
+}
+
+/// How far ahead of the eye the hand has to lie: [`MIN_GRIP_AHEAD`], or less, down to behind the
+/// eye, where the arm would show over the gun at that distance. `half_view` 0: not known.
+fn grip_ahead(drop: f32, half_view: f32) -> f32 {
+    // A hand this near the line of sight is another pose; no distance takes its arm out below.
+    if half_view <= 0.0 || drop <= ARM_TOP.1 {
+        return MIN_GRIP_AHEAD;
+    }
+    let clear = (drop - ARM_TOP.1) / (ARM_CLEAR * half_view) - ARM_TOP.0;
+    let shows = ease((ARM_LOW.0 - arm_seen_at(MIN_GRIP_AHEAD, drop, half_view)) / (ARM_LOW.0 - ARM_LOW.1));
+    MIN_GRIP_AHEAD + (clear.min(MIN_GRIP_AHEAD) - MIN_GRIP_AHEAD) * shows
+}
+
 /// How far past the eye along the line of sight the sighting point `sight` goes, so the
-/// hand at `grip` lies at least [`MIN_GRIP_AHEAD`] ahead of the eye; the weapon looks
-/// along `barrel`. 0 when the hand is already that far ahead of the point.
-pub fn eye_relief(sight: Vec3, barrel: Vec3, grip: Vec3) -> f32 {
-    let Some(barrel) = barrel.try_normalize() else { return 0.0 };
-    (MIN_GRIP_AHEAD - (grip - sight).dot(barrel)).max(0.0)
+/// hand at `grip` lies at least [`grip_ahead`] ahead of the eye ([`MIN_GRIP_AHEAD`] unless its
+/// arm would show); the weapon looks along `barrel`, the eye along `view`, which holds the
+/// sideways axis +x level (the rig's model space). 0 when the hand is already that far ahead of
+/// the point. `half_view`: the tangent of half the height of the view the arms are
+/// drawn in once the sights are up.
+pub fn eye_relief(sight: Vec3, barrel: Vec3, view: Vec3, grip: Vec3, half_view: f32) -> f32 {
+    let (Some(barrel), Some(view)) = (barrel.try_normalize(), view.try_normalize()) else { return 0.0 };
+    // As the gun lies once the sights are up ([`correction`]), whatever the pitch.
+    let up = Vec3::X.cross(view).normalize_or_zero();
+    let drop = (Quat::from_rotation_arc(barrel, view) * (sight - grip)).dot(up);
+    (grip_ahead(drop, half_view) - (grip - sight).dot(barrel)).max(0.0)
 }
 
 /// How far off the eye's line, in degrees between the barrel and the view, a clip's own
@@ -181,8 +232,8 @@ pub fn authored_share(eye: Vec3, view: Vec3, sight: Vec3, barrel: Vec3) -> f32 {
 /// ([`authored_share`]), the clip's own distance of the point ahead of the eye when that
 /// is more. The gun is then never pulled back towards the eye past where a pose made for
 /// aiming holds it (#6373).
-pub fn kept_relief(eye: Vec3, view: Vec3, sight: Vec3, barrel: Vec3, grip: Option<Vec3>) -> f32 {
-    let relief = grip.map_or(0.0, |g| eye_relief(sight, barrel, g));
+pub fn kept_relief(eye: Vec3, view: Vec3, sight: Vec3, barrel: Vec3, grip: Option<Vec3>, half_view: f32) -> f32 {
+    let relief = grip.map_or(0.0, |g| eye_relief(sight, barrel, view, g, half_view));
     let Some(v) = view.try_normalize() else { return relief };
     let own = (sight - eye).dot(v);
     relief + (own - relief).max(0.0) * authored_share(eye, view, sight, barrel)
@@ -257,13 +308,12 @@ mod tests {
     #[test]
     fn custom_scope_prefers_measured_glass_then_a_live_node() {
         use Alignment::{Lens, Node, None};
-        assert_eq!(alignment(false, true, false, false, true), Node);
-        assert_eq!(alignment(false, true, true, false, true), Lens);
-        assert_eq!(alignment(false, false, true, false, true), Lens);
-        assert_eq!(alignment(true, false, false, false, true), None);
-        assert_eq!(alignment(false, true, true, true, true), Lens);
-        assert_eq!(alignment(false, true, true, false, false), None);
-        assert_eq!(alignment(true, true, true, false, false), Node);
+        assert_eq!(alignment(false, true, false, true), Node);
+        assert_eq!(alignment(false, true, true, true), Lens);
+        assert_eq!(alignment(false, false, true, true), Lens);
+        assert_eq!(alignment(true, false, false, true), None);
+        assert_eq!(alignment(false, true, true, false), None);
+        assert_eq!(alignment(true, true, true, false), Node);
     }
 
     #[test]
@@ -291,7 +341,7 @@ mod tests {
         let side = Vec3::new(3.5, 0.0, -5.6);
         let side = side - barrel.normalize() * side.dot(barrel.normalize());
         let grip = sight + barrel.normalize() * 0.4 + side;
-        let relief = eye_relief(sight, barrel, grip);
+        let relief = eye_relief(sight, barrel, view, grip, 0.0);
         assert!((relief - (MIN_GRIP_AHEAD - 0.4)).abs() < 1e-3, "{relief}");
         let m = correction(eye + view * relief, view, sight, barrel, 1.0);
         // The hand is MIN_GRIP_AHEAD ahead of the eye and the sights still lie on the eye's line.
@@ -299,7 +349,61 @@ mod tests {
         let (rear, front) = (m.transform_point3(sight), m.transform_point3(sight + barrel.normalize() * 40.0));
         assert!((rear - eye).normalize().dot(view) > 0.99999 && (front - eye).normalize().dot(view) > 0.99999);
         // A rifle whose hand is well ahead is left where it was.
-        assert_eq!(eye_relief(sight, barrel, sight + barrel.normalize() * 27.0), 0.0);
+        assert_eq!(eye_relief(sight, barrel, view, sight + barrel.normalize() * 27.0, 0.0), 0.0);
+    }
+
+    /// #10924: guns by the hand's drop below the sights and the Sight FOV (made-up numbers near
+    /// those of the guns named) and where the arm shows. The arms are drawn at a field of view of 55 across 4:3, the view at 75.
+    #[test]
+    fn an_arm_that_would_show_over_the_gun_goes_out_below_the_view() {
+        let half = |sight_fov: f32| {
+            let tan = |deg: f32| (deg.to_radians() / 2.0).tan();
+            tan(55.0) * 0.75 * tan(sight_fov) / tan(75.0)
+        };
+        // Low zoom or low sights: the Caravan, Hunting, Lever-Action and Single Shotguns.
+        for (drop, fov) in [(5.6, 64.0), (4.9, 51.0), (5.0, 61.0), (5.0, 46.0)] {
+            let half = half(fov);
+            assert!(arm_seen_at(MIN_GRIP_AHEAD, drop, half) < ARM_LOW.1, "shows at 3 units: {drop} {fov}");
+            let ahead = grip_ahead(drop, half);
+            assert!(ahead < 0.0, "{drop} {fov}: {ahead}");
+            assert!((arm_seen_at(ahead, drop, half) - ARM_CLEAR).abs() < 1e-3);
+        }
+        // The Cowboy Repeater and the Trail Carbine stay as they were tuned.
+        for drop in [5.4, 5.45] {
+            assert_eq!(grip_ahead(drop, half(46.5)), MIN_GRIP_AHEAD);
+        }
+        // A pose with the hand near the line of sight, and a view not known, as before.
+        assert_eq!(grip_ahead(2.5, half(65.0)), MIN_GRIP_AHEAD);
+        assert_eq!(grip_ahead(5.6, 0.0), MIN_GRIP_AHEAD);
+        // No step on the way, as the clips cross over or the zoom changes.
+        let mut last: Option<f32> = None;
+        for i in 0..=400 {
+            let ahead = grip_ahead(3.75 + i as f32 * 0.01, half(55.0));
+            if let Some(l) = last {
+                assert!((ahead - l).abs() < 0.6, "{l} -> {ahead} at {i}");
+            }
+            last = Some(ahead);
+        }
+    }
+
+    #[test]
+    fn the_nearer_gun_keeps_its_sights_on_the_line() {
+        let (eye, view) = (Vec3::new(0.0, 0.0, 118.0), Vec3::new(0.0, 1.0, 0.1).normalize());
+        let barrel = Vec3::new(0.05, 1.0, 0.0).normalize();
+        let sight = Vec3::new(4.0, 10.0, 110.0);
+        let grip = sight - barrel * 4.3 - Vec3::Z.reject_from(barrel).normalize() * 5.6;
+        let relief = eye_relief(sight, barrel, view, grip, 0.324);
+        assert!(relief > 0.0 && relief < eye_relief(sight, barrel, view, grip, 0.0) - 3.0, "{relief}");
+        let m = correction(eye + view * relief, view, sight, barrel, 1.0);
+        for p in [sight, sight + barrel * 40.0] {
+            assert!((m.transform_point3(p) - eye).normalize().dot(view) > 0.99999);
+        }
+        // The same distance however steeply the player looks, straight down too.
+        for pitch in [-90.0f32, -89.0, -45.0, 30.0, 89.0] {
+            let turn = Quat::from_rotation_x(pitch.to_radians());
+            let there = eye_relief(turn * sight, turn * barrel, turn * view, turn * grip, 0.324);
+            assert!((there - relief).abs() < 0.01, "{pitch}: {there} for {relief}");
+        }
     }
 
     /// A shotgun's right hand under the sights, 9 units behind the sighting point, and its
@@ -321,8 +425,8 @@ mod tests {
         assert_eq!(authored_share(eye, view, sight, barrel), 1.0);
         // The stock relief alone would bring the hand to 3 units ahead of the eye: the
         // sight to 12 units out, 2 nearer than the pack holds it.
-        assert!((eye_relief(sight, barrel, grip) - (MIN_GRIP_AHEAD + 9.0)).abs() < 1e-3);
-        let kept = kept_relief(eye, view, sight, barrel, Some(grip));
+        assert!((eye_relief(sight, barrel, view, grip, 0.0) - (MIN_GRIP_AHEAD + 9.0)).abs() < 1e-3);
+        let kept = kept_relief(eye, view, sight, barrel, Some(grip), 0.0);
         assert!((kept - 14.0).abs() < 1e-3, "{kept}");
         // Lined up with it, the pose is left as the clip has it.
         let m = correction(eye + view * kept, view, sight, barrel, 1.0);
@@ -337,8 +441,8 @@ mod tests {
         // the eye relief (the hand 3 units ahead, the sight 12 out) is the larger and wins.
         let (eye, view) = (Vec3::new(0.0, -3.7, 118.0), Vec3::Y);
         let (sight, barrel, grip) = shouldered(eye, view, 5.0, 0.0, 0.0);
-        let kept = kept_relief(eye, view, sight, barrel, Some(grip));
-        assert!((kept - eye_relief(sight, barrel, grip)).abs() < 1e-3, "{kept}");
+        let kept = kept_relief(eye, view, sight, barrel, Some(grip), 0.0);
+        assert!((kept - eye_relief(sight, barrel, view, grip, 0.0)).abs() < 1e-3, "{kept}");
         assert!(kept > 5.0);
     }
 
@@ -348,7 +452,7 @@ mod tests {
         let (eye, view) = (Vec3::new(0.0, -3.7, 118.0), Vec3::Y);
         let (sight, barrel, grip) = shouldered(eye, view, 18.0, 4.0, 2.0);
         assert_eq!(authored_share(eye, view, sight, barrel), 0.0);
-        assert_eq!(kept_relief(eye, view, sight, barrel, Some(grip)), eye_relief(sight, barrel, grip));
+        assert_eq!(kept_relief(eye, view, sight, barrel, Some(grip), 0.0), eye_relief(sight, barrel, view, grip, 0.0));
         // Off by the angle alone, or by the offset alone, is enough.
         let (s, b, _) = shouldered(eye, view, 18.0, 0.0, AUTHORED_DEGREES.1 + 0.5);
         assert_eq!(authored_share(eye, view, s, b), 0.0);
@@ -367,7 +471,7 @@ mod tests {
         for i in 0..=48 {
             let drop = AUTHORED_OFFSET.1 * (1.0 - i as f32 / 48.0);
             let (sight, barrel, grip) = shouldered(eye, view, 14.0, drop, 0.0);
-            let kept = kept_relief(eye, view, sight, barrel, Some(grip));
+            let kept = kept_relief(eye, view, sight, barrel, Some(grip), 0.0);
             if let Some(l) = last {
                 assert!(kept >= l - 1e-4 && kept - l < 0.25, "{l} -> {kept} at step {i}");
             }
@@ -376,7 +480,7 @@ mod tests {
         assert!((last.unwrap() - 14.0).abs() < 1e-3);
         // Without a hand to measure, the clip's own distance still holds.
         let (sight, barrel, _) = shouldered(eye, view, 14.0, 0.0, 0.0);
-        assert!((kept_relief(eye, view, sight, barrel, None) - 14.0).abs() < 1e-3);
+        assert!((kept_relief(eye, view, sight, barrel, None, 0.0) - 14.0).abs() < 1e-3);
     }
 
     #[test]

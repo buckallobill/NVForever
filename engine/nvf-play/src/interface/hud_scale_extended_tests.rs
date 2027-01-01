@@ -82,6 +82,7 @@ fn actual_hud_ini_migration_edit_restart_and_wide_drawing_are_process_isolated()
                 let file = self.0.join(file);
                 if file.is_file() { std::fs::remove_file(file).unwrap(); }
             }
+            std::fs::remove_dir_all(self.0.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
             std::fs::remove_dir(&self.0).unwrap();
         }
     }

@@ -81,10 +81,24 @@ Laid out in `schemas/fnv/objects.json` [documented: xEdit wbDefinitionsFNV.pas]:
 - **A natural**: an ace and a ten-card in the first two. With the player's, the hole card
   is turned at once: the dealer's natural too is a push, else the player is paid the bet
   times the payout ratio (1.5: three to two, as the felt says [observed: "BLACKJACK PAYS 3
-  TO 2" on the screenshot]), rounded down [hypothesis]. The dealer does not look at the
-  hole card first: a dealer's natural shows when it is turned over, after the player has
-  played [hypothesis: the menu has no insurance; `Dealer_Reveal` comes after the player's
-  sequences].
+  TO 2" on the screenshot]). Half a chip counts as a whole one: a natural won 2, 3, 5, 8 and 38
+  chips at bets 1, 2, 3, 5 and 25, each time [observed: the counts below]; the same at every
+  bet and payout [hypothesis]. With the dealer's natural, an ace or a ten-card first, the round
+  ends at the deal too: the player loses the bet, or it is a push with a natural of their own,
+  before a card can be taken or the bet doubled [observed: the counts below]. So no hand is
+  split or surrendered against one [hypothesis: neither was tried].
+  - How it was counted [observed: FNV 1.4.0.525 from Steam, xNVSE 6.4.8, JIP LN 57.30, no
+    mods, the table at The Tops, 2026-12-28 to 30; setup and steps in
+    [tools/capture/casino_luck](../../tools/capture/casino_luck/README.md), output in
+    `counts/naturals.txt`]: hands played by scripts, the results read from the menu's line.
+    Standing at bet 1, 226 naturals won 2 chips each. At bet 2, 3,393 won 3 each. The rule was
+    then written down for bets 3, 5 and 25 (5, 8 and 38 chips) and tested on 540 new hands at
+    Luck 10: 24, 33 and 31 naturals, all as it says. A player who doubled every hand lost the
+    plain bet, never doubled, in 1,239 of 22,220 hands at bet 1 and 996 of 15,840 at bet 2.
+  - On pictures of the table at the end of 3,128 hands at bet 2, the dealer alone had a
+    natural in 229. The player held two cards in every one, also in the 143 that a script
+    would have doubled or hit. In the 1,769 such hands without a natural on either side they
+    held three. Both sides had a natural in 13 hands, all a push.
 - **The player's choices** [documented: the menu's six buttons, `BJM_Hit` …
   `BJM_Stay_Exit`, and their comments "P:" (play) / "D:" (deal)]:
   - Hit: one more card. 21 stands by itself [hypothesis].
@@ -189,13 +203,59 @@ numeric encoding.
   `bFloorManagerIncoming` to 1, or starts the Atomic Wrangler's and Vikki & Vance's at all
   (neither is Start Game Enabled) [observed: every decompiled unit searched for
   StartQuest/StopQuest of the five, #7219].
-- So the game itself starts the casino's winnings quest: NVForever starts it whenever the
-  player's winnings level there is 1 or more and it is not running, after a round or a
-  script's SetCasinoWinnings, SetCasinoWinningsLevel or SetCasinoBan
-  (`fnv_game::casino::start_winnings_quest`) [hypothesis, #7219: the data needs it for the
-  second and later comps and for the two quests nothing starts; when the original starts it
-  is observer check 7219-comp-quest-restart]. Starting it while the level stays is
-  harmless: the script's flags give each comp once and the lines are Say Once.
+- So the game itself starts the casino's winnings quest: **with the first round won at each
+  winnings level from 1 up** [observed, #7219, #10997: Fallout: New Vegas 1.4.0.525, xNVSE,
+  JIP LN and JohnnyGuitar, jobs p395, p398 and p402, December 31, 2026; the slot machines'
+  menu at Vikki & Vance and the Atomic Wrangler, whose quests nothing else starts]:
+
+  | What was done | The quest |
+  |---|---|
+  | the winnings set to level 1 or 2 (`SetCasinoWinnings`), 8 to 10 s without a round | not started, both casinos |
+  | a round lost at level 1 or 2 | not started, both |
+  | the first round won at level 1, at which the level already was | started, both |
+  | the quest stopped (`StopQuest`), 25 s without a round | not started, both |
+  | then another round won, still at level 1 | not started, twice at each |
+  | the winnings set to level 2, then rounds lost, then one won | started by the win, both |
+
+  Levels 1 and 2 are measured here and level 3 with YUP (job p403, below). That level 4 does
+  the same is [hypothesis], and so is that a level the quest was started for, lowered by a
+  script and then won again, starts nothing.
+
+  NVForever does the same (`fnv_game::casino::add_earnings`), and saves the level it last
+  started the quest for (`PlayerState::casino_comp_levels`). A round that gives back what was
+  bet counts as not won, JohnnyGuitar's SetCasinoWinningsLevel and ITR's SetCasinoBan as no
+  round, and a level won while the quest runs as started for [hypothesis: not measured].
+- A save from before that field counts the quest as started for the level the player has
+  there, if the quest runs or its script has ever run; where it never ran, the next win
+  starts it [design]. Builds from #7299 on (0.10) started it after any round from level 1 up, and
+  one start more could give a reward twice: at Vikki & Vance the script marks level 1, the floor
+  manager sets off, the player wins up to level 2, and he gives the level 2 reward and stops
+  the quest before the script has marked level 2 [observed: FalloutNV.esm, SCPT 0x00161E90,
+  INFO 0x00163183 to 0x00163185]. The cost: a reward such a save still waits for does not
+  come, where the script has run:
+  - A level reached by other means than a round.
+  - A save from 0.9.2 or older, whose builds never started the quest: at The Tops, Gomorrah
+    and the Ultra-Luxe it runs from the start of the game, so level 1's reward was given and
+    stopped it, and level 2, reached after that, got none (#7219). It gets none now either;
+    level 3 does. Such a save looks the same as one in which a second start would pay twice.
+
+  The winnings, the levels and this field are the game's, not the character's: a co-op guest's own save keeps its own (coop-save.md §1).
+- With YUP (#10997) the tables of a casino can stay shut, in the original too. Its script for
+  Vikki & Vance marks one level each time it runs, the lowest reached and not marked yet, and
+  the tables there do nothing while the level the player has is not marked [observed: YUP -
+  Base Game + All DLC.esm, SCPT 0x00161E90, 0x0016206D]. The script runs every 5 s. When one
+  win takes the player past two levels with the floor manager close by, he speaks before the
+  second run: his line stops the quest with a level not marked, and no later win at that
+  level starts it again.
+  - [observed: Fallout: New Vegas 1.4.0.525 with YUP 13.5 and the official add-ons, job p403,
+    January 1, 2027; a table activated by script, the rounds won at the slot machines' menu]:
+    after a win from level 1 to 3 the manager came once, the quest stopped, and the table
+    opened no menu 2.5, 3.5 and 6 minutes later, the last after another round won at level 3.
+    After the first win at level 1 it had opened. In the same job without YUP (p399) it opened
+    each time.
+  - NVForever follows the original here and has no rescue of its own. Without YUP one win from
+    level 0 gives one reward: the five scripts ask for exactly one level and that level's own
+    flag [observed: SCPT 0x00161E90, 0x001614D4, 0x001607FE, 0x00145F89, 0x00161510].
 
 ## 5. The menu (`menus\black_jack_menu.xml`)
 
@@ -220,7 +280,8 @@ numeric encoding.
 - Bet steps: 1 under 10, 5 under 50, 25 above [design].
 - The first time the menu opens the help message `HelpBlackjack` (0x00172094, "Message
   Box, Auto Display") comes up over it, as lockpicking's [observed: the flags; hypothesis:
-  shown once per game].
+  shown once per game]. Its box is made lower to end above the information box, as the
+  slots' (slots.md §5); the buttons are not drawn while it is up [design].
 - Esc leaves while betting [design]; in a round it does nothing.
 
 ## 6. The table on the screen
@@ -260,8 +321,7 @@ numeric encoding.
 
 - The deal-phase button words, the status lines and the refusals (screenshots of a fresh
   table, a win, a loss, a push and a bust would settle them).
-- Whether the dealer peeks for a natural, whether split aces get one card, which choices are
-  hidden or dimmed.
+- Whether split aces get one card, which choices are hidden or dimmed.
 - What happens at the table the moment the max winnings threshold is reached (levels 1–3
   at `1/4`, `2/4`, `3/4` of `max_winnings` and `4` at `max_winnings` are now observed in §4).
 - The bet steps of Increase/Decrease Bet.

@@ -48,7 +48,7 @@ fn layout(view: &crate::dialogue_menu::MenuView, kit: &Kit, width: f32, row_min:
         Placed {x: width - 50.0 - line.width, base: 200.0, line}
     });
     let mut out = Layout {name, band: None, text: Vec::new(), list: None,
-        hint: None, hint_back: None, first: 0};
+        hint: None, hint_back: None, first: 0, edge: 0.0};
     let baseline = crate::interface::line_base(&kit.body);
     let line_height = kit.body.font.size * 1.2;
     if view.choices.is_empty() {
@@ -63,9 +63,8 @@ fn layout(view: &crate::dialogue_menu::MenuView, kit: &Kit, width: f32, row_min:
     }
     let left = band_x + 52.0;
     let choice_width = band_width - 77.0;
-    let wrap = choice_width - 40.0;
-    let rows: Vec<_> = view.choices.iter().map(|row| {
-        let lines = kit.body.font.lines(row.label.trim(), Some(wrap));
+    let wrapped = crate::dialogue_menu::wrap_choices(view, &kit.body.font, choice_width, 0.0);
+    let rows: Vec<_> = wrapped.map(|lines| {
         let height = (line_height * lines.len().max(1) as f32 + 28.0).max(row_min);
         (lines,height)
     }).collect();
@@ -205,6 +204,41 @@ mod tests {
         let published = world.get::<Camera>(camera).unwrap();
         assert!(published.is_active && published.viewport.is_none());
         (root, camera)
+    }
+
+    #[test]
+    fn native_votes_leave_room_for_the_words_and_scroll_the_wrapped_rows() {
+        use crate::dialogue_menu::{load_kit, vote_spots, ChoiceRow, MenuView, Vote};
+        let mut kit = load_kit(None, &mut Assets::default(), false);
+        kit.body.font = crate::interface::plain_font(34.0, 17.0);
+        let row = ChoiceRow { label: "echo ".repeat(11), ..default() };
+        let mut view = MenuView { choices: vec![row; 8], ..default() };
+        let before = layout(&view, &kit, 1280.0, 48.0, false).list.unwrap();
+        assert!(before.scroll.is_none());
+        view.choices[0].votes.push(Vote::default());
+        let list = layout(&view, &kit, 1280.0, 48.0, false).list.unwrap();
+        assert!(list.scroll.is_some());
+        let first = &list.choices[0];
+        let [x, y, width, height] = first.area;
+        let spots = vote_spots(width, 0.0, width, &[80.0]);
+        assert_eq!(first.lines.len(), 2);
+        assert!(first.lines.iter().all(|l| l.x + l.line.width < x + spots.back.0));
+        assert_eq!(list.choices[1].area[1], y + height);
+        assert_eq!(list.choices[1].area[3], height);
+        view.choices.swap(0, 7);
+        assert_eq!(layout(&view, &kit, 1280.0, 48.0, false).list.unwrap(), list);
+
+        // A full party on a portrait screen still leaves space for an unbroken word.
+        view.choices.truncate(1);
+        view.choices[0].votes = vec![Vote::default(); crate::coop_listen::MOST_VOTES];
+        view.choices[0].label = "w".repeat(20);
+        let list = layout(&view, &kit, 480.0, 48.0, false).list.unwrap();
+        let row = &list.choices[0];
+        let [x, _, width, _] = row.area;
+        let spots = vote_spots(width, 0.0, width, &[80.0; crate::coop_listen::MOST_VOTES]);
+        assert!(row.lines.iter().all(|l| l.x + l.line.width < x + spots.back.0));
+        assert_eq!(row.lines.iter().map(|l| l.line.glyphs.len()).sum::<usize>(), 20);
+        assert!(spots.at.last().unwrap() + spots.head <= width);
     }
 
     #[test]

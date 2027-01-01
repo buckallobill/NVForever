@@ -3,9 +3,19 @@
 The Android work is tracked by [issue #2436](https://github.com/LootJunkieAzza/NVForever/issues/2436).
 It is not a qualified release yet. See [the design and acceptance gaps](design/android.md).
 
-Install Rust through rustup (the repository pins the version), Python 3.11+, JDK 17, Gradle 8.11.1, Android SDK platform 35/build tools,
-and Android NDK r28c. Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to their installed directories,
-and `JAVA_HOME` to JDK 17. On Windows the NDK's `windows-x86_64` toolchain is used.
+Install Rust through rustup (the repository pins `1.101.0` in `rust-toolchain.toml`),
+Python 3.11+ (`tools/android/verify_apk.py` uses `hashlib.file_digest`), JDK 17, Gradle 8.11.1, Android SDK platform 35 (`platforms;android-35`)
+with build tools 35.0.1 (`build-tools;35.0.1`), and Android NDK r28c (`ndk;28.2.13676358`).
+Set `ANDROID_HOME` and `ANDROID_NDK_HOME` to their installed directories, and `JAVA_HOME`
+to JDK 17. On Windows the NDK's `windows-x86_64` toolchain is used.
+
+The Android app targets `compileSdk 35`, `minSdk 29`, `targetSdk 35` and ABI `arm64-v8a`
+(`tools/android/build.py` invokes the NDK's API 29 compiler). The Gradle project sets
+`org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8` and `android.useAndroidX=false` in
+`android/gradle.properties`. The default `versionName` comes from `android/app/build.gradle`
+(overridable via `NVF_ANDROID_VERSION_NAME` / `-PnvfAndroidVersionName`, with
+`versionCode` derived automatically or set via `NVF_ANDROID_VERSION_CODE` /
+`-PnvfAndroidVersionCode`).
 
 Run these inside the repository, so the target is added to the pinned Rust
 ([development.md](development.md)):
@@ -16,15 +26,52 @@ python tools/android/build.py --check
 python tools/android/build.py
 ```
 
-`--jobs 2` is the default. `--target-dir PATH` selects an independent Rust build cache;
-`--gradle PATH` selects a Gradle executable; `--gradle-build-dir PATH` keeps Gradle output
-and its project cache outside the source tree, useful on hosts protecting Documents.
-The build uses a separate `android-dev` profile. It leaves release profiles unchanged.
-The helper recreates Gradle app packaging outputs to avoid retaining obsolete native
-payloads inside incrementally updated APKs; it preserves the Rust target cache.
-The final command prints the debug APK path. This is a development signing key, not
-an official release signature. A release distribution needs its own protected signing
-configuration and device qualification.
+`--jobs 2` is the default. `--ndk PATH` overrides `ANDROID_NDK_HOME`;
+`--target-dir PATH` selects an independent Rust build cache (default
+`engine/target-android`); `--gradle PATH` selects a Gradle executable;
+`--gradle-build-dir PATH` keeps Gradle output and its project cache outside the source
+tree, useful on hosts protecting Documents. Pass `--check --tests` to cross-check
+authored engine and touch tests without executing them (`--tests` requires `--check`).
+By default, the build compiles `libnvf_android.so` with Cargo's separate `android-dev`
+profile and leaves release profiles unchanged.
+
+To build the native library with Cargo's `release` profile instead:
+
+```sh
+python tools/android/build.py --release
+```
+
+For non-check builds, `tools/android/build.py` finishes with `:app:clean :app:assembleDebug`
+and prints the debug-signed APK path (`android/app/build/outputs/apk/debug/app-debug.apk`,
+or under `<gradle-build-dir>/app/outputs/apk/debug/app-debug.apk` when `--gradle-build-dir`
+is set). With `--check` (including `--check --tests`), it returns right after Cargo without
+running Gradle. The helper recreates Gradle app packaging outputs to avoid retaining obsolete
+native payloads inside incrementally updated APKs; it preserves the Rust target cache.
+
+To also produce the unsigned release APK locally after running `build.py` (with or
+without `--release`):
+
+```sh
+gradle -p android --no-daemon --max-workers=2 :app:lintDebug :app:assembleRelease
+```
+
+That writes `android/app/build/outputs/apk/release/app-release-unsigned.apk`. Neither
+`tools/android/build.py` nor `android/app/build.gradle` configures a release signing
+key (`minifyEnabled false`, no `signingConfig`). Debug APKs use a development signing
+key, not an official release signature; a release distribution needs its own protected
+signing key (for example, signed with `apksigner`) and device qualification.
+
+To verify an APK's structure, runtime assets, ELF load alignment and absence of game
+data or the LAN uploader:
+
+```sh
+python tools/android/verify_apk.py android/app/build/outputs/apk/debug/app-debug.apk
+"$ANDROID_HOME/build-tools/35.0.1/apksigner" verify --verbose android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+In `android/app/build.gradle`, `NVF_ANDROID_NATIVE_SOURCE` (a 40-character lowercase hex
+commit SHA) is also supported if a Java-only support APK packages an existing native
+library pair; otherwise `NATIVE-SOURCE.txt` is omitted.
 
 The Android port has no LAN log uploader, pairing flow, or background test-report
 queue in either APK variant. Native crash and event logs stay on the device for
@@ -36,8 +83,9 @@ repository root; `--check` checks the tracked pixels without rewriting them.
 Legacy density variants, adaptive foreground/background and Android 13 monochrome
 resources share the existing brand. Physical launcher appearance remains to be checked.
 
-The helper stages only Git-tracked JSON/YAML/TOML in this repository's schemas and lang
-folders. Do not add game files. Install the generated APK using Android's package installer
+The helper stages only Git-tracked JSON/YAML/TOML in this repository's `schemas` and `lang`
+folders, plus the tracked Classic dialogue casing PNG (`engine/nvf-play/assets/dialogue/classic.png`).
+Do not add game files. Install the generated APK using Android's package installer
 or `adb install -r <apk>`, then use **Import game folder**. Select a folder copied from your
 own lawful game installation. The importer needs enough space for the full Data directory
 and leaves source files untouched. No game assets are downloaded or included in the APK.
@@ -54,27 +102,85 @@ launcher does not offer DLSS, desktop window controls or the desktop self-update
 Project news is a separate HTTPS fetch and can be turned off on Home. An upgrade
 still requires the same signer as the installed APK.
 
+## Build your own APK on GitHub Actions (fork)
+
+You can build an ARM64 Android APK without installing the Rust, JDK or Android SDK
+toolchains locally by running the existing `android-test-apk` workflow
+(`.github/workflows/android.yml`) on your own fork. It has no repository restriction,
+uses `permissions: contents: read`, and requires no repository secrets.
+
+1. **Fork the repository.** On GitHub, open
+   [LootJunkieAzza/NVForever](https://github.com/LootJunkieAzza/NVForever) and click
+   **Fork** to create a copy under your account.
+2. **Enable GitHub Actions on your fork.** Open the **Actions** tab in your fork and
+   enable workflows when prompted (GitHub disables them by default on new forks).
+3. **Run the Android workflow.** In the **Actions** tab, select **android-test-apk** in
+   the sidebar, click **Run workflow**, choose the branch (usually `main`), and set
+   **Cargo profile for the native Android library** to:
+   - `release` to compile `libnvf_android.so` with Cargo's `release` profile, or
+   - `android-dev` (default) to use the development profile.
+   Click **Run workflow** to start the build on `ubuntu-latest`. The job has a
+   `120`-minute timeout.
+4. **Download the artifact.** When the run finishes, open the workflow run summary and
+   download the artifact under **Artifacts**:
+   - `NVForever-Android-arm64-release` when `profile` was `release`
+   - `NVForever-Android-arm64-test` when `profile` was `android-dev`
+
+   The downloaded zip contains:
+   - `app-debug.apk` — the installable ARM64 APK, built with the selected Cargo profile
+     for `libnvf_android.so` and signed with a temporary debug key generated by the
+     runner.
+   - `android-apk-verification.json` — the `tools/android/verify_apk.py` report for
+     `app-debug.apk`.
+   - `android-release-apk-verification.json` — the `tools/android/verify_apk.py` report
+     for `app-release-unsigned.apk`.
+
+   Note that the workflow also compiles and verifies
+   `android/app/build/outputs/apk/release/app-release-unsigned.apk`, but does not upload
+   it in the artifact because it is unsigned. Because `app-debug.apk` uses a temporary
+   debug signing key per run, installing an APK from a later run over an earlier one can
+   fail with a signature mismatch and require uninstalling first (which deletes app
+   saves unless you export them beforehand).
+5. **Install and import game data.** Unzip the artifact on your phone or computer and
+   sideload `app-debug.apk` (allow installation from your browser/file manager on
+   Android, or run `adb install -r app-debug.apk`). Open the app, use **Import game
+   folder**, and select a folder copied from your own lawful *Fallout: New Vegas*
+   installation. No game data is included in the APK.
+6. **Sync your fork for newer builds.** Later, open your fork's main page on GitHub,
+   click **Sync fork** → **Update branch**, and repeat step 3.
+
 Developer checks without game data:
 
 ```sh
 cargo test -p nvf-launcher --no-default-features --features mobile --lib --locked mobile::tests
 python -m unittest discover -s tools/android/tests
-javac -d <temporary-output> android/app/src/main/java/org/nvforever/android/InstallConfig.java android/app/src/test/java/org/nvforever/android/InstallConfigTest.java
+java -Djava.awt.headless=true tools/android/LauncherIcons.java --check
+javac -d <temporary-output> android/app/src/main/java/org/nvforever/android/InstallConfig.java android/app/src/test/java/org/nvforever/android/InstallConfigTest.java android/app/src/main/java/org/nvforever/android/CountdownFormat.java android/app/src/test/java/org/nvforever/android/CountdownFormatTest.java
 java -cp <temporary-output> org.nvforever.android.InstallConfigTest
 java -cp <temporary-output> org.nvforever.android.CountdownFormatTest
 ```
+
+CI also runs host Java controls in `android/tests/` (`HandoffCoordinatorTest`,
+`GyroMotionTest`, `AndroidPerformanceTest`, `MarkdownParserTest`, `UpdatePolicyTest`,
+and with `android.jar` on the classpath: `LoadingWindowTest` and `LoadingRevealTest`),
+plus `cargo test --manifest-path tools/android/skinning-check/Cargo.toml --target-dir target-android-cpu --locked --jobs 6`.
 
 The existing desktop checks in CONTRIBUTING.md still apply to engine changes. A passing
 cross-check or Java compilation does not replace desktop regressions or device acceptance.
 
 The `android-test-apk` workflow cross-checks engine/input test source and runs the mobile
-launcher tests on the host. It builds a signed debug APK and an unsigned release variant
-using the same development native libraries. CI checks both APKs for the cleartext
-policy, absence of the LAN uploader, ARM64 binaries and runtime content. The debug
-signature and launcher JNI entry point are checked separately. These checks do not run
-Android gameplay or input on a device. CI debug signing keys are temporary; an APK from another run may require an
-uninstall, which deletes app saves. Keep your own development signing key for updates
-and export saves before replacing an installation signed by a different key.
+launcher tests on the host. It builds a signed debug APK (`app-debug.apk`) and an
+unsigned release APK (`app-release-unsigned.apk`) using the native library built with
+the selected `profile` input (`android-dev` by default, or `release`). CI runs `tools/android/verify_apk.py` against both APKs and checks both for the cleartext
+policy, absence of the LAN uploader, ARM64 binaries and runtime content. It compares the
+packaged Classic artwork SHA-256 recorded in `android-apk-verification.json` (from the debug
+APK) against `engine/nvf-play/assets/dialogue/classic.png`. The debug signature and launcher
+JNI entry point (`Java_org_nvforever_android_MobileLauncher_request`) are checked separately
+on `app-debug.apk`, and only `app-debug.apk` plus the two verification JSON files are
+uploaded as the workflow artifact. These checks do not run Android gameplay or input on a
+device. CI debug signing keys are temporary; an APK from another run may require an
+uninstall, which deletes app saves. Keep your own development signing key for updates and
+export saves before replacing an installation signed by a different key.
 
 APK assets include the GPL licence, legal notice, exact source revision/link, third-party
 Rust licence texts generated by the desktop release-notice tool, and the matching NDK's

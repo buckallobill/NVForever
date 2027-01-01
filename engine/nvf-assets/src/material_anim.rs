@@ -105,7 +105,9 @@ impl Look {
     /// Take the value of a track of `target` (`v`: its sample) into the look.
     pub fn take(&mut self, target: MaterialTarget, v: [f32; 3]) {
         match target {
-            MaterialTarget::SelfIllum => self.colour = v,
+            // A track may go below zero (the Sunset Sarsaparilla machine's large panel): the
+            // shape gives no light then, and takes none away [observed: #11077, world.md §8].
+            MaterialTarget::SelfIllum => self.colour = v.map(|c| c.max(0.0)),
             MaterialTarget::EmissiveMult => self.mult = v[0].max(0.0),
             MaterialTarget::UvOffset(axis) => self.uv[axis] = v[0],
             MaterialTarget::UvScale(axis) => self.scale[axis] = v[0],
@@ -629,6 +631,32 @@ mod tests {
         assert_eq!(d[0].colour, [0.0; 3]);
         assert_eq!(d[1].colour, [0.86; 3]);
         assert_eq!(d[2].colour, [0.86; 3]);
+    }
+
+    /// #11077: a glow keyed below zero is out for as long as it is below, and takes no light
+    /// from the surface.
+    #[test]
+    fn a_glow_keyed_below_zero_is_out_and_takes_no_light() {
+        let track = MaterialTrack {
+            shape: "Panel:0".into(),
+            target: MaterialTarget::SelfIllum,
+            values: Arc::new(ValueTrack::Point3(Channel::Keys(keys(&[(0.0, [0.6; 3]), (1.0, [-0.4; 3]), (2.0, [0.6; 3])])))),
+            cycle: None,
+            priority: 0,
+        };
+        let slots = [slot("Panel:0")];
+        for (t, want) in [(0.0, 0.6), (0.5, 0.1), (0.8, 0.0), (1.0, 0.0), (1.2, 0.0), (1.5, 0.1)] {
+            let look = sample(&slots, std::slice::from_ref(&track), t, t, false)[0];
+            assert!(look.colour.iter().all(|c| (c - want).abs() < 1e-5), "{t}: {:?}", look.colour);
+            for alpha_mode in [AlphaMode::Opaque, AlphaMode::Add] {
+                let mut m = NifMaterial::default();
+                m.base.alpha_mode = alpha_mode;
+                pose_material(&mut m, &look, Driven { emissive: true, ..default() }, None);
+                let e = m.base.emissive;
+                assert!(e.red >= 0.0 && e.green >= 0.0 && e.blue >= 0.0, "{t}: {e:?}");
+                assert_eq!(e.red == 0.0, want == 0.0, "{t}: {e:?}");
+            }
+        }
     }
 
     #[test]

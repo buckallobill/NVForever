@@ -117,7 +117,7 @@ fn fixture() -> Fixture {
 }
 
 fn failed_events(g: &Game, q: u32) -> usize {
-    g.events.iter().filter(|e| matches!(&e.kind, EventKind::QuestFailed { quest } if *quest == FormId(q))).count()
+    g.events.iter().filter(|e| matches!(&e.kind, EventKind::QuestFailed { quest, .. } if *quest == FormId(q))).count()
 }
 
 #[test]

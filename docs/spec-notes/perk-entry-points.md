@@ -89,7 +89,7 @@ Not wired yet, with why:
 falloff and ShowOff:OnExplosionHit's handlers, takes the cause's entry 0 (Demolition Expert
 on a grenade, with the cause's weapon on tab 1 and the target on tab 2); then DT is the
 target's with its entry 56 (attacker and weapon on tabs 1 and 2) less the cause's entry 58,
-never below 0; then the DT floor and DR, as a shot's. It does not pass the weapon formula:
+never below 0; then the DT floor and DR (a shot takes DR first, damage-armour.md §2). It does not pass the weapon formula:
 no skill, condition, critical or body part. A grenade that strikes an actor is two hits,
 the weapon's and the blast's, and each passes entry 0 once.
 

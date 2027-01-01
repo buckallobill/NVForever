@@ -15,6 +15,7 @@ Usage: python plans.py OUTDIR     (writes every plan as OUTDIR/NAME.json)
   bjfinal1-bjfinal3  17,820 hands at Luck 1 to 10, the test of the blackjack rule (casino-luck.md §6),
                   written down before; stood on, doubled, or hit once and then stood on
   pay1            slots at bets of 2, 5 and 25, for the prizes
+  nat1            540 hands at Luck 10 and bets of 3, 5 and 25, for what a natural pays there
 
 The order of a plan is fixed by its seed: a cell's k-th block of n is placed at (k + a random
 number) / n and the blocks are sorted by that, so every cell is spread evenly over the run.
@@ -89,6 +90,8 @@ def plans():
     out += [plan(f"bjcards{k}", cards, rng) | {"shots": [0], "pics": 4} for k in range(1, 5)]
     rng = random.Random(1229)
     out += [plan(f"bjfinal{k}", [cell("blackjack", l, 11, 18, w, min=2) for l in range(1, 11) for w in three], rng) for k in (1, 2, 3)]
+    # Naturals at bets where half a chip is left over (blackjack.md §3).
+    out.append(plan("nat1", [cell("blackjack", 10, 10, 18, "stay", min=b) for b in (3, 5, 25)], random.Random(10499)))
     return {p["name"][5:]: p for p in out}
 
 

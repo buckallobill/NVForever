@@ -545,11 +545,23 @@ fill (the tick picture tiled over the value's part of the meter: one picture, no
 per tick) and the amount's text. The words are the game strings `sHowMany`, `sOK`,
 `sCancel` and the key hints `sPCMenuHintA`/`E` (menu-xml.md §2.4; NVForever's own labels
 when the load order has none). A pointer click on OK, Cancel or an arrow does what the
-keys do; a press on the meter, held as it drags, sets the amount under the pointer; the
+keys do; a press on the meter, held as it drags, sets the amount under the pointer, by the
+meter tile's own place and width whatever kind of tile it is [design]: Vanilla UI Extension
+and Vanilla UI Plus make `QM_AmountMeter` a `<hotrect>`, which draws nothing itself
+[observed: the two mods' `quantity_menu.xml`]; the
 keys stay the ones above (the file's bindings act for a script's MenuTapKey and for the
 controller's buttons that stand in for no key). Smoke `tiles-quantity`,
 `tiles-container-quantity-alone`; the drop aid's
 `ask` now holds the prompt open until it is answered.
+
+**On a controller** (#10070) [observed: the reporter's play of the original, in the
+crafting, selling and transferring boxes]: the right trigger raises the amount by 25 % of
+the most that can be chosen and the left trigger lowers it by as much; the right bumper
+raises it by 10 % and the left bumper lowers it. NVForever does the same in every box: the
+item menus', the crafting menu's and a script's ShowQuantityMenu (`crate::menu::quantity_jump`,
+`model::quantity_share`). It rounds a share to the nearest unit, moves by at least one, and
+moves once a press [hypothesis: observer check 10070-how-many-on-a-controller]. The
+keyboard's Page Up and Page Down stay ten [design].
 
 ## 8. The container menu from its file (T15c)
 

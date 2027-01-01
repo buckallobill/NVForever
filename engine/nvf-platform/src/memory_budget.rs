@@ -623,6 +623,8 @@ const MB: u64 = 1024 * 1024;
 #[cfg(windows)]
 fn read_ram() -> Option<(u64, u64)> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is a plain-old-data Win32 struct of integer fields where all-zero
+    // bytes are valid before `dwLength` is populated.
     let mut m = MEMORYSTATUSEX { dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32, ..unsafe { std::mem::zeroed() } };
     // SAFETY: `m` is a MEMORYSTATUSEX with its length set, as the call asks.
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some((m.ullTotalPhys / MB, m.ullAvailPhys / MB))

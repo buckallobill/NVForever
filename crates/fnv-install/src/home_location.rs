@@ -24,6 +24,10 @@ use std::path::{Path, PathBuf};
 
 /// The location file's name in the local data folder: one line, the home's absolute path.
 pub const LOCATION_FILE: &str = "home-location.txt";
+/// The folder of a nightly the launcher installed (docs/design/nightly-channel.md §5): in the
+/// stable release's folder or, for the AppImage, in the local data folder, where the default
+/// home may be too.
+pub const NIGHTLY_DIR: &str = "nightly";
 
 /// Where the home in use comes from, as the launcher's Home folder row says it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -162,8 +166,9 @@ pub struct CopyReport {
 }
 
 /// Copy the home `from` into `to`: settings, load order, saves, mods, logs, screenshots and
-/// everything else, except the cache (it is made again and can be gigabytes) and the
-/// location file. A file already in `to` is not replaced; `from` is not changed; links to
+/// everything else, except the cache (it is made again and can be gigabytes), the location
+/// file and a nightly build ([`NIGHTLY_DIR`]: programs, which their AppImage looks for in the
+/// local data folder; the nightly's saves are copied with the others). A file already in `to` is not replaced; `from` is not changed; links to
 /// folders are not followed. Every write passes [`guard_write`].
 pub fn copy_home(from: &Path, to: &Path, game: Option<&GameInstall>) -> Result<CopyReport, InstallError> {
     let mut report = CopyReport::default();
@@ -182,7 +187,7 @@ fn copy_dir(from: &Path, to: &Path, game: Option<&GameInstall>, top: bool, repor
     for e in entries {
         let e = e.map_err(|err| InstallError::Io(from.to_path_buf(), err))?;
         let name = e.file_name();
-        if top && (name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case(LOCATION_FILE)) {
+        if top && (name.eq_ignore_ascii_case("cache") || name.eq_ignore_ascii_case(LOCATION_FILE) || name.eq_ignore_ascii_case(NIGHTLY_DIR)) {
             continue;
         }
         let src = e.path();
@@ -327,6 +332,9 @@ mod tests {
             ("mods/A/a.esp", "a"),
             ("cache/lod/big.bin", "c"),
             (LOCATION_FILE, "/elsewhere\n"),
+            // The AppImage's nightly (#9871): it is in the local data folder, the default home here.
+            ("nightly/nvforever", "a program"),
+            ("saves/Nightly/n.nvfsave", "n"),
         ] {
             let f = from.join(p);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
@@ -335,13 +343,15 @@ mod tests {
         std::fs::create_dir_all(to.join("saves")).unwrap();
         std::fs::write(to.join("saves/two.fos"), "mine").unwrap();
         let r = copy_home(&from, &to, None).unwrap();
-        assert_eq!(r, CopyReport { copied: 4, kept: 1 });
+        assert_eq!(r, CopyReport { copied: 5, kept: 1 });
         assert_eq!(std::fs::read_to_string(to.join("saves/two.fos")).unwrap(), "mine");
         assert_eq!(std::fs::read_to_string(to.join("mods/A/a.esp")).unwrap(), "a");
         assert!(to.join("NVForever.ini").is_file() && to.join("plugins.txt").is_file());
         assert!(!to.join("cache").exists() && !to.join(LOCATION_FILE).exists());
+        assert!(!to.join("nightly").exists(), "the nightly stays where its AppImage looks for it");
+        assert!(to.join("saves/Nightly/n.nvfsave").is_file(), "its saves come along");
         // The old home is left as it was.
-        assert!(from.join("saves/two.fos").is_file() && from.join("cache/lod/big.bin").is_file());
+        assert!(from.join("saves/two.fos").is_file() && from.join("cache/lod/big.bin").is_file() && from.join("nightly/nvforever").is_file());
         // A missing old home copies nothing.
         assert_eq!(copy_home(&d.join("none"), &d.join("new2"), None).unwrap(), CopyReport::default());
     }

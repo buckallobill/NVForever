@@ -4,7 +4,8 @@ import package::render::{
     skinning,
     morph::{morph_position, morph_normal, morph_tangent},
     forward_io::{Vertex, UncompressedVertex, VertexOutput, decompress_vertex},
-    view_transformations::position_world_to_clip,
+    mesh_view_bindings::view,
+    view_transformations::{position_world_to_clip, position_from_eye_to_clip},
 };
 
 @if(MORPH_TARGETS)
@@ -67,6 +68,19 @@ fn vertex(vertex_no_morph: Vertex) -> VertexOutput {
     out.world_position = mesh_functions::mesh_position_local_to_world(world_from_local, vec4<f32>(vertex.position, 1.0));
 @if(VERTEX_POSITIONS)
     out.position = position_world_to_clip(out.world_position.xyz);
+    // NVForever eye-relative: a shape close before the eye, far from the world's origin.
+@if(NVF_EYE_RELATIVE && VERTEX_POSITIONS && SKINNED)
+    let from_eye = mesh_functions::mesh_position_from_eye(
+        skinning::skin_from_eye(vertex.joint_indices, vertex.joint_weights, vertex_no_morph.instance_index, view.world_position),
+        vertex.position,
+        vec3(0.0),
+    );
+@if(NVF_EYE_RELATIVE && VERTEX_POSITIONS && !SKINNED)
+    let from_eye = mesh_functions::mesh_position_from_eye(world_from_local, vertex.position, view.world_position);
+@if(NVF_EYE_RELATIVE && VERTEX_POSITIONS)
+    out.world_position = vec4(view.world_position + from_eye, 1.0);
+@if(NVF_EYE_RELATIVE && VERTEX_POSITIONS)
+    out.position = position_from_eye_to_clip(from_eye);
 
 @if(VERTEX_UVS_A)
     out.uv = vertex.uv;

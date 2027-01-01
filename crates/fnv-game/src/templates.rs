@@ -761,6 +761,32 @@ mod runtime_overlay_template_tests {
         (data, forms, refs)
     }
 
+    /// A code mod's NPC cloned from an actor that takes its items from a template: made in
+    /// the game (`note_created`) it carries the template's items and the mod's own, not the
+    /// cloned actor's unused list, and still does when they are rolled again (#11013).
+    #[test]
+    fn a_created_clone_of_a_templated_actor_carries_the_template_items_and_the_mods() {
+        let (data, mut forms, refs) = empty_env();
+        let (unused, own) = (FormId(0x0001_0009), FormId(RUNTIME_ITEM.0));
+        for item in [unused, STATIC_ITEM] {
+            forms.bases.insert(item, base_item(item));
+        }
+        let templated = ActorDef { sig: *b"NPC_", template: Some(STATIC_TARGET), template_inventory: true, ..Default::default() };
+        data.upsert_runtime_form_meta(RUNTIME_NPC, *b"NPC_", Some("Clone".into()), Some("Clone".into()), Some(templated));
+        forms.upsert_runtime_base(base_item(own));
+        forms.upsert_runtime_base(base_actor(RUNTIME_NPC, vec![Entry::new(unused, 1), Entry::added(own, 3)]));
+
+        let mut game = Game::new(&data, World::new(&forms, &refs, SimConfig::default()), GameConfig::default());
+        let made = game.create_at(RUNTIME_NPC, Some(CELL), [0.0; 3], [0.0; 3]).unwrap();
+        let carried = |game: &mut Game| [STATIC_ITEM, own, unused].map(|i| game.world.item_count(made, i).unwrap());
+        assert_eq!(carried(&mut game), [2, 3, 0]);
+        assert!(game.world.reset_inventory(made).unwrap());
+        assert_eq!(carried(&mut game), [2, 3, 0], "rolled anew");
+        game.world.remove_item(made, own, 3).unwrap();
+        assert_eq!(game.world.restock_inventory(made).unwrap(), [(own, 3)], "made up again");
+        assert_eq!(carried(&mut game), [2, 3, 0]);
+    }
+
     #[test]
     fn runtime_overlay_npc_as_sole_tplt_winner_resolves_inherited_inventory_without_panic() {
         let (data, forms, refs) = empty_env();

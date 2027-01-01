@@ -560,6 +560,30 @@ fn add_item_before_a_container_is_read_is_kept() {
 }
 
 #[test]
+fn spawn_equipment_aliases_are_never_created_references() {
+    use fnv_sim::world::WORLD_REF_ALIASES;
+
+    let f = fixture();
+    for via_drop in [false, true] {
+        let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+        let item = id(STIMPAK);
+        w.number_created_from(WORLD_REF_ALIASES.start - 1);
+        let last = w.place(item, None, [0.0; 3], [0.0; 3], 1).unwrap();
+        assert_eq!(last.0, WORLD_REF_ALIASES.start - 1);
+        let next = if via_drop {
+            let player = FormId::PLAYER_REF;
+            w.activate(player, id(STIM_REF)).unwrap();
+            w.drop_item(player, item, 1).unwrap()[0]
+        } else {
+            w.place(item, None, [0.0; 3], [0.0; 3], 1).unwrap()
+        };
+        assert_eq!(next, FormId(0xFFF0_1000));
+        let alias = FormId(WORLD_REF_ALIASES.start);
+        assert!(w.place_as(alias, item, None, [0.0; 3], [0.0; 3]).is_err());
+    }
+}
+
+#[test]
 fn picking_up_and_dropping_items() {
     let f = fixture();
     let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
@@ -1481,6 +1505,50 @@ fn merchants_restock_on_the_weekdays_the_settings_name() {
 }
 
 #[test]
+fn exhausted_drop_keeps_the_whole_stack_and_equipment() {
+    use fnv_sim::world::EquipLock;
+
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let p = FormId::PLAYER_REF;
+    let gun = id(PISTOL);
+    w.activate(p, id(GUN_REF)).unwrap();
+    w.add_item(p, gun, 1).unwrap();
+    w.equip(p, gun).unwrap();
+    w.lock_equip(p, gun, Some(EquipLock::NoUnequip)).unwrap();
+    let before = w.peek(p).unwrap().clone();
+    let last = FormId(u32::MAX - 1);
+    w.number_created_from(last.0);
+    let exhausted = FormId(u32::MAX);
+    assert_eq!(w.player_drop_item(gun, 2), Err(SimError::Taken(exhausted)));
+    assert_eq!(w.peek(p), Some(&before));
+    assert_eq!(w.drop_item_fresh(p, gun, 2), Err(SimError::Taken(exhausted)));
+    assert_eq!(w.peek(p), Some(&before));
+    assert!(w.peek(last).is_none());
+    assert_eq!(w.snapshot().next_dynamic, last.0);
+
+    // A restored inventory can contain more than one worn group. Failure to
+    // place both must not fall through to dropping a single spare instead.
+    let mut multiple = World::restore(&f.forms, &f.refs, &w.snapshot()).unwrap();
+    let extra = fnv_sim::inventory::Extra { equipped: true, condition: Some(0.5), ..Default::default() };
+    multiple.add_item_extra(p, gun, 1, extra).unwrap();
+    let equipped = multiple.peek(p).unwrap().clone();
+    assert_eq!(multiple.drop_death_weapon(p, gun, true), Err(SimError::Taken(exhausted)));
+    assert_eq!(multiple.peek(p), Some(&equipped));
+    assert!(multiple.peek(last).is_none());
+
+    // Only the unworn unit needs a reference, even though the stack has two groups.
+    assert_eq!(w.drop_item(p, gun, 1).unwrap(), [last]);
+    w.inventory_mut(p).unwrap().set_token(gun, 7.0, p);
+    assert_eq!(w.inspect_inventory(p).unwrap().token(gun), Some((7.0, p)));
+    let worn = w.peek(p).unwrap().clone();
+    assert_eq!(w.drop_death_weapon(p, gun, true), Err(SimError::Taken(exhausted)));
+    assert_eq!(w.peek(p), Some(&worn));
+    assert_eq!(w.snapshot().next_dynamic, u32::MAX);
+    assert!(w.peek(exhausted).is_none());
+}
+
+#[test]
 fn condition_and_ownership_travel_with_items() {
     use fnv_sim::inventory::Extra;
     let f = fixture();
@@ -2002,6 +2070,22 @@ fn merchant_restock_days_are_0_and_3_modulo_7() {
         assert!(!is_merchant_restock_day(d, [0, 3]), "{d}");
     }
     assert!(is_merchant_restock_day(0, [0, 3]) && is_merchant_restock_day(-4, [0, 3]));
+}
+
+#[test]
+fn guest_sees_a_merchant_refill_only_at_the_restock_midnight() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let safe = id(SAFE_REF);
+    w.guest_refills(true);
+    w.unlock(safe).unwrap();
+    w.transfer_all(safe, FormId::PLAYER_REF).unwrap();
+    w.advance_hours(47.0).unwrap();
+    assert!(w.guest_refills(true).is_empty());
+    w.advance_hours(1.0).unwrap();
+    assert_eq!(w.item_count(safe, id(CAPS)).unwrap(), 3);
+    assert_eq!(w.guest_refills(true).len(), 1);
+    assert!(w.guest_refills(true).is_empty());
 }
 
 #[test]

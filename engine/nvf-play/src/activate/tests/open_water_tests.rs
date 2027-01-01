@@ -99,3 +99,39 @@ fn water_at_the_feet_is_in_reach_across_the_ground() {
     assert_eq!((t.form_id, &t.action), (WATER, &Action::Drink));
     assert!((t.distance - 110.0 * std::f32::consts::SQRT_2).abs() < 0.01, "{}", t.distance);
 }
+
+/// The scene's placed reference `form_id` lying 10 under the water's surface
+/// where the view meets it: the ray passes the surface first, then reaches its box.
+fn sunk(form_id: u32) -> App {
+    let mut a = over_water(WATER);
+    let pose = RefPose { form_id, position: [75.0, 100.0, 25.0], rotation: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], scale: 1.0 };
+    a.world_mut().resource_mut::<PhysState>().world.add_ref(&pose, &[boxed(5.0)]);
+    a
+}
+
+/// #10996: Honest Hearts' bear traps lie in the river, and the water took the prompt.
+#[test]
+fn a_usable_thing_under_the_surface_keeps_the_crosshair_and_e_uses_it() {
+    // An activator, as the traps are.
+    let mut a = sunk(LEVER_REF);
+    a.update();
+    let t = a.world().resource::<Target>().0.clone().expect("the sunk activator is the target");
+    assert_eq!((t.form_id, t.source, &t.action), (LEVER_REF, Source::Collision, &Action::Activate));
+    assert!(t.distance > 60.0 * std::f32::consts::SQRT_2, "it lies past the surface: {}", t.distance);
+    press_e(&mut a);
+    let script = a.world().resource::<ScriptState>();
+    assert_ne!(script.rt.as_ref().unwrap().game.activating(FormId::PLAYER_REF), Some(FormId(WATER)), "no drink");
+    // An item.
+    let mut a = sunk(STIM_REF);
+    a.update();
+    assert_eq!(target(&a), Some((STIM_REF, Source::Collision)));
+}
+
+#[test]
+fn beside_the_sunk_thing_the_water_still_offers_drink() {
+    let mut a = sunk(LEVER_REF);
+    // Turned a little away: the ray passes the box by.
+    a.world_mut().resource_mut::<Player>().heading += 0.3;
+    a.update();
+    assert_eq!(target(&a), Some((WATER, Source::Water)));
+}

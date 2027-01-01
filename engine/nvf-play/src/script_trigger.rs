@@ -122,7 +122,7 @@ use fnv_phys::CharacterParams;
 use fnv_script::vm::Value;
 use fnv_sim::FormId;
 use fnv_world::transform::ref_rotation;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[derive(Default)]
 pub struct Triggers {
@@ -173,8 +173,19 @@ pub struct Triggers {
     from_model: std::collections::HashSet<FormId>,
     /// The loose objects that were on a trap before the player came ([`objects_on_traps`]).
     lying: Lying,
+    /// A co-op host's: (trap, object) pairs of guests' drops that came to rest on a trap
+    /// where this game has no collision loaded, with where the object lies (#10933).
+    far: BTreeMap<(FormId, FormId), [f32; 3]>,
     /// The placed volumes whose blocks name objects ([`Named`]).
     named: Named,
+    /// A co-op guest's: the (trap, object) pairs of the objects that came into a trap's
+    /// volume here since [`Triggers::take_crossed`]. The guest's game runs none of them; it
+    /// tells the host of its own (#10904).
+    crossed: BTreeSet<(FormId, FormId)>,
+    /// When each (trap, object) pair last counted as in, for [`IN_LATELY`]: a co-op host
+    /// told that a guest's item came into a trap does not let it in a second time when it
+    /// saw that itself (#10904).
+    in_at: BTreeMap<(FormId, FormId), std::time::Instant>,
     /// Number of `XPRM` decodes performed for `projectile_zones` (test aid).
     #[cfg(test)]
     projectile_zone_decodes: u64,
@@ -253,10 +264,21 @@ impl Triggers {
             } else {
                 bevy::log::info!("script: triggers run again: no longer a co-op guest");
             }
+            self.crossed.clear();
             self.inside.clear();
             self.away.clear();
         }
         guest
+    }
+
+    /// Whether `object` counted as in the volume of `trap` in the last moment ([`IN_LATELY`]).
+    pub fn in_lately(&self, trap: FormId, object: FormId) -> bool {
+        self.in_at.get(&(trap, object)).is_some_and(|at| at.elapsed() < IN_LATELY)
+    }
+
+    /// A co-op guest's: what [`Triggers::crossed`] holds, taken.
+    pub fn take_crossed(&mut self) -> BTreeSet<(FormId, FormId)> {
+        std::mem::take(&mut self.crossed)
     }
 
     /// Every trigger volume built so far, at the pose it was built at (the collision
@@ -527,6 +549,10 @@ pub fn crossed_projectile_zones(vols: &[(FormId, TriggerShape)], from: [f32; 3],
 /// when the trap or the object came into the world is not, until it has been out of it
 /// ([`Lying`]).
 ///
+/// In co-op, a guest's drop far from the host has no body here: it is on the traps its
+/// shapes reach from where it lies ([`PhysState::fell_far`], #10933), as long as it lies
+/// there. Once the host comes near, its body is what counts, and it is inside already.
+///
 /// With them come the objects in the placed volumes whose blocks name them ([`Named`]). A
 /// volume is one or the other, so no object enters one twice.
 pub fn objects_on_traps(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
@@ -620,17 +646,26 @@ fn solid(s: &TriggerShape) -> (fnv_collide::Shape, fnv_collide::Iso) {
     (shape, fnv_collide::Iso { translation: s.pos, rotation: s.rot })
 }
 
+/// How long an object that was in a trap's volume counts as seen there ([`Triggers::in_lately`])
+/// [design: longer than a message between two players takes].
+const IN_LATELY: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How far a guest's drop on a trap far from the host may have moved and still lie on it,
+/// game units [design: more than the drift of a body at rest, less than a push].
+const FAR_STILL: f32 = 2.0;
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f32>().sqrt()
+}
+
 /// The loose objects on the traps' plates ([`objects_on_traps`]).
 fn on_plates(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> Vec<(FormId, FormId)> {
-    let traps: Vec<(FormId, TriggerShape)> = if t.guest {
-        Vec::new()
-    } else {
-        t.shapes
-            .iter()
-            .filter(|(r, _)| t.from_model.contains(r) && !t.gas.contains_key(r) && game.present(**r) && trigger_cell_loaded(game, **r))
-            .flat_map(|(r, (_, _, v))| v.iter().map(move |s| (*r, *s)))
-            .collect()
-    };
+    let traps: Vec<(FormId, TriggerShape)> = t
+        .shapes
+        .iter()
+        .filter(|(r, _)| t.from_model.contains(r) && !t.gas.contains_key(r) && game.present(**r) && trigger_cell_loaded(game, **r))
+        .flat_map(|(r, (_, _, v))| v.iter().map(move |s| (*r, *s)))
+        .collect();
     let mut zones: Vec<(u32, fnv_collide::Shape, fnv_collide::Iso)> = traps
         .into_iter()
         .map(|(trap, s)| {
@@ -641,10 +676,18 @@ fn on_plates(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> V
     // In one order from frame to frame, so the same volumes read as the same.
     zones.sort_by_key(|z| z.0);
     let events = phys.world.take_zone_events();
+    let fell_far = std::mem::take(&mut phys.fell_far);
     phys.world.set_zones(zones.clone());
     let traps: BTreeSet<FormId> = zones.iter().map(|z| FormId(z.0)).collect();
     if traps.is_empty() {
         t.lying = Lying::default();
+        t.far.clear();
+        return Vec::new();
+    }
+    let crossed: BTreeSet<(FormId, FormId)> = events.crossed.iter().map(|&(t, o)| (FormId(t), FormId(o))).filter(|(t, _)| traps.contains(t)).collect();
+    if t.guest {
+        t.lying = Lying::default();
+        t.crossed.extend(crossed);
         return Vec::new();
     }
     let filter = fnv_phys::world::Filter { no_actors: true, only_dynamic: true, ..Default::default() };
@@ -659,8 +702,33 @@ fn on_plates(t: &mut Triggers, game: &fnv_game::Game, phys: &mut PhysState) -> V
             }
         }
     }
-    let crossed: BTreeSet<(FormId, FormId)> = events.crossed.iter().map(|&(t, o)| (FormId(t), FormId(o))).filter(|(t, _)| traps.contains(t)).collect();
-    t.lying.entering(&traps, &t.inside, on, crossed, |o| events.arrived.contains(&o.0))
+    let mut entering = t.lying.entering(&traps, &t.inside, on, crossed, |o| events.arrived.contains(&o.0));
+    t.far.retain(|&(trap, o), at| {
+        let there = game.world.peek(o).is_some_and(|s| dist(s.pos, *at) <= FAR_STILL);
+        traps.contains(&trap) && game.present(o) && there && same_space(game, trap, o) && !phys.world.ref_has_body(o.0)
+    });
+    for f in fell_far {
+        let o = FormId(f.pose.form_id);
+        for trap in fnv_phys::trap_zones::zones_around(phys.world.params, &f.pose, &f.objects, &zones) {
+            if !same_space(game, FormId(trap), o) {
+                continue; // two places can share coordinates
+            }
+            bevy::log::info!("script: {} came to rest on trigger {} far from this game's player", game.data.name(o), game.data.name(FormId(trap)));
+            t.far.insert((FormId(trap), o), f.pose.position);
+        }
+    }
+    // Before `in_at`: a pair that enters by the far test and leaves at once must not be let in
+    // again by its `Crossed` message.
+    let far: Vec<_> = t.far.keys().filter(|p| !entering.contains(p)).copied().collect();
+    entering.extend(far);
+    // The host has the cells round every player loaded, and two places can share coordinates.
+    entering.retain(|&(trap, o)| same_space(game, trap, o));
+    t.in_at.retain(|_, at| at.elapsed() < IN_LATELY);
+    if !entering.is_empty() {
+        let now = std::time::Instant::now();
+        t.in_at.extend(entering.iter().map(|p| (*p, now)));
+    }
+    entering
 }
 
 /// The objects lying on a trap that did not come onto it while the player was there: they
@@ -1749,6 +1817,101 @@ mod tests {
                 phys.world.not_arrived(PLAIN_REFR.0);
                 assert_eq!(look(rt, &mut phys), if seen { (1, 0) } else { (0, 0) }, "inside it, trap: {trap}, layer {layer}");
             }
+        }
+
+        fn far_item() -> fnv_collide::CollisionObject {
+            fnv_collide::CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: fnv_collide::Iso::IDENTITY,
+                body_transform: fnv_collide::Iso::IDENTITY,
+                motion: fnv_collide::Motion::Dynamic,
+                layer: 4,
+                mass: 1.0,
+                friction: 0.5,
+                restitution: 0.0,
+                shape: fnv_collide::Shape::Box { half_extents: [2.0; 3] }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            }
+        }
+
+        /// #10933: a co-op guest's drop on a trap where the host has no collision enters it
+        /// once, stays in it when its body comes as the host does, and leaves it when it is
+        /// taken away. One beside the trap, a prop of layer 10, and one at the same
+        /// coordinates in another interior enter nothing.
+        #[test]
+        fn a_guests_drop_far_from_the_host_enters_the_trap_it_lies_on() {
+            for (off, layer, cell, on) in [(0.0, 4, CELL_A, true), (400.0, 4, CELL_A, false), (0.0, 10, CELL_A, false), (0.0, 4, CELL_B, false)] {
+                let (mut state, mut sim, play, mut phys) = build_harness();
+                let rt = state.rt.as_mut().unwrap();
+                assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "the volumes are built");
+                with_world(rt, &mut sim, |rt| rt.game.set_coop_cells(BTreeSet::from([CELL_B])));
+                rt.triggers.from_model.insert(TRIG_REF);
+                let mut look = |rt: &mut Runtime, phys: &mut PhysState, at: Option<[f32; 3]>| {
+                    let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                    let away = Capsule { feet: [TRIG_AT[0] + 900.0, TRIG_AT[1], TRIG_AT[2]], ..still_player() };
+                    with_world(rt, &mut sim, |rt| {
+                        if let Some(at) = at {
+                            let item = rt.game.world.get(PLAIN_REFR).unwrap();
+                            (item.pos, item.cell) = (at, Some(cell));
+                        }
+                        let objects = objects_on_traps(&mut rt.triggers, &rt.game, phys);
+                        update(rt, &play, phys, None, Some(away), false, &objects);
+                    });
+                    (rt.triggers.entered - e, rt.triggers.left - l)
+                };
+                let at = [TRIG_AT[0] + off, TRIG_AT[1], TRIG_AT[2]];
+                assert_eq!(look(rt, &mut phys, Some(at)), (0, 0));
+                let item = fnv_collide::CollisionObject { layer, ..far_item() };
+                let pose = fnv_phys::RefPose { form_id: PLAIN_REFR.0, position: at, rotation: fnv_collide::Iso::IDENTITY.rotation, scale: 1.0 };
+                phys.fell_far.push(crate::phys::FellFar { pose, objects: std::sync::Arc::new(vec![item.clone()]) });
+                assert_eq!(look(rt, &mut phys, None), (on as u64, 0), "off {off}, layer {layer}, cell {cell}");
+                assert_eq!(look(rt, &mut phys, None), (0, 0), "once");
+                if !on {
+                    continue;
+                }
+                // The host comes near: the item gets its body where it lies.
+                phys.world.add_ref(&pose, &[item]);
+                assert_eq!(look(rt, &mut phys, None), (0, 0), "inside already");
+                assert_eq!(look(rt, &mut phys, None), (0, 0));
+                assert!(rt.triggers.far.is_empty(), "its body counts now");
+                // Gone again as the host leaves, then dropped once more and moved off.
+                phys.world.remove_ref(PLAIN_REFR.0);
+                assert_eq!(look(rt, &mut phys, None), (0, 1));
+                phys.fell_far.push(crate::phys::FellFar { pose, objects: std::sync::Arc::new(vec![far_item()]) });
+                assert_eq!(look(rt, &mut phys, None), (1, 0));
+                assert_eq!(look(rt, &mut phys, Some([at[0] + 300.0, at[1], at[2]])), (0, 1), "carried off");
+            }
+        }
+
+        /// The host has the cells round every player loaded: a body in another interior at the
+        /// same coordinates is not on this one's trap (#10933).
+        #[test]
+        fn an_item_in_another_interior_is_not_on_this_ones_trap() {
+            let (mut state, mut sim, play, mut phys) = build_harness();
+            let rt = state.rt.as_mut().unwrap();
+            assert_eq!(frame(rt, &mut sim, &play, &phys), (0, 0), "the volumes are built");
+            with_world(rt, &mut sim, |rt| rt.game.set_coop_cells(BTreeSet::from([CELL_B])));
+            rt.triggers.from_model.insert(TRIG_REF);
+            let mut look = |rt: &mut Runtime, phys: &mut PhysState, cell: FormId| {
+                let (e, l) = (rt.triggers.entered, rt.triggers.left);
+                let away = Capsule { feet: [TRIG_AT[0] + 900.0, TRIG_AT[1], TRIG_AT[2]], ..still_player() };
+                with_world(rt, &mut sim, |rt| {
+                    let item = rt.game.world.get(PLAIN_REFR).unwrap();
+                    (item.pos, item.cell) = (TRIG_AT, Some(cell));
+                    let objects = objects_on_traps(&mut rt.triggers, &rt.game, phys);
+                    update(rt, &play, phys, None, Some(away), false, &objects);
+                });
+                (rt.triggers.entered - e, rt.triggers.left - l)
+            };
+            assert_eq!(look(rt, &mut phys, CELL_B), (0, 0));
+            let at = fnv_phys::RefPose { form_id: PLAIN_REFR.0, position: TRIG_AT, rotation: fnv_collide::Iso::IDENTITY.rotation, scale: 1.0 };
+            phys.world.add_ref(&at, &[far_item()]);
+            phys.world.not_arrived(PLAIN_REFR.0);
+            assert_eq!(look(rt, &mut phys, CELL_B), (0, 0), "in the other interior");
+            assert_eq!(look(rt, &mut phys, CELL_A), (1, 0), "control: in this one it is");
         }
 
         /// #10116: an object that a placed trigger's block names enters the volume once a

@@ -1,0 +1,18 @@
+near_unheard
+  last_line: 0 x200
+  ended: 5 x200
+  playing: 0 x200
+  hour: 9.611 to 12.05
+  pip: 0 x200
+speaker_back
+  last_line: 0 x5
+  ended: 5 x5
+  playing: 1 x5
+  hour: 12.09 to 12.13
+  pip: 0 x5
+near_heard
+  last_line: 0 x74, 1 x20
+  ended: 5 x94
+  playing: 1 x74, 0 x20
+  hour: 12.15 to 13.1
+  pip: 0 x94

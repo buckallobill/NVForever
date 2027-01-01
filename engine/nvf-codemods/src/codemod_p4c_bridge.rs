@@ -16,11 +16,12 @@ use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::{HandleKind, HandleToken, OwnedResource};
 use fnv_codemod::phase4b::{EventV04, NetWsPayload};
 use fnv_codemod::phase4c_bridge::{
-    is_loopback_ip, parse_ws_url, validate_http_request, validate_resolved_ip, validate_telemetry,
-    validate_ws_message, HttpRequestSpec, ParsedEndpoint, Phase4cBridgeHost, WsMessage,
-    DEFAULT_HTTP_TIMEOUT_MS, MAX_HTTP_RESPONSE_BODY_BYTES, MAX_HTTP_TIMEOUT_MS,
-    MAX_INFLIGHT_HTTP_PER_MOD, MAX_OPEN_WS_PER_MOD, MAX_TELEMETRY_PER_SEC_PER_MOD,
-    MAX_WS_MESSAGE_BYTES, MAX_WS_OUTBOUND_QUEUE, MIN_HTTP_TIMEOUT_MS,
+    fill_random_bytes, is_host_managed_http_header, is_loopback_ip, parse_ws_url,
+    validate_http_request, validate_resolved_ip, validate_telemetry, validate_ws_message,
+    HttpRequestSpec, ParsedEndpoint, Phase4cBridgeHost, WsMessage, DEFAULT_HTTP_TIMEOUT_MS,
+    MAX_HTTP_RESPONSE_BODY_BYTES, MAX_HTTP_TIMEOUT_MS, MAX_INFLIGHT_HTTP_PER_MOD,
+    MAX_OPEN_WS_PER_MOD, MAX_TELEMETRY_PER_SEC_PER_MOD, MAX_WS_MESSAGE_BYTES,
+    MAX_WS_OUTBOUND_QUEUE, MIN_HTTP_TIMEOUT_MS,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -63,6 +64,8 @@ struct Inner {
 #[derive(Resource, Clone, Default)]
 pub struct Phase4cBridge {
     inner: Arc<Mutex<Inner>>,
+    udp_v4: Arc<Mutex<Option<UdpSocket>>>,
+    udp_v6: Arc<Mutex<Option<UdpSocket>>>,
 }
 
 impl Phase4cBridge {
@@ -203,6 +206,51 @@ impl Drop for InflightGuard {
     }
 }
 
+struct WsReservationGuard {
+    inner: Arc<Mutex<Inner>>,
+    key: (String, u64, u64),
+    closed: Arc<AtomicBool>,
+    armed: bool,
+}
+
+impl WsReservationGuard {
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for WsReservationGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        self.closed.store(true, Ordering::SeqCst);
+        let removed = {
+            let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+            inner.websockets.remove(&self.key)
+        };
+        if let Some(entry) = removed {
+            Phase4cBridge::close_ws_entry(entry);
+        }
+    }
+}
+
+/// Parse a direct loopback `host:port` entry (`127.x.x.x:port`, `[::1]:port`, or `localhost:port`)
+/// without performing blocking OS DNS resolution.
+fn parse_direct_loopback_addr(entry: &str) -> Option<SocketAddr> {
+    if let Ok(addr) = entry.parse::<SocketAddr>() {
+        return is_loopback_ip(addr.ip()).then_some(addr);
+    }
+    if let Some(port_str) = entry.strip_prefix("localhost:") {
+        if let Ok(port) = port_str.parse::<u16>() {
+            if port > 0 {
+                return Some(SocketAddr::from(([127, 0, 0, 1], port)));
+            }
+        }
+    }
+    None
+}
+
 impl Phase4cBridgeHost for Phase4cBridge {
     fn http_request(
         &self,
@@ -234,6 +282,11 @@ impl Phase4cBridgeHost for Phase4cBridge {
             inner.next_ticket = inner.next_ticket.saturating_add(1);
             (inner.next_ticket, localhost_only)
         };
+        // Armed before spawn so a thread-spawn failure releases the in-flight quota immediately.
+        let inflight_guard = InflightGuard {
+            inner: self.inner.clone(),
+            mod_id: mod_id.clone(),
+        };
 
         let bridge = self.clone();
         let timeout_ms = if spec.timeout_ms == 0 {
@@ -246,10 +299,7 @@ impl Phase4cBridgeHost for Phase4cBridge {
         std::thread::Builder::new()
             .name(format!("nvf-ext-http-{ticket}"))
             .spawn(move || {
-                let _guard = InflightGuard {
-                    inner: bridge.inner.clone(),
-                    mod_id: mod_id.clone(),
-                };
+                let _guard = inflight_guard;
                 let event = match execute_http_once(&endpoint, localhost_only, &spec, timeout) {
                     Ok((status, headers, body)) => EventV04::NetHttpResponse {
                         owner_mod_id: mod_id.clone(),
@@ -311,10 +361,11 @@ impl Phase4cBridgeHost for Phase4cBridge {
 
         let (tx, rx) = mpsc::sync_channel::<WsMessage>(MAX_WS_OUTBOUND_QUEUE);
         let closed = Arc::new(AtomicBool::new(false));
+        let ws_key = (mod_id.clone(), owner_gen, token.get());
         {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             inner.websockets.insert(
-                (mod_id.clone(), owner_gen, token.get()),
+                ws_key.clone(),
                 LiveWsHandle {
                     tx,
                     closed: closed.clone(),
@@ -322,11 +373,19 @@ impl Phase4cBridgeHost for Phase4cBridge {
                 },
             );
         }
+        // Armed before spawn so a thread-spawn failure or worker panic removes the handle slot.
+        let ws_guard = WsReservationGuard {
+            inner: self.inner.clone(),
+            key: ws_key,
+            closed: closed.clone(),
+            armed: true,
+        };
 
         let bridge = self.clone();
         std::thread::Builder::new()
             .name(format!("nvf-ext-ws-{}", token.get()))
             .spawn(move || {
+                let mut guard = ws_guard;
                 run_ws_worker(
                     bridge,
                     mod_id,
@@ -337,6 +396,7 @@ impl Phase4cBridgeHost for Phase4cBridge {
                     rx,
                     closed,
                 );
+                guard.disarm();
             })
             .map_err(|e| format!("failed to spawn WebSocket worker thread: {e}"))?;
         Ok(())
@@ -386,7 +446,7 @@ impl Phase4cBridgeHost for Phase4cBridge {
     ) -> Result<(), String> {
         validate_telemetry(&channel, &payload)?;
         let mod_id = owner.mod_id.to_string();
-        let target_addr: SocketAddr = {
+        let (direct_target, fallback_hosts): (Option<SocketAddr>, Vec<String>) = {
             let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
             let Some(policy) = inner.policies.get(&mod_id) else {
                 return Err(
@@ -398,17 +458,17 @@ impl Phase4cBridgeHost for Phase4cBridge {
                     "external-bridge denied: network access is off by default; approve this mod in Settings -> Code Mods".into(),
                 );
             }
-            // Pick the first explicitly approved loopback `host:port` target.
-            let loopback_target = policy
+            // Prefer pre-parsed loopback literals / `localhost:port` without blocking DNS
+            // under the global bridge mutex; fall back to out-of-lock DNS only if needed.
+            let direct = policy
                 .approved_hosts
                 .iter()
-                .find_map(|entry| {
-                    let addrs: Vec<SocketAddr> = entry.to_socket_addrs().ok()?.collect();
-                    addrs.into_iter().find(|a| is_loopback_ip(a.ip()))
-                })
-                .ok_or_else(|| {
-                    "telemetry-broadcast requires an approved loopback host:port in [network].allow_hosts".to_owned()
-                })?;
+                .find_map(|entry| parse_direct_loopback_addr(entry));
+            let fallbacks = if direct.is_some() {
+                Vec::new()
+            } else {
+                policy.approved_hosts.iter().cloned().collect()
+            };
 
             let now = Instant::now();
             let window = inner.telemetry_window.entry(mod_id).or_default();
@@ -424,21 +484,43 @@ impl Phase4cBridgeHost for Phase4cBridge {
                 ));
             }
             window.push_back(now);
-            loopback_target
+            (direct, fallbacks)
         };
 
-        let bind_addr = match target_addr.ip() {
-            IpAddr::V4(_) => "127.0.0.1:0",
-            IpAddr::V6(_) => "[::1]:0",
+        let target_addr = match direct_target {
+            Some(addr) => addr,
+            None => fallback_hosts
+                .iter()
+                .find_map(|entry| {
+                    let addrs: Vec<SocketAddr> = entry.to_socket_addrs().ok()?.collect();
+                    addrs.into_iter().find(|a| is_loopback_ip(a.ip()))
+                })
+                .ok_or_else(|| {
+                    "telemetry-broadcast requires an approved loopback host:port in [network].allow_hosts".to_owned()
+                })?,
         };
-        let sock = UdpSocket::bind(bind_addr)
-            .map_err(|e| format!("telemetry loopback UDP bind failed: {e}"))?;
+
         let mut datagram = Vec::with_capacity(2 + channel.len() + payload.len());
         datagram.extend_from_slice(&(channel.len() as u16).to_le_bytes());
         datagram.extend_from_slice(channel.as_bytes());
         datagram.extend_from_slice(&payload);
+
+        let (slot, bind_addr) = match target_addr.ip() {
+            IpAddr::V4(_) => (&self.udp_v4, "127.0.0.1:0"),
+            IpAddr::V6(_) => (&self.udp_v6, "[::1]:0"),
+        };
+        let mut sock_guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(sock) = sock_guard.as_ref() {
+            if sock.send_to(&datagram, target_addr).is_ok() {
+                return Ok(());
+            }
+            *sock_guard = None;
+        }
+        let sock = UdpSocket::bind(bind_addr)
+            .map_err(|e| format!("telemetry loopback UDP bind failed: {e}"))?;
         sock.send_to(&datagram, target_addr)
             .map_err(|e| format!("telemetry loopback UDP send failed: {e}"))?;
+        *sock_guard = Some(sock);
         Ok(())
     }
 
@@ -523,17 +605,19 @@ fn execute_http_once(
         endpoint.path_and_query,
         endpoint.canonical_host_port
     );
-    let mut has_content_len = false;
     for h in &spec.headers {
-        if h.name.eq_ignore_ascii_case("host") || h.name.eq_ignore_ascii_case("connection") {
+        if h.name.eq_ignore_ascii_case("host")
+            || h.name.eq_ignore_ascii_case("connection")
+            || is_host_managed_http_header(&h.name)
+        {
             continue;
-        }
-        if h.name.eq_ignore_ascii_case("content-length") {
-            has_content_len = true;
         }
         req.push_str(&format!("{}: {}\r\n", h.name, h.value));
     }
-    if !spec.body.is_empty() && !has_content_len {
+    use fnv_codemod::phase4c_bridge::HttpMethod;
+    if !spec.body.is_empty()
+        || matches!(spec.method, HttpMethod::Post | HttpMethod::Put | HttpMethod::Patch)
+    {
         req.push_str(&format!("Content-Length: {}\r\n", spec.body.len()));
     }
     req.push_str("\r\n");
@@ -721,13 +805,9 @@ fn run_ws_worker(
         let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        // RFC 6455 HTTP Upgrade handshake.
-        let key_bytes = [
-            0x4e, 0x56, 0x46, 0x34, 0x2d, 0x57, 0x53, 0x2d,
-            (token.get() & 0xff) as u8,
-            ((token.get() >> 8) & 0xff) as u8,
-            0x6b, 0x65, 0x79, 0x21, 0x01, 0x02,
-        ];
+        // RFC 6455 HTTP Upgrade handshake (16-byte CSPRNG Sec-WebSocket-Key).
+        let mut key_bytes = [0u8; 16];
+        fill_random_bytes(&mut key_bytes)?;
         let ws_key = base64_encode(&key_bytes);
         let expected_accept = ws_accept_key(&ws_key);
         let handshake = format!(
@@ -888,7 +968,8 @@ fn write_ws_frame(stream: &mut TcpStream, opcode: u8, payload: &[u8]) -> std::io
         header.push(0x80 | 127);
         header.extend_from_slice(&(len as u64).to_be_bytes());
     }
-    let mask = [0x37u8, 0xfa, 0x21, 0x3d];
+    let mut mask = [0u8; 4];
+    fill_random_bytes(&mut mask).map_err(std::io::Error::other)?;
     header.extend_from_slice(&mask);
     stream.write_all(&header)?;
     let masked: Vec<u8> = payload
@@ -1185,6 +1266,51 @@ mod tests {
             .ws_connect(&o, tok, false, true, "ws://127.0.0.1:8080/live".into())
             .unwrap_err();
         assert!(err.contains("requires net.localhost"), "got: {err}");
+    }
+
+    #[test]
+    fn empty_http_requests_ignore_guest_length_and_frame_body_methods() {
+        for method in [
+            HttpMethod::Post,
+            HttpMethod::Put,
+            HttpMethod::Patch,
+            HttpMethod::Get,
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let spec = HttpRequestSpec {
+                method,
+                url: format!("http://{}/", listener.local_addr().unwrap()),
+                headers: vec![HttpHeader {
+                    name: "cOnTeNt-LeNgTh".into(),
+                    value: "99".into(),
+                }],
+                body: vec![],
+                timeout_ms: 2000,
+            };
+            let endpoint = validate_http_request(&spec).unwrap();
+            let timeout = Duration::from_secs(2);
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_read_timeout(Some(timeout)).unwrap();
+                let lengths: Vec<_> = BufReader::new(&stream)
+                    .lines()
+                    .map(Result::unwrap)
+                    .take_while(|line| !line.is_empty())
+                    .filter(|line| line.to_ascii_lowercase().starts_with("content-length:"))
+                    .collect();
+                stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                    .unwrap();
+                lengths
+            });
+            execute_http_once(&endpoint, true, &spec, timeout).unwrap();
+            let lengths = server.join().unwrap();
+            if method == HttpMethod::Get {
+                assert!(lengths.is_empty());
+            } else {
+                assert_eq!(lengths, ["Content-Length: 0"]);
+            }
+        }
     }
 
     #[test]
@@ -1490,5 +1616,135 @@ mod tests {
             EventV04::NetHttpResponse { ticket: t, error: Some(err), .. }
             if *t == ticket && err.contains("HTTP status line exceeded max")
         )));
+    }
+
+    #[test]
+    fn http_rejects_guest_framing_headers_and_ws_masks_use_csprng() {
+        let bridge = Phase4cBridge::new();
+        let o = owner("framing-mod", 1);
+        bridge.set_mod_policy("framing-mod", &["127.0.0.1:8080".into()], true);
+        for hdr in ["Transfer-Encoding", "TE", "Upgrade"] {
+            let err = bridge
+                .http_request(
+                    &o,
+                    true,
+                    false,
+                    HttpRequestSpec {
+                        method: HttpMethod::Post,
+                        url: "http://127.0.0.1:8080/api".into(),
+                        headers: vec![HttpHeader {
+                            name: hdr.into(),
+                            value: "chunked".into(),
+                        }],
+                        body: b"body".to_vec(),
+                        timeout_ms: 1000,
+                    },
+                )
+                .unwrap_err();
+            assert!(err.contains("managed by the host"), "got: {err}");
+        }
+
+        // Verify consecutive WebSocket frames use distinct CSPRNG masking keys and decode cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_thread = std::thread::spawn(move || {
+            let mut stream = TcpStream::connect(addr).unwrap();
+            write_ws_frame(&mut stream, 0x1, b"frame-a").unwrap();
+            write_ws_frame(&mut stream, 0x1, b"frame-b").unwrap();
+        });
+        let (mut srv, _) = listener.accept().unwrap();
+        let mut raw_masks = Vec::new();
+        for expected in [&b"frame-a"[..], &b"frame-b"[..]] {
+            let mut hdr = [0u8; 6];
+            srv.read_exact(&mut hdr).unwrap();
+            assert_eq!(hdr[0], 0x81);
+            assert_eq!(hdr[1], 0x80 | (expected.len() as u8));
+            let mask = [hdr[2], hdr[3], hdr[4], hdr[5]];
+            raw_masks.push(mask);
+            let mut data = vec![0u8; expected.len()];
+            srv.read_exact(&mut data).unwrap();
+            for (i, b) in data.iter_mut().enumerate() {
+                *b ^= mask[i % 4];
+            }
+            assert_eq!(data, expected);
+        }
+        client_thread.join().unwrap();
+        assert_ne!(raw_masks[0], [0x37, 0xfa, 0x21, 0x3d]);
+        assert_ne!(raw_masks[0], raw_masks[1]);
+    }
+
+    #[test]
+    fn raii_reservation_guards_release_slots_and_telemetry_reuses_socket() {
+        let bridge = Phase4cBridge::new();
+        {
+            let mut inner = bridge.inner.lock().unwrap();
+            inner.inflight_http.insert("leak-mod".into(), 1);
+            let (tx, _rx) = mpsc::sync_channel(1);
+            let closed = Arc::new(AtomicBool::new(false));
+            inner.websockets.insert(
+                ("leak-mod".into(), 1, 42),
+                LiveWsHandle {
+                    tx,
+                    closed: closed.clone(),
+                    stream: None,
+                },
+            );
+            drop(inner);
+            let _http_guard = InflightGuard {
+                inner: bridge.inner.clone(),
+                mod_id: "leak-mod".into(),
+            };
+            let _ws_guard = WsReservationGuard {
+                inner: bridge.inner.clone(),
+                key: ("leak-mod".into(), 1, 42),
+                closed,
+                armed: true,
+            };
+        }
+        {
+            let inner = bridge.inner.lock().unwrap();
+            assert_eq!(inner.inflight_http.get("leak-mod").copied(), Some(0));
+            assert!(!inner.websockets.contains_key(&("leak-mod".into(), 1, 42)));
+        }
+
+        // Direct loopback parsing handles literals and localhost without OS DNS.
+        assert_eq!(
+            parse_direct_loopback_addr("localhost:9000"),
+            Some("127.0.0.1:9000".parse().unwrap())
+        );
+        assert_eq!(
+            parse_direct_loopback_addr("127.0.0.1:9000"),
+            Some("127.0.0.1:9000".parse().unwrap())
+        );
+        assert_eq!(parse_direct_loopback_addr("example.com:80"), None);
+
+        // Consecutive telemetry packets reuse the same bound loopback UDP source port.
+        let recv_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        recv_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let udp_addr = recv_sock.local_addr().unwrap();
+        let o = owner("reuse-mod", 1);
+        bridge.set_mod_policy("reuse-mod", &[format!("localhost:{}", udp_addr.port())], true);
+        bridge
+            .telemetry_broadcast(&o, "ch".into(), b"one".to_vec())
+            .unwrap();
+        bridge
+            .telemetry_broadcast(&o, "ch".into(), b"two".to_vec())
+            .unwrap();
+        let mut buf = [0u8; 64];
+        let (_, from1) = recv_sock.recv_from(&mut buf).unwrap();
+        let (_, from2) = recv_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(from1, from2, "telemetry should reuse the bound loopback UDP socket");
+
+        // Force a cached send failure by supplying the wrong address family.
+        *bridge.udp_v4.lock().unwrap() = Some(UdpSocket::bind("[::1]:0").unwrap());
+        bridge
+            .telemetry_broadcast(&o, "ch".into(), b"retry".to_vec())
+            .unwrap();
+        let (len, source) = recv_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..len], b"\x02\x00chretry");
+        let cached = bridge.udp_v4.lock().unwrap();
+        assert_eq!(cached.as_ref().unwrap().local_addr().unwrap(), source);
     }
 }

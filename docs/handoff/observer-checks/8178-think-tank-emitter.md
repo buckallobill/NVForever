@@ -42,7 +42,8 @@ line); check them against the data first (no game run needed):
    `Game::fixed_speaker_refuses`), choices next to follow-ups (§3.4). `fnvtool dialogue
    talk` with Dr. Klein after Topic031 shows which line each step takes.
 4. **In the original**: after agreeing to help (Topic031), pick Topic000 (or 001/008) until the closing
-   choices; pick the first of them (topic 0x01014328); note each speaker; when the talk
+   choices; pick the first of them (topic 0x01014328; the original answers with 0x0101432F,
+   observed 2026-12-31, so go on through 0x01014325 to 0x010153DC); note each speaker; when the talk
    ends, `player.GetItemCount NVDLC03WeapSonicGunRevelation` (expect 1) and
    `GetStage NVDLC03SonicEmitterQuest` once 0x010153E3/0x010153E4 have been asked (expect
    10). Then, in a second run, leave the talk with Tab where it allows (at 0x0101131D's
@@ -64,14 +65,18 @@ order) [observed]:
    line, and a follow-up of another topic's line, is no longer passed over:
    dialogue.md §3.4) the same runs get 0x010153F9, the scene, and after the chain's
    last line one NVDLC03WeapSonicGunRevelation and 150 AmmoSmallEnergyCell
+   (since 2026-12-31 0x01014328 says 0x0101432F first, as the original does, and the runs
+   reach the scene through 0x01014325 and 0x010153DC; dialogue.md §1.2)
    (`crates/fnv-game/walkthrough/old-world-blues-emitter-handover.actions.json`, smoke
    `mq-old-world-blues-emitter-handover` and `owb-think-tank-emitter-handover`).
 2. **Priorities and indices do not come into it.** Every line on the path belongs to
    NVDLC03DialogueKlein (0x01003256, priority 55), the only QSTI of the closing topics.
    Ten topics share the scene line: 0x01014323, 0x01014324, 0x01014326, 0x01014327,
    0x01014328, 0x01014329, 0x010153D7, 0x010153DC, 0x010153DF, 0x010153E0. Their pairs
-   put 0x0101356E, then 0x010153F9, then 0x01013559 (0x01014328: indices 1, 2, 3, and
-   0x0101432F at 6; 0x01014324 lists 0x01013559 first, so it never opens the scene).
+   put 0x0101356E, then 0x010153F9, then 0x01013559 (0x01014328 stores
+   0x0101432F before them; by index it comes last there, and 0x01013559 first in 0x01014324).
+   NVForever sorted the pairs by index until 2026-12-31, so 0x01014324 said 0x01013559
+   and never opened the scene; now it tries them as stored (dialogue.md §1.2).
 3. **No flag or condition is in the way.** 0x010153F9 is Say Once and not Goodbye; no
    line from it to 0x0101540B has the Goodbye flag. Each line's only condition is
    GetIsID NVDLC03DoctorKleinLVL (0x0100D628) on the subject, with fixed speakers Dr. O,

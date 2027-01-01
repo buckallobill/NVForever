@@ -42,7 +42,7 @@ fn confirmation(source: &Source) -> (&'static str, bool) {
     match source {
         Source::Repair(s) if s.preview => ("Preview only", false),
         Source::Repair(s) => (if s.selected.checked_sub(1).and_then(|i|s.offer.parts.get(i)).is_some_and(|p|p.kit) { "Repair: use kit" } else { "Repair: consume donor" }, s.selected > 0 && s.offer.parts.get(s.selected - 1).is_some() && s.offer.usable()),
-        Source::Mod(s) => match s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)) {
+        Source::Mod(s) => match item_mod::chosen(s) {
             Some(c) => (if c.attached { "Remove mod" } else { "Install mod" }, c.attached || c.count > 0),
             None => ("Select a mod", false),
         },
@@ -58,7 +58,7 @@ fn heading(source: &Source) -> (String, String) {
             (format!("Repair: {}", s.offer.name), format!("Condition {:.0}%{change} · Repair {:.0}\n{requirement}", s.offer.condition * 100.0, s.skill))
         }
         Source::Mod(s) => {
-            let effect = s.selected.checked_sub(1).and_then(|i| s.offer.choices.get(i)).and_then(|c| c.effect.as_deref()).unwrap_or(if s.offer.choices.is_empty() { "No carried or installed compatible modifications." } else { "Select a supported modification, then confirm." });
+            let effect = item_mod::chosen(s).and_then(|c| c.effect.as_deref()).unwrap_or(if s.offer.choices.is_empty() { "No carried or installed compatible modifications." } else { "Select a supported modification, then confirm." });
             (format!("Weapon mods: {}", s.offer.name), effect.to_owned())
         }
         Source::Vendor(_, v) => {
@@ -66,7 +66,7 @@ fn heading(source: &Source) -> (String, String) {
                 fnv_game::repair::Quote::Repair { to, cost } => format!("Condition {:.0}% → {:.0}% · {cost} caps{}", r.condition * 100.0, to * 100.0, if r.ready { "" } else { " · Insufficient caps" }),
                 fnv_game::repair::Quote::Beyond => "Beyond this vendor's Repair skill".to_owned(),
             });
-            ("Repair services".to_owned(), format!("Repair {} · Carried {} caps\n{detail}", v.skill, v.caps))
+            (v.notice.unwrap_or("Repair services").to_owned(), format!("Repair {} · Carried {} caps\n{detail}", v.skill, v.caps))
         }
     }
 }
@@ -74,8 +74,7 @@ fn row(source: &Source, index: usize) -> (String, bool) {
     match source {
         Source::Repair(s) => if index == 0 { (format!("{} · {:.0}% (item)", s.offer.name, s.offer.condition * 100.0), s.selected == 0) }
             else { let p = &s.offer.parts[index - 1]; (if p.kit { format!("{} · Repair kit", p.name) } else { format!("{} · {:.0}% donor", p.name, p.condition * 100.0) }, s.selected == index) },
-        Source::Mod(s) => if index == 0 { (format!("{} (weapon)", s.offer.name), s.selected == 0) }
-            else { let c = &s.offer.choices[index - 1]; (format!("{} · {}", c.name, if c.attached { "Installed".to_owned() } else { format!("{} carried", c.count) }), s.selected == index) },
+        Source::Mod(s) => { let c = &s.offer.choices[index]; (format!("{} · {}", c.name, if c.attached { "Installed".to_owned() } else { format!("{} carried", c.count) }), s.selected == index) },
         Source::Vendor(_, v) => { let r = &v.rows[index]; (format!("{} · {:.0}% · {}", r.label, r.condition * 100.0, r.quote.cost().map_or("Skill required".to_owned(), |n| format!("{n} caps"))), v.selected == index) },
     }
 }

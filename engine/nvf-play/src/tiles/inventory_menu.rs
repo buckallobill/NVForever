@@ -1237,7 +1237,9 @@ fn apply_modify_lit(shown: &mut Shown, tab: usize, has_mod_offer: bool) {
 /// Sync `ui_pointer` focus onto the selected inventory row when keyboard or script navigation
 /// moves selection, without stealing active pointer hover on repeated frames [design: ensures
 /// `GetActiveUIComponentID`, `mouseoverchange`, and `SetOnKBCTrlUIDeltaHandler` see keyboard
-/// row navigation identically to pointer hover].
+/// row navigation identically to pointer hover]. The selected item is published before the
+/// handlers run, as `item_menu`'s `sync_focus` does, so `GetSelectedItemRef` names the row they
+/// are told of and not the one before [design; ext-menus.md §2].
 fn sync_keyboard_focus(
     game: &mut fnv_game::Game<'_>,
     tiles: &mut InventoryTiles,
@@ -1260,6 +1262,7 @@ fn sync_keyboard_focus(
                         let nav_changed = tiles.last_key_focus.is_some_and(|(_, _, _, prev_nav)| prev_nav != m.navigated);
                         let has_hover = game.ui_pointer.active(&game.ui_tree).is_some();
                         let focused = if nav_changed || !has_hover {
+                            crate::menu::publish_active_menu_picks(m, game);
                             fnv_game::ui_input::focus_tile(game, target, nav_changed)
                         } else {
                             false
@@ -3554,9 +3557,15 @@ mod tests {
         game.run_query(
             r#"Begin Function { }
 SetOnMouseoverChangeEventHandler (Begin Function {int m}
+ref picked
+picked = GetSelectedItemRef
+PrintC "over %i" picked
 ModUIFloat "InventoryMenu/_overs" 1
 End) 1 1002
 SetOnKBCTrlUIDeltaHandler 1 (Begin Function {int m}
+ref picked
+picked = GetSelectedItemRef
+PrintC "key %i" picked
 ModUIFloat "InventoryMenu/_kb" 1
 SetUIFloat "InventoryMenu/_kbMenu" m
 End) 0 1002
@@ -3575,12 +3584,21 @@ End
         model.lists[Side::Player as usize].rows = vec![make_row(0x1001, "Row A"), make_row(0x1002, "Row B")];
         model.selected[Side::Player as usize] = 0;
 
+        // The page is open, and the rows' items as GetSelectedItemRef gives them to a handler.
+        game.menu = Some(crate::script::MENU_INVENTORY);
+        let [item_a, item_b] = [0x1001, 0x1002].map(|id| format!("{:08X}", game.temp_ref(FormId::PLAYER_REF, FormId(id)).0));
+        game.console_out.clear();
+        // The menu's own system reports the picks each frame before the keys act, so a step finds
+        // those of the row before.
+        crate::menu::publish_active_menu_picks(&model, game);
+
         // Menu open with NO key pressed: initial highlight moves to Row A (mouseoverchange fires),
         // but SetOnKBCTrlUIDeltaHandler / jg8_keyboard_selection must NOT fire.
         assert!(sync_keyboard_focus(game, &mut tiles, Some(&model), 0, false, true));
         assert_eq!(game.ui_pointer.active(&game.ui_tree), Some(row_a));
         assert_eq!(ui_num(game, "_overs"), 1.0);
         assert_eq!(ui_num(game, "_kb"), 0.0);
+        assert_eq!(std::mem::take(&mut game.console_out), [format!("over {item_a}")]);
 
         // Real keyboard step (`navigated` advances): focus moves to Row B and fires both handlers.
         model.selected[Side::Player as usize] = 1;
@@ -3590,6 +3608,8 @@ End
         assert_eq!(ui_num(game, "_overs"), 2.0);
         assert_eq!(ui_num(game, "_kb"), 1.0);
         assert_eq!(ui_num(game, "_kbMenu"), 1002.0);
+        // Both handlers read Row B's item, not the one of the row before.
+        assert_eq!(std::mem::take(&mut game.console_out), [format!("over {item_b}"), format!("key {item_b}")]);
     }
 
     #[test]

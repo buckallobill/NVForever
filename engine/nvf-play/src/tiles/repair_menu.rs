@@ -497,7 +497,8 @@ pub fn usable(ui: &Ui, menu: TileId, tiles: &RepairTiles, pieces: &[Piece]) -> R
 }
 
 /// [`usable`] for a page of one list's `rows` (their words the child `row_text`) and a Cancel
-/// button `cancel`: `what` names a row's and Cancel's meaning, `clicked` what a tile stands for on
+/// button `cancel`: an empty list needs no row shown (the mod menu's with no mod, #10094);
+/// `what` names a row's and Cancel's meaning, `clicked` what a tile stands for on
 /// the page as written (the weapon mod menu's too, `super::item_mod_menu`).
 pub(super) fn usable_of<K, T: Copy + PartialEq + std::fmt::Debug>(ui: &Ui, menu: TileId, (rows, row_text): (&[RowTile<K>], &str), cancel: &str, pieces: &[Piece], what: (fn(usize) -> T, T), clicked: impl Fn(TileId) -> Option<T>) -> Result<(), String> {
     let is_text = |x: &&Piece| matches!(x.look, Look::Text { .. });
@@ -508,7 +509,7 @@ pub(super) fn usable_of<K, T: Copy + PartialEq + std::fmt::Debug>(ui: &Ui, menu:
             wanted.push(((what.0)(i), middle));
         }
     }
-    if wanted.is_empty() {
+    if wanted.is_empty() && !rows.is_empty() {
         return Err("no row shows whole".into());
     }
     // [design: fnv_ui::input::hit_candidates; documented: repair.md §5.1] Cancel is an image,

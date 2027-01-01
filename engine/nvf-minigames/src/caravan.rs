@@ -40,7 +40,7 @@
 //! (as ShowCaravanMenu on that actor), `match`, `raise`, `accept`, `add`, `remove`,
 //! `randomize`, `play`, `auto` (the player's side plays by the opponent's rules from then
 //! on, help boxes close by themselves and the results go on after [`AUTO_RESULTS`]),
-//! `forfeit`, `help` (closes the help box), `continue`, `exit`, `tie:<value>` (the second
+//! `forfeit`, `help` (closes the help box), `tips` (the Tips key), `continue`, `exit`, `tie:<value>` (the second
 //! track's caravans, NEW RENO and REDDING, rebuilt from each side's own deck to that value,
 //! a tie seen in game on 2026-11-15; test only). At exit, when the menu was asked for: "caravan
 //! summary: …".
@@ -269,6 +269,15 @@ pub fn set_tips(on: bool) {
     TIPS.store(on, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// The table's Tips key: the settings page's row switched as a click on it would, so the
+/// choice is in the INI at once, not only when another row changes [design].
+fn switch_tips(world: &mut World) {
+    let row = world.get_resource::<nvf_play::settings::Settings>().and_then(|s| s.index("caravan-tips"));
+    if let Some(on) = row.and_then(|i| nvf_play::settings::flip(world, i)) {
+        info!("caravan: tips {}", if on { "on" } else { "off" });
+    }
+}
+
 impl Session {
     /// The guide's text for the table as it stands ([`guide::text`]), empty when the
     /// guide is off or it is not the player's turn.
@@ -483,7 +492,7 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
         .map(|(t, what)| {
             let (op, arg) = what.split_once(':').unwrap_or((what, ""));
             let parts: Vec<&str> = arg.split(':').collect();
-            let bad = || format!("{what:?}: expected seed:<n>, caps:<n>, cards:<deck>, open:<actor>:<deck>[:<share>], match, raise, accept, add, remove, randomize, play, auto, forfeit, help, continue, exit or tie:<value>");
+            let bad = || format!("{what:?}: expected seed:<n>, caps:<n>, cards:<deck>, open:<actor>:<deck>[:<share>], match, raise, accept, add, remove, randomize, play, auto, forfeit, help, tips, continue, exit or tie:<value>");
             let num = |s: Option<&&str>| s.and_then(|s| s.trim().parse::<i64>().ok()).ok_or_else(bad);
             let step = match op {
                 "seed" => AidStep::Seed(num(parts.first())? as u64),
@@ -505,6 +514,7 @@ fn parse_aid(v: &str) -> Result<Vec<(f32, AidStep)>, String> {
                 "auto" => AidStep::Auto,
                 "forfeit" => AidStep::Input(CaravanInput::Forfeit),
                 "help" => AidStep::Input(CaravanInput::CloseHelp),
+                "tips" => AidStep::Input(CaravanInput::Tips),
                 "continue" => AidStep::Input(CaravanInput::Continue),
                 "exit" => AidStep::Input(CaravanInput::Exit),
                 "tie" => AidStep::Tie(num(parts.first())?.clamp(1, 40) as u32),
@@ -672,6 +682,13 @@ fn scripts_open(script: Option<ResMut<ScriptState>>, state: Res<State<PlayState>
         open.write(OpenCaravan(r));
     }
     rt.game.caravan_requests.clear();
+}
+
+/// Tell the scripts whom the player is playing against (GetMenuTargetRef 1083
+/// [documented: ext-menus.md §1]), before the menu opens and until after it closes.
+fn tell_opponent(rt: &mut nvf_play::script::Runtime, opponent: Option<FormId>) {
+    let target = opponent.map(fnv_game::game::MenuPick::Form);
+    rt.game.set_menu_picks(MENU_CARAVAN, fnv_game::game::MenuPicks { target, selected: None });
 }
 
 fn seed(opponent: FormId, now: f32) -> u64 {
@@ -907,6 +924,7 @@ fn open(
         deck.len()
     );
     let _ = rng.next_u32();
+    tell_opponent(rt, Some(r.opponent));
     rt.game.open_menu(MENU_CARAVAN);
     let mut s = Session {
         opponent: r.opponent,
@@ -1191,10 +1209,8 @@ fn apply(
                 sound(&mut sounds, UiEvent::Accepted);
             }
             (Stage::Play, CaravanInput::Tips) => {
-                set_tips(!tips());
-                info!("caravan: tips {}", if tips() { "on" } else { "off" });
-                commands.queue(nvf_play::settings::keep);
-                sound(&mut sounds, UiEvent::Value { up: tips() });
+                commands.queue(switch_tips);
+                sound(&mut sounds, UiEvent::Value { up: !tips() });
             }
             (Stage::Play, CaravanInput::Forfeit) => forfeit(s, rt, &mut sim, now, &mut stats, &mut sounds),
             (Stage::Play, CaravanInput::Cancel) => match s.pick {
@@ -1341,6 +1357,7 @@ fn open_pvp(
     let stake = crate::stake::Stake::new(o.leads, funds, [o.mate]);
     wire.out.push(PvpOut::Bet { funds, offer: None, agreed: false });
     info!("caravan: open against {} (a player, {}): {} cards owned, a saved deck of {}; {}; the player has {funds} caps to stake", o.name, o.reference, owned.len(), deck.len(), if o.leads { "this player deals and proposes the stake" } else { "the other deals and proposes the stake" });
+    tell_opponent(rt, Some(o.reference));
     rt.game.open_menu(MENU_CARAVAN);
     let status = if o.leads { tr("Set a stake with Raise, then Accept. A stake of 0 plays for nothing.").to_string() } else { trf("Waiting for {name} to offer a stake.", &[("name", &o.name)]) };
     let mut s = Session {
@@ -2056,6 +2073,7 @@ fn close(mut screen: ResMut<CaravanScreen>, mut sim: ResMut<SimState>, script: O
     if rt.game.menu == Some(MENU_CARAVAN) {
         rt.game.close_menu();
     }
+    tell_opponent(rt, None);
 }
 
 fn report(mut exit: MessageReader<AppExit>, stats: Res<CaravanStats>) {
@@ -2167,6 +2185,29 @@ mod tests {
     /// Each side's own view of the same game: the inviter's, the other's.
     fn two_games(seed: u64) -> (Game, Game) {
         (deal_pvp(true, pvp_deck(0x100), pvp_deck(0x200), seed), deal_pvp(false, pvp_deck(0x200), pvp_deck(0x100), seed))
+    }
+
+    /// The Tips key is in the INI at once, with no other row changed.
+    #[test]
+    fn the_tips_key_is_saved_at_once() {
+        use nvf_play::settings::{add_setting, Setting, SettingsFile};
+        let dir = std::env::temp_dir().join(format!("nvf-caravan-tips-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new();
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        add_setting(
+            &mut app,
+            Setting { key: "caravan-tips", group: "Test", label: "Caravan tips", note: "", switches: "", get: |_| tips(), set: |_, v| set_tips(v), slider: None },
+        );
+        let was = tips();
+        for on in [!was, was] {
+            switch_tips(app.world_mut());
+            assert_eq!(tips(), on);
+            let text = std::fs::read_to_string(&path).expect("written by the key alone");
+            assert!(text.lines().any(|l| l.trim() == format!("caravan-tips={}", u8::from(on))), "{text}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2632,6 +2673,30 @@ mod pvp_flow {
             assert_eq!(g.turn, OPPONENT);
             rules::choose(&g, OPPONENT, 0.5, &mut ChaCha8Rng::seed_from_u64(1)).expect("a first move")
         }
+    }
+
+    /// GetMenuTargetRef 1083: the opponent from when the menu opens until it closes.
+    #[test]
+    fn the_menu_tells_the_scripts_the_opponent_until_it_closes() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_game::game::MenuPick;
+        let other = FormId(0xFF00_0801);
+        let mut r = Rig::new(true, 0, 100);
+        let w = r.app.world_mut();
+        w.insert_resource(CaravanScreen(None));
+        w.insert_resource(State::new(PlayState::Playing));
+        w.insert_resource(Paused(false));
+        w.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.player.caravan.cards = forms(MINE);
+        w.resource_mut::<PvpWire>().open = Some(PvpOpen { mate: 1, name: "Other".into(), reference: other, leads: true, seed: 7 });
+        let told = |w: &World| w.resource::<ScriptState>().rt.as_ref().unwrap().game.menu_picks(MENU_CARAVAN).target;
+        assert_eq!(told(w), None);
+        w.run_system_once(open_pvp).unwrap();
+        assert!(w.resource::<CaravanScreen>().0.is_some(), "the menu opened");
+        assert_eq!(told(w), Some(MenuPick::Form(other)));
+        w.run_system_once(close).unwrap();
+        // Open again by its code alone: the last opponent is not kept.
+        w.resource_mut::<ScriptState>().rt.as_mut().unwrap().game.open_menu(MENU_CARAVAN);
+        assert_eq!(told(w), None);
     }
 
     #[test]

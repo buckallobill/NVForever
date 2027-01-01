@@ -9,6 +9,9 @@ NVForever's own design: the original has one player [design]. Companion to
    lobby or quitting, a lost connection past the grace time, a kick. Nothing restores the XP
    and level it had when it joined (`GameSnapshot::with_character_of` takes them from the
    game as it is now).
+   [design] A player-applied weapon poison belongs to that character. Copy the live
+   coatings and remaining hits with the inventory, including the removal of spent
+   coatings. Script-applied poisons remain session-only (`weapon_poison.rs`).
 2. **Leave from the lobby screen** [design]. It used to drop the link and leave the guest in a
    copy of the host's world, where a later main menu or quit saved nothing. It now autosaves
    the guest's own game with its character, then loads that save (as the host-ended path
@@ -24,3 +27,11 @@ NVForever's own design: the original has one player [design]. Companion to
    save. A host's quit, single player, and a guest with no game of its own kept go as before. A
    guest that crashes has the save of the last time its game saved (the host's saves reach guests,
    `nvf_coop::progress::SaveForward`).
+5. **Private loot on a return** [design, proposed, #6098]. The guest keeps an optional
+   `engine.extra.guest_loot` map of visits by host in its own save. Each visit lists loose
+   references and, per container, the host day, ceilings on taken forms and the remainder
+   of a fresh roll if needed. A null ceiling protects gear flagged only during the visit.
+   Apply this once after keeping the solo game and hearing that sharing is off. Until
+   the first setting and any replay, defer pickups from this host's tracked sources.
+   Once sharing turns off, new takes are private and earlier requests settle separately.
+   An absent record clears the previous character's history. See `docs/design/coop-save.md` §5.

@@ -58,6 +58,18 @@ pub struct AdditivePose {
     pub ref_time: f32,
 }
 
+/// What a layer leaves to the clips laid over it ([`Animator::give_way`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Under {
+    /// Nothing: priorities alone decide.
+    #[default]
+    Not,
+    /// Every node they drive, whatever the priorities.
+    Outright,
+    /// The nodes they drive at its own priority or a higher one.
+    ByPriority,
+}
+
 /// One clip playing on the skeleton.
 #[derive(Debug, Clone)]
 pub struct Layer {
@@ -79,6 +91,8 @@ pub struct Layer {
     /// (node, track index, priority) for every track that drives a node: a skeleton node,
     /// or an extra node counted on from the skeleton's last ([`Animator::set_extra`]).
     bound: Vec<(u16, u16, i32)>,
+    /// The tracks the layer leaves to those under it ([`Animator::leave_out`]).
+    left_out: Vec<u16>,
     /// Clip time since the clip's start (Loop and Once): seconds × rate × frequency.
     pub time: f32,
     /// The clip's share among the tracks of its priority on a bone; follows `target`
@@ -98,6 +112,8 @@ pub struct Layer {
     /// share of the pose a script left this layer (SetAnimWeight).
     pub script_frequency: Option<f32>,
     pub script_weight: Option<f32>,
+    /// What it gives up to the clips [`Animator::give_way`] names; it keeps its other nodes.
+    pub under: Under,
     seen: bool,
     /// Not asked for at the last [`Animator::end`]: fading out.
     leaving: bool,
@@ -313,6 +329,9 @@ pub struct Animator {
     /// Each node's rotation in the last [`Self::pose`], the side of the sphere this frame's
     /// rotations are blended on (`pose`).
     last_rotations: Vec<Quat>,
+    /// How much of each node the layers marked [`Layer::under`] have given up, 0 to 1
+    /// ([`Self::give_way`]), and the highest priority they gave it up to.
+    given: Vec<(f32, i32)>,
 }
 
 /// Inertialization of loop seams [design: the owner's sixth playtest, 2026-11-14: "the
@@ -466,7 +485,7 @@ impl Animator {
     pub fn new(skel: Arc<PreparedSkeleton>, nodes: Vec<Entity>, accum_root: Option<&str>) -> Animator {
         let held = accum_root.and_then(|r| clip_target(&skel, r)).into_iter().collect();
         let locals = skel.locals.clone();
-        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new() }
+        Animator { skel, nodes, layers: Vec::new(), phase: 0.0, locals, extra: Vec::new(), runtime_extra: Vec::new(), runtime_prev_driven: Vec::new(), runtime_write: Vec::new(), held, rest: Vec::new(), extra_rest: None, scratch: Vec::new(), seams: None, wrapped: false, jumped: false, jump_seam: false, last_dt: 0.0, seamed: false, last_rotations: Vec::new(), given: Vec::new() }
     }
 
     /// Smooth the seams of looping clips: at a wrap the pose carries on and eases onto the
@@ -499,8 +518,7 @@ impl Animator {
         self.rest.retain(|(i, _)| *i < n);
         self.extra_rest = None;
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
     }
 
@@ -526,8 +544,7 @@ impl Animator {
         let keep = self.skel.locals.len() + self.extra.len();
         self.locals.truncate(keep);
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
     }
 
@@ -546,13 +563,16 @@ impl Animator {
         self.phase = old.phase;
         self.layers = old.layers.clone();
         for i in 0..self.layers.len() {
-            let bound = self.bind(&self.layers[i].clip);
-            self.layers[i].bound = bound;
+            self.rebind(i);
         }
         for (name, &i) in &self.skel.by_name {
             if let (Some(&j), Some(l)) = (old.skel.by_name.get(name), self.locals.get_mut(i)) {
                 if let Some(&t) = old.locals.get(j) {
                     *l = t;
+                }
+                if let Some(&g) = old.given.get(j).filter(|g| g.0 > 0.0) {
+                    self.given.resize(self.given.len().max(i + 1), (0.0, 0));
+                    self.given[i] = g;
                 }
             }
         }
@@ -592,6 +612,14 @@ impl Animator {
             .enumerate()
             .flat_map(|(ti, ((name, _), &p))| self.targets(name).into_iter().filter(|b| !self.held.contains(b)).map(move |b| (b as u16, ti as u16, p)))
             .collect()
+    }
+
+    /// Bind layer `i`'s tracks again, to nodes that have changed; what it leaves out stays so.
+    fn rebind(&mut self, i: usize) {
+        let mut bound = self.bind(&self.layers[i].clip);
+        let l = &mut self.layers[i];
+        bound.retain(|(_, track, _)| !l.left_out.contains(track));
+        l.bound = bound;
     }
 
     /// The names of the extra nodes `clip` has a transform track for, a name once for
@@ -702,6 +730,17 @@ impl Animator {
         }
     }
 
+    /// Layer `i` leaves the tracks `which` accepts (by node name and priority) to the layers
+    /// under it, for as long as it plays. Asked at its start: taken from a clip that shows,
+    /// its nodes would jump.
+    pub fn leave_out(&mut self, i: usize, which: impl Fn(&str, i32) -> bool) {
+        if let Some(l) = self.layers.get_mut(i) {
+            l.left_out = l.clip.tracks.iter().zip(&l.clip.priorities).enumerate().filter(|(_, ((name, _), &p))| which(name, p)).map(|(track, _)| track as u16).collect();
+            l.aligned.clear();
+            self.rebind(i);
+        }
+    }
+
     /// Drop every layer of role `tag` at once (no fade).
     pub fn cut(&mut self, tag: u32) {
         self.layers.retain(|l| l.tag != tag);
@@ -723,6 +762,7 @@ impl Animator {
             tag,
             mode,
             bound,
+            left_out: Vec::new(),
             time: 0.0,
             weight,
             target: weight,
@@ -732,6 +772,7 @@ impl Animator {
             rate: 1.0,
             script_frequency: None,
             script_weight: None,
+            under: Under::Not,
             seen: true,
             leaving: false,
             aligned: Vec::new(),
@@ -862,6 +903,30 @@ impl Animator {
         }
     }
 
+    /// The layers marked [`Layer::under`] give up, over [`DEFAULT_FADE`], the nodes that a
+    /// layer `over` accepts drives in full (as each one's [`Under`] says), and take back the
+    /// others: a clip of a few nodes (an arm) leaves the rest of the body to what plays
+    /// under it. A node is given up only once such a layer is all in on it, so the bind
+    /// pose never shows through. Returns how many skeleton nodes `over` drives. Call once a
+    /// frame, also with nothing over them.
+    pub fn give_way(&mut self, dt: f32, over: impl Fn(&Layer) -> bool) -> usize {
+        let step = if dt.is_finite() { dt.max(0.0) / DEFAULT_FADE } else { 0.0 };
+        self.given.resize(self.locals.len().max(self.given.len()), (0.0, 0));
+        let mut driven: Vec<Option<i32>> = vec![None; self.given.len()];
+        for l in self.layers.iter().filter(|l| l.additive.is_none() && l.shown_ease() >= 1.0 && over(l)) {
+            for &(node, _, priority) in &l.bound {
+                if let Some(d) = driven.get_mut(node as usize) {
+                    *d = Some(d.map_or(priority, |p| p.max(priority)));
+                }
+            }
+        }
+        for (g, &d) in self.given.iter_mut().zip(&driven) {
+            g.0 = (g.0 + if d.is_some() { step } else { -step }).clamp(0.0, 1.0);
+            g.1 = d.unwrap_or(g.1);
+        }
+        driven.iter().take(self.skel.locals.len()).flatten().count()
+    }
+
     /// Blend the layers into [`Self::locals`].
     pub fn pose(&mut self) {
         self.blend_layers();
@@ -961,7 +1026,15 @@ impl Animator {
                 continue;
             }
             for (slot, &(bone, track, priority)) in l.bound.iter().enumerate() {
-                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease * script, ease: take_ease, layer: li as u16, track, slot: slot as u16 });
+                let keeps = match (l.under, self.given.get(bone as usize)) {
+                    (Under::Not, _) | (_, None) => 1.0,
+                    (Under::ByPriority, Some(&(_, to))) if priority > to => 1.0,
+                    (_, Some(&(given, _))) => 1.0 - given,
+                };
+                if keeps <= 0.0 {
+                    continue;
+                }
+                self.scratch.push(Contribution { bone, priority: (l.sequence_priority, priority), weight: l.weight * ease * script * keeps, ease: take_ease * keeps, layer: li as u16, track, slot: slot as u16 });
             }
         }
         self.scratch.sort_unstable_by_key(|c| (c.bone, Reverse(c.priority)));
@@ -1271,6 +1344,47 @@ mod tests {
         a.layers.clear();
         a.pose();
         assert_eq!(a.locals[2].translation, Vec3::new(1.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn the_layers_under_a_clip_give_up_its_nodes_and_keep_the_others() {
+        let mut a = animator();
+        let base = clip(&[("A", [10.0, 0.0, 0.0], 30), ("B", [0.0, 10.0, 0.0], 30)], 1.0);
+        let top = clip(&[("A", [20.0, 0.0, 0.0], 5)], 1.0);
+        let i = a.want(&base, 0, 1.0, Mode::Loop, 0.0);
+        a.layers[i].under = Under::Outright;
+        a.want(&top, 1, 1.0, Mode::Loop, 0.0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "by priority alone the base has the node");
+        // Not all in yet: nothing is given up.
+        a.layers[1].ease = 0.5;
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0);
+        a.layers[1].ease = 1.0;
+        assert_eq!(a.give_way(DEFAULT_FADE / 2.0, |l| l.tag == 1), 1);
+        a.pose();
+        assert!((a.locals[2].translation.x - 15.0).abs() < 1e-5, "half given up: {}", a.locals[2].translation.x);
+        a.give_way(DEFAULT_FADE, |l| l.tag == 1);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 20.0, "the clip over it has the node");
+        assert_eq!(a.locals[3].translation.y, 10.0, "a node it does not drive stays the base's");
+        // By priority the base, above it there, keeps the node.
+        a.layers[0].under = Under::ByPriority;
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "its priority is the higher");
+        a.layers[0].under = Under::Outright;
+        a.give_way(DEFAULT_FADE, |_| false);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "taken back");
+        // A clip that leaves the node out does not take it at all.
+        a.leave_out(1, |name, priority| name == "A" && priority < 30);
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0);
+        a.pose();
+        assert_eq!(a.locals[2].translation.x, 10.0, "left to the base");
+        // Also once a model a script attaches part-way binds the clips anew.
+        a.set_runtime_extra(vec![ExtraNode { name: "Pill".into(), entity: Entity::from_raw_u32(9).unwrap(), bind: Transform::IDENTITY }]);
+        assert_eq!(a.give_way(DEFAULT_FADE, |l| l.tag == 1), 0, "still left out");
     }
 
     #[test]

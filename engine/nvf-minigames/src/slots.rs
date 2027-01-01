@@ -47,12 +47,13 @@ pub mod machines;
 pub mod screen;
 pub mod seat;
 
+use nvf_play::casino_speed::CasinoSpeed;
 use crate::coop_tables::slots::{Intent, SlotsNet, Why};
 use crate::coop_tables::Tables;
 use nvf_play::lockpick::Help;
 use nvf_play::pause::{AidTime, Paused};
 use nvf_play::script::ScriptState;
-use nvf_play::sfx::PlaySound;
+use nvf_play::sfx::{PlaySound, RatedSound};
 use nvf_play::sim::SimState;
 use nvf_play::{PlaySet, PlayState};
 use bevy::prelude::*;
@@ -152,7 +153,7 @@ pub enum SpinPhase {
     /// The lever is pulled: the reels will stop at `to` (stops), showing `line` (symbols).
     Started { to: [usize; REELS], line: [u8; REELS] },
     /// The last reel stopped: the line paid `multiple` times the bet (`back` chips handed
-    /// back, 0 on a loss); a win is celebrated for `celebrate` seconds
+    /// back, the bet among them, 0 on a loss); a win is celebrated for `celebrate` seconds
     /// (`fnv_game::slots::celebration`).
     Result { multiple: u32, back: u32, celebrate: f32 },
     /// The menu closed.
@@ -242,6 +243,10 @@ pub struct Session {
     luck: u8,
     /// Whether this spin, if it wins, says "You feel lucky." (casino-luck.md §5).
     lucky: bool,
+    /// Keep the preference for solo play if the session ends mid-spin.
+    local_speed: CasinoSpeed,
+    /// Pace fixed at the pull, through the result and any win sequence.
+    pub speed: CasinoSpeed,
 }
 
 /// What a menu at a machine of a co-op session keeps.
@@ -249,8 +254,7 @@ pub struct Session {
 pub struct Coop {
     /// The machine's name in the session.
     pub id: u32,
-    /// The spins of the host's state played so far; `None` until the host has told this
-    /// player is at the machine.
+    /// The count followed by this menu. A fresh visit waits for the host's zero.
     pub seen: Option<u32>,
     /// When the spin was asked for (menu seconds), while it is waited for.
     pub asked: Option<f32>,
@@ -260,7 +264,7 @@ impl Session {
     /// Where each reel stands, in stops (a fraction while it turns), at `now`.
     pub fn positions(&self, now: f32) -> [f32; REELS] {
         match self.phase {
-            Phase::Spinning { since, from, to } => reel_positions(self.reel.len(), from, to, now - since),
+            Phase::Spinning { since, from, to } => reel_positions(self.reel.len(), from, to, self.speed.clock(now - since)),
             _ => self.stops.map(|s| s as f32),
         }
     }
@@ -282,6 +286,7 @@ impl Session {
     /// The lever pulled to `to` (stops): the reels turn from where they stand; the message
     /// for the machine's drawing and the seat.
     fn begin(&mut self, to: [usize; REELS], now: f32) -> SlotsSpin {
+        self.speed = if self.coop.is_some() { CasinoSpeed::X1 } else { self.local_speed };
         let from = self.stops;
         self.stops = to;
         self.payouts = false;
@@ -525,6 +530,15 @@ pub struct Place<'w> {
     control: Option<ResMut<'w, nvf_play::control::PlayerControl>>,
 }
 
+/// What [`open`] reads besides its menu state: the run's stats, the corner lines, the bindings, the sounds and the tweaks.
+type OpenExtras<'w> = (
+    ResMut<'w, SlotsStats>,
+    Option<ResMut<'w, nvf_play::corner_messages::CornerMessages>>,
+    Res<'w, nvf_play::bindings::Bindings>,
+    MessageWriter<'w, PlaySound>,
+    Option<Res<'w, nvf_play::tweaks::TweakSettings>>,
+);
+
 #[allow(clippy::too_many_arguments)]
 fn open(
     state: Res<State<PlayState>>,
@@ -535,7 +549,7 @@ fn open(
     script: Option<ResMut<ScriptState>>,
     aid: Res<SlotsAid>,
     time: AidTime,
-    (mut stats, mut corner, bindings, mut sounds): (ResMut<SlotsStats>, Option<ResMut<nvf_play::corner_messages::CornerMessages>>, Res<nvf_play::bindings::Bindings>, MessageWriter<PlaySound>),
+    (mut stats, mut corner, bindings, mut sounds, tweaks): OpenExtras,
     play: Option<Res<nvf_play::PlayWorld>>,
     mut waiting: Local<Option<(rules::SlotsRequest, f32)>>,
     mut place: Place,
@@ -645,8 +659,9 @@ fn open(
     let earnings = rt.game.player.casino_earnings.get(&asked.casino).copied().unwrap_or(0);
     rt.game.open_menu(MENU_SLOTS);
     let help = rules::first_help(&mut rt.game).map(|(title, text)| Help::new(&rt.game, title, &text, &bindings));
+    let casino_speed = tweaks.as_deref().map_or_else(CasinoSpeed::default, |t| t.casino_speed);
     info!(
-        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}{}",
+        "slots: open {} ({}): bets {} to {}, {chips} chips carried, earnings {earnings} of {max}, reel stops {:?} ({} a reel), {} symbol pictures, model {}{}, casino speed {}",
         def.name,
         asked.casino,
         limits.min_bet,
@@ -655,7 +670,8 @@ fn open(
         reel.len(),
         def.symbols.len(),
         def.slot_model.as_deref().unwrap_or("(none)"),
-        if help.is_some() { "; help message shown (first use)" } else { "" }
+        if help.is_some() { "; help message shown (first use)" } else { "" },
+        casino_speed.name()
     );
     sounds.write(PlaySound { sound: sounds::ACTIVATE, at: None });
     info!("slots: the machine is {}", machine.map_or_else(|| "none found".to_string(), |m| format!("{:08X}{}", m.0, if asked.machine.is_some() { "" } else { " (the nearest)" })));
@@ -697,6 +713,8 @@ fn open(
         coop,
         luck,
         lucky: false,
+        local_speed: casino_speed,
+        speed: if shared_with { CasinoSpeed::X1 } else { casino_speed },
     });
     next.set(PlayState::Menu);
 }
@@ -788,7 +806,7 @@ fn apply(
     time: AidTime,
     mut stats: ResMut<SlotsStats>,
     mut next: ResMut<NextState<PlayState>>,
-    (mut sounds, mut spin_out): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>),
+    (mut sounds, mut spin_out, mut rated): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>, MessageWriter<RatedSound>),
     mut net: ResMut<SlotsNet>,
 ) {
     let now = time.elapsed_secs();
@@ -811,7 +829,8 @@ fn apply(
             // Exit also while a result shows, a win's sequence too: closing ends it (the
             // camera, the seat and the celebration go with the menu).
             SlotsInput::Exit => {
-                if matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
+                let unpaid = s.coop.is_some() && !net.pending.is_empty();
+                if !unpaid && matches!(s.phase, Phase::Betting | Phase::Paid { .. }) {
                     info!("slots: closed (the player left)");
                     next.set(PlayState::Playing);
                 }
@@ -852,8 +871,8 @@ fn apply(
                 // At a shared machine the host rolls the reels; the bet is taken when its
                 // stops are told (`follow`).
                 if let Some(c) = s.coop.as_mut() {
-                    if c.seen.is_none() {
-                        // The host has not told the machine yet: the next press is the one.
+                    if c.seen.is_none() || !net.pending.is_empty() {
+                        // Wait for the baseline and any rolls already on the way to the reels.
                         continue;
                     }
                     if c.asked.is_none_or(|t| now - t > ASK_AGAIN) {
@@ -879,7 +898,7 @@ fn apply(
                 stats.spins += 1;
                 let names = s.line().map(|x| rules::NAMES[x as usize]);
                 info!("slots: spin: bet {bet}, {} chips left; the reels will stop on {} {} {}", s.chips, names[0], names[1], names[2]);
-                play(sounds::PULL);
+                rated.write(s.speed.sound(sounds::PULL));
             }
         }
     }
@@ -893,12 +912,12 @@ const ASK_AGAIN: f32 = 2.0;
 /// menu (another is at it) or leaves it playing alone (the host has no such casino).
 #[allow(clippy::too_many_arguments)]
 fn follow(
-    net: Res<SlotsNet>,
+    mut net: ResMut<SlotsNet>,
     mut screen: ResMut<SlotsScreen>,
     mut sim: ResMut<SimState>,
     time: AidTime,
     mut stats: ResMut<SlotsStats>,
-    (mut sounds, mut spin_out): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>),
+    (mut rated, mut spin_out): (MessageWriter<RatedSound>, MessageWriter<SlotsSpin>),
     mut corner: Option<ResMut<nvf_play::corner_messages::CornerMessages>>,
     tables: Option<Res<Tables>>,
     mut next: ResMut<NextState<PlayState>>,
@@ -925,21 +944,26 @@ fn follow(
         return;
     }
     let me = tables.as_deref().and_then(|t| t.me).unwrap_or(0);
-    let (Some(v), Some(c)) = (net.view.as_ref(), s.coop.as_mut()) else { return };
-    if v.player != Some(me) {
+    let now = time.elapsed_secs();
+    if s.phase != Phase::Betting || s.held(now) {
         return;
     }
-    let Some(seen) = c.seen else {
-        c.seen = Some(v.spins);
+    let Some(c) = s.coop.as_mut() else { return };
+    // Only hear_own can queue a charge. A snapshot can establish or reset the
+    // counter, but must never stand in for a missing result.
+    let Some(v) = net.pending.pop_front() else {
+        if c.seen != net.counter {
+            c.seen = net.counter;
+            c.asked = None;
+        }
         return;
     };
-    if v.spins <= seen || s.phase != Phase::Betting {
+    if v.player != Some(me) || v.casino != s.casino.0 {
         return;
     }
     c.seen = Some(v.spins);
     c.asked = None;
     let (bet, to) = (v.bet, v.stops.map(|x| x as usize));
-    let now = time.elapsed_secs();
     if bet == 0 || bet > s.chips || to.iter().any(|&t| t >= s.reel.len().max(1)) {
         info!("slots: the host's spin (bet {bet}) is not played: {} chips, {} stops a reel", s.chips, s.reel.len());
         return;
@@ -954,7 +978,7 @@ fn follow(
     stats.spins += 1;
     let names = s.line().map(|x| rules::NAMES[x as usize]);
     info!("slots: the host rolled: bet {bet}, {} chips left; the reels will stop on {} {} {}", s.chips, names[0], names[1], names[2]);
-    sounds.write(PlaySound { sound: sounds::PULL, at: None });
+    rated.write(s.speed.sound(sounds::PULL));
 }
 
 /// The spin's end: the line paid, the earnings counted; the result shown, then the next
@@ -967,7 +991,7 @@ fn step(
     mut sim: ResMut<SimState>,
     script: Option<ResMut<ScriptState>>,
     mut stats: ResMut<SlotsStats>,
-    (mut sounds, mut spin_out): (MessageWriter<PlaySound>, MessageWriter<SlotsSpin>),
+    (mut spin_out, mut rated): (MessageWriter<SlotsSpin>, MessageWriter<RatedSound>),
     mut stopped: Local<(f32, usize)>,
 ) {
     let Some(s) = screen.0.as_mut() else { return };
@@ -977,9 +1001,9 @@ fn step(
         if stopped.0 != since {
             *stopped = (since, 0);
         }
-        while stopped.1 < REELS && now - since >= REEL_STOPS[stopped.1] {
+        while stopped.1 < REELS && s.speed.clock(now - since) >= REEL_STOPS[stopped.1] {
             let i = stopped.1;
-            info!("slots: reel {} stops {:.3}s after the pull (its stop {:.3}s, the pull sound's clunk about {:.3}s)", i + 1, now - since, REEL_STOPS[i], [2.375, 3.315, 4.255][i]);
+            info!("slots: reel {} stops {:.3}s after the pull (its stop {:.3}s, the pull sound's clunk about {:.3}s, at {})", i + 1, now - since, s.speed.scale(REEL_STOPS[i]), s.speed.scale([2.375, 3.315, 4.255][i]), s.speed.name());
             stopped.1 += 1;
         }
     }
@@ -992,18 +1016,20 @@ fn step(
         info!("slots: spins open again (the win's sequence is over)");
     }
     match s.phase {
-        Phase::Spinning { since, .. } if now - since >= REEL_CLIP_END => {
+        Phase::Spinning { since, .. } if s.speed.clock(now - since) >= REEL_CLIP_END => {
             let line = s.line();
             let multiple = rules::multiple(line);
-            let back = s.bet * multiple;
-            let net = back as i64 - s.bet as i64;
+            // The win comes on top of the bet, which was taken as the reels began to turn
+            // (slots.md §3).
+            let (prize, net) = (s.bet * multiple, rules::net(s.bet, multiple));
+            let back = if prize > 0 { s.bet + prize } else { 0 };
             if back > 0 {
                 if let Err(e) = sim.world.add_item(FormId::PLAYER_REF, s.chip, back as i32) {
                     warn!("slots: winnings of {back} chips not given: {e:?}");
                 }
                 stats.wins += 1;
             }
-            sounds.write(PlaySound { sound: win_sound(multiple), at: None });
+            rated.write(s.speed.sound(win_sound(multiple)));
             s.chips = carried(&sim, s.chip);
             if net >= 0 {
                 stats.won += net as u64;
@@ -1022,7 +1048,7 @@ fn step(
             info!("slots: the result sound {:08X} plays {:.3}s after the pull", win_sound(multiple).0, now - since);
             let names = line.map(|x| rules::NAMES[x as usize]);
             let won = match rules::win_name(line) {
-                Some(w) => format!("{w} pays {multiple} x {} = {back} chips", s.bet),
+                Some(w) => format!("{w} pays {multiple} x {} = {prize} chips", s.bet),
                 None => "nothing".to_string(),
             };
             info!(
@@ -1041,24 +1067,26 @@ fn step(
                 Some(w) => {
                     // A shared machine's reels don't know the player's Luck (casino-luck.md §5).
                     let feel = (s.lucky && s.coop.is_none()).then_some(casino::Feel::Lucky);
-                    casino::with_feel(feel, trf("{win}: you win {back} chips.", &[("win", &tr(w)), ("back", &back)]))
+                    casino::with_feel(feel, trf("{win}: you win {back} chips.", &[("win", &tr(w)), ("back", &prize)]))
                 }
                 None => trf("You lose {n} chips.", &[("n", &s.bet)]),
             };
             s.status = Some(if s.banned { trf("{result} You have been banned from {casino}.", &[("result", &result), ("casino", &s.casino_name)]) } else { result });
             // A win: its celebration, as long as the prize is big; the result
             // stays up at least as long.
-            let party = rules::celebration(multiple);
+            let party_raw = rules::celebration(multiple);
+            let party = s.speed.scale(party_raw);
             if party > 0.0 {
                 s.celebrating = Some(now + party);
                 info!("slots seat: celebration {party:.2}s ({multiple} x)");
-                s.win_hold = Some(now + win_hold(party));
-                info!("slots: the next spin waits {:.1}s for the win's sequence", win_hold(party));
+                let hold = s.speed.scale(win_hold(party_raw));
+                s.win_hold = Some(now + hold);
+                info!("slots: the next spin waits {hold:.1}s for the win's sequence");
             }
             spin_out.write(SlotsSpin { machine: s.machine, phase: SpinPhase::Result { multiple, back, celebrate: party } });
             // The bet and Exit come back after the result's own time; a win holds only the
             // next spin ([`win_hold`]). Banned, the menu closes after the celebration.
-            let shown = if s.banned { RESULT_SECONDS.max(party + CELEBRATION_MARGIN) } else { RESULT_SECONDS };
+            let shown = s.speed.scale(if s.banned { RESULT_SECONDS.max(party_raw + CELEBRATION_MARGIN) } else { RESULT_SECONDS });
             s.phase = Phase::Paid { until: now + shown };
         }
         Phase::Paid { until } if now >= until => {
@@ -1143,7 +1171,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<SlotsStats>) {
 }
 
 /// [design, #2403] Synthetic logical/ineffective states for detector regressions.
-#[cfg(feature = "report-test-support")]
+#[cfg(any(test, feature = "report-test-support"))]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> SlotsScreen {
     SlotsScreen(Some(Session {
@@ -1174,12 +1202,171 @@ pub fn report_progress_fixture(step: usize) -> SlotsScreen {
         celebrating: None,
         win_hold: None,
         spins: 0,
+        local_speed: CasinoSpeed::default(),
+        speed: CasinoSpeed::default(),
     }))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_replayed_count_cannot_hide_the_new_seats_first_spin() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: None, asked: None });
+        let tables = Tables { on: true, me: Some(1), ..Default::default() };
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>().init_resource::<NextState<PlayState>>()
+            .init_resource::<SlotsStats>().init_resource::<SlotsNet>().insert_resource(screen).insert_resource(tables)
+            .insert_resource(sim).add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow).chain());
+        app.world_mut().resource_mut::<SlotsNet>().arrive(42, 42, 1, 10);
+        for (spins, bet) in [(7, 5), (0, 0), (1, 5), (1, 5)] {
+            if spins == 0 {
+                app.world_mut().resource_mut::<SlotsNet>().ask(Intent::Spin { bet: 5, chips: 100 });
+            }
+            let v = View { casino: 42, player: Some(1), spins, stops: [1; REELS], bet };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (1, 95));
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_delayed_roll_cannot_spend_the_next_visits_bet() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        let s = screen.0.as_mut().unwrap();
+        s.coop = Some(Coop { id: 42, seen: None, asked: None });
+        s.bet = 5;
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().init_resource::<SlotsNet>()
+            .insert_resource(screen).insert_resource(sim).insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<SlotsInput>().add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>()
+            .add_systems(PreUpdate, apply).add_systems(Update, (pump, follow, step).chain());
+        let hear = |app: &mut App, spins, stops| {
+            let v = View { casino: 42, player: Some(1), spins, stops, bet: if spins == 0 { 0 } else { 5 } };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        };
+
+        // A watcher replay and the previous pull's answer reach the reopened menu in order.
+        app.world_mut().resource_mut::<SlotsNet>().arrive(42, 42, 1, 10);
+        hear(&mut app, 7, [0; REELS]);
+        app.world_mut().resource_mut::<Tables>().actions_out.clear();
+        app.world_mut().write_message(SlotsInput::Spin);
+        hear(&mut app, 8, [0, 1, 0]);
+        assert!(app.world().resource::<Tables>().actions_out.is_empty());
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+
+        hear(&mut app, 0, [0; REELS]);
+        app.world_mut().write_message(SlotsInput::Spin);
+        app.update();
+        hear(&mut app, 1, [1; REELS]);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(REEL_CLIP_END + 0.1));
+        app.update();
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.line()), (1, [1; REELS]));
+        // A win gives the bet back with the prize on top.
+        assert_eq!(s.chips, 95 + 5 + 5 * rules::multiple([1; REELS]));
+        assert_eq!(app.world().resource::<SlotsStats>().wins, 1);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_new_counter_and_two_rolls_in_one_update_pay_both_lines_once() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: Some(7), asked: None });
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        for bet in [5, 10] {
+            net.ask(Intent::Spin { bet, chips: 100 });
+        }
+        let mut tables = Tables { on: true, me: Some(1), ..Default::default() };
+        for (spins, bet) in [(0, 0), (1, 5), (1, 5), (2, 10)] {
+            let v = View { casino: 42, player: Some(1), spins, stops: [0, 1, 0], bet };
+            tables.actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+        }
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().insert_resource(net)
+            .insert_resource(screen).insert_resource(tables).insert_resource(sim)
+            .add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow, step).chain());
+        for dt in [0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1, REEL_CLIP_END + 0.1, RESULT_SECONDS + 0.1, 0.1] {
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(dt));
+            app.update();
+        }
+        let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+        assert_eq!((s.spins, s.chips), (2, 85));
+        assert_eq!(app.world().resource::<SlotsStats>().lost, 15);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn a_queued_roll_waits_for_the_win_camera_and_blocks_an_extra_pull() {
+        use crate::coop_tables::slots::View;
+        let mut screen = report_progress_fixture(0);
+        let s = screen.0.as_mut().unwrap();
+        s.coop = Some(Coop { id: 42, seen: Some(1), asked: None });
+        s.win_hold = Some(3.0);
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        net.out.clear();
+        net.pending.push_back(View { casino: 42, player: Some(1), spins: 2, stops: [0, 1, 0], bet: 5 });
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<nvf_play::pause::PlayClock>().init_resource::<NextState<PlayState>>()
+            .init_resource::<SlotsStats>().insert_resource(net).insert_resource(screen).insert_resource(sim)
+            .insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<SlotsInput>().add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>()
+            .add_systems(PreUpdate, apply).add_systems(Update, follow);
+        app.update();
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+        assert_eq!(app.world().resource::<SlotsNet>().pending.len(), 1);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(3));
+        app.world_mut().write_message(SlotsInput::Spin);
+        app.update();
+        assert!(app.world().resource::<SlotsNet>().out.is_empty());
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 95);
+    }
+
+    #[cfg(feature = "report-test-support")]
+    #[test]
+    fn an_unrequested_view_never_spends_chips() {
+        use crate::coop_tables::{game, slots::{pump, Tell, View}};
+        let mut screen = report_progress_fixture(0);
+        screen.0.as_mut().unwrap().coop = Some(Coop { id: 42, seen: None, asked: None });
+        let mut net = SlotsNet::default();
+        net.arrive(42, 42, 1, 10);
+        let mut sim = nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(43)], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, FormId(43), 100).unwrap();
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<Time<Real>>().init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<NextState<PlayState>>().init_resource::<SlotsStats>().insert_resource(net)
+            .insert_resource(screen).insert_resource(sim).insert_resource(Tables { on: true, me: Some(1), ..Default::default() })
+            .add_message::<PlaySound>().add_message::<RatedSound>().add_message::<SlotsSpin>().add_systems(Update, (pump, follow).chain());
+        for (spins, bet) in [(0, 0), (1, 5)] {
+            let v = View { casino: 42, player: Some(1), spins, stops: [0, 1, 0], bet };
+            app.world_mut().resource_mut::<Tables>().actions_in.push((0, 42, game::SLOTS, Tell::State(v).encode().unwrap()));
+            app.update();
+        }
+        app.update();
+        assert_eq!(carried(app.world().resource::<SimState>(), FormId(43)), 100);
+        assert_eq!(app.world().resource::<SlotsStats>().spins, 0);
+    }
 
     #[test]
     fn the_aid_reads_its_steps() {
@@ -1196,6 +1383,87 @@ mod tests {
         assert!(parse_aid("1:reels:8-1-1").is_err());
         assert!(parse_aid("1:reels:1-1").is_err());
         assert!(parse_aid("1:pull").is_err());
+    }
+
+    /// A spin from the stops 0 begun at 0 on a reel of one symbol, at `speed`, the screen
+    /// stepped once at `until` seconds.
+    fn spun(speed: CasinoSpeed, until: f32) -> SlotsScreen {
+        spun_sounds(speed, until).0
+    }
+
+    /// A menu open at `speed` in `phase`, a bet of 2 set, no system yet.
+    fn slots_app(speed: CasinoSpeed, phase: Phase) -> App {
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .init_resource::<nvf_play::pause::PlayClock>()
+            .init_resource::<SlotsStats>()
+            .init_resource::<NextState<PlayState>>()
+            .insert_resource(nvf_play::sim::test_world::sim(vec![nvf_play::sim::test_world::item_base(0x300)], Vec::new()))
+            .insert_resource(SlotsScreen(Some(Session {
+                casino: FormId(42),
+                machine: None,
+                stance: None,
+                celebrating: None,
+                win_hold: None,
+                spins: 1,
+                casino_name: String::new(),
+                chip: FormId(0x300),
+                symbols: vec![],
+                reel: vec![3; 14],
+                max_winnings: 0,
+                limits: Limits::new(1, 10),
+                bet: 2,
+                stops: [0; REELS],
+                phase,
+                chips: 100,
+                earnings: 0,
+                status: None,
+                help: None,
+                payouts: false,
+                banned: false,
+                forced: None,
+                increases: 0,
+                rng: ChaCha8Rng::seed_from_u64(1),
+                coop: None,
+                luck: 5,
+                lucky: false,
+                local_speed: speed,
+                speed,
+            })))
+            .add_message::<PlaySound>()
+            .add_message::<RatedSound>()
+            .add_message::<SlotsSpin>();
+        app
+    }
+
+    /// As `spun`, with the sounds the step asked for.
+    fn spun_sounds(speed: CasinoSpeed, until: f32) -> (SlotsScreen, Vec<RatedSound>) {
+        let mut app = slots_app(speed, Phase::Spinning { since: 0.0, from: [0; REELS], to: [0; REELS] });
+        app.add_systems(Update, step);
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs_f32(until));
+        app.update();
+        let sounds = app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>().drain().collect();
+        (std::mem::take(app.world_mut().resource_mut::<SlotsScreen>().into_inner()), sounds)
+    }
+
+    #[test]
+    fn casino_speed_runs_the_reels_and_the_result_sooner_with_the_same_line() {
+        // 1.6 s in: the original's reels (4.37 s) still turn, at 3x (1.46 s) they have stopped.
+        let slow = spun(CasinoSpeed::X1, 1.6).0.unwrap();
+        let fast = spun(CasinoSpeed::X3, 1.6).0.unwrap();
+        assert!(matches!(slow.phase, Phase::Spinning { .. }));
+        let Phase::Paid { until } = fast.phase else { panic!("the fast spin is paid by 1.6 s") };
+        // The result stays a third as long as the original's 2 s, a win's sequence too.
+        assert!((until - (1.6 + CasinoSpeed::X3.scale(RESULT_SECONDS))).abs() < 1e-4, "until {until}");
+        if let Some(hold) = fast.win_hold {
+            assert!((hold - 1.6 - CasinoSpeed::X3.scale(win_hold(rules::celebration(rules::multiple(fast.line()))))).abs() < 1e-4);
+        }
+        // The line and its pay are the spin's own at any speed.
+        let done = spun(CasinoSpeed::X1, 5.0).0.unwrap();
+        assert_eq!((done.line(), done.chips, done.status), (fast.line(), fast.chips, fast.status));
+        // A reel's place at an instant is the original's at the sped-up clock.
+        let turning = spun(CasinoSpeed::X3, 0.5).0.unwrap();
+        assert_eq!(turning.positions(1.0), reel_positions(14, [0; REELS], [0; REELS], 3.0));
     }
 
     #[test]
@@ -1235,6 +1503,112 @@ mod tests {
     }
 
     #[test]
+    fn the_result_sound_plays_when_the_scaled_reels_have_stopped_at_the_speeds_rate() {
+        for speed in CasinoSpeed::ALL {
+            let end = speed.scale(REEL_CLIP_END);
+            let (_, before) = spun_sounds(speed, end - 0.05);
+            let (screen, after) = spun_sounds(speed, end + 0.05);
+            assert!(before.is_empty(), "{speed:?}: not before the scaled end ({end} s)");
+            assert_eq!(after.len(), 1, "{speed:?}");
+            let multiple = rules::multiple(screen.0.unwrap().line());
+            assert_eq!((after[0].sound, after[0].rate), (win_sound(multiple), speed.factor()), "{speed:?}");
+        }
+    }
+
+    #[test]
+    fn the_pull_sounds_clunks_stay_on_the_scaled_reel_stops() {
+        // The pull sound starts with the spin at the speed's rate, so a clunk of the original at
+        // `c` s sounds at `c / speed`: where the reel stopping at `stop` s is at `stop / speed`.
+        for speed in CasinoSpeed::ALL {
+            for (stop, clunk) in REEL_STOPS.iter().zip([2.375_f32, 3.315, 4.255]) {
+                let (heard, seen) = (speed.scale(clunk), speed.scale(*stop));
+                assert!((heard - seen).abs() < 0.05 / speed.factor(), "{speed:?}: {heard} vs {seen}");
+            }
+            // Pressing Spin asks for it as the reels set off.
+            let mut app = slots_app(speed, Phase::Betting);
+            app.add_message::<SlotsInput>().init_resource::<SlotsNet>().add_systems(Update, apply);
+            app.world_mut().resource_mut::<SimState>().world.add_item(FormId::PLAYER_REF, FormId(0x300), 100).unwrap();
+            app.world_mut().write_message(SlotsInput::Spin);
+            app.update();
+            assert!(matches!(app.world().resource::<SlotsScreen>().0.as_ref().unwrap().phase, Phase::Spinning { .. }));
+            let heard: Vec<RatedSound> = app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>().drain().collect();
+            assert_eq!(heard.iter().map(|s| (s.sound, s.rate)).collect::<Vec<_>>(), [(sounds::PULL, speed.factor())]);
+        }
+    }
+
+    /// At a machine of a session at `speed`: Spin pressed at once, then once more as soon as
+    /// this screen takes a spin. When the host rolled each, when this screen had the first
+    /// paid and could spin again, the chips after it, the pull sounds' rates.
+    fn shared_run(speed: CasinoSpeed) -> ([f32; 2], f32, f32, u32, Vec<f32>) {
+        const T: u32 = 0x2222;
+        let mut app = slots_app(speed, Phase::Betting);
+        let mut net = SlotsNet::default();
+        net.arrive(T, 42, 1, 10);
+        // The host is told of the arrival below, with a reel no casino record gives.
+        net.out.clear();
+        net.force = Some([0, 1, 2]);
+        assert_eq!(net.host.handle(0.0, 0, T, &Intent::Arrive { casino: 42, min: 1, max: 10 }, &|_| Some((0..14).map(|i| (i % 7) as u8).collect()), None), None);
+        {
+            let mut screen = app.world_mut().resource_mut::<SlotsScreen>();
+            let s = screen.0.as_mut().unwrap();
+            // A line of three different symbols: nothing won, no win's sequence to wait for.
+            s.reel = (0..14).map(|i| (i % 7) as u8).collect();
+            s.coop = Some(Coop { id: T, seen: None, asked: None });
+        }
+        app.world_mut().resource_mut::<SimState>().world.add_item(FormId::PLAYER_REF, FormId(0x300), 100).unwrap();
+        app.init_resource::<Time<Real>>()
+            .insert_resource(Tables { on: true, me: Some(0), host: true, names: [(0, "Host".to_string())].into(), ..Default::default() })
+            .insert_resource(net)
+            .add_message::<SlotsInput>()
+            .add_systems(Update, (apply, crate::coop_tables::slots::pump, follow, step).chain());
+        let dt = std::time::Duration::from_millis(50);
+        let (mut rolled, mut paid, mut ready, mut chips, mut rates) = ([0.0; 2], 0.0, 0.0, 0, Vec::new());
+        for frame in 0..400 {
+            app.world_mut().resource_mut::<Time>().advance_by(dt);
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(dt);
+            if frame == 5 {
+                app.world_mut().write_message(SlotsInput::Spin);
+            }
+            app.update();
+            let now = app.world().resource::<Time>().elapsed_secs();
+            rates.extend(app.world_mut().resource_mut::<bevy::ecs::message::Messages<RatedSound>>().drain().filter(|s| s.sound == sounds::PULL).map(|s| s.rate));
+            let spins = app.world().resource::<SlotsNet>().host.view(T).expect("the machine").spins;
+            for (n, at) in rolled.iter_mut().enumerate() {
+                if *at == 0.0 && spins as usize > n {
+                    *at = now;
+                }
+            }
+            let s = app.world().resource::<SlotsScreen>().0.as_ref().unwrap();
+            let (phase, held) = (s.phase, s.chips);
+            if paid == 0.0 && matches!(phase, Phase::Paid { .. }) {
+                (paid, chips) = (now, held);
+            }
+            if paid > 0.0 && ready == 0.0 && phase == Phase::Betting {
+                ready = now;
+                app.world_mut().write_message(SlotsInput::Spin);
+            }
+            if spins == 2 {
+                break;
+            }
+        }
+        (rolled, paid, ready, chips, rates)
+    }
+
+    #[test]
+    fn shared_spins_follow_the_host_at_every_casino_speed() {
+        for speed in CasinoSpeed::ALL {
+            let (rolled, paid, ready, chips, rates) = shared_run(speed);
+            assert!(rolled[0] > 0.0 && (paid - rolled[0] - REEL_CLIP_END).abs() < 0.16, "{speed:?}: the reels at the host's pace: {rolled:?}, {paid}");
+            assert_eq!(chips, 98, "{speed:?}: the bet and the pay are the host's spin's");
+            // One press is enough at any speed, and the host's pace holds at every one.
+            assert!(rolled[1] > 0.0, "{speed:?}: the second spin is rolled");
+            assert!((ready - paid - RESULT_SECONDS).abs() < 0.16, "{speed:?}: {ready}, {paid}");
+            assert!(rolled[1] - rolled[0] >= crate::coop_tables::slots::SPIN_GAP && rolled[1] - ready < 0.21, "{speed:?}: {rolled:?}, ready {ready}");
+            assert_eq!(rates, [1.0; 2], "{speed:?}");
+        }
+    }
+
+    #[test]
     fn reels_turn_evenly_then_bounce_on_the_stop() {
         let (from, to) = ([0, 0, 0], [0, 0, 0]);
         let at = |t: f32| reel_positions(14, from, to, t);
@@ -1254,7 +1628,7 @@ mod tests {
 
     #[test]
     fn a_win_holds_the_next_spin_through_its_sequence() {
-        // The zoom out, the celebration (3 s at 160 x, 0.8 s at 2 x) and the way back in.
+        // The zoom out, the celebration (3 s at 100 x, 0.8 s at 2 x) and the way back in.
         assert!((win_hold(3.0) - 5.6).abs() < 1e-5);
         assert!((win_hold(fnv_game::slots::celebration(2)) - 3.4).abs() < 1e-5);
         assert_eq!(win_hold(0.0), WIN_CAMERA_OUT + WIN_CAMERA_BACK);

@@ -176,10 +176,11 @@ fn the_sky() {
     // Not a climate: nothing.
     q(&mut g, "ForceClimate TestStatic");
     assert_eq!(g.script_climate(), Some(FormId(CLMT2)));
-    // Indoors the set climate does not follow.
+    // Indoors no script climate reaches the drawn sky, but the sky keeps the set one for
+    // GetCurrentClimate (`sky_climate`).
     g.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(ROOM));
     g.player_entered(Some(FormId(ROOM)));
-    assert_eq!((g.script_climate(), n(&mut g, "GetCurrentClimate")), (None, 0.0));
+    assert_eq!((g.script_climate(), n(&mut g, "GetCurrentClimate")), (None, f64::from(CLMT2)));
 
     // The wind: -1 radian in degrees [observed: jip12 wind], then a script's read back
     // as given [observed: jip12 setwind], the engine's angle from +x.

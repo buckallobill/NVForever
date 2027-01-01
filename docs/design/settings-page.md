@@ -236,6 +236,7 @@ matching `KNOWN` in `engine/nvf-play/src/settings_layout.rs` and the per-row ent
 `settings_layout.rs::the_table_names_each_key_once_in_one_of_the_tabs`). The default-off
 `child-world-door-handoff` switch (#4286) is on Debug since #9746.
 The default-off `menu-list-virtualization` row is included in `KNOWN` and shown under Tweaks › Menus › Pip-Boy Items.
+The default-off `native-mcm` row is included in `KNOWN`, shown under Display › Interface in both the pause menu and the launcher, persisted as `[UI] NativeMCM` (preserving existing INI files), and takes effect at the next start.
 Beyond the #1953
 table above, added rows include #1966's `quality`, the overhaul's `menu-font` (#1966's `enhanced` is gone),
 #2014's nine `fps-counter-*` rows, #2242's `fps-counter-upscaling`, #5092's `fps-counter-version` (after it, not greyed: the text overlay follows it too), #2317's
@@ -536,6 +537,14 @@ its values are none of the named colours (an INI's, a test aid's). `hud-colour=C
 the INI keeps the choice; the six channel keys keep the values; there is no new key.
 Defaults loads the start's text (`Amber`) and so leaves Custom. A hidden slider keeps its
 key: the INI and a test aid (`pipboy-red=0.2`) set it as before.
+
+The pause screen's picture follows the HUD's colour too (#7674, `pause::screen_tint`). It is
+not pure amber: its mean colour in linear light is 1 : 0.62 : 0.30, where amber (255, 182, 66)
+is 1 : 0.47 : 0.05 [observed: `textures\interface\pause\pausescreen01.dds` of the
+installed game, 2026-12-31, all texels of the largest level decoded and averaged by a Python
+script of our own]. Read as amber over grey that is 71 % amber by its green and 74 % by its
+blue, so the tint takes it as 72 % and swaps only that part for the HUD's colour [design]:
+a strong HUD colour leaves some of the grey, a pale one gives a pale picture, not a purple one.
 
 ## 6. The search (#1953 point 5; always shown, #6625)
 

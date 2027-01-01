@@ -320,16 +320,16 @@ fn normal_workbench_real_quantity_step_confirm_and_cancel_preserve_original_effe
         let Guard::Workbench {view,..}=guard(&app)else{panic!("workbench")};assert_eq!(view.selected,1);
         assert_eq!(quantity(&app),None,"another-row End selects without opening quantity or making anything");
         row(&mut app,10,1);
-        assert_eq!(quantity(&app),Some((1,6)),"original consumer always opens at one");
+        assert_eq!(quantity(&app),Some((6,6)),"original consumer opens at the most that can be made");
         assert_eq!(count(&app,PLAYER,INPUT),12);assert_eq!(count(&app,PLAYER,OUTPUT),0);
-        tap(&mut app,11,|a|a==Action::Amount(Command::AmountStep(1)));assert_eq!(quantity(&app),Some((2,6)));
+        tap(&mut app,11,|a|a==Action::Amount(Command::AmountStep(-1)));assert_eq!(quantity(&app),Some((5,6)));
         // No extra settle frame between amount change and the next real raw Start.
         let p=hit_point(&mut app,|a|a==Action::Amount(Command::AmountOk));
         edge(&mut app,12,TouchPhase::Started,p);app.update();edge(&mut app,12,TouchPhase::Ended,p);edge(&mut app,12,TouchPhase::Ended,p);app.update();
-        assert_eq!(count(&app,PLAYER,INPUT),8);assert_eq!(count(&app,PLAYER,OUTPUT),2);assert_eq!(quantity(&app),None);
-        app.update();row(&mut app,13,1);assert_eq!(quantity(&app),Some((1,4)));
+        assert_eq!(count(&app,PLAYER,INPUT),2);assert_eq!(count(&app,PLAYER,OUTPUT),5);assert_eq!(quantity(&app),None);
+        app.update();row(&mut app,13,1);assert_eq!(quantity(&app),Some((1,1)));
         tap(&mut app,14,|a|a==Action::Amount(Command::AmountCancel));assert_eq!(quantity(&app),None);
-        assert_eq!(count(&app,PLAYER,INPUT),8);assert_eq!(count(&app,PLAYER,OUTPUT),2);
+        assert_eq!(count(&app,PLAYER,INPUT),2);assert_eq!(count(&app,PLAYER,OUTPUT),5);
     }
 }
 #[test]
@@ -348,7 +348,7 @@ fn normal_services_registered_size_roundtrip_cancels_but_same_effective_value_pr
         let p=hit_point(&mut app,|a|a==Action::Row(0));edge(&mut app,21,TouchPhase::Started,p);app.update();
         assert_eq!(crate::settings::set_slider(app.world_mut(),index,default_part),Some(default_part));
         edge(&mut app,21,TouchPhase::Ended,p);app.update();app.update();
-        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((1,6)))}
+        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((6,6)))}
     }}
 }
 
@@ -417,7 +417,7 @@ fn normal_services_late_message_or_actual_creator_after_dispatch_refuses_and_fre
         crate::creator::synchronize_for_map_control(app.world_mut());
         assert!(!app.world().resource::<crate::creator::CreatorMenu>().is_open());app.update();
         row(&mut app,41,0);
-        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((1,6)))}
+        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((6,6)))}
     }}}
 }
 #[test]
@@ -441,7 +441,7 @@ fn normal_services_saved_off_on_cancel_secondary_and_foreign_window_tails_need_f
         }
         assert_eq!(count(&app,VENDOR,CAPS),0);if kind==Kind::Workbench{assert_eq!(quantity(&app),None);}
         app.update();row(&mut app,54,0);
-        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((1,6)))}
+        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((6,6)))}
     }}
 }
 fn actual_rect(world:&World,e:Entity)->Rect {
@@ -531,7 +531,7 @@ fn normal_workbench_original_physical_navigation_follows_last_row_in_measured_na
         assert_eq!(count(&app,PLAYER,INPUT),12);assert_eq!(count(&app,PLAYER,OUTPUT),0);
         physical_key(&mut app,KeyCode::Enter,bevy::input::keyboard::Key::Enter,true);
         physical_key(&mut app,KeyCode::Enter,bevy::input::keyboard::Key::Enter,false);
-        assert_eq!(quantity(&app),Some((1,6)),"physical confirmation retains original quantity defaults");
+        assert_eq!(quantity(&app),Some((6,6)),"physical confirmation retains original quantity defaults");
         physical_key(&mut app,KeyCode::Escape,bevy::input::keyboard::Key::Escape,true);
         physical_key(&mut app,KeyCode::Escape,bevy::input::keyboard::Key::Escape,false);
         assert_eq!(quantity(&app),None);assert_eq!(count(&app,PLAYER,INPUT),12);assert_eq!(count(&app,PLAYER,OUTPUT),0);
@@ -555,7 +555,7 @@ fn normal_services_native_entry_waits_for_original_writer_publication_then_accep
         assert_eq!(count(&app,VENDOR,CAPS),0);assert_eq!(count(&app,PLAYER,OUTPUT),0);
         if kind==Kind::Workbench{assert_eq!(quantity(&app),None);}
         row(&mut app,61,0);
-        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((1,6)))}
+        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((6,6)))}
     }
 }
 
@@ -563,16 +563,16 @@ fn normal_services_native_entry_waits_for_original_writer_publication_then_accep
 fn normal_workbench_late_ingredient_loss_refuses_confirm_then_fresh_real_stock_recovers() {
     let _units=crate::interface::units_at(1.0);
     for native in [false,true] {
-        let mut app=scene(Kind::Workbench,native);row(&mut app,70,0);assert_eq!(quantity(&app),Some((1,6)));
+        let mut app=scene(Kind::Workbench,native);row(&mut app,70,0);assert_eq!(quantity(&app),Some((6,6)));
         let p=hit_point(&mut app,|a|a==Action::Amount(Command::AmountOk));
         edge(&mut app,71,TouchPhase::Started,p);app.update();
         assert_eq!(app.world_mut().resource_mut::<SimState>().world.inventory_mut(PLAYER).unwrap().remove(INPUT,12),12);
         edge(&mut app,71,TouchPhase::Ended,p);app.update();
         assert_eq!(count(&app,PLAYER,INPUT),0);assert_eq!(count(&app,PLAYER,OUTPUT),0);
-        assert_eq!(quantity(&app),Some((1,6)),"stale proposal did not reach make or dismiss the original prompt");
+        assert_eq!(quantity(&app),Some((6,6)),"stale proposal did not reach make or dismiss the original prompt");
         app.world_mut().resource_mut::<SimState>().world.add_item(PLAYER,INPUT,12).unwrap();app.update();
         tap(&mut app,72,|a|a==Action::Amount(Command::AmountOk));
-        assert_eq!(count(&app,PLAYER,INPUT),10);assert_eq!(count(&app,PLAYER,OUTPUT),1);assert_eq!(quantity(&app),None);
+        assert_eq!(count(&app,PLAYER,INPUT),0);assert_eq!(count(&app,PLAYER,OUTPUT),6);assert_eq!(quantity(&app),None);
     }
 }
 #[test]
@@ -591,7 +591,7 @@ fn normal_services_bounded_secondary_overflow_retains_release_mask_then_real_neu
         app.update();assert!(app.world().resource::<NormalServices>().overflow.is_none());
         assert!(app.world().resource::<NormalServices>().retired.is_empty(),"only actual no-held/no-release neutral clears quarantine");
         row(&mut app,150,0);
-        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((1,6)))}
+        match kind {Kind::Vendor=>assert!(count(&app,VENDOR,CAPS)>0),Kind::Workbench=>assert_eq!(quantity(&app),Some((6,6)))}
     }
 }
 

@@ -173,6 +173,9 @@ cached host RAM, then device-local host-visible fallback) and try candidates in
 order so staging uploads avoid draining device-local BAR VRAM while preserving
 fallback across eligible memory types.
 
+Source: crates.io `gpu-allocator` 0.28.0, archive SHA-256
+`51255ea7cfaadb6c5f1528d43e92a82acb2b96c43365989a28b2d44ee38f8795`.
+
 ## bevy_core_pipeline 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 HDR output (docs/design/hdr-output.md). Changes, marked `NVForever HDR output`:
@@ -329,6 +332,9 @@ auto-exposure buffer or `ViewTarget` (covered by
 per-mip `TextureView`s (`BloomTexture::view`) and both ping-pong first-downsample bind
 groups, cleans up bloom components when `Bloom` or the viewport is removed, and guards
 uniform-buffer lookups without panicking.
+
+Source: crates.io `bevy_post_process` 0.20.1, archive SHA-256
+`16a897d6318ed562de228d026b4c4f384c7430fff027c2b4d35367bdad0151ec`.
 
 ## bevy_pbr 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -1301,6 +1307,20 @@ storage capacities (`storage_buffer_capacity`), and `src/cluster/gpu.rs` uses
 `StoreOp::Store` on desktop GPUs for the tiny dummy cluster color attachment (keeping
 `StoreOp::Discard` on Android) so `wgpu_core`'s encoder `discards` list stays empty.
 
+### Eye-relative vertices (#5055, #8388)
+
+Marked `NVForever eye-relative`, in `src/render/{mesh,mesh_functions,skinning,view_transformations}.wesl`
+and `src/prepass/prepass.wesl`. With the vertex shader def `NVF_EYE_RELATIVE`, which only
+nvf-assets' `first_person_depth` sets (the player's arms, held weapon and Pip-Boy in a
+perspective view's main pass and prepass), a vertex's place is taken from the view's eye: the eye
+is subtracted from the translation of the shape's matrix, or of each joint before the skin's
+weights, and the clip position is `clip_from_view * (rotation of view_from_world * place)`.
+Upstream adds and multiplies world coordinates instead; at 80,000 units one f32 step is 0.008
+units, about half a pixel to a whole one on a shape 10 units from the eye, so such a shape jumped as
+the eye moved. `world_position` is the eye plus that place. The previous frame's place (motion
+vectors) is as upstream's. Without the def the shaders are upstream's. nvf-shader-tests
+`depth_invariance.rs` compiles both forms.
+
 ### Light loop hooks in `src/render/pbr_functions.wesl` (#6219)
 
 nvforever's light loop is written in this file, each part under `@if` with a run-wide
@@ -1352,6 +1372,9 @@ nvforever's `graphics.rs` `ShadowFarFade` (the moon's one cascade):
   upstream blends a cascade into the next, instead of ending in a hard edge at the far
   bound. Without the bit the shadows are as upstream's. nvf-shader-tests
   `shadow_far_fade.rs` compiles it.
+
+Source: crates.io `bevy_pbr` 0.20.1, archive SHA-256
+`1138d6ed9bbcc43a4d83878062869c20d4292f1112b177acfc1a20cf6ae14f3e`.
 
 ## Slots NVForever takes
 
@@ -1738,6 +1761,9 @@ optional injected slice hull check. Without `NvfSkipDirLightShadowView` no view 
 skip runs and without `NvfDirLightSliceHulls` no injected slice hulls are applied, but
 active orthographic cascades still pre-filter casters with the light-space sphere
 envelope (`build_active_ortho_envelope`) when they support it.
+
+Source: crates.io `bevy_light` 0.20.1, archive SHA-256
+`a8454efb3391cff0b059470779e6bd4f2147c549833fa36e489f9b51019d7a0a`.
 
 ## bevy_render 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -2370,6 +2396,9 @@ Since #3043 each call and each stage also adds up its time (two clock reads a ca
 uncontended lock a stage), and the render thread's stages are marked too (`RENDER_PART`: before,
 in and after `render_system`), for a long frame's parts (nvforever `frame_parts.rs`).
 
+Source: crates.io `bevy_render` 0.20.1, archive SHA-256
+`0c74591faf8ff1b84beb59e93f05b233a03c62d1cbc446874bd2231b72dde184`.
+
 ## bevy_shader 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
 The shader cache, for composed shaders kept between runs (perf/pipeline-cache, 2026-11-19).
@@ -2425,6 +2454,9 @@ a shader changes). Tests:
 `distinct_compositions_overlap_and_identical_requests_share_one_module`,
 `compiler_panic_releases_waiters_and_allows_retry`,
 `changed_resolver_rejects_composition_before_store_and_module_publication`.
+
+Source: crates.io `bevy_shader` 0.20.1, archive SHA-256
+`c6666ae130a5d6c1be72e2669ee8ae8d1c7f641f3da37915f77cc1f85806a62b`.
 
 ## bevy_transform 0.20.1 (MIT OR Apache-2.0, Bevy contributors)
 
@@ -2540,6 +2572,9 @@ Budget-eligible heap filtering for Vulkan `CpuToGpu` staging ([design,
 `VK_EXT_memory_budget` headroom so full device-local heaps do not reject staging
 allocations when host-coherent system RAM still has budget headroom.
 
+Source: crates.io `wgpu-hal` 30.0.1, archive SHA-256
+`b6b7fb58561a792bc237628ba0792e332de418fefe145f13b5ed8201e6d52f58`.
+
 ## naga 30.0.1 (MIT OR Apache-2.0, the gfx-rs developers)
 
 wgpu's shader translator, for the Vulkan SPIR-V of `@builtin(sample_mask)` (#2413). Vulkan
@@ -2584,6 +2619,9 @@ end and MSL back end there (docs/design/fsr-upscaling.md, "On Metal (macOS) and 
 - `src/back/msl/writer.rs`, `keywords.rs`: `naga_f2i16` / `naga_f2u16`, the clamped
   float-to-16-bit-integer helpers the FP16 accumulate pass needs (the writer had only the 32-
   and 64-bit ones and panicked).
+
+Source: crates.io `naga` 30.0.1, archive SHA-256
+`a616d2fb8c89516ac2723a581f69d6c18576046bed761bd6b305e5618e6ae130`.
 
 ## wgpu-ffx 0.1.0 (MIT, the wgpu-ffx developers and Advanced Micro Devices)
 
@@ -2756,6 +2794,9 @@ identifier, and the primary monitor's size, position and scale factor (upstream 
 origin and 1.0 for the last two); exclusive full screen on it becomes borderless on the
 window's own monitor [design]. Its refresh rate and video modes were none already. A valid
 handle answers as before. Drop it when winit handles these errors itself.
+
+Source: crates.io `winit` 0.30.13, archive SHA-256
+`a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d`.
 
 ## wasmtime-internal-fiber 51.0.2 (Apache-2.0 WITH LLVM-exception, Bytecode Alliance)
 

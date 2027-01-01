@@ -28,8 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
 use std::sync::Arc;
 
-/// Base render order for extra cameras (well before the main camera `0` and 3D scope
-/// lens `-4`, so projected textures are up to date before the main pass draws them) [design].
+/// Base render order for extra cameras (well before the main camera `0`, so projected textures are up to date before the main pass draws them) [design].
 const EXTRA_CAMERA_BASE_ORDER: isize = -10;
 
 /// Align an anchor node's world rotation to Bevy `Camera3d`'s local `(-Z, +Y, +X)`
@@ -867,7 +866,7 @@ fn sync_game_with_cache(
                     // Render world and water only; exclude `ARMS_LAYER` and `DECAL_LAYER`
                     // (avoiding a per-PiP-camera `DepthPrepass` requirement for ForwardDecal) [design].
                     // The weather's flat clouds too while the volumetric clouds take their place in
-                    // the main view, as the mirror and the scope's lens (the layer is empty otherwise).
+                    // the main view, as the mirror (the layer is empty otherwise).
                     RenderLayers::from_layers(&[0, crate::reflection::WATER_LAYER, crate::volumetric_clouds::FLAT_CLOUD_LAYER]),
                     // On the current seamless doors place's slot (place_layers.rs).
                     crate::place_layers::SlotAware,

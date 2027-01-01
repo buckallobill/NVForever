@@ -17,9 +17,11 @@
 //!   sounds and log lines. This module writes the [`Session`] as the file's "set in code"
 //!   traits and sends [`ModInput`], as the hand-built rows do. The keys stay the model's
 //!   ([`HAND_BUILT_KEYS`]). Only the list's scroll is its own.
-//! - **The rows** (the maintainer's design, 2026-10-27, weapon-mods.md §5): the weapon first,
-//!   framed by the file's brackets ([`super::repair_menu::write_brackets_of`]), then its attached
-//!   and carried mods, the chosen row under the file's highlight box. A mod's effect stands under
+//! - **The rows** (weapon-mods.md §5): the weapon's attached and carried mods alone, the chosen
+//!   row under the file's highlight box; the weapon is the headline's name and no row
+//!   [observed: #10094, the reporter's screenshot of the original], so the brackets, which framed
+//!   it as the repair list's frame its item, are hidden [hypothesis: observer check
+//!   10094-weapon-mod-list]. A mod's effect stands under
 //!   its name as a second line of the row's own words (`ListItemText`): the file's row has one
 //!   text, so the effect wraps at the name's width, the file's 270, not the hand-built 338
 //!   [design; a known difference, weapon-mods.md §5.1].
@@ -45,7 +47,7 @@ use super::item_menu::{on, set};
 use super::list::{self, Drag, ListView, RowTile, Wanted};
 use super::menus::{self, SizesWritten, Tiled};
 use super::repair_cards::{self, CardTiles, CardValues, SideShown};
-use super::repair_menu::{follow_hover, usable_of, write_brackets_of, write_file_sizes};
+use super::repair_menu::{follow_hover, usable_of, write_file_sizes};
 use super::stats_menu::{modal_over, write_frame_of, FlatChanges, PageFonts};
 use super::vanilla::TileMenus;
 use crate::pipboy::item_mod::{self as model, Compare, ModInput, PipItemMod, Session};
@@ -107,8 +109,8 @@ fn cards() -> CardTiles {
 /// follows the file's `_PCButton_E`.
 pub const HAND_BUILT_KEYS: [&str; 13] = ["W", "S", "E", "A", "D", "xup", "xdown", "xleft", "xright", "xbuttona", "xbuttonb", "xbuttonlt", "xbuttonrt"];
 
-/// What a row stands for: the weapon (`None`), or the mod in a slot.
-pub type RowKey = (FormId, Option<u8>);
+/// What a row stands for: the mod in a slot.
+pub type RowKey = (FormId, u8);
 
 /// [design] A short or restructured file missing core tiles keeps the whole hand-built menu.
 /// Decorative headline lines, list brackets, and legacy comparison cards are optional so UI
@@ -155,9 +157,9 @@ impl Words {
 #[derive(Clone, Debug, PartialEq)]
 pub struct RowShown {
     pub key: RowKey,
-    /// Its name, and under a mod's its effect on a line of its own.
+    /// The mod's name, and under it its effect on a line of its own.
     pub text: String,
-    /// The weapon worn, or the mod on it: the row's square.
+    /// The mod is on the weapon: the row's square.
     pub worn: bool,
     /// Resolved ySI tag/icon/template for this row when ySI is active (`None` otherwise).
     pub ysi: Option<fnv_game::ui_ysi::YsiItemDisplay>,
@@ -177,12 +179,10 @@ pub struct Shown {
     /// The weapon's name, in the headline.
     pub name: String,
     pub icon: Option<String>,
-    /// The chosen mod's description; empty on the weapon's row.
+    /// The chosen mod's description; empty with no mod to list.
     pub desc: String,
     /// The figures; `None` (no weapon record) hides every card.
     pub cards: Option<CardValues>,
-    /// A mod's row is chosen: the Mod button acts.
-    pub chosen: bool,
     pub cancel_hint: String,
     /// Whether `apply_row_icon` should instantiate `ySIImage` row tiles (`yUI.ini`
     /// `[Sorting and Icons] bAddInventoryIcons`, gated by `bSortingIcons`).
@@ -193,15 +193,14 @@ impl Shown {
     /// `cmp`: the model's figures for the chosen row, `desc` the chosen mod's description.
     pub fn of(s: &Session, cmp: Option<&Compare>, desc: Option<&str>, pointer_pick: bool, navigated: u32, w: &Words) -> Self {
         let o = &s.offer;
-        let mut rows = vec![RowShown { key: (o.item, None), text: o.name.clone(), worn: o.extra.equipped, ysi: None }];
-        rows.extend(o.choices.iter().map(|ch| {
+        let rows = o.choices.iter().map(|ch| {
             let name = model::row_name(ch);
             let text = match ch.effect.as_deref() {
                 Some(e) => format!("{name}\n{e}"),
                 None => name,
             };
-            RowShown { key: (ch.item, Some(ch.slot)), text, worn: ch.attached, ysi: None }
-        }));
+            RowShown { key: (ch.item, ch.slot), text, worn: ch.attached, ysi: None }
+        }).collect();
         let chosen = model::chosen(s);
         let cards = cmp.map(|c| {
             let title = c.now.as_ref().or(c.after.as_ref().and_then(Option::as_ref)).map_or("", |f| f.0);
@@ -218,14 +217,13 @@ impl Shown {
         });
         Shown {
             rows,
-            highlight: s.selected.min(o.choices.len()),
+            highlight: s.selected,
             pointer_pick,
             navigated,
             name: o.name.clone(),
             icon: chosen.map_or(o.icon.clone(), |ch| ch.icon.clone()),
             desc: desc.filter(|_| chosen.is_some()).unwrap_or_default().to_string(),
             cards,
-            chosen: chosen.is_some(),
             cancel_hint: w.cancel_hint.clone(),
             ysi_icons: false,
         }
@@ -362,10 +360,10 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     let wanted: Vec<Wanted<'_, RowKey>> = s.rows.iter().zip(&names).map(|(r, name)| Wanted { key: &r.key, name }).collect();
     list::reconcile(ui, LIST, TEMPLATE, &mut w.rows, &wanted);
     for (row, shown) in w.rows.iter().zip(&s.rows) {
-        // [documented: the file names it on the template, its comment the repair menu's; design:
-        // the weapon's row, as `_IsRepairItem` the item's]. `user0` and `user1` are left: what
-        // the original writes there for a mod was not seen.
-        ui.set_trait(row.tile, "_IsItemModItem", on(shown.key.1.is_none()));
+        // [documented: the file names it on the template, its comment the repair menu's;
+        // hypothesis: the weapon's own, as `_IsRepairItem` the item's, and it has no row]. `user0`
+        // and `user1` are left: what the original writes there for a mod was not seen.
+        ui.set_trait(row.tile, "_IsItemModItem", on(false));
         if let Some(t) = list::child(ui, row.tile, ROW_TEXT) {
             ui.set_trait(t, "string", Value::Str(shown.text.clone()));
             // The file leaves it to code and the square copies it [documented: the file;
@@ -386,6 +384,9 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     }
     set(ui, LIST, "_num_filtered", Value::Num(0.0));
     set(ui, LIST, "_enabled", on(true));
+    for bracket in [LEFT_BRACKET, RIGHT_BRACKET] {
+        set(ui, bracket, "visible", on(false));
+    }
     // The page's backing is the Pip-Boy's own (module notes).
     set(ui, BACKGROUND, "visible", on(false));
     set(ui, NAME, "string", Value::Str(s.name.clone()));
@@ -398,8 +399,9 @@ fn write(ui: &mut Ui, s: &Shown, w: &mut Written) {
     set(ui, CHOOSE, "visible", on(false));
     set(ui, CHOOSE, "string", Value::Str(String::new()));
     // Mod's `visible` is the file's, for the Xbox: on a PC it stays hidden [documented: the
-    // file]. It acts on a mod's row only, as the model's Use does.
-    set(ui, MOD, "target", on(s.chosen));
+    // file]. It is as bright as Exit with no mod to list too [observed: #10094, the reporter's
+    // screenshot of the original], where the model's Use does nothing.
+    set(ui, MOD, "target", on(true));
     set(ui, CANCEL, "visible", on(true));
     set(ui, CANCEL, "target", on(true));
     set(ui, CANCEL, "_PCButtonText", Value::Str(s.cancel_hint.clone()));
@@ -481,7 +483,7 @@ fn describe(ui: &Ui, s: &Shown) -> String {
     format!(
         "tiles: {ITEM_MOD_MENU} drawn from tiles: {} rows ({effects} with an effect line); weapon {:?}; highlight {:?}; figures: {}",
         s.rows.len(),
-        first_line(0),
+        s.name,
         first_line(s.highlight),
         repair_cards::describe_of(ui, &cards()),
     )
@@ -534,7 +536,6 @@ pub(crate) fn page(ui: &mut Ui, s: Shown, device: bool, late: bool, tiles: &mut 
             list::settle_list(ui, list_tile, &w.rows, ROW_TEXT, &mut w.view, Some(s.highlight), 0, s.pointer_pick, s.navigated);
             w.view.rewrite(ui, list_tile);
         }
-        write_brackets_of(ui, LIST, [LEFT_BRACKET, RIGHT_BRACKET], &w.rows, w.view.value);
         ui.update();
         super::item_menu::mark_menu(ui, ITEM_MOD_MENU, &[LIST]);
         w.shown = Some(s);
@@ -915,6 +916,15 @@ mod tests {
         Shown::of(&s, Some(&cmp), Some("Own words."), false, 0, &words())
     }
 
+    /// The weapon with no mod on it and none carried.
+    fn bare() -> Shown {
+        let mut s = session(0);
+        s.offer.choices.clear();
+        s.offer.extra.mods = 0;
+        let cmp = model::compare(&s, &weapon());
+        Shown::of(&s, Some(&cmp), None, false, 0, &words())
+    }
+
     struct TestFonts;
 
     /// Eight units a letter, 20 a line, lines by the line breaks and the wrap.
@@ -1014,45 +1024,51 @@ mod tests {
     }
 
     #[test]
-    fn the_weapon_stands_first_framed_and_each_mod_says_what_it_does_under_its_name() {
+    fn the_mods_alone_are_listed_and_each_says_what_it_does_under_its_name() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
         run(&mut ui, shown(0), &mut tiles).unwrap();
         let rows = &tiles.written.rows;
-        assert_eq!(rows.len(), 4);
+        assert_eq!(rows.len(), 3, "the weapon has no row (#10094)");
         let child = |i: usize, name| list::child(&ui, rows[i].tile, name).unwrap();
         let text = |i: usize| ui.tile(child(i, ROW_TEXT)).get("string").unwrap().text();
-        assert_eq!(text(0), "Own gun +");
-        assert_eq!(text(1), "Own mags\nCapacity up", "an attached mod: no count, its effect under it");
-        assert_eq!(text(2), "Own quiet", "no effect in words: one line");
-        assert_eq!(text(3), "Own sight (3)\nSpread down", "a carried mod's count");
-        assert_eq!(ui.tile(rows[0].tile).name, "Own gun +", "a row is named after what it stands for");
-        assert_eq!(ui.tile(rows[3].tile).name, "Own sight (3)");
+        assert_eq!(text(0), "Own mags\nCapacity up", "an attached mod: no count, its effect under it");
+        assert_eq!(text(1), "Own quiet", "no effect in words: one line");
+        assert_eq!(text(2), "Own sight (3)\nSpread down", "a carried mod's count");
+        assert_eq!(ui.tile(rows[0].tile).name, "Own mags", "a row is named after what it stands for");
+        assert_eq!(ui.tile(rows[2].tile).name, "Own sight (3)");
         let flag = |i: usize, name: &str| ui.tile(rows[i].tile).get(name).unwrap().num();
-        assert_eq!((flag(0, "_IsItemModItem"), flag(1, "_IsItemModItem")), (1.0, 0.0));
+        assert!((0..3).all(|i| flag(i, "_IsItemModItem") == 0.0));
         let height = |i: usize| flag(i, "height");
-        assert_eq!(height(1), height(0) + 20.0, "the effect's line makes its row a line taller");
+        assert_eq!(height(0), height(1) + 20.0, "the effect's line makes its row a line taller");
         assert_eq!(height(2), height(0));
         let mark = |i: usize| ui.tile(child(i, ROW_MARK)).get("visible").unwrap().num();
-        assert_eq!((mark(0), mark(1), mark(2), mark(3)), (1.0, 1.0, 0.0, 0.0), "the worn weapon and the mod on it");
+        assert_eq!((mark(0), mark(1), mark(2)), (1.0, 0.0, 0.0), "the mod on the weapon");
         for bracket in [LEFT_BRACKET, RIGHT_BRACKET] {
-            assert_eq!(number(&ui, bracket, "y"), 0.0, "{bracket}");
-            assert_eq!(number(&ui, bracket, "height"), height(0) - 1.0, "{bracket}");
+            assert_eq!(number(&ui, bracket, "visible"), 0.0, "{bracket}");
         }
-        assert_eq!(number(&ui, LIST, "_highlight_y"), 0.0, "the weapon's row chosen");
-        assert_eq!(string(&ui, NAME, "string"), "Own gun +");
-        assert_eq!(string(&ui, ICON, "filename"), "icons\\gun.dds");
-        assert_eq!(string(&ui, DESC, "string"), "", "no mod chosen, no description");
+        assert_eq!(number(&ui, LIST, "_highlight_y"), 0.0, "the first mod chosen");
+        assert_eq!(string(&ui, NAME, "string"), "Own gun +", "the weapon is the heading's");
+        assert_eq!(string(&ui, ICON, "filename"), "icons\\1.dds");
         assert_eq!(number(&ui, BACKGROUND, "visible"), 0.0, "the Pip-Boy's own backing");
         assert_eq!(string(&ui, TITLE, "string"), "Own heading", "the file's title");
         assert_eq!(number(&ui, MOD, "visible"), 0.0, "the file's, hidden on a PC");
-        assert_eq!(number(&ui, MOD, "target"), 0.0, "nothing to attach on the weapon's row");
         assert_eq!(string(&ui, CANCEL, "_PCButtonText"), "[E]");
     }
 
     #[test]
-    fn the_weapons_row_shows_its_cards_alone() {
+    fn with_no_mod_the_list_is_empty_and_the_weapons_picture_and_cards_stay() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        run(&mut ui, shown(0), &mut tiles).unwrap();
+        // From a mod chosen before, so nothing of it stays.
+        run(&mut ui, shown(2), &mut tiles).unwrap();
+        run(&mut ui, bare(), &mut tiles).unwrap();
+        assert!(tiles.written.rows.is_empty(), "no row, the weapon's neither (#10094)");
+        assert_eq!((number(&ui, LIST, "_highlight_y"), number(&ui, LIST, "_selected_height")), (-1.0, 0.0), "nothing highlighted");
+        assert_eq!(string(&ui, NAME, "string"), "Own gun +");
+        assert_eq!(string(&ui, ICON, "filename"), "icons\\gun.dds");
+        assert_eq!(string(&ui, DESC, "string"), "", "no mod chosen, no description");
+        assert_eq!((number(&ui, MOD, "target"), number(&ui, CANCEL, "target")), (1.0, 1.0), "Mod as bright as Exit");
+        let line = describe(&ui, tiles.written.shown.as_ref().unwrap());
+        assert!(line.starts_with("tiles: ItemModMenu drawn from tiles: 0 rows (0 with an effect line); weapon \"Own gun +\"; highlight \"none\";"), "{line}");
         assert_eq!(number(&ui, &card("IMM_ItemHealth"), "user0"), 0.5);
         assert_eq!(string(&ui, &card("IMM_ItemHealth"), "_Title"), "State", "the setting where the file gives none");
         assert_eq!(string(&ui, &card("IMM_ItemStat"), "_Value"), "15", "the damage");
@@ -1065,7 +1081,7 @@ mod tests {
     fn decimal_negative_and_worded_figures_show_as_the_model_words_them() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
         // The spread mod: decimals and a fall.
-        run(&mut ui, shown(3), &mut tiles).unwrap();
+        run(&mut ui, shown(2), &mut tiles).unwrap();
         assert_eq!(string(&ui, &card("IMM_ItemStat"), "_Title"), "Spread");
         assert_eq!(string(&ui, &card("IMM_ItemStat"), "_Value"), "0.90");
         assert_eq!(string(&ui, &card("IM_ModItemStat"), "_Value"), "0.40");
@@ -1077,23 +1093,23 @@ mod tests {
         assert_eq!(string(&ui, ICON, "filename"), "icons\\2.dds", "the chosen mod's picture");
         assert_eq!(number(&ui, MOD, "target"), 1.0);
         // The quiet mod: words, no gain.
-        run(&mut ui, shown(2), &mut tiles).unwrap();
+        run(&mut ui, shown(1), &mut tiles).unwrap();
         assert_eq!(string(&ui, &card("IMM_ItemStat"), "_Title"), "Noise");
         assert_eq!(string(&ui, &card("IM_ModItemStat"), "_Value"), "Silent");
         assert_eq!(number(&ui, &card("IMM_StatImprovementText"), "visible"), 0.0, "words have no gain");
         assert_eq!(string(&ui, &card("IMM_StatImprovementText"), "string"), "", "nothing stays of the row before");
         // The mags, attached: taking them off is a whole fall.
-        run(&mut ui, shown(1), &mut tiles).unwrap();
+        run(&mut ui, shown(0), &mut tiles).unwrap();
         assert_eq!((string(&ui, &card("IMM_ItemStat"), "_Value"), string(&ui, &card("IM_ModItemStat"), "_Value")), ("11".to_string(), "8".to_string()));
         assert_eq!(string(&ui, &card("IMM_StatImprovementText"), "string"), "-3");
         let line = describe(&ui, tiles.written.shown.as_ref().unwrap());
-        assert_eq!(line, "tiles: ItemModMenu drawn from tiles: 4 rows (2 with an effect line); weapon \"Own gun +\"; highlight \"Own mags\"; figures: State 50%, Clip 11, State 50%, Clip 8, -3");
+        assert_eq!(line, "tiles: ItemModMenu drawn from tiles: 3 rows (2 with an effect line); weapon \"Own gun +\"; highlight \"Own mags\"; figures: State 50%, Clip 11, State 50%, Clip 8, -3");
     }
 
     #[test]
     fn no_weapon_record_hides_every_card() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        run(&mut ui, Shown::of(&session(3), None, None, false, 0, &words()), &mut tiles).unwrap();
+        run(&mut ui, Shown::of(&session(2), None, None, false, 0, &words()), &mut tiles).unwrap();
         for hidden in ["IMM_ItemHealth", "IMM_ItemStat", "IMM_ModItemHealth", "IM_ModItemStat"] {
             assert_eq!(number(&ui, &card(hidden), "visible"), 0.0, "{hidden}");
         }
@@ -1102,15 +1118,15 @@ mod tests {
     #[test]
     fn a_tree_built_again_starts_over_and_keeps_no_tile_of_the_old_one() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        let first = run(&mut ui, shown(1), &mut tiles).unwrap();
+        let first = run(&mut ui, shown(0), &mut tiles).unwrap();
         let old_rows: Vec<TileId> = tiles.written.rows.iter().map(|r| r.tile).collect();
         ui.unload_tile(first);
         ui.load_menu(&MemSource::default().with("fixture.xml", &fixture_xml()), "fixture.xml").unwrap();
         ui.update();
-        let again = run(&mut ui, shown(1), &mut tiles).unwrap();
+        let again = run(&mut ui, shown(0), &mut tiles).unwrap();
         assert_ne!(first, again);
         assert_eq!(tiles.written.menu, Some(again));
-        assert_eq!(tiles.written.rows.len(), 4);
+        assert_eq!(tiles.written.rows.len(), 3);
         for r in &tiles.written.rows {
             assert!(ui.is_live(r.tile) && ui.root_of(r.tile) == again, "rows of the new tree");
             assert!(!old_rows.contains(&r.tile));
@@ -1122,10 +1138,10 @@ mod tests {
     #[test]
     fn clicks_stand_for_their_tiles_and_a_row_gone_acts_on_nothing() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        run(&mut ui, shown(3), &mut tiles).unwrap();
-        let third = tiles.written.rows[3].tile;
-        assert_eq!(tiles.clicked(&ui, third), Some(ModTile::Row(3)));
-        assert_eq!(tiles.row_at(3), Some(3));
+        run(&mut ui, shown(2), &mut tiles).unwrap();
+        let third = tiles.written.rows[2].tile;
+        assert_eq!(tiles.clicked(&ui, third), Some(ModTile::Row(2)));
+        assert_eq!(tiles.row_at(2), Some(2));
         for (path, what) in [(format!("{CANCEL}/button_text"), ModTile::Cancel), (MOD.to_string(), ModTile::Mod), (format!("{LIST}/lb_scrollbar/scrollbar_vert_down"), ModTile::Bar(list::BarPiece::Down)), (ICON.to_string(), ModTile::Other)] {
             assert_eq!(tiles.clicked(&ui, ui.find_tile(&path).unwrap()), Some(what), "{path}");
         }
@@ -1134,7 +1150,7 @@ mod tests {
         run(&mut ui, Shown::of(&less, None, None, false, 0, &words()), &mut tiles).unwrap();
         assert!(!ui.is_live(third));
         assert_eq!(tiles.clicked(&ui, third), None);
-        assert_eq!(tiles.row_at(3), None);
+        assert_eq!(tiles.row_at(2), None);
     }
 
     #[test]
@@ -1210,10 +1226,10 @@ mod tests {
     #[test]
     fn a_description_with_carriage_returns_is_cut_with_none_left() {
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        let long = Shown::of(&session(3), None, Some("one\r\ntwo\r\nthree\r\nfour"), false, 0, &words());
+        let long = Shown::of(&session(2), None, Some("one\r\ntwo\r\nthree\r\nfour"), false, 0, &words());
         run(&mut ui, long, &mut tiles).unwrap();
         assert_eq!(string(&ui, DESC, "string"), "one\ntwo\nthree");
-        let short = Shown::of(&session(3), None, Some("one\r\ntwo"), false, 0, &words());
+        let short = Shown::of(&session(2), None, Some("one\r\ntwo"), false, 0, &words());
         run(&mut ui, short, &mut tiles).unwrap();
         assert_eq!(string(&ui, DESC, "string"), "one\ntwo", "a short one loses its carriage returns too");
     }
@@ -1274,7 +1290,7 @@ mod tests {
         assert_eq!(first_lines("", 3, &mut wrapped), "");
         // On the page: the fixture's description has no wrap, so its lines are its line breaks.
         let (mut ui, mut tiles) = (fixture(|s| s), ItemModTiles::default());
-        let s = session(3);
+        let s = session(2);
         let long = Shown::of(&s, None, Some("one\ntwo\nthree\nfour\nfive"), false, 0, &words());
         run(&mut ui, long, &mut tiles).unwrap();
         assert_eq!(string(&ui, DESC, "string"), "one\ntwo\nthree", "the hand-built three lines");

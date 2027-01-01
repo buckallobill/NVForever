@@ -605,6 +605,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             }
             XVal::Num(f64::from(u8::from(prev)))
         }
+        // [observed in original FNV with JIP LN 57.3, 2026-12-30, probe p175]
+        // Not a lasting switch: hides a same-script notice immediately after the
+        // call, leaves already-queued notices and later-frame notices visible.
+        // [hypothesis] Holds for the rest of the frame's script run and clears
+        // when that run ends; repeat calls in the same frame leave it set rather
+        // than toggling it off.
+        "suppressquestmessages" => {
+            g.ui.suppress_quest_messages = true;
+            XVal::Num(0.0)
+        }
         "getobjectiveteleportlinks" => XVal::Array(0),
         "getcollisionnodes" => XVal::Array(g.ext.new_array(fnv_script::vm::ArrayKind::List, Vec::new())),
         "getbodypartvatstarget" => {
@@ -658,7 +668,7 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // The answers the original gave, effects not seen (§9).
         "getscriptblockdisabled" | "setscriptblockdisabled" | "calculateshotspersec" | "isattackqueued" | "getrecipemenunumsubcategories"
         | "toggledepthclear" | "togglenozposreset" | "togglenodecollision"
-        | "suppressquestmessages" | "unlockrecipemenuquantity" | "setitemfilter" | "settexturetransformkey" | "clearmodelalttextures"
+        | "unlockrecipemenuquantity" | "setitemfilter" | "settexturetransformkey" | "clearmodelalttextures"
         | "initrockitlauncher" | "setwindspeedmult" | "swapobjectlod" | "scrollmousewheel"
         | "inititemfilter" | "initminimap" | "updateminimap" | "reloadcloudtextures"
         | "executescript" | "ccctaskpackageflags" | "gettranslatedpos"

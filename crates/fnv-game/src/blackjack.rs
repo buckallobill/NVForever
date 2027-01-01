@@ -477,8 +477,10 @@ impl Table {
         for (seat, up) in [(Seat::Hand(0), true), (Seat::Dealer, true), (Seat::Hand(0), true), (Seat::Dealer, false)] {
             self.give(seat, up, &mut ev);
         }
-        // A natural: the hole card is turned at once and the round settles.
-        if self.hands[0].natural() {
+        // A natural on either side: the hole card is turned at once and the round settles, before
+        // the player can take a card or double (blackjack.md §3 [observed]). At a shared table the
+        // host stands for its seats instead (`Shared::deal`), which games of other builds follow.
+        if self.hands[0].natural() || (!self.hold_dealer && natural(&self.dealer)) {
             self.end_hands(&mut ev);
         }
         Ok(ev)
@@ -673,7 +675,7 @@ impl Table {
                 Outcome::Push
             };
             h.paid = match outcome {
-                Outcome::Blackjack => h.bet + (h.bet as f32 * payout).floor() as u32,
+                Outcome::Blackjack => h.bet + natural_wins(h.bet, payout),
                 Outcome::Win => 2 * h.bet,
                 Outcome::Push => h.bet,
                 Outcome::Surrendered => h.bet.div_ceil(2),
@@ -712,6 +714,12 @@ impl Table {
     pub fn clear_stack(&mut self) {
         self.shoe.clear_stack();
     }
+}
+
+/// What a natural wins on top of its bet: half a chip counts as a whole one (blackjack.md §3
+/// [observed: at bets 1, 2, 3, 5 and 25; hypothesis: the same at every bet and payout]).
+fn natural_wins(bet: u32, payout: f32) -> u32 {
+    (bet as f32 * payout).round() as u32
 }
 
 /// Whether the dealer stands on these cards: over 17, or a hard 17 (a soft one too when
@@ -799,6 +807,33 @@ mod tests {
         // Both naturals: a push.
         let ev = dealt(&mut t, "Ah Ac Kd Qs", 10);
         assert_eq!(settled(&ev).unwrap().0, vec![(Outcome::Push, 10)]);
+    }
+
+    #[test]
+    fn a_natural_rounds_half_a_chip_up() {
+        // As counted in the original (blackjack.md §3), bet 10 by the same rule.
+        for (bet, wins) in [(1, 2), (2, 3), (3, 5), (5, 8), (10, 15), (25, 38)] {
+            let ev = dealt(&mut table(false), "Ah 9c Kd 7s", bet);
+            assert_eq!(settled(&ev).unwrap().2, wins, "bet {bet}");
+        }
+    }
+
+    #[test]
+    fn a_dealers_natural_ends_the_round_at_the_deal() {
+        // An ace up and a ten-card up; the second hand is a pair of eights, which could be split.
+        for (deal, hole) in [("10h Ac 9d Ks", "Ks"), ("8h Kc 8d As", "As")] {
+            let mut t = table(false);
+            let ev = dealt(&mut t, deal, 10);
+            assert_eq!(settled(&ev).unwrap(), (vec![(Outcome::Lose, 0)], 21, -10), "{deal}");
+            assert!(ev.contains(&Event::Reveal(Card::parse(hole).unwrap())));
+            assert_eq!((t.phase, t.hands[0].cards.len(), t.dealer.len()), (Phase::Over, 2, 2));
+            assert_eq!(t.legal(1000), Legal::default(), "nothing to choose, surrender neither");
+            assert_eq!(t.act(Action::Double, 1000), Err(Refusal::NotNow), "only the bet is lost");
+        }
+        // 21 with a ten-card up in three cards is no natural: the player has chosen by then.
+        let mut t = table(false);
+        assert!(settled(&dealt(&mut t, "10h Kc 9d 6s 5h", 10)).is_none());
+        assert_eq!(settled(&t.act(Action::Stay, 990).unwrap()).unwrap().1, 21);
     }
 
     #[test]

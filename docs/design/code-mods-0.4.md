@@ -254,6 +254,11 @@ lapses whenever `allow_hosts` changes.*
     response body `<= 4 MiB`, timeout clamped `250..=30_000` ms (default
     `5_000` ms), `MAX_INFLIGHT_HTTP_PER_MOD = 8`. **Automatic 3xx redirects are
     never followed** (the 3xx response is returned directly to the mod).
+  - The host silently drops mod-supplied `Host`, `Connection`, and
+    `Content-Length` headers. It sends the actual body length, including zero
+    for empty `POST`, `PUT`, and `PATCH` requests. It refuses `Transfer-Encoding`,
+    `TE`, `Upgrade`, `Proxy-Connection`, `Keep-Alive`, and `Trailer`.
+  - UDP telemetry always maps `localhost` to `127.0.0.1` without DNS.
   - WebSockets (`HandleKind::WebSocket`, `CleanupDomain::Gameplay`):
     `MAX_OPEN_WS_PER_MOD = 4`, `MAX_WS_MESSAGE_BYTES = 256 KiB`,
     `MAX_WS_OUTBOUND_QUEUE = 64`.

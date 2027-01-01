@@ -1,7 +1,7 @@
 //! Messages, time, globals and numbers.
 
 use super::{none, yes, Args, Ctx};
-use crate::game::{menus, Game, LineLook, MessageBox};
+use crate::game::{menus, Game, LineLook, MessageBox, SayFlags};
 use crate::trace::EventKind;
 use fnv_script::vm::{ArgValue, Value};
 use fnv_sim::{clock, FormId};
@@ -21,7 +21,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let m = a.form(0)?;
     let def = g.data.messages.get(&m).ok_or_else(|| format!("{} is not a message", g.data.name(m)))?;
     // SetMessageFlags' Message Box bit (`nvse_jip6`).
-    let (text, buttons, is_box) = (def.text.clone(), def.buttons.clone(), g.message_flags(m) & 1 != 0);
+    let (text, buttons, is_box) = (g.message_text(m).map(std::borrow::Cow::into_owned), def.buttons.clone(), g.message_flags(m) & 1 != 0);
     let (icon, seconds) = (def.icon, def.display_seconds);
     // "A disabled message will never be displayed by the game" [documented:
     // SetMessageDisabled].
@@ -305,11 +305,14 @@ pub fn say_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         g.coop_replay_say_to(speaker, target, topic);
         return none();
     }
-    if g.say_by_script(speaker, Some(target), topic, true).is_some() {
+    // [design] Only co-op binds flags before result scripts can replace the line.
+    if g.coop_game {
+        let flags = SayFlags { force: a.num_or(2, 0.0) != 0.0, two_d: false, no_target_look: a.num_or(3, 0.0) != 0.0 };
+        let _ = g.say_by_script_with(speaker, None, Some(target), topic, true, Some(flags));
+    } else if g.say_by_script(speaker, Some(target), topic, true).is_some() {
         if a.num_or(3, 0.0) != 0.0 {
             g.set_line_look(speaker, LineLook::Speaker);
         }
-        // forceSubtitleFlag as Say's ForceSubtitles (207 shipped calls pass 1).
         g.set_line_flags(speaker, a.num_or(2, 0.0) != 0.0, false);
     }
     none()
@@ -332,7 +335,10 @@ pub fn say(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // An actor base; a placed actor named in its place speaks by its base [design].
     let named = a.opt_form(2).map(|f| if matches!(g.data.sig(f).as_ref(), Some(b"NPC_" | b"CREA")) { f } else { crate::functions::base_of(g, f).unwrap_or(f) });
     let named = named.filter(|&b| matches!(g.data.sig(b).as_ref(), Some(b"NPC_" | b"CREA")));
-    if g.say_by_script_as(speaker, named, None, topic, false).is_some() {
+    if g.coop_game {
+        let flags = SayFlags { force: a.num_or(1, 0.0) != 0.0, two_d: a.num_or(3, 0.0) != 0.0, no_target_look: false };
+        let _ = g.say_by_script_with(speaker, named, None, topic, false, Some(flags));
+    } else if g.say_by_script_as(speaker, named, None, topic, false).is_some() {
         g.set_line_flags(speaker, a.num_or(1, 0.0) != 0.0, a.num_or(3, 0.0) != 0.0);
     }
     none()

@@ -242,3 +242,32 @@ fn temp_clone_flst_does_not_leak_across_session_reload_and_handles_absent_lists(
     let expected = format!("{flst_clone_id:08X}|0|-1|3|0|-1|00000000|-1");
     assert_eq!(out, expected);
 }
+
+#[test]
+fn flst_revisions_follow_both_maps_and_session_transfer() {
+    let f = fixture(Some(&[ITEM_B]));
+    let mut g = game(&f);
+    let list = fnv_sim::FormId(LIST_SRC);
+    assert_eq!(g.form_list_revision(), 0);
+    assert!(g.form_list_changes().is_empty());
+    run(&mut g, "AddFormToFormList OwnFlstSource OwnFlstItemA");
+    let saved = g.form_list_revision();
+    assert_ne!(saved, 0);
+    run(&mut g, "ListAddForm OwnFlstSource OwnFlstItemC");
+    let edited = g.form_list_revision();
+    assert_ne!(edited, saved);
+    assert_eq!(g.form_list_changes(), [list].into());
+    let expected = [ITEM_A, ITEM_B, ITEM_C].map(fnv_sim::FormId);
+    assert_eq!(g.form_list_members(list), expected);
+    assert_eq!(g.form_list_revision(), edited);
+    let session = g.take_session();
+    assert_ne!(g.form_list_revision(), edited);
+    let mut loaded = game(&f);
+    loaded.put_session(session);
+    assert_ne!(loaded.form_list_revision(), 0);
+    assert_ne!(loaded.form_list_revision(), edited);
+    assert_eq!(loaded.form_list_members(list), expected);
+    run(&mut loaded, "ListClear OwnFlstSource");
+    assert_eq!(loaded.form_list_changes(), [list].into());
+    assert!(loaded.form_list_members(list).is_empty());
+}

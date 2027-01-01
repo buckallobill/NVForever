@@ -38,10 +38,28 @@ env:
   TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
+  # Reject malformed release tags before any build job runs.
+  # Follows SemVer vMAJOR.MINOR.PATCH[-PRERELEASE] (no leading zeros on numeric
+  # components or numeric-only prerelease identifiers); `+build` metadata is
+  # disallowed because TAG is interpolated into archive and artifact filenames
+  # (matching build.yml's `[A-Za-z0-9._-]` archive_name contract).
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validate release tag
+        shell: bash
+        run: |
+          LC_ALL=C
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-(0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*)(\.(0|[1-9][0-9]*|[0-9]*[A-Za-z-][A-Za-z0-9-]*))*)?$ ]]; then
+            echo "::error file=.github/workflows/release.yml::Invalid release tag '$TAG' (expected SemVer vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-PRERELEASE without +build metadata)"
+            exit 1
+          fi
+
   # Builds and packs every program, the Windows ones signed when the repository has a
   # certificate (#6163): build.yml, shared with nightly.yml (#7914). The signing secrets
   # go there by name and reach its package job alone; see build.yml.
   build:
+    needs: validate
     uses: ./.github/workflows/build.yml
     with:
       archive_name: NVForever-${{ inputs.tag || github.ref_name }}
@@ -101,6 +119,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           # The archives only, not the build jobs' loose programs.

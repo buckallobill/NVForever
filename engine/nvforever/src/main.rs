@@ -69,6 +69,7 @@ mod codemod_destruct;
 mod codemod_procedural;
 mod codemod_rig;
 mod codemod_ui_menus;
+mod codemod_ui_live_camera;
 mod codemod_devtools;
 mod codemod_world_sim;
 mod codemod_gltf;
@@ -2457,7 +2458,6 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
             app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, wrecks::WrecksPlugin, shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
-            app.insert_resource(nvf_play::aim_zoom::Scope3d { on: args.scope_3d, lens: false });
             // Advanced Movement's parts are off unless switched on, Advanced Recoil on
             // [design: the owner, 2026-11-16, "make sure all advanced
             // movement features are off by default except the improved/advanced recoil"];
@@ -2954,12 +2954,15 @@ fn run_with_args(line: Vec<String>) -> AppExit {
     deferred_present::install(&mut app);
     #[cfg(uikit)]
     app.add_plugins((apple::ios_input::IosInputPlugin, apple::gamepad::GamepadPlugin));
+    nvf_play::ini_file::in_background();
     let exit = app.run();
+    // The settings changed last are on the disk before anything below can end the process.
+    nvf_play::ini_file::finish(nvf_play::ini_file::FINISH_WAIT);
     // The App and its renderer are already gone here (the comment before `dlss::shutdown`), so
     // their driver calls happen before `exit_now`'s `_exit`, which skips only the driver's own
     // exit code [observed: code]. It stays so (#8480, item 5): that drop is the teardown that
     // closes the frame capture (`Drop for Telemetry`) and the other resources' `Drop`s, and
-    // whether it can still crash is [hypothesis]; `exit-race-aid` shows it (its `known_failing`).
+    // whether it can still crash is [hypothesis]; `exit-race-aid` now fails if it does.
     // A pipeline-cache save still running makes driver calls (`get_data`): it is waited for,
     // with a limit, before the poll thread and Streamline stop (pipeline_disk_cache.rs).
     pipeline_disk_cache::wait_for_save();
@@ -3249,6 +3252,7 @@ fn install_code_mods(
         launch.set_phase3f_bridge(bridge3f.clone());
         app.insert_resource(bridge3f);
         app.add_plugins(codemod_ui_menus::CodemodUiMenusPlugin);
+        codemod_ui_live_camera::install(app);
         let bridge3g = app
             .world()
             .get_resource::<nvf_codemods::codemod_p3g::Phase3gBridge>()

@@ -54,6 +54,30 @@ impl std::fmt::Debug for KeyLayoutQuery {
     }
 }
 
+/// The engine's words for the key codes in a shown text (`&sUActnVats;`, ext-format.md §2),
+/// by the keys bound now. The engine gives it because [`ScriptInput::bindings`] and
+/// [`key_name`] are not enough for them: the words on screen are not GetKeyName's, are
+/// translated, and name the buttons while a controller is in use [design].
+#[derive(Clone)]
+pub struct KeyCodeWords(std::sync::Arc<dyn Fn(&str) -> String + Send + Sync>);
+
+impl KeyCodeWords {
+    pub fn new(f: impl Fn(&str) -> String + Send + Sync + 'static) -> Self {
+        Self(std::sync::Arc::new(f))
+    }
+
+    /// `text` with its key codes replaced; any other code stays as written.
+    pub fn expand(&self, text: &str) -> String {
+        (self.0)(text)
+    }
+}
+
+impl std::fmt::Debug for KeyCodeWords {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeyCodeWords(..)")
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ScriptInput {
     /// Keys and mouse buttons held this frame, as the player pressed them.
@@ -90,6 +114,9 @@ pub struct ScriptInput {
     /// Host-injected OS keyboard-layout query (`ToANSIChar`). `None` in headless runs,
     /// preserving the empty-string default [design].
     pub key_layout: Option<KeyLayoutQuery>,
+    /// The words of the key codes in shown texts (`Game::expand_shown_codes`). `None` in
+    /// headless runs: the codes stay as written [design].
+    pub key_words: Option<KeyCodeWords>,
 }
 
 

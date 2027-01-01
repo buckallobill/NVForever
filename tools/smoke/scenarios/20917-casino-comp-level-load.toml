@@ -1,0 +1,16 @@
+[[scenario]]
+name = "casino-comp-level-load"
+source = "#10997 and #7219, docs/spec-notes/blackjack.md §4: the second half of casino-comp-level-save: a win at the same level after the load starts nothing"
+areas = ["casino", "quests", "save"]
+paths = ["crates/fnv-game/src/casino.rs"]
+env = { NVFOREVER_HOME = "casino-comp-level-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SLOTS = "8:open:00144C41,9:help,9.5:bet:1,10:reels:6-6-6,10.5:spin,22:exit" }
+args = ["--play", "--load", "nvf-comp", "--no-voice", "--no-messages"]
+run_seconds = 34
+order = [[
+  { re = 'load: restored .*nvf-comp\.nvfsave', label = "the save of casino-comp-level-save is loaded" },
+  { re = 'slots: the reels stop on .* pays .*\(level 1\)', label = "another round is won at level 1" },
+]]
+forbid = [
+  { text = "its winnings quest vCasinoCompsVikkiAndVance starts", label = "the quest starts again at the same level after a load" },
+  { text = "panicked", label = "a panic" },
+]

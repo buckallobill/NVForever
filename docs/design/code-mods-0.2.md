@@ -419,6 +419,13 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     `.gltf`, or `procedural:*`), `spawn-world-ref`, additive `inject-leveled-item` /
     `inject-leveled-actor`, and non-destructive layered `patch-form-layer` / `clear-form-layer`,
     including Base-Object-Swapper-style `.glb`/`.gltf` model swaps (`engine/nvforever/src/codemod_content.rs`).
+  - `spawn-world-ref` returns an alias in `fnv_sim::world::WORLD_REF_ALIASES`. Gameplay
+    calls resolve it to the live reference after placement. Before placement the owner
+    can queue up to 64 `actors.equip` or `actors.unequip` changes per spawn (`game.write`).
+    `actors.equipped` (`game.read`) returns an empty list until the actor exists.
+    Rolling back the host transaction discards its queued changes. A logged Luau event
+    error can still commit earlier requests. [Releasing the spawn](../codemods/api-0.3.md#equipping-a-spawned-actor)
+    before placement drops its queue.
   - `define-perk` registers a PERK the engine treats as a plugin's (#6540, step 1): the
     game's data holds it (`GameData::perk`, `perk_ids`), so the level-up list offers it
     when it is playable and its least level is 1 or more, the Pip-Boy lists it once
@@ -430,6 +437,13 @@ across Rust SDK (`nvforever_codemod::v02`) and Luau (`content`, `ai_patrols`/`ai
     the perk's own and "only in co-op" are 0.4's `content-v04.define-perk-v04`
     (code-mods-0.4.md §11a). Still open under #6540: text in the chosen language,
     effects (entry points) of its own, and ids that agree between co-op players.
+  - `define-npc` with `clone-from`: the NPC carries the cloned actor's items and, on top of
+    them, the mod's `inventory` (#11013); an empty `inventory` leaves the cloned actor's
+    alone. When the cloned actor takes its items from a template (template flag
+    "Inventory"), those are the template's. Not covered: a leveled actor list that picks
+    such an NPC gives the template's alone. Read and checked but not used yet: an item's `equip` (the NPC puts on and holds
+    what any actor would of what it carries; `actors.equip` after the spawn chooses for it),
+    and the NPC's `level` and `health` (#10951).
 - **`ai-patrols` (`ai.control`):**
   - Session-owned directive layer (`fnv_ai::Ai::codemod_directives`) arbitrated ahead of
     authored `PACK` resolution while preserving `Agent::package` / `Agent::goal` progress:

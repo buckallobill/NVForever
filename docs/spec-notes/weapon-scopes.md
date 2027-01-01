@@ -5,8 +5,8 @@ vision and its sway. ESM gap audit row 10 (docs/handoff/esm-gap-audit-2026-10-21
 built in claude/e10-weapon-scopes. Aiming and the zoom itself are older:
 `nvf_play::aim_zoom` (camera.md, combat-data.md §1.1), true iron sights
 (`nvforever/src/iron_sights.rs`).
-A 3D scope on the gun's lens instead of the overlay: a test version behind a switch
-(docs/design/scope-3d-lens.md).
+A code mod can draw the scope itself instead of the overlay
+(docs/design/code-mods-render-extensions.md).
 
 ## 1. The record's fields
 
@@ -43,7 +43,7 @@ Holorifle.
 - A weapon **is scoped** when it has Has Scope, and, if it has Scope from Mod, a mod
   whose effect is Increase Zoom is on it [documented, §1] (`WeaponStats::scope_model`).
 - The scope's picture is shown as soon as the player aims (Block) a scoped gun with it
-  drawn and ready, in first person (`nvf_play::aim_zoom::Scope`, `scope_ready`); the
+  drawn and ready, in first person (`nvf_play::aim_zoom::Scope`); the
   zoom to the weapon's Sight FOV (`AimZoom::blend` 0 to 1) runs behind the picture. It
   goes as soon as the player lets go of Block, or puts the weapon away [hypothesis, #6972:
   the original's timing is not measured (observer check
@@ -52,8 +52,7 @@ Holorifle.
   popping in after it; Stewie's Tweaks offers a Scope Delay and a scope zoom rate
   (`bScopeVisibilityDelay`, `bUseCustomSniperZoomRate`, docs/design/tweaks.md), settings
   that suggest, unverified, that the scope otherwise shows at once with its zoom still
-  running]. A 3D scope's lens (test, docs/design/scope-3d-lens.md) still waits for the
-  full zoom [design: the gun is drawn rising to the eye meanwhile].
+  running].
 - **Third person** [design]: no scope picture; the view zooms as before. The original's
   behaviour there is not recorded.
 - While the scope is up the **first-person arms and weapon are hidden** and the

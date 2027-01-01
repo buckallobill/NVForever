@@ -14,7 +14,9 @@
 //!   actor that holds a usable weapon (#7228) looks only while its target is farther
 //!   than [`ENGAGED_DISTANCE`], takes a weapon of the class it holds only for a gain of
 //!   [`ARMED_GAIN`] in damage per second, and sets off only when the way there along the
-//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. Before
+//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. The player's
+//!   teammate keeps its own weapon: it looks only with no usable one, and takes no
+//!   ammunition from a body (owner 2027-01-01, #10132). Before
 //!   looking, a weapon that does not fire at its target's distance gives way to a
 //!   carried one of its class that does (`Game::take_up_for_distance`); an explosive
 //!   weapon with its target too close for its blast, after a while, to one of any class
@@ -35,7 +37,7 @@ use crate::carry::{Activity, AiEvent};
 use crate::{goal, Ai};
 use fnv_game::game::Game;
 use fnv_game::idles::IdleSource;
-use fnv_game::rearm::{Fetch, Leg, Rank, Take};
+use fnv_game::rearm::{Fetch, Holder, Leg, Rank, Take};
 use fnv_nav::{NavGraph, Place};
 use fnv_sim::forms::ItemKind;
 use fnv_sim::FormId;
@@ -107,6 +109,19 @@ struct Found {
 
 fn flat(a: [f32; 3], b: [f32; 3]) -> f32 {
     (a[0] - b[0]).hypot(a[1] - b[1])
+}
+
+/// Whether `r` lies too far from `feet` to be looked at, by its position alone. `false` for
+/// one whose position is not known: [`Ai::look_for_weapon`] leaves it out itself.
+pub(crate) fn out_of_reach(game: &Game, r: FormId, feet: [f32; 3], reach: f32) -> bool {
+    let at = match game.world.peek(r) {
+        Some(s) => s.pos,
+        None => match game.world.placed.get(r) {
+            Some(p) => p.pos,
+            None => return false,
+        },
+    };
+    flat(at, feet) > reach || (at[2] - feet[2]).abs() > REACH_HEIGHT
 }
 
 /// Whether a weapon of rank `found` is worth a fetch over `held` (`None`: no usable
@@ -224,6 +239,11 @@ impl Ai {
         let w = &self.agents[&actor].walker;
         let feet = Place { space: w.space, pos: w.feet };
         let held = game.held_rank(actor);
+        // A companion keeps its own weapon, and leaves the bodies' ammunition alone (#10132).
+        let teammate = game.is_teammate(actor);
+        if teammate && held.is_some() {
+            return None;
+        }
         let reach = if held.is_none() { UNARMED_REACH } else { ARMED_REACH };
         let given_up = game.rearms.given_up.get(&actor).cloned().unwrap_or_default();
         let actor_base = game.world.placed.get(actor).map(|p| p.base);
@@ -232,6 +252,11 @@ impl Ai {
         let mut ammo: Vec<Leg> = Vec::new();
         let forms = game.world.forms;
         for r in crate::errand::cells_around(game, feet, reach) {
+            // Nearly all that the cells round it hold lies out of reach, and where a
+            // reference lies is the cheapest to ask, so that comes first [engineering choice].
+            if out_of_reach(game, r, feet.pos, reach) {
+                continue;
+            }
             if r == actor || given_up.contains(&r) || !game.present(r) {
                 continue;
             }
@@ -272,7 +297,7 @@ impl Ai {
                                 let c = best.entry(item).or_insert(0.0);
                                 *c = c.max(extra.condition_or_whole());
                             }
-                            Some(ItemKind::Ammo) if n > 0 => rounds.push(item),
+                            Some(ItemKind::Ammo) if n > 0 && !teammate => rounds.push(item),
                             _ => {}
                         }
                     }
@@ -294,6 +319,8 @@ impl Ai {
             }
         }
         let mut out: Option<Found> = None;
+        // Its combat style and skills are asked once for all the weapons found.
+        let mut holder = Holder::default();
         for (weapon, condition, leg) in weapons {
             let accepted = game.accepted_ammo(weapon);
             let mut legs = vec![leg];
@@ -309,7 +336,7 @@ impl Ai {
                     legs.push(source);
                 }
             }
-            let Some(rank) = game.weapon_rank(actor, weapon, condition, true) else { continue };
+            let Some(rank) = game.weapon_rank_by(actor, &mut holder, weapon, condition, true) else { continue };
             if !worth_fetching(rank, held) {
                 continue;
             }
@@ -386,6 +413,11 @@ impl Ai {
         let feet = self.agents[&actor].walker.feet;
         if target_at(game, actor).is_some_and(|at| goal::dist(feet, at) <= ENGAGED_DISTANCE) && game.held_rank(actor).is_some() {
             self.drop_fetch(game, actor, leg.from, "its target is near");
+            return false;
+        }
+        // A companion that came by a usable weapon on the way, as from the player (#10132).
+        if game.is_teammate(actor) && game.held_rank(actor).is_some() && game.held_weapon(actor).is_some_and(|(w, _)| w != f.weapon) {
+            self.drop_fetch(game, actor, leg.from, "a companion keeps its own weapon");
             return false;
         }
         if !game.leg_open(actor, &leg) {

@@ -643,13 +643,7 @@ impl HudTiles<'_> {
                 value: p.figures.as_ref().map_or_else(|| "--".into(), |f| f[1].clone()),
                 empty: p.note.is_some(),
                 item: p.figures.is_some(),
-                lock_text: self.target.as_ref().and_then(|t| t.0.as_ref()).map_or_else(|| "Locked".into(), |t| {
-                    match t.action {
-                        crate::activate::outcome::Action::Locked { level } => format!("[Locked - {}]", crate::activate::outcome::lock_text(level)),
-                        crate::activate::outcome::Action::UsePassword => "[Locked - Use Password]".into(),
-                        _ => "Locked".into(),
-                    }
-                }),
+                lock_text: self.target.as_ref().and_then(|t| t.0.as_ref()).and_then(|t| crate::activate::outcome::lock_line(&t.action)).unwrap_or_else(|| "Locked".into()),
                 locked: self
                     .target
                     .as_ref()
@@ -697,7 +691,7 @@ impl HudTiles<'_> {
             sneak: sneak.map(|s| s.word().to_string()),
             sneak_warning: sneak.is_some_and(crate::hud::Sneak::warning),
             prompt_key: prompt.as_ref().map(|p| p.key_text().to_string()),
-            prompt_verb: prompt.map(|p| if frame.prompt.as_ref().is_some_and(|p| p.locked) { "Open".into() } else { p.action }),
+            prompt_verb: prompt.map(|p| p.action),
             // Straight from the target, as the hand-built prompt and crosshair read it
             // (`reticle::Prompt::bound` passes `Targeted::crime` through, and
             // `reticle::draw` reads it whether or not a prompt shows), so both HUDs

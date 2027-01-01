@@ -1,0 +1,16 @@
+[[scenario]]
+name = "pipboy-steady-after-walk"
+source = "#5055 (the raised Pip-Boy shakes): far from the world's origin the vertices of the arms and the Pip-Boy went through world coordinates, whose f32 steps are about half a pixel this near the eye, so the device jumped sideways while the view settled after a walk; they are placed from the eye now (nvf-assets nif_material.rs EYE_RELATIVE_DEF, engine/vendor/README.md \"Eye-relative vertices\")"
+note = "west of Goodsprings, a diagonal walk from 7 to 9.2 s, the Pip-Boy raised at 9 s, frames from 10.2 to 11.7 s; the log cannot see the shake, the frames can"
+areas = ["player-body", "rendering"]
+paths = ["engine/nvf-assets/src/nif_material.rs", "engine/vendor/bevy_pbr/src/render/mesh.wesl", "engine/vendor/bevy_pbr/src/render/skinning.wesl", "engine/vendor/bevy_pbr/src/prepass/prepass.wesl"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_MOVE = "7:1:0.4,9.2:0:0", NVF_PLAY_TEST_LOOK = "3:45:0", NVF_PLAY_TEST_PIPBOY = "9:open,14:close", NVF_PLAY_TEST_SHOTS = "10.2:pipboy_steady_1.png,10.5:pipboy_steady_2.png,10.8:pipboy_steady_3.png,11.1:pipboy_steady_4.png,11.4:pipboy_steady_5.png,11.7:pipboy_steady_6.png" }
+args = ["--pos=-82233,-61000,11600", "--play", "--no-voice", "--no-messages", "--hour", "12", "--menu-pause", "living", "--movement-inertia", "--weapon-handling", "--animation-smoothing", "--weapon-sway", "--head-bob", "--first-person-body"]
+run_seconds = 16
+manual = "pipboy_steady_1.png to _6.png: the Pip-Boy's edges stand still from one frame to the next (before the fix they moved sideways by up to 0.9 px at 1080 lines)"
+expect = [
+  { re = 'pipboy: down', label = "the Pip-Boy was up and goes down again" },
+  { re = 'test aid: screenshot .*pipboy_steady_1\.png', label = "the first frame is saved" },
+  { re = 'test aid: screenshot .*pipboy_steady_6\.png', label = "the last frame is saved" },
+  { re = 'Shader compilation error|failed to process shader|wgpu error', count = 0, label = "the first-person shaders compile" },
+]

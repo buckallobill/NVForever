@@ -83,9 +83,14 @@ The AppImage has no update information for AppImageUpdate, AppImageLauncher or G
 AppImageLauncher moves an AppImage it integrates into `~/Applications`: a shortcut made
 before that points at the old place.
 
-Nightly builds have no AppImage, so the launcher's Stable / Nightly switch is off here. The
-`.tar.gz` has it. Both use the same settings, load order and mods; a nightly's saves are kept
-apart as always.
+**Nightly builds** work from the AppImage too. On the Game folder page, switch **Build** to
+**Nightly (experimental)** to download and unpack the regular Linux nightly `.tar.gz` into
+`~/.local/share/nvforever/nightly` (or `$XDG_DATA_HOME/nvforever/nightly`). Nightly keeps its
+saves apart under `saves/Nightly` and updates or rolls back in place. Switch back to
+**Stable** to reopen the AppImage; if you moved or renamed the AppImage, start it once from
+its new location so Nightly learns where it is. **Remove Nightly** deletes the nightly folder
+and its cache while keeping its saves. Moving the home folder skips `nightly/`. A tree
+unpacked with `--appimage-extract` still has the switch off and says why.
 
 ## Add Source links
 

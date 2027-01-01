@@ -483,9 +483,10 @@ pub(crate) fn track(
         None => Err(None),
         Some((_, true, _)) => Err(Some("it goes through a talking activator")),
         Some((actor, ..)) if is_dead(script.as_deref(), actor.0) => Err(Some("the speaker is dead")),
-        // The speaker's face as this game draws it (`SpeakerFace` is this player's own
-        // conversation's; a listener's is the actor's head as found).
-        Some((actor, ..)) => match speaker_face(actor, face.0.filter(|_| heard.is_none()), &phys, &sim) {
+        // The speaker's face as this game draws it, a listener's too: the renderer says where
+        // the head of the actor spoken to is in both (a seated one's is far from the top of
+        // its hit volume).
+        Some((actor, ..)) => match speaker_face(actor, face.0, &phys, &sim) {
             Some((_, FaceFrom::Reference)) | None => Err(Some("the speaker is not drawn")),
             Some(found) => Ok((actor, found)),
         },

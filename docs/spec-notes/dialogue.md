@@ -136,23 +136,48 @@ line first [observed: fnvtool dialogue topics/lines over FalloutNV.esm, issue #1
 [design: `crates/fnv-game/src/data.rs`, `shared_lines` / `GameData::lines_tried`]
 The topic's own lines keep their stored order (§3.1); no line of them moves. Each
 listing QSTI quest's list is its own lines of this topic, in stored order, with its
-shared lines inserted at their Info Index in index order (a negative, missing or
-out-of-range index puts the line last in that list). In the topic's list a shared line
+shared lines inserted at their Info Index one after another, in the order the record
+stores the pairs (a negative, missing or out-of-range index puts the line last in that
+list). In the topic's list a shared line
 goes just before the quest's own line that follows it in the quest's list, or right
 after the quest's last own line when none follows; shared lines that meet at one place
-keep index order, then QSTI order. A quest with no own line in the topic (Powder
+keep QSTI order, then the order of the quest's list. A quest with no own line in the topic (Powder
 Gangers in HELLO) has its shared lines appended after all own lines, quests in QSTI
-order, each quest's lines in index order, so the Powder Ganger Random pool still comes
+order, each quest's lines in the order of its list, so the Powder Ganger Random pool still comes
 before their plain line. The list then gets the stable sort of §4 (priority, then the
 quest's place in the topic's quest list), using each
 INFO's **owning** quest, even when that differs from the listing quest. So the own lines
 are tried in the same order as in a topic without shared lines
 (`GameData::lines_by_priority`). Hash-map
 iteration never decides the order. Missing INFOs are skipped; an INFO already present
-is not inserted again (the first pair in stable index order wins). If a valid pair
+is not inserted again (the first stored pair wins). If a valid pair
 lacks QSTI, the entire topic retains the previous topic-wide merge as a malformed-data
-fallback, including equal-index insertion order. This avoids guessing a listing quest
+fallback, pairs in index order, including equal-index insertion order. This avoids guessing a listing quest
 from INFO ownership or changing the malformed topic's interleaving.
+
+The pairs are put in as stored, not sorted by index first [observed: 0x01014324 and
+0x01014328 below in the original, two runs each, 2026-12-31,
+`tools/capture/shared_order/README.md`; hypothesis: every other topic. That the index counts among
+a quest's own lines is the design above, not checked by those runs]. Most quests
+store their pairs by index, so the two orders agree: of the 346 quest lists with two or
+more shared lines, four differ [observed: survey over the base game and the add-ons,
+2026-12-31, `tools/capture/shared_order/shared_order_survey.py`]. In none of the four has
+the quest an own line in the topic, and each index is at or past the end of the list when
+its pair is put in, as if it were a place in some longer list [hypothesis]:
+
+| Topic | Quest | What the stored order changes |
+|---|---|---|
+| FalloutNV.esm 0x000000D2 | 0x0013FB6B | three lines come before the others |
+| FalloutNV.esm 0x0014F545 | 0x00116B58 | the third and fourth line change places |
+| OldWorldBlues.esm 0x01014324 | 0x01003256 | the first line by index comes last |
+| OldWorldBlues.esm 0x01014328 | 0x01003256 | the last line by index comes first |
+
+0x01014324 is the choice after refusing the Think Tank and trying to leave. The original
+says 0x0101356E (as long as the player has not agreed), which asks for help again. Sorted by index,
+as NVForever did until 2026-12-31, it was 0x01013559, which can always be said, goes on as
+if the player had agreed, and leaves NVDLC03MQ01 unfinished with the elevators locked for good.
+0x01014328 says 0x0101432F in the original (until the talk has come to the radar fence), not
+the emitter scene 0x010153F9.
 
 [design: `crates/fnv-game/src/dialogue.rs`, `Game::select_line`, `Game::say_line`]
 A shared line counts as a line of the listing topic and is said under that topic
@@ -444,7 +469,7 @@ records, FalloutNV.esm and OldWorldBlues.esm, 2026-12-19]:
   0x0015EB5D (while a quest variable is set; the follow-up of four lines) ahead of five
   other lines, `MrHouseTopic149` 0x00120F07 ahead of 0x00120F0F.
 - **The Think Tank's closing topics** in Old World Blues (ten topics, e.g. 0x01014328
-  and 0x01014323) share, in index order, 0x0101356E (said while NVDLC03MQ02 is below
+  and 0x01014323) share, in stored order (§1.2; 0x01014328 has 0x0101432F before them), 0x0101356E (said while NVDLC03MQ02 is below
   10; it carries on a chain under its own topic), 0x010153F9 (Say Once; the follow-up
   of 0x010153DD under topic 0x010153D7) and the plain line 0x01013559. 0x010153F9 opens
   the scene whose three choices lead to the 15-line chain ending in INFO 0x0101540B,
@@ -699,7 +724,8 @@ A speaker **can say** a line when:
   to hold across actors: the Yes Man mainframe skipped the greeting 0x001164F1 the Tops
   Yes Man had said [observed 2026-10-31, observer check 31; one case, and the two may
   count as one speaker]. Ours holds a Say Once line back from every actor once any has
-  said it (#1113); Say Once a Day stays per actor. The clock is GameDaysPassed × 24
+  said it (#1113), but not a perk lesson from a co-op player who has not had it (docs/design/
+  coop-quest-sync.md §8, "Lessons") [design]; Say Once a Day stays per actor. The clock is GameDaysPassed × 24
   [design: `Game::game_hours`], which moves one per game hour as GameDaysPassed already
   grows by the fraction of the day (simulation.md §5b); that the timer runs on game time
   at all is [hypothesis]. A Say Once line with choices that the world cut off before the
@@ -955,6 +981,23 @@ All of it is in `GameSnapshot`.
   the stage reached [design: in co-op the world does not stop behind a conversation; the line keeps its end script]. Single player is unchanged. A chain of
   lines that never reaches a Goodbye keeps the conversation open as before [design: not special-cased;
   hypothesis: no stuck chain exists, none was seen in the NVForever playtest or the tests].
+- [design] Between replies in Party mode, the host checks a direct speaker again
+  when the guest picks a choice. Death or a combat state ends the stored talk
+  before the choice runs. Companion choices travel separately from Leave. The
+  host checks the direct speaker on either message and remembers an interruption
+  until the next talk. A living speaker in combat when the host closes an
+  unanswered talk keeps a valid, unfinished Dialogue package for the player.
+  When a script hands the conversation to another direct speaker, the actor
+  now offering the choices is the one checked, including for a companion hire.
+  A stored Say Once line with explicit choices has already run both results.
+  After combat the same guest can reopen that speaker's talk and the host
+  rebuilds the choices with the guest's current items, leaving the line spent.
+  A normal Leave puts no choices aside. Conversations through an activator
+  keep their own rules.
+  A trade or a service is said by the guest's own game, which is not told that
+  the host's NPC is in combat. It asks the host for its choices again first
+  (`Request::Refresh`), and the host makes the same check there. A host without
+  Listen to Conversation cannot be asked, and the line is said at once.
 - **A line.** The begin result script runs when the line starts, the end result script
   when its last response is over [documented: Category:Dialogue]. Responses follow each
   other in number order; each lasts `Game::response_seconds` of real time (the one place a response
@@ -987,6 +1030,10 @@ All of it is in `GameSnapshot`.
   `vBennySexTimer.bSexSceneDone`, which lifts the scene's MQ08AllBlackedOutISFX blackout
   (SCPT 0x001672AF) [documented: FalloutNV.esm via `fnvtool script decompile`]; whether the
   original says the line to its end is observer check 7220-speaker-killed-by-own-line].
+  In a co-op game the world goes on behind a conversation, so another player or an enemy can
+  kill the speaker: it then says no more of its line, whose end result runs at once, and the
+  conversation closes (`Game::killed_mid_line`) [design, issue #10854]. A line that kills its
+  own speaker is still said to its end there.
 - **A chosen line with the Goodbye flag holds the player until it is said**, like the
   lines before it, and ends the conversation when it is over (`Game::finish_line`)
   [owner statement 2026-11-11, issue #2157: the last line of a conversation must hold

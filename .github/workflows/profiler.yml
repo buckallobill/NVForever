@@ -56,6 +56,7 @@ jobs:
           # tag), without file contents the job never reads.
           fetch-depth: 0
           filter: blob:none
+          persist-credentials: false
       - name: Gate
         id: gate
         env:
@@ -110,6 +111,8 @@ jobs:
       # tools/release/nightly.py, which the built commit may predate (the gate can build an
       # older green commit; the first nightly, 20261212.1, failed its prune that way).
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           pattern: archive-*

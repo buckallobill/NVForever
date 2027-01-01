@@ -3,7 +3,9 @@
 //! an opaque texture, material alpha 1, no vertex alpha, ...). Prints the totals, the
 //! split by alpha test, the shapes kept blended only by a window environment map, and the
 //! models the rule takes, one line each. Then the shapes kept blended that write their depth
-//! (`nif_spawn::blend_writes_depth`, #6174), and their models, one line each.
+//! (`nif_spawn::blend_writes_depth`, #6174), and their models, one line each. Last the
+//! reflecting ones whose solid texels alone have a core at all times (nvforever
+//! `solid_cores.rs`, #10908), with how solid their textures are.
 //!
 //! cargo run --release -p nvf-assets --example blend_opaque_survey -- <Data dir> <nif schema dir> <archive>...
 //!
@@ -52,6 +54,8 @@ fn main() {
     let mut textures_taken: BTreeMap<String, usize> = BTreeMap::new();
     let mut files_depth: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut depth = 0usize;
+    let mut files_core: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut core = 0usize;
     for path in &models {
         let Some(bytes) = data.read(path) else { continue };
         files += 1;
@@ -59,6 +63,10 @@ fn main() {
             if s.writes_depth {
                 depth += 1;
                 files_depth.entry(path.clone()).or_default().push(s.shape.clone());
+            }
+            if let Some(solid) = s.reflecting_core {
+                core += 1;
+                files_core.entry(path.clone()).or_default().push(format!("{} ({solid:?}, {})", s.shape, s.texture));
             }
             blended += 1;
             if s.drawn_opaque {
@@ -80,6 +88,10 @@ fn main() {
     }
     println!("kept blended and writing their depth: {depth} shapes in {} models", files_depth.len());
     for (file, shapes) in &files_depth {
+        println!("  {file}: {}", shapes.join(", "));
+    }
+    println!("reflecting, with the core of their solid texels at all times: {core} shapes in {} models", files_core.len());
+    for (file, shapes) in &files_core {
         println!("  {file}: {}", shapes.join(", "));
     }
 }

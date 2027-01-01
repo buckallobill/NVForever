@@ -579,7 +579,9 @@ python tools/capture/damage_parity.py rule <dir>/nvforever.rows.json
 ```
 - `rule` judges one side's rows alone, each hit by its own DT and DR, against the rule
   measured in the original (docs/spec-notes/damage-armour.md) with the weapons' `figures`
-  of the matrix, and lists the body part multiplier each part showed. It is the check
+  of the matrix, and lists the body part multiplier each part showed. The rule takes DR off
+  before DT; add `--dt-first` for rows recorded with JIP LN's default patches and for those
+  of 2026-11-21. It is the check
   to trust where `compare` says "the target's dt differs": leveled outfits dress the same
   record differently from one spawn to the next, in both games.
 - The original's shots are `player.FireWeapon` with the equipped weapon and its hits are
@@ -795,11 +797,53 @@ Plays slots, blackjack and roulette in the original by script and counts the win
 (docs/spec-notes/casino-luck.md §2), with a small run anyone with the game can repeat:
 [casino_luck/README.md](casino_luck/README.md).
 
+## A radio station's conversations (`radio_conversations/`)
+
+Asks two of the original's stations for conversations and reads how far they get with nobody
+listening, on the Pip-Boy, beside a radio in the world, and with the station disabled in a line
+(docs/spec-notes/radio.md §5): [radio_conversations/README.md](radio_conversations/README.md).
+
+## Reputation titles on screen (`reputation_titles/`)
+
+Shows the original's box for each of the 16 pairs of fame and infamy level
+(docs/spec-notes/reputation.md §3): [reputation_titles/README.md](reputation_titles/README.md).
+
+## The companion wheel's buttons (`companion_wheel/`)
+
+Presses the wheel's buttons on three companions in the original and reads their variables after
+each press (docs/spec-notes/companion-wheel.md §4):
+[companion_wheel/README.md](companion_wheel/README.md).
+
+## Creatures' hits, guns and armor (`creature_dt/`)
+
+Lets creatures and an armed NCR trooper hit a player who stands still, at set DT, DR and difficulty
+or in real armor, and logs the Health each hit takes and the time between blows, in the original and
+in NVForever (docs/spec-notes/combat-rules.md §10.2):
+[creature_dt/README.md](creature_dt/README.md).
+
 ## The camera while a gun fires (`camera_recoil/`)
 
 Fires the original's guns by script and reads, frame by frame, the player's aim and where a point
 ahead is drawn (docs/spec-notes/combat-rules.md §3), and reads the same turn from the animation
 clips: [camera_recoil/README.md](camera_recoil/README.md).
+
+## Menu text: alignment, dimming and zoom (`menu_text_probe.py`)
+
+What the original does with a message box's `justify`, with a `brightness` or `alpha` whose
+operators begin without a `<copy>`, and with a text's `zoom`, with and without UIO. It puts
+texts of its own into a copy of the game, reads their traits with `GetUIFloat` and takes the
+files out again. How to run it is in its docstring; `menu_text/original.txt` holds what it
+printed for the original on 2026-12-30.
+
+## The menus' own words (`menu_words/`)
+
+The menus and crosshair prompts whose words `docs/spec-notes/screen-strings-observed.md` still
+lacked, one screenshot each: [menu_words/README.md](menu_words/README.md).
+
+## End scripts of radio lines (`radio_end_scripts/`)
+
+Whether the original runs them, tried on two stations without a clear answer (#11136):
+[radio_end_scripts/README.md](radio_end_scripts/README.md).
 
 ## NVSE / extender black-box probe harness (`nvse/`)
 
@@ -905,3 +949,8 @@ object, bhkRigidBody vs bhkRigidBodyT, every supported shape (box, sphere, capsu
 vertices, multi-sphere, list, transform, convex transform, MOPP over packed strips with
 sub-parts, NiTriStrips shape), phantoms, and each skip reason. No game data is needed or
 used.
+
+## Armor on a hit relayed in co-op (`coop_dr_dt/`)
+
+Whether DR or DT comes off first on a guest the host's NPC hits, checked in NVForever with two games
+on one PC: [coop_dr_dt/README.md](coop_dr_dt/README.md).

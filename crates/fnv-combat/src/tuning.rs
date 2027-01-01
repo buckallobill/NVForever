@@ -221,10 +221,13 @@ const SETTINGS: &[(&str, f32)] = &[
     ("fVATSPlayerDamageMult", 0.75),
 ];
 
+/// `fGrenadeFriction` in FalloutNV.esm [observed], the one the roll's friction was fitted at.
+pub const GRENADE_FRICTION: f32 = 5.0;
+
 /// The settings combat reads beside [`Rules`]: mines (`crate::mine::MineRules`),
-/// dismemberment (`crate::dismember::Settings`), and the engine's grenade bounce and
-/// water splash.
-const OTHER_SETTINGS: &[&str] = &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fExplosionSplashRadius"];
+/// dismemberment (`crate::dismember::Settings`), and the engine's grenade bounce, grenade
+/// friction and water splash.
+const OTHER_SETTINGS: &[&str] = &["fMinesDelayMin", "fMineExteriorRadiusMult", "fExplodeLimbRemovalDelay", "fGrenadeRestitution", "fGrenadeFriction", "fExplosionSplashRadius"];
 
 /// Every game setting combat reads from [`CombatForms`], with the default the rules use
 /// where the load order has none.
@@ -414,6 +417,9 @@ pub struct CombatTuning {
     pub grenade_restitution: f32,
     pub grenade_roll_keep: f32,
     pub grenade_roll_friction: f32,
+    /// The game setting `fGrenadeFriction`: the roll loses its speed as many times faster as
+    /// it is above [`GRENADE_FRICTION`], and slower below it [design: combat-rules.md §5].
+    pub grenade_friction: f32,
     /// Reload when the trigger is pulled on an empty magazine and ammo is carried.
     pub auto_reload: bool,
     /// Reload time when no reload clip length is known, seconds.
@@ -488,6 +494,7 @@ impl Default for CombatTuning {
             grenade_restitution: 0.01,
             grenade_roll_keep: 0.6,
             grenade_roll_friction: 140.0,
+            grenade_friction: GRENADE_FRICTION,
             auto_reload: true,
             fallback_reload: 2.0,
             power_hold: 0.4,

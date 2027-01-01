@@ -275,10 +275,23 @@ class Rule(unittest.TestCase):
             ("huntshotgun", 16.0, True, 0.0, 5.0, 0.0),        # (7.5 + 10) x 1.2 - 5
             ("plasma", 9.275, False, 0.0, 24.0, 30.0),         # (35.25 - 22) x 0.7
             ("pistol9mm", 13.5, False, 1.0, 11.0, 0.0),        # the part's x2 before DT: not the rule
-        ]))
+        ]), dt_first=True)  # the rows of 2026-11-21, whose JIP LN patches are not known
         self.assertEqual((doc["fits"], len(doc["misfits"])), (7, 1))
         self.assertEqual(doc["misfits"][0]["rule"], 2.4)
         self.assertEqual(doc["parts"]["t / 1.0"], {"2": 1})
+
+    def test_dr_comes_off_before_dt_unless_the_rows_say_otherwise(self):
+        w = {"figures": {"damage": 60, "crit": 60}}
+        for critical, dt, dr, plain, dt_first in [
+            (False, 20, 30, 22, 28), (True, 20, 30, 64, 70),    # the radscorpion's blow, #10893 (64: its 96 on Hard / 1.5)
+            (False, 20, 0, 40, 40), (False, 0, 30, 42, 42),     # one of the two alone: no order
+            (False, 200, 30, 12, 12), (True, 200, 30, 24, 24),  # DR does not cut the floor
+        ]:
+            self.assertAlmostEqual(dp.rule_damage(w, critical, dt, dr), plain)
+            self.assertAlmostEqual(dp.rule_damage(w, critical, dt, dr, dt_first=True), dt_first)
+        m = dp.load_matrix()
+        rows = self.rows("original", [("plasma", 9.275, False, 0.0, 24.0, 30.0)])
+        self.assertEqual([len(dp.rule_check(m, rows, f)["misfits"]) for f in (False, True)], [1, 0])
 
     def test_nvforever_s_rows_carry_the_hit_s_own_dt_rounded(self):
         m = dp.load_matrix()
@@ -296,6 +309,10 @@ class Rule(unittest.TestCase):
                 json.dump(self.rows("original", [("pistol9mm", 13.5, False, 1.0, 11.0, 0.0)]), f)
             self.assertEqual(dp.main(["rule", a, "-o", os.path.join(d, "r.json")]), 0)
             self.assertEqual(dp.main(["rule", a, "-o", os.path.join(d, "r.json"), "--fail-on-misfit"]), 2)
+            with open(a, "w") as f:
+                json.dump(self.rows("original", [("plasma", 9.275, False, 0.0, 24.0, 30.0)]), f)
+            self.assertEqual(dp.main(["rule", a, "-o", os.path.join(d, "r.json"), "--fail-on-misfit"]), 2)
+            self.assertEqual(dp.main(["rule", a, "-o", os.path.join(d, "r.json"), "--fail-on-misfit", "--dt-first"]), 0)
 
     def test_every_weapon_has_its_figures(self):
         for w in dp.load_matrix()["weapons"]:

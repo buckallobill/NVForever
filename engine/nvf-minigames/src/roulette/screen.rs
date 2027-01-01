@@ -19,7 +19,8 @@
 //! - The status text at the top left, font 7: "Bet: …" and "Payout: … to 1" for the bet
 //!   point under the marker [observed: "Bet:" and "Payout:" at the top left of the
 //!   screenshot; hypothesis: what follows them], or a refusal, or the spin's result.
-//! - The help box over all of it the first time (`nvf_play::lockpick::help`).
+//! - The help box the first time (`nvf_play::lockpick::help`), made smaller to keep clear of
+//!   the information box and the buttons (`casino_hud::help_clear`) [design].
 
 use super::{Phase, RouletteInput, RouletteScreen, RouletteView, Session};
 use nvf_play::interface::{amber, at, u};
@@ -159,6 +160,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
                 c.text_in(b, FontKind::Menu, &line, 0.0, 0.0, false, bright);
             });
         }
+        // The widest button's label: the help box ends left of it.
+        let mut labels = 0.0;
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             // The information box.
@@ -205,6 +208,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
             m.spawn(column).with_children(|b| {
                 let (lw, hw) = buttons.iter().fold((0.0f32, 0.0f32), |(l, h), (label, hint, _, _)| (l.max(c.text_width(FontKind::Menu, label)), h.max(c.text_width(FontKind::Menu, hint))));
+                labels = lw;
                 if !buttons.is_empty() {
                     crate::casino_hud::glass(b, -lw, 4.0, lw + HINT_GAP + hw, buttons.len() as f32 * BUTTON_H - 8.0);
                 }
@@ -220,7 +224,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Roulet
             });
         });
         if let Some(h) = &s.help {
-            nvf_play::lockpick::help::spawn(r, c, h, view_w);
+            let clear = crate::casino_hud::help_clear(960.0 - EDGE - INFO_IN - INFO.y, view_w - EDGE - BUTTONS_RIGHT - labels);
+            nvf_play::lockpick::help::spawn_clear(r, c, h, view_w, clear);
         }
     }));
 }
@@ -254,6 +259,8 @@ mod tests {
             forced: None,
             rng: rand_chacha::ChaCha8Rng::seed_from_u64(1),
             table_ref: None,
+            local_speed: Default::default(),
+            speed: Default::default(),
             coop: Some(super::super::Coop { id: 1, seen: Some(1), asked, synced: None, others: Vec::new(), wait_line: None }),
         }
     }

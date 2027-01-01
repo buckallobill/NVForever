@@ -85,6 +85,7 @@ fn shared_of(what: Progress) -> Option<Out> {
         Progress::HitCredit { to, target, weapon, part, dealt, critical, crippled } => Out::HitCredit { to, target, weapon, part, dealt, critical, crippled },
         Progress::For { to, what } => Out::For { to, what: Box::new(shared_of(*what)?) },
         Progress::Spawn { .. } => return None,
+        Progress::Loan { id, item, count, quest, who, lent } => Out::Loan { id, item, count, quest, who, lent },
     })
 }
 
@@ -110,6 +111,7 @@ fn net_of(what: Out) -> Progress {
         },
         Out::Reload { stamp } => Progress::Reload { stamp },
         Out::For { to, what } => Progress::For { to, what: Box::new(net_of(*what)) },
+        Out::Loan { id, item, count, quest, who, lent } => Progress::Loan { id, item, count, quest, who, lent },
     }
 }
 
@@ -300,11 +302,25 @@ pub(super) fn progress(
     };
     p.role = role;
     p.my_id = coop.link.as_ref().and_then(Link::id);
-    // The host's proven key (a join by online code), whose sync choice this guest keeps.
     // Who is down (`coop.rs` `downed`): what takes everyone back to the last shared save,
     // and a guest down on its own back to its own.
     feed_downed(p, downed.as_deref());
-    p.host_key = if role == Role::Guest { coop.control.as_ref().and_then(|c| c.host_key()).map(|k| k.iter().map(|b| format!("{b:02x}")).collect()) } else { None };
+    // The handshake precedes the welcome. Keep the key for this visit, including
+    // while the host reloads. Only a proven key can remember quest sync.
+    if role != Role::Guest {
+        p.host_key = None;
+        p.loot_peer = None;
+        coop.clock_heard = None;
+    } else if p.my_id.is_some() && p.host_key.is_none() && p.loot_peer.is_none() {
+        if let Some(control) = &coop.control {
+            p.host_key = control.host_key().as_ref().map(nvf_signal::wire::key_hex);
+            if p.host_key.is_none() {
+                p.loot_peer = coop.link.as_ref().and_then(Link::host_addr)
+                    .and_then(|addr| control.key_at(addr)).as_ref().map(nvf_signal::wire::key_hex);
+            }
+        }
+    }
+    p.host_clock = role == Role::Guest && coop.clock_heard.is_some();
     // Who is here, who is heard from now, and their names (the host's catch-up for a
     // player that drops and comes back, `nvf_play::coop_progress::Returns`).
     p.present = coop.peers.keys().copied().collect();
@@ -382,6 +398,7 @@ mod tests {
             Progress::KillCredit { to: 1, target: 2, target_base: 3, npc: true, xp: 4, karma: -5, killer: false, infamy: vec![(6, 7)] },
             Progress::HitCredit { to: 2, target: 3, weapon: 0, part: u32::MAX, dealt: 4, critical: false, crippled: true },
             Progress::For { to: 1, what: Box::new(Progress::Reward { quest: 1, award: 4, xp: 2, caps: 3 }) },
+            Progress::Loan { id: 1, item: 2, count: 3, quest: 4, who: 5, lent: true },
         ];
         for p in all {
             assert_eq!(net_of(shared_of(p.clone()).unwrap()), p);

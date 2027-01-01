@@ -8,6 +8,9 @@ Ours: `StartRadioConversation` on a station whose placed reference is disabled i
 taken: nothing is said, no line's result script runs, and the call is not kept for when the
 station is enabled [hypothesis].
 
+**Questions 1 to 3 are answered** (#10955, 2026-12-31; radio.md §5): no effect; it does not
+start without a new call; the line is cut and nothing follows. Question 4 is open.
+
 1. Choose a station whose RadioHello line has a result script with a visible effect (a
    quest stage or a variable). Disable its reference, call `StartRadioConversation` on it
    and wait past the length of its lines. Did the effect happen?

@@ -179,19 +179,45 @@ conditions are run on.
   topic named (else RadioHello), the line the station can say now; then the links as
   in the programme; the conversation ends at a line that links nowhere [hypothesis;
   RadioGoodbye is "used to end a chain of radio links" [documented: Radio Tab]]. It
-  starts at once, heard or not, and interrupts the line on the air, whose end script
-  then does not run [design]. A call while the station is still saying a conversation's
+  starts at once, heard or not: the first line's begin script runs [observed: the NCR
+  Emergency Radio with the Pip-Boy off, a script's call and four of its quest's own]. It
+  interrupts the line on the air, whose end script then does not run [design].
+- **It goes on only if somebody listens, and while the station is enabled** (#10955) [observed:
+  `tools/capture/radio_conversations`, 2026-12-31, and the runs on the issue, 2026-12-30]:
+
+  | What happened | The conversation |
+  |---|---|
+  | called with nothing playing the station | stops at its first line. Hanlon's station, in its own cell with him there and its speaker gone: his last line had not come 292 s after the call (the Outcast signal: 0 of 3) |
+  | heard on a radio in the world, the Pip-Boy off | goes on to its end: the same with the speaker back, the last line 106 s after a new call |
+  | heard on the Pip-Boy | goes on to its end (the Outcast signal, 5 of 5; Hanlon's, during a second call) |
+  | called unheard, the Pip-Boy tuned to it afterwards | does not go on without a new call (the Outcast signal, 0 of 4) |
+  | heard beside the speaker, the player gone to Goodsprings 16 s after the first reading | stops: Hanlon's last line had not come 235 s after the player arrived there (one run, `radioleft`) |
+  | the station disabled 3 s into the first line | stops (the Outcast signal, 0 of 2); the Pip-Boy's radio turns off at once |
+
+  So ours drops a conversation when its station is disabled, or when nobody has listened
+  since the call: the line on the air ends without its end script, no line follows, and the next
+  call is taken at once. Heard is what plays here (a radio of the world within its reach,
+  an actor's, the Pip-Boy), also with the volume at 0; for a co-op guest what its game
+  plays, and its Pip-Boy's station also with its sound off [design]. Left out: a guest
+  without sound output beside a radio of the world does not count, as its game does not
+  look at those radios then. With no sound output at all, and at the poker table, every station counts as
+  heard, so that no quest waits for good [design]. A conversation that was heard and whose last
+  listener leaves goes on to its end [design: other than the original, which stops (the
+  table). Hanlon's trigger asks once and locks his door, and only a late line's script moves
+  the quest on: whoever walks out in between would be left without its end].
+- **End scripts of a station's lines** never ran in these runs, also when the line was
+  heard to its end: neither the NCR lines' (flagged Run Immediately) nor those of Hanlon's
+  lines before the last (not flagged; the last one was reached) [observed: the same jobs]. Ours runs them [open: a
+  question of its own, not changed here].
+- **Calls that are not taken**. A call while the station is still saying a conversation's
   line is not taken [design: the NCR quest asks every ten seconds and its first line
   lasts 12 s]. Nor is a call on a station whose every transmitter is disabled, and it is
-  not kept for later: none of its lines' result scripts run (#10215) [hypothesis: the
-  station talks "like normal dialogue conversations", a disabled actor starts none
-  (documented: StartConversation), and a disabled station cannot be tuned to (documented:
-  PipBoyRadio); observer check 10215-disabled-station-conversation]. Before, Anchorage's Outcast signal, placed
-  Initially Disabled, talked within a minute of a new TTW game and its last line started
+  not kept for later: none of its lines' result scripts run (#10215) [observed: #10955,
+  0 of 4 while disabled, 0 of 4 once enabled and tuned with no new call]. Before,
+  Anchorage's Outcast signal, placed Initially Disabled, talked within a minute of a new TTW game and its last line started
   Aiding the Outcasts [observed: NVForever's log, #10215]. Not changed: the continuous
-  programme of a disabled station heard from a receiver (§8), and a conversation begun
-  before the station was disabled. Afterwards a broadcasting station starts again from RadioHello, a silent
-  one falls silent [documented: "return to generating looping broadcasts as before"].
+  programme of a disabled station heard from a receiver (§8). After a conversation a
+  broadcasting station starts again from RadioHello, a silent one falls silent [documented: "return to generating looping broadcasts as before"].
   A station that stops broadcasting finishes the line it is saying [design: some lines
   stop their own station in their begin script].
 - Checked headless (`radio_data.rs`): with `vNCREmergencyRadio` running, twelve
@@ -415,12 +441,15 @@ No texts are printed.
   attenuation, DJ lines at full level, as for receivers. The station's programme is the
   one its receivers play (§6).
 - **The music** (#3311): while the Pip-Boy plays its station (received here, the
-  Radio volume above 0, not held by the Esc menu, a line or song of the station tuned
-  heard above zero level now or within 8 s), the place's music
-  is turned down to silence and fades back in, where it has got to, when it stops;
-  static alone leaves the music alone, battle music still plays over the radio, and
-  world receivers do not turn the music down [hypothesis: observer check 266; design:
-  the 8 s hold; audio.md §13.2 item 9]. With Play Music off the Pip-Boy's songs are
+  Radio volume above 0, a line or song of the station tuned heard above zero level now
+  or within 8 s; also while the Esc menu has paused it), the place's music and battle
+  music are turned down to silence and fade back in, where they have got to, when it
+  stops; static alone leaves the music alone, and
+  world receivers do not turn the music down. The silence, in fights and the Esc menu
+  too, is the original's [observed: p320]; there the place's track then starts again from
+  its beginning, and the station goes on in the Esc menu, which pauses ours [observed:
+  p320]. The rest [hypothesis: observer check 266; design: the 8 s hold; audio.md §13.2
+  item 9]. With Play Music off the Pip-Boy's songs are
   silent (§6), so they do not count as heard here; the music is silent then anyway.
 - **Through a loading screen** (#8039): behind the screen of a travel (a door, fast
   travel, a script moving the player, a seamless door's black) the Pip-Boy goes on with

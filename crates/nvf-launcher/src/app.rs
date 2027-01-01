@@ -7,6 +7,7 @@ use crate::channel::{self as chan, shown_version, Channel};
 use crate::home_folder;
 use crate::intro;
 use crate::launch::{self, Start};
+use crate::motion;
 use crate::news::{self, Post, Source};
 use crate::path_box::{self, PathBox, PathKind};
 use crate::skin_paint::{self, card as skin_card};
@@ -18,6 +19,7 @@ use crate::update::{self, Msg, Phase, Place};
 mod mods_warning;
 mod parts;
 pub(crate) mod pictures;
+mod post_head;
 mod styles;
 pub(crate) mod scan;
 mod themes;
@@ -179,14 +181,21 @@ impl Upd {
     }
 }
 
-/// The AppImage started after its file was replaced, until it is known to run.
+/// A launcher started by this one, until it is known to run.
 struct Started {
     child: std::process::Child,
     at: std::time::Instant,
-    /// The version now in the file.
-    version: String,
+    what: Starting,
     /// What this window says when it has to ask before closing ([`App::close_self`]).
     why: &'static str,
+}
+
+/// What was started, and so what is undone when it does not run.
+enum Starting {
+    /// The AppImage after its file was replaced: the version now in the file.
+    Swapped(String),
+    /// The other build ([`App::switch_channel`]), from the AppImage or to it.
+    Switched(Channel),
 }
 
 /// Where Remove mod puts a mod folder, as the player knows it.
@@ -209,19 +218,24 @@ fn version() -> &'static str {
 /// is installed, start its launcher and say so; this one then exits (docs/design/
 /// nightly-channel.md §7). Not after the updater or the other launcher started this one.
 pub fn hand_over_to_wanted_channel() -> bool {
+    let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return false };
+    let Ok(here) = chan::Here::new(dir, update::appimage().as_ref()) else { return false };
+    // The AppImage tells its nightly where it is now, before that one opens.
+    if here.image.is_some() {
+        let _ = here.remember();
+    }
     let started_by_us = |a: &str| [chan::HANDOFF_ARG, "--updated", "--rolled-back"].contains(&a);
     if std::env::args().skip(1).any(|a| started_by_us(&a)) {
         return false;
     }
     let Some(home) = EngineHome::user() else { return false };
     let text = std::fs::read_to_string(home.config_file()).unwrap_or_default();
-    let Some(here) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) else { return false };
-    let Some(dir) = chan::handoff(Channel::this(), chan::wanted(&text), &here, chan::installed) else { return false };
-    std::process::Command::new(dir.join(update::launcher_exe()))
-        .args(crate::protocol::channel_args(std::env::args_os().skip(1)))
-        .current_dir(dir)
-        .spawn()
-        .is_ok()
+    let Some(build) = here.handoff(chan::wanted(&text)) else { return false };
+    match update::start(&build.program(), crate::protocol::channel_args(std::env::args_os().skip(1))) {
+        // The AppImage and its nightly are built differently: one may run here and the other not.
+        Ok(child) => !here.with_appimage() || update::came_up(child).is_ok(),
+        Err(_) => false,
+    }
 }
 
 /// Whether the updater started this launcher, a moment after it replaced the files. The launcher
@@ -289,6 +303,9 @@ pub struct App {
     /// The style in use, and whether it was picked just now (src/app/styles.rs).
     skins: crate::skin::Skins,
     style_retry: bool,
+    anim_gov: crate::skin_anim::Governor,
+    anim_epoch: Option<std::time::Instant>,
+    anim_ticking: bool,
     /// Custom heading font loader and transition tracker (phase 5, src/app/styles.rs).
     theme_fonts: styles::ThemeFonts,
     heading_fonts: crate::fonts::HeadingFonts,
@@ -1097,6 +1114,9 @@ impl App {
             pictures: pictures::Pictures::default(),
             skins: crate::skin::Skins::new(crate::skin::STYLES),
             style_retry: false,
+            anim_gov: crate::skin_anim::Governor::default(),
+            anim_epoch: None,
+            anim_ticking: false,
             theme_fonts: styles::ThemeFonts::default(),
             heading_fonts: crate::fonts::HeadingFonts::default(),
             words: catalog::step_words(),
@@ -1421,6 +1441,15 @@ impl App {
         if let Some(e) = no_ini {
             app.message = Some((format!("NVForever.ini could not be made: {e}"), true));
         }
+        // The AppImage and its nightly leave each other word of themselves; the one the INI does
+        // not ask for says why it opened (Here::handoff).
+        if let Ok(here) = app.here() {
+            let _ = here.remember();
+            let wanted = chan::wanted(&app.ini_text);
+            if app.message.is_none() && wanted != here.this && here.with_appimage() && here.other().is_some_and(|b| b.installed() || matches!(b, chan::Build::AppImage(_))) {
+                app.message = Some((format!("This is the {} build. {}", here.this.ini_value(), here.why_not(wanted)), true));
+            }
+        }
         // Downloads of releases no newer than this one are done with.
         if let Some(h) = &app.home {
             let cache = h.cache();
@@ -1467,14 +1496,14 @@ impl App {
         }
         match image.restart(reason) {
             Ok(child) => {
-                self.started = Some(Started { child, at: std::time::Instant::now(), version: version.to_string(), why });
+                self.started = Some(Started { child, at: std::time::Instant::now(), what: Starting::Swapped(version.to_string()), why });
                 self.upd = Upd::Starting;
             }
             Err(e) => self.start_failed(version, &e.to_string()),
         }
     }
 
-    /// Close this window once the AppImage just started is up, or put the version before back.
+    /// Close this window once the launcher just started is up, or undo what it was started for.
     fn watch_start(&mut self, ctx: &egui::Context) {
         let Some(s) = &mut self.started else { return };
         match update::start_of(s.child.try_wait(), s.at.elapsed()) {
@@ -1486,9 +1515,11 @@ impl App {
                 self.close_self(ctx, why, true);
             }
             update::Start::Failed(e) => {
-                let version = s.version.clone();
-                self.started = None;
-                self.start_failed(&version, &e);
+                match self.started.take().map(|s| s.what) {
+                    Some(Starting::Swapped(version)) => self.start_failed(&version, &e),
+                    Some(Starting::Switched(to)) => self.switch_failed(to, &e),
+                    None => {}
+                }
             }
         }
     }
@@ -2226,7 +2257,9 @@ impl eframe::App for App {
         self.auto_refresh(ctx);
         #[cfg(windows)]
         self.poll_ffx();
+        let frame_start = std::time::Instant::now();
         let running = self.running();
+        self.tick_animations(ctx, running);
         self.poll_update(ctx, running);
         self.poll_home_move(ctx);
         if self.upd.refuses_close() && ctx.input(|i| i.viewport().close_requested()) {
@@ -2350,6 +2383,7 @@ impl eframe::App for App {
                     }
                 })
             });
+        self.record_animation_frame(frame_start);
         if !pending || self.warning.waiting_for(mods_warning::Dialog::Separator) {
             self.separator_window(ctx);
         }
@@ -2818,6 +2852,10 @@ impl App {
                             if let Some(shot) = s.shot.clone() {
                                 let uri = format!("bytes://{}", s.path.file_name().and_then(|n| n.to_str()).unwrap_or("save"));
                                 let resp = ui.add(egui::Image::from_bytes(uri, Bytes::Shared(shot)).fit_to_exact_size(Vec2::new(bar_h * 1.7, bar_h * 0.95)).corner_radius(3).sense(Sense::click())).on_hover_text("Load this save");
+                                let lit = motion::of(ui, &resp, false).lit;
+                                if lit > 0.0 {
+                                    ui.painter().rect_stroke(resp.rect, CornerRadius::same(3), Stroke::new(1.0, theme::p().gold.gamma_multiply(lit)), egui::StrokeKind::Outside);
+                                }
                                 if resp.clicked() {
                                     self.start(ctx, Start::Load(s.path));
                                 }
@@ -3448,9 +3486,12 @@ const NAV_LINE: f32 = 10.0;
 /// A button of the left bar, as high as `interact_size` says.
 fn nav_button(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
     let p = theme::p();
-    let (plate, own, line) = if on { (p.selected, p.gold, p.gold_dim) } else { (p.button, p.text, p.line) };
+    let m = motion::next(ui, on).of_tab();
+    // While it opens or closes its words are those of the end it is nearer to.
+    let seems = m.is_on();
+    let (plate, own, line) = if seems { (p.selected, p.gold, p.gold_dim) } else { (p.button, p.text, p.line) };
     // The backing goes with the words: a style's pale words on the theme's pale one cannot be read.
-    let (plate, ink) = theme::label_on(ui, theme::Kind::Tab, on, [(plate, own), (plate, p.text)]);
+    let (plate, ink) = theme::label_on(ui, theme::Kind::Tab, seems, [(plate, own), (plate, p.text)]);
     // Beside a style's picture the words stand at the left, and keep clear of it. They shrink where they
     // would not fit in one line, with a picture or without.
     let icon = nav_icon(name).and_then(|key| Some((key, skin_paint::icon_room(ui, key, on)?)));
@@ -3464,17 +3505,17 @@ fn nav_button(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
         .ink(ink)
         .min_size(Vec2::new(ui.available_width(), ui.spacing().interact_size.y))
         .fill(plate)
-        .stroke(Stroke::new(1.0, line));
+        .stroke(Stroke::new(1.0, line))
+        .open(p.selected, Stroke::new(1.0, p.gold_dim));
     let r = ui.add(b);
     if let Some((key, _)) = icon {
-        skin_paint::icon(ui, key, r.rect, on);
+        skin_paint::icon(ui, key, r.rect, m);
     }
-    if on {
-        skin_paint::marker(ui, r.rect);
-    }
-    if on && !shows_open(ui) {
-        theme::glow(ui.painter(), r.rect);
-        let bar = egui::Rect::from_min_size(r.rect.left_top() + Vec2::new(0.0, 8.0), Vec2::new(3.0, r.rect.height() - 16.0));
+    skin_paint::marker(ui, r.rect, m.on);
+    if m.on > 0.0 && !shows_open(ui) {
+        theme::glow(ui.painter(), r.rect, m.on);
+        // The mark at its edge opens from the middle.
+        let bar = egui::Rect::from_center_size(egui::pos2(r.rect.left() + 1.5, r.rect.center().y), Vec2::new(3.0, (r.rect.height() - 16.0) * m.on));
         ui.painter().rect_filled(bar, CornerRadius::same(1), theme::p().gold);
     }
     r
@@ -3489,7 +3530,8 @@ fn shows_open(ui: &egui::Ui) -> bool {
 /// A tab of the Settings page.
 fn settings_tab(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
     let p = theme::p();
-    let (plate, ink) = match on {
+    let m = motion::next(ui, on);
+    let (plate, ink) = match m.is_on() {
         true => theme::label_on(ui, theme::Kind::Tab, true, [(p.gold, p.on_gold), (p.selected, p.text)]),
         false => match theme::label_on(ui, theme::Kind::Tab, false, [(p.button, p.text); 2]) {
             (plate, ink) if plate == p.button => (Color32::TRANSPARENT, ink),
@@ -3497,10 +3539,10 @@ fn settings_tab(ui: &mut egui::Ui, name: &str, on: bool) -> egui::Response {
             own => own,
         },
     };
-    let b = theme::button(theme::Kind::Tab, RichText::new(name).strong().color(ink)).on(on).ink(ink).fill(plate).stroke(Stroke::NONE);
+    let b = theme::button(theme::Kind::Tab, RichText::new(name).strong().color(ink)).on(on).ink(ink).fill(plate).stroke(Stroke::NONE).open(p.gold, Stroke::NONE);
     let r = ui.add(b);
-    if on && !shows_open(ui) {
-        theme::glow(ui.painter(), r.rect);
+    if m.on > 0.0 && !shows_open(ui) {
+        theme::glow(ui.painter(), r.rect, m.on);
     }
     r
 }
@@ -3581,20 +3623,17 @@ fn lock_mark(ui: &mut egui::Ui, colour: Color32) -> egui::Response {
 }
 
 /// A separator's fold triangle: pointing right while the group is folded, down while it is
-/// open. A click on it toggles the fold.
+/// open. A click on it toggles the fold, and it turns there.
 fn fold_mark(ui: &mut egui::Ui, folded: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(12.0, 12.0), Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
-    let c = rect.center();
-    let colour = if resp.hovered() { theme::p().gold } else { theme::p().weak };
-    let points = if folded {
-        vec![egui::pos2(c.x - 2.0, c.y - 4.0), egui::pos2(c.x + 3.5, c.y), egui::pos2(c.x - 2.0, c.y + 4.0)]
-    } else {
-        vec![egui::pos2(c.x - 4.0, c.y - 2.0), egui::pos2(c.x + 4.0, c.y - 2.0), egui::pos2(c.x, c.y + 3.5)]
-    };
-    ui.painter().add(egui::Shape::convex_polygon(points, colour, Stroke::NONE));
+    let m = motion::of(ui, &resp, !folded);
+    let colour = theme::p().weak.lerp_to_gamma(theme::p().gold, m.lit);
+    let turned = egui::emath::Rot2::from_angle(std::f32::consts::FRAC_PI_2 * m.on);
+    let points = [Vec2::new(-2.0, -4.0), Vec2::new(3.5, 0.0), Vec2::new(-2.0, 4.0)].map(|v| rect.center() + turned * v);
+    ui.painter().add(egui::Shape::convex_polygon(points.to_vec(), colour, Stroke::NONE));
     resp
 }
 
@@ -3628,12 +3667,11 @@ fn big_button(ui: &mut egui::Ui, title: &str, sub: &str, primary: bool, height: 
     let size = Vec2::new(height * if primary { play_ratio(ui) } else { 3.3 }, height);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let enabled = ui.is_enabled();
-    let fill = match (primary, resp.hovered() && enabled) {
-        (true, true) => theme::p().gold_hover,
-        (true, false) => theme::p().gold,
-        (false, true) => theme::p().button_hover,
-        (false, false) => theme::p().button,
-    };
+    let (m, p) = (motion::of(ui, &resp, false), theme::p());
+    // Its fill and its line at rest, under the mouse and pressed.
+    let (fills, lines) = if primary { ([p.gold, p.gold_hover, p.gold], [p.gold; 3]) } else { ([p.button, p.button_hover, p.button_active], [p.line, p.gold_dim, p.gold]) };
+    let [fill, line] = [fills, lines].map(|[rest, lit, down]| rest.lerp_to_gamma(lit, m.lit).lerp_to_gamma(down, m.sunk));
+    let frame = rect.expand(m.reach(ui.pixels_per_point()));
     // Over a picture a switched-off one keeps its ground (`theme::backed` undoes egui's dimming).
     let thin = if primary { fill } else { theme::button_fill(ui, fill) };
     let ground = if enabled || thin != fill { thin } else { fill.gamma_multiply(0.5) };
@@ -3641,15 +3679,16 @@ fn big_button(ui: &mut egui::Ui, title: &str, sub: &str, primary: bool, height: 
     let plain = (theme::p().button, theme::p().text);
     let (kind, own) = if primary { (theme::Kind::Play, (theme::p().gold, theme::p().on_gold)) } else { (theme::Kind::Regular, plain) };
     let (plate, ink) = theme::label_on(ui, kind, false, [own, plain]);
-    let pictured = theme::paint_look(ui, kind, rect, &resp, plate, ink);
+    let pictured = theme::paint_look(ui, kind, frame, &resp, m, plate, ink);
     let p = ui.painter();
     if !pictured {
-        p.rect(rect, CornerRadius::same(theme::p().radius(4)), ground, Stroke::new(1.0, if primary { theme::p().gold } else { theme::p().line }), egui::StrokeKind::Inside);
+        p.rect(frame, CornerRadius::same(theme::p().radius(4)), ground, Stroke::new(1.0, line), egui::StrokeKind::Inside);
     }
     let icon = (height * 0.15).clamp(5.0, 13.0);
     let gap = (height * 0.06).clamp(3.0, 8.0);
     let triangle = |left: f32| {
-        let c = egui::pos2(left + icon, rect.center().y);
+        // It leans towards the words under the mouse, and back when pressed.
+        let c = egui::pos2(left + icon + 2.0 * (m.lit - m.sunk).max(0.0), rect.center().y);
         let points = vec![c + Vec2::new(-icon * 0.78, -icon), c + Vec2::new(icon, 0.0), c + Vec2::new(-icon * 0.78, icon)];
         p.add(egui::Shape::convex_polygon(points, ink, Stroke::NONE));
         left + icon * 2.1 + gap
@@ -3720,11 +3759,12 @@ fn toggle(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
         resp.mark_changed();
     }
     let t = ui.ctx().animate_bool_responsive(resp.id, *on);
-    let bg = theme::p().button_active.lerp_to_gamma(theme::p().gold, t);
+    let (m, q) = (motion::of(ui, &resp, *on), theme::p());
+    let [off, on] = [(q.button_active, q.button_active.lerp_to_gamma(q.gold_dim, 0.4)), (q.gold, q.gold_hover)].map(|(rest, lit)| rest.lerp_to_gamma(lit, m.lit));
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(theme::p().radius(11)), bg);
+    p.rect_filled(rect, CornerRadius::same(q.radius(11)), off.lerp_to_gamma(on, t));
     let x = egui::lerp(rect.left() + 11.0..=rect.right() - 11.0, t);
-    p.circle_filled(egui::pos2(x, rect.center().y), 8.0, theme::p().text);
+    p.circle_filled(egui::pos2(x, rect.center().y), 8.0 + m.lit - 2.0 * m.sunk, q.text);
     resp
 }
 
@@ -3874,13 +3914,8 @@ impl App {
                         let w = ui.available_width();
                         ui.add(egui::Image::from_bytes(format!("bytes://news/{i}/{}", post.title), Bytes::Shared(bytes)).max_width(w).max_height(300.0).corner_radius(4));
                     }
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(&post.title).font(crate::fonts::title(24.0)).color(theme::p().accent_text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let by = [post.shown_date(), post.author.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
-                            ui.label(RichText::new(by).small().color(theme::p().weak));
-                        });
-                    });
+                    let by = [post.shown_date(), post.author.clone()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
+                    post_head::post_head(ui, &post.title, &by);
                     let open = self.expanded.contains(&i);
                     let (text, cut) = preview(&post.body, open);
                     // Room between lines and paragraphs: a bigger body size (the font's own
@@ -10372,10 +10407,15 @@ impl App {
     }
 }
 
+/// The folder the launcher runs from.
+fn launcher_dir() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    Ok(exe.parent().ok_or("the launcher's folder is unknown")?.to_path_buf())
+}
+
 /// The folder the launcher runs from, when the updater may change it ([`update::check_install`]).
 fn install_dir(game: Option<&GameInstall>) -> Result<PathBuf, String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let dir = exe.parent().ok_or("the launcher's folder is unknown")?.to_path_buf();
+    let dir = launcher_dir()?;
     update::check_install(&dir, game)?;
     Ok(dir)
 }
@@ -10384,8 +10424,17 @@ fn megabytes(b: u64) -> String {
     format!("{:.1} MB", b as f64 / 1_048_576.0)
 }
 
-/// Why the Stable / Nightly switch is off in the AppImage (docs/linux-appimage.md).
-const APPIMAGE_NO_NIGHTLY: &str = "Nightly builds have no AppImage. The .tar.gz from the release page has the switch; both use the same settings and mods.";
+/// Why the Stable / Nightly switch is off in an unpacked AppImage (docs/linux-appimage.md).
+const EXTRACTED_NO_NIGHTLY: &str = "An unpacked AppImage cannot switch. The AppImage file and the .tar.gz from the release page can; all use the same settings and mods.";
+
+/// Where the first nightly goes, in words for the switch's window.
+fn nightly_place(here: &chan::Here) -> String {
+    let place = match &here.image {
+        Some(_) => format!("The nightly is not an AppImage: it is unpacked into {}, and the AppImage stays as it is.", here.nightly().display()),
+        None => "The nightly is installed beside this one, in its own folder; Stable stays as it is.".into(),
+    };
+    format!("{place} You can switch back on this page at any time. Its saves are kept apart from Stable's. Settings and mods are shared.")
+}
 
 /// Hover text on the version label in a nightly build (docs/design/nightly-channel.md §7).
 const NIGHTLY_HOVER: &str = "An experimental build of the newest code, made every day and checked only by the automatic tests.";
@@ -10408,17 +10457,21 @@ fn bottom_version(ui: &mut egui::Ui, ground: &str, bar_h: f32, ver: &str, channe
 // ---- The Stable / Nightly switch (crate::channel, docs/design/nightly-channel.md §5-§7) ----
 
 impl App {
-    /// The folder this launcher runs from, when it is a release the switch can work with.
-    fn here(&self) -> Result<PathBuf, String> {
-        install_dir(self.game().as_ref())
+    /// Where this launcher and the other build are, when it is a release the switch can work with.
+    fn here(&self) -> Result<chan::Here, String> {
+        let dir = match &self.appimage {
+            // Its programs are a read-only mount; the nightly goes elsewhere.
+            Some(update::AppImage::Mounted(_)) => launcher_dir()?,
+            _ => install_dir(self.game().as_ref())?,
+        };
+        chan::Here::new(dir, self.appimage.as_ref())
     }
 
     /// The Version card's Build row: Stable / Nightly (experimental), and Remove Nightly.
     fn channel_row(&mut self, ui: &mut egui::Ui) {
         let this = Channel::this();
         let here = self.here();
-        let nightly = here.as_ref().ok().and_then(|h| chan::dir_of(Channel::Nightly, this, h));
-        let nightly_installed = nightly.as_deref().is_some_and(chan::installed);
+        let nightly_installed = this == Channel::Stable && here.as_ref().is_ok_and(|h| chan::installed(&h.nightly()));
         let busy = !matches!(self.upd, Upd::Idle | Upd::Failed(_));
         ui.horizontal(|ui| {
             ui.label("Build:");
@@ -10437,13 +10490,14 @@ impl App {
             });
         });
         if let Err(e) = &here {
-            // The AppImage says why it does not switch; why it does not update stands below.
-            let why = self.appimage.as_ref().map_or_else(|| e.clone(), |_| APPIMAGE_NO_NIGHTLY.to_string());
+            // An unpacked AppImage says why it does not switch; why it does not update stands below.
+            let extracted = matches!(self.appimage, Some(update::AppImage::Extracted(_)));
+            let why = if extracted { EXTRACTED_NO_NIGHTLY } else { e.as_str() };
             ui.label(RichText::new(format!("Switching builds: {why}")).small().color(theme::p().weak));
         }
-        if this == Channel::Stable && nightly_installed {
+        if nightly_installed {
             let b = ui.add_enabled(!busy, theme::button(theme::Kind::Regular, "Remove Nightly"));
-            if b.on_hover_text("Delete the nightly build and its cache. Its saves stay in saves\\Nightly.").clicked() {
+            if b.on_hover_text(if cfg!(windows) { "Delete the nightly build and its cache. Its saves stay in saves\\Nightly." } else { "Delete the nightly build and its cache. Its saves stay in saves/Nightly." }).clicked() {
                 self.remove_nightly_ask = true;
             }
         }
@@ -10455,26 +10509,58 @@ impl App {
             self.message = Some(("Close the game first, then switch builds.".into(), true));
             return;
         }
-        let dir = match self.here().map(|h| chan::dir_of(to, Channel::this(), &h)) {
-            Ok(Some(d)) if chan::installed(&d) => d,
-            Ok(_) => {
-                self.message = Some((format!("The {} build is not installed beside this launcher.", to.ini_value()), true));
-                return;
-            }
+        let here = match self.here() {
+            Ok(h) => h,
             Err(e) => {
                 self.message = Some((e, true));
                 return;
             }
         };
-        let r = self.write_ini(|t| ini_set(&t, LAUNCHER, chan::KEY, to.ini_value()));
+        let Some(build) = here.other().filter(chan::Build::installed) else {
+            self.message = Some((here.why_not(to), true));
+            return;
+        };
+        // Without the note the nightly could not come back to the AppImage.
+        let r = here.remember().and_then(|()| self.write_ini(|t| ini_set(&t, LAUNCHER, chan::KEY, to.ini_value())));
         if let Err(e) = r {
             self.message = Some((format!("The switch could not be saved: {e}"), true));
             return;
         }
-        match self.restart_launcher(&dir, chan::HANDOFF_ARG) {
-            Ok(()) => self.close_self(ctx, "The other build's launcher is open, so this one closes.", true),
-            Err(e) => self.message = Some((format!("Switched; start the launcher in {} ({e}).", dir.display()), true)),
+        const WHY: &str = "The other build's launcher is open, so this one closes.";
+        match &build {
+            chan::Build::Folder(dir) if !here.with_appimage() => match self.restart_launcher(dir, chan::HANDOFF_ARG) {
+                Ok(()) => self.close_self(ctx, WHY, true),
+                Err(e) => self.message = Some((format!("Switched; start the launcher in {} ({e}).", dir.display()), true)),
+            },
+            // From the AppImage or to it: watched, as after the AppImage's own update.
+            _ => {
+                self.inbox = None;
+                match update::start(&build.program(), [chan::HANDOFF_ARG]) {
+                    Ok(child) => {
+                        self.started = Some(Started { child, at: std::time::Instant::now(), what: Starting::Switched(to), why: WHY });
+                        self.upd = Upd::Starting;
+                        ctx.request_repaint();
+                    }
+                    Err(e) => self.switch_failed(to, &e.to_string()),
+                }
+            }
         }
+    }
+
+    /// The other build does not start here: the INI asks for this one again, and this window
+    /// goes on.
+    fn switch_failed(&mut self, to: Channel, e: &str) {
+        self.inbox = self.home.as_ref().and_then(crate::protocol::reacquire);
+        self.upd = Upd::Idle;
+        let this = Channel::this().ini_value();
+        let back = self.write_ini(|t| ini_set(&t, LAUNCHER, chan::KEY, this));
+        self.message = Some((
+            match back {
+                Ok(()) => format!("The {} build did not start ({e}), so this is still {this}.", to.ini_value()),
+                Err(b) => format!("The {} build did not start ({e}), and the switch could not be undone ({b}).", to.ini_value()),
+            },
+            true,
+        ));
     }
 
     /// The first switch to Nightly: open its dialog and look up the newest nightly.
@@ -10494,7 +10580,7 @@ impl App {
     }
 
     /// The first switch's dialog: what nightlies are, the saves copy, the size, Install / Cancel,
-    /// then the download's progress (the updater's, into `<install>/nightly`).
+    /// then the download's progress (the updater's, into [`chan::Here::nightly`]).
     fn switch_window(&mut self, ctx: &egui::Context) {
         if !self.switch_open {
             return;
@@ -10508,7 +10594,9 @@ impl App {
                 ui.add_space(8.0);
                 ui.spacing_mut().item_spacing = Vec2::new(10.0, 8.0);
                 ui.label("Nightly builds are made every day from the newest code. They are checked only by the automatic tests, not played through, so they may crash or break saves.");
-                ui.label("The nightly is installed beside this one, in its own folder; Stable stays as it is, and you can switch back on this page at any time. Its saves are kept apart from Stable's. Settings and mods are shared.");
+                if let Ok(here) = self.here() {
+                    ui.label(nightly_place(&here));
+                }
                 let latest = self.nightly_latest.clone();
                 let size = latest.as_ref().and_then(|l| update::target().and_then(|t| update::choose_asset(&l.assets, &l.tag, t))).map(|(a, _)| a.size);
                 match (&latest, &self.nightly_error) {
@@ -10708,34 +10796,9 @@ impl App {
 
     fn remove_nightly(&mut self) {
         let game = self.game();
-        let dir = match self.here() {
-            Ok(h) => chan::nightly_dir(&h),
-            Err(e) => {
-                self.message = Some((e, true));
-                return;
-            }
-        };
-        if let Some(p) = update::busy_program(&dir) {
-            self.message = Some((format!("The nightly's {p} is running: close it, then remove Nightly."), true));
+        if let Err(e) = self.here().and_then(|h| h.remove_nightly(self.home.as_ref(), game.as_ref())) {
+            self.message = Some((e, true));
             return;
-        }
-        if let Err(e) = guard_write(&dir, game.as_ref()) {
-            self.message = Some((e.to_string(), true));
-            return;
-        }
-        // The DLSS files the stable game may use from the nightly's folder stay (#8793).
-        if let Some(stable) = dir.parent() {
-            if let Err(e) = nvf_dlss_files::keep_before_removing_nightly(stable) {
-                self.message = Some((format!("The nightly's DLSS files could not be moved to Stable's dlss folder ({e}); nothing removed."), true));
-                return;
-            }
-        }
-        if let Err(e) = std::fs::remove_dir_all(&dir) {
-            self.message = Some((format!("{}: {e}", dir.display()), true));
-            return;
-        }
-        if let Some(h) = &self.home {
-            let _ = std::fs::remove_dir_all(h.for_channel(nvf_build::Channel::Nightly).cache());
         }
         let r = self.write_ini(|t| ini_set(&t, LAUNCHER, chan::KEY, Channel::Stable.ini_value()));
         self.after_write(r, Some("Nightly removed. Its saves are still in the saves folder's Nightly folder."));
@@ -10761,7 +10824,9 @@ impl App {
         let latest = if self.upd_new_nightly { self.nightly_latest.clone() } else { self.upd_pick.clone().or_else(|| self.latest.clone()) };
         let home = self.home.as_ref().map(|h| if self.upd_new_nightly { h.for_channel(nvf_build::Channel::Nightly) } else { h.clone() });
         let (Some(latest), Some(home)) = (latest, home) else { return };
-        let place = match self.place() {
+        // The first nightly is an archive unpacked into a folder, for the AppImage too.
+        let place = if self.upd_new_nightly { self.here().map(|h| Place::Folder(h.nightly())) } else { self.place() };
+        let place = match place {
             Ok(p) => p,
             Err(e) => {
                 self.upd = Upd::Failed(e);
@@ -10786,7 +10851,8 @@ impl App {
 
     fn start_install(&mut self, ctx: &egui::Context, ready: update::Ready) {
         let game = self.game();
-        let place = match self.place() {
+        let place = if self.upd_new_nightly { self.here().map(|h| Place::Folder(h.nightly())) } else { self.place() };
+        let place = match place {
             Ok(p) => p,
             Err(e) => {
                 self.upd = Upd::Failed(e);
@@ -10797,10 +10863,10 @@ impl App {
         let c = ctx.clone();
         if let (true, Place::Folder(dir)) = (self.upd_new_nightly, &place) {
             let dir = dir.clone();
-            // The first nightly: into `<install>/nightly`, then the saves copied if asked (§5, §6).
+            // The first nightly: into its own folder, then the saves copied if asked (§5, §6).
             let copy = self.switch_copy_saves.then(|| self.home.as_ref().map(|h| (h.for_channel(nvf_build::Channel::Stable).saves(), h.for_channel(nvf_build::Channel::Nightly).saves()))).flatten();
             std::thread::spawn(move || {
-                let r = update::install_new(&chan::nightly_dir(&dir), &ready, game.as_ref()).and_then(|v| match &copy {
+                let r = update::install_new(&dir, &ready, game.as_ref()).and_then(|v| match &copy {
                     Some((from, to)) => chan::copy_saves(from, to).map(|_| v).map_err(|e| format!("the nightly is installed, but the saves could not be copied: {e}")),
                     None => Ok(v),
                 });
@@ -12708,13 +12774,77 @@ mod nav_tests {
                 shapes
             };
             frame(vec![]);
-            frame(vec![egui::Event::PointerMoved(at.get().center())]);
-            let shapes = frame(vec![]);
+            let mut shapes = frame(vec![egui::Event::PointerMoved(at.get().center())]);
+            // The light comes up in a moment.
+            for _ in 0..30 {
+                shapes = frame(vec![]);
+            }
             button_look::set([None; 3]);
             let fills: Vec<_> = shapes.iter().flat_map(|c| fills_of(&c.shape)).collect();
             assert!(!fills.is_empty(), "the lit picture needs a backing");
             assert!(fills.iter().all(|f| theme::luminance(*f) < 0.05), "{fills:?}");
         }
+    }
+
+    /// The boxes to be seen that `add` draws without a style, one frame after the other: the mouse is where `mouse` says.
+    fn frames(count: usize, mouse: Option<egui::Pos2>, add: impl Fn(usize, &mut egui::Ui)) -> Vec<Vec<egui::epaint::RectShape>> {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let boxes = |i: usize| {
+            let events = mouse.map(egui::Event::PointerMoved).into_iter().collect();
+            let screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(180.0, 34.0)));
+            let mut out = ctx.run_ui(egui::RawInput { screen_rect, events, ..Default::default() }, |ui| {
+                egui::CentralPanel::default().frame(Frame::new()).show(ui, |ui| {
+                    ui.spacing_mut().interact_size.y = NAV_BUTTON;
+                    add(i, ui);
+                });
+            });
+            out.textures_delta.clear();
+            let shapes = std::mem::take(&mut out.shapes);
+            let boxes = shapes.into_iter().filter_map(|c| if let egui::Shape::Rect(r) = c.shape { Some(r) } else { None });
+            boxes.filter(|r| r.fill.a() > 0 || !r.stroke.is_empty()).collect()
+        };
+        (0..count).map(boxes).collect()
+    }
+
+    /// egui leaves a tab alone under the mouse, since it brings its own colours: the launcher does not.
+    #[test]
+    fn a_closed_tab_lights_up_and_the_open_one_stays() {
+        let p = theme::builtin("mojave").palette;
+        theme::set_palette(p);
+        let mouse = Some(egui::pos2(60.0, 17.0));
+        let ground = |boxes: &[egui::epaint::RectShape]| boxes.iter().rev().find(|r| r.rect.width() > 100.0 && r.fill.a() > 0).unwrap().fill;
+        let closed = frames(30, mouse, |_, ui| drop(nav_button(ui, "MODS", false)));
+        assert_eq!((ground(&closed[0]), ground(&closed[29])), (p.button, p.button_hover));
+        let open = |mouse| frames(30, mouse, |_, ui| drop(nav_button(ui, "MODS", true))).pop();
+        assert_eq!(open(None), open(mouse));
+        let settings = frames(30, mouse, |_, ui| drop(settings_tab(ui, "Graphics", false)));
+        assert!(settings[29].iter().any(|r| r.fill == p.button_hover), "{:?}", settings[29]);
+    }
+
+    #[test]
+    fn a_tab_fades_open() {
+        let p = theme::builtin("mojave").palette;
+        theme::set_palette(p);
+        // Its mark at the edge, which opens from the middle.
+        let mark = |boxes: &[egui::epaint::RectShape]| boxes.iter().find(|r| r.fill == p.gold && r.rect.width() == 3.0).map_or(0.0, |r| r.rect.height());
+        let opening = frames(30, None, |i, ui| drop(nav_button(ui, "MODS", i > 0)));
+        let marks: Vec<f32> = opening.iter().map(|b| mark(b)).collect();
+        assert!(marks[0] == 0.0 && marks[1] < 9.0 && marks[29] == NAV_BUTTON - 16.0 && marks.is_sorted(), "{marks:?}");
+        assert!(opening[29].iter().any(|r| r.fill == p.selected) && !opening[4].iter().any(|r| r.fill == p.selected), "{:?}", opening[4]);
+        // And back.
+        let closing = frames(40, None, |i, ui| drop(nav_button(ui, "MODS", i == 0)));
+        assert!(mark(&closing[1]) > 9.0 && mark(&closing[39]) == 0.0);
+        assert_eq!(closing[39], opening[0]);
+    }
+
+    #[test]
+    fn play_lights_up_and_grows() {
+        let p = theme::builtin("classic").palette;
+        theme::set_palette(p);
+        let draw = |mouse| frames(30, mouse, |_, ui| drop(big_button(ui, "Play", "new game", true, 30.0))).pop().unwrap();
+        let (rest, lit) = (draw(None).pop().unwrap(), draw(Some(egui::pos2(60.0, 17.0))).pop().unwrap());
+        assert_eq!((rest.fill, lit.fill, lit.rect), (p.gold, p.gold_hover, rest.rect.expand(1.0)));
     }
 
     fn fills_of(shape: &egui::Shape) -> Vec<Color32> {

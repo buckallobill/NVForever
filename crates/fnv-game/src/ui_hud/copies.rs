@@ -523,6 +523,9 @@ fn limb_word(crippled: usize) -> (f64, f64) {
 
 fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
     let Some(hc) = ui.find_child_path(root, "HardcoreMode") else { return };
+    // [observed: menu_text_probe.py, menu-xml.md "Text and zoom"] With UIO, where a text's
+    // zoom counts, the words have none and keep their size.
+    let zoom = if ui.uio.installed { -1.0 } else { 75.0 };
     // [observed: private job hud_hardcore2 hc0-hc11] Fixed places in every mode.
     for (i, (name, x)) in [("Dehydration", 0.0), ("Hunger", 55.0), ("Sleep", 109.0), ("Rads", 162.0), ("LMBs", 218.0)].into_iter().enumerate() {
         let Some(tile) = ui.find_child_path(hc, name) else { continue };
@@ -543,7 +546,7 @@ fn write_needs(ui: &mut Ui, root: TileId, input: &Frame) {
         };
         num(ui, tile, "x", x);
         num(ui, tile, "y", 0.0);
-        num(ui, tile, "zoom", 75.0);
+        num(ui, tile, "zoom", zoom);
         num(ui, tile, "visible", 1.0);
         num(ui, tile, "alpha", alpha);
         num(ui, tile, "systemcolor", colour);

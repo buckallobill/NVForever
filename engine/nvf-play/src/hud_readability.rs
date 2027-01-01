@@ -215,6 +215,7 @@ mod tests {
                 std::fs::remove_file(p).unwrap();
             }
         }
+        std::fs::remove_dir_all(dir.join(fnv_install::home_lock::LOCK_DIR)).unwrap();
         std::fs::remove_dir(&dir).unwrap();
     }
     #[test]

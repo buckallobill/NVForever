@@ -1379,18 +1379,24 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
 /// (`fnv_extender::nvse_traits`): a SOUN (or temporary clone) whose file or numeric traits
 /// a script changed plays with those values [documented: SetSoundSourceFile,
 /// SetSoundTraitNumeric, TempCloneForm; observed: Titans of the New West points
-/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)].
-fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, mut state: Local<ScriptSoundSync>) {
+/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)]. The folders
+/// among those files are listed on a worker ([`Sfx::list_folders`]): the index of the start
+/// has only those the records name.
+fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, data: Option<Res<nvf_assets::GameData>>, mut state: Local<ScriptSoundSync>) {
     let (Some(script), Some(mut sfx)) = (script, sfx) else { return };
     let Some(rt) = script.rt.as_ref() else { return };
-    sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    let changed = sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    if let (true, Some(data)) = (changed, data) {
+        let files = rt.game.traits.sources.values().map(|f| f.trim()).filter(|f| !f.is_empty());
+        sfx.list_folders(&data.vfs, files);
+    }
 }
 
-/// Session state kept for syncing `Game::weapon_sound_changes` (slots `0..=11`) and
+/// [design] Session state for syncing casing paths, weapon sound slots 0 through 11 and
 /// `TempCloneForm` `WEAP` aliases into `Sfx::forms::weapons` (docs/spec-notes/weapon-sound-bridge.md).
 #[derive(Default)]
 struct WeaponFxSync {
-    stamp: Option<(u64, u64)>,
+    stamp: Option<(u64, u64, u64)>,
     originals: HashMap<FormId, fnv_combat::fx::WeaponFx>,
     inserted: HashSet<FormId>,
     active_clones: HashSet<FormId>,
@@ -1442,7 +1448,7 @@ fn apply_weapon_item_change(pair: &mut (Option<FormId>, Option<FormId>), change:
     if let Some(s) = change.slots[13] { pair.1 = s; }
 }
 
-/// Sync live `Game::weapon_sound_changes` (slots `0..=11`) and `TempCloneForm` `WEAP`
+/// [design] Sync shell casing paths, sound slots `0..=11` and `TempCloneForm` `WEAP`
 /// aliases from `game` into `weapons`. Returns `true` when the sync ran (stamp changed).
 fn sync_script_weapon_fx(
     game: &fnv_game::Game,
@@ -1451,7 +1457,7 @@ fn sync_script_weapon_fx(
 ) -> bool {
     // The clone list's revision, not a digest of it: adding, removing or reassigning a
     // `TempCloneForm` entry moves it without a walk of every clone (#9315).
-    let key = (game.weapon_sound_stamp(), game.clones_revision());
+    let key = (game.weapon_sound_stamp(), game.weapon_shell_casing_revision(), game.clones_revision());
     if state.stamp == Some(key) {
         return false;
     }
@@ -1473,6 +1479,17 @@ fn sync_script_weapon_fx(
         }
     }
 
+    overridden_authored.extend(game.weapon_shell_casing_changes().into_iter().filter(|id| !game.clones().contains_key(id)));
+
+    let apply = |id, fx: &mut fnv_combat::fx::WeaponFx| {
+        if let Some(change) = changes.get(&id) {
+            apply_weapon_fx_change(fx, change);
+        }
+        if let Some(model) = game.weapon_shell_casing_model(id) {
+            fx.shell_casing_model = model.map(str::to_owned);
+        }
+    };
+
     // Restore previously mutated authored weapons before re-applying active overrides.
     state.originals.retain(|id, orig| {
         if let Some(entry) = weapons.get_mut(id) {
@@ -1482,13 +1499,12 @@ fn sync_script_weapon_fx(
     });
 
     for &id in &overridden_authored {
-        let Some(change) = changes.get(&id) else { continue };
         if let Some(entry) = weapons.get_mut(&id) {
             state.originals.entry(id).or_insert_with(|| entry.clone());
-            apply_weapon_fx_change(entry, change);
+            apply(id, entry);
         } else {
             let mut fx = fnv_combat::fx::WeaponFx::default();
-            apply_weapon_fx_change(&mut fx, change);
+            apply(id, &mut fx);
             weapons.insert(id, fx);
             state.inserted.insert(id);
         }
@@ -1505,9 +1521,7 @@ fn sync_script_weapon_fx(
         let Some(mut cloned) = state.originals.get(&origin).or_else(|| weapons.get(&origin)).cloned() else {
             continue;
         };
-        if let Some(change) = changes.get(&clone_id) {
-            apply_weapon_fx_change(&mut cloned, change);
-        }
+        apply(clone_id, &mut cloned);
         weapons.insert(clone_id, cloned);
         state.active_clones.insert(clone_id);
     }
@@ -1721,6 +1735,30 @@ mod tests {
         let heard = app.world().resource::<crate::sfx::ScriptSounds>();
         let away: Vec<bool> = heard.plays.iter().map(|p| heard.away.contains(&p.0)).collect();
         assert_eq!(away, [false, true, true, false, false, false]);
+    }
+
+    /// SetSoundSourceFile with a folder no record names: the frame that gives it to the sound
+    /// has a worker list it, so the sound waits for its files and is not taken for empty.
+    #[test]
+    fn a_folder_a_script_gives_a_sound_is_listed_on_a_worker() {
+        let dir = std::env::temp_dir().join(format!("nvf-script-sound-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sound").join("fx").join("takes")).unwrap();
+        let nif = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif");
+        let data = nvf_assets::GameData::new(
+            std::sync::Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap()),
+            std::sync::Arc::new(fnv_nif::Schema::load_dir(&nif).unwrap()),
+        );
+        let mut forms = fnv_combat::fx::FxForms::default();
+        forms.sounds.insert(UP, fnv_combat::fx::Sound { file: Some("fx\\beep.wav".into()), ..Default::default() });
+        let mut script = crate::script::ScriptState::over_plugins(Box::leak(vec![empty_plugin()].into_boxed_slice()));
+        script.rt.as_mut().unwrap().game.traits.sources.insert(UP, "fx\\takes\\".into());
+        let mut app = App::new();
+        app.insert_resource(data).insert_resource(Sfx::new(forms)).insert_resource(script).add_systems(Update, script_sound_files);
+        app.update();
+        let sfx = app.world().resource::<Sfx>();
+        assert_eq!(sfx.forms.sounds[&UP].file.as_deref(), Some("fx\\takes\\"));
+        assert!(crate::sfx::folder_unlisted(sfx, UP), "a worker lists the folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A plugin of a header alone.
@@ -2202,6 +2240,10 @@ mod tests {
     }
 
     fn test_weapon_sound_game() -> (fnv_game::GameData, fnv_sim::FormStore, fnv_sim::RefTable, Vec<fnv_esm::Plugin>) {
+        weapon_sound_game_with_id(0x0000_0E50)
+    }
+
+    fn weapon_sound_game_with_id(weapon: u32) -> (fnv_game::GameData, fnv_sim::FormStore, fnv_sim::RefTable, Vec<fnv_esm::Plugin>) {
         fn sub(sig: &[u8; 4], data: &[u8]) -> Vec<u8> {
             let mut out = Vec::with_capacity(6 + data.len());
             out.extend_from_slice(sig);
@@ -2268,9 +2310,11 @@ mod tests {
         }
         let weap = rec(
             b"WEAP",
-            0x0000_0E50,
+            weapon,
             &[
                 sub(b"EDID", b"OwnedWeap\0"),
+                sub(b"MOD2", b"Mint/Authored.nif\0"),
+                sub(b"INAM", &0x0F00u32.to_le_bytes()),
                 sub(b"SNAM", &0x0000_0E00u32.to_le_bytes()),
                 sub(b"SNAM", &0x0000_0E01u32.to_le_bytes()),
                 sub(b"XNAM", &0x0000_0E02u32.to_le_bytes()),
@@ -2302,6 +2346,72 @@ mod tests {
         let refs = fnv_sim::RefTable::build(&lo, &schema);
         let data = fnv_game::GameData::build(&lo, &schema, fnv_script::FunctionTable::load(&functions).unwrap(), &json, &refs);
         (data, forms, refs, plugins)
+    }
+
+    #[test]
+    fn sync_script_weapon_shell_casing() {
+        use fnv_game::game::RunCtx;
+        use fnv_script::vm::XVal;
+
+        let id = FormId(0x3456);
+        let (data, forms, refs, plugins) = weapon_sound_game_with_id(id.0);
+        let fresh = || fnv_extender::new_game(&data, fnv_sim::World::new(&forms, &refs, Default::default()), Default::default());
+        let mut game = fresh();
+        let schema = fnv_esm::Schema::load_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/fnv")).unwrap();
+        let lo = fnv_esm::LoadOrder::new(&plugins).unwrap();
+        let mut sfx = Sfx::new(fnv_combat::fx::FxForms::build(&lo, &schema));
+        let weapons = &mut sfx.forms.weapons;
+        let authored = weapons[&id].clone();
+        assert_eq!(authored.shell_casing_model.as_deref(), Some("Mint/Authored.nif"));
+        assert_eq!(authored.impact_dataset, Some(FormId(0x0F00)));
+        let mut state = WeaponFxSync::default();
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        let set = |g: &mut fnv_game::Game, f: FormId, path: &str| {
+            fnv_extender::nvse::call(g, &RunCtx::default(), "setweaponshellcasingmodel", None, &[XVal::Ref(f.0), XVal::Str(path.into())]).unwrap().unwrap();
+        };
+        set(&mut game, id, "  Mint/Spiral.nif ");
+        assert!(sync_script_weapon_fx(&game, weapons, &mut state));
+        assert_eq!(weapons[&id].shell_casing_model.as_deref(), Some("Mint/Spiral.nif"));
+        assert_eq!(weapons[&id].shoot_3d, authored.shoot_3d);
+        assert_eq!(weapons[&id].impact_dataset, authored.impact_dataset);
+        set(&mut game, id, "  Mint/Spiral.nif ");
+        assert!(!sync_script_weapon_fx(&game, weapons, &mut state));
+
+        game.field_overrides.remove(&(id, "MOD2/".into()));
+        assert!(sync_script_weapon_fx(&game, weapons, &mut state));
+        assert_eq!(weapons[&id].shell_casing_model, authored.shell_casing_model);
+        set(&mut game, id, "Mint/Spiral.nif");
+        let XVal::Ref(raw) = fnv_extender::nvse::call(&mut game, &RunCtx::default(), "tempcloneform", None, &[XVal::Ref(id.0)]).unwrap().unwrap() else {
+            panic!("expected weapon clone");
+        };
+        let clone = FormId(raw);
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&clone].shell_casing_model, weapons[&id].shell_casing_model);
+        set(&mut game, id, "Mint/Ring.nif");
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&clone].shell_casing_model.as_deref(), Some("Mint/Ring.nif"));
+        set(&mut game, clone, "Mint/Leaf.nif");
+        game.run_query("Begin Function {}\nSetWeaponSound OwnedWeap 0 NewS0\nEnd", RunCtx::default()).unwrap();
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert_eq!(weapons[&id].shoot_3d, Some(FormId(0x0E20)));
+        assert_eq!(weapons[&id].equip, authored.equip);
+        assert_eq!(weapons[&id].impact_dataset, authored.impact_dataset);
+        assert_eq!(weapons[&id].shell_casing_model.as_deref(), Some("Mint/Ring.nif"));
+        let events = crate::combat::test_casing_events(clone, &weapons[&clone]);
+        assert_eq!(events.len(), 1);
+        assert_eq!(weapons[&events[0].weapon].shell_casing_model.as_deref(), Some("Mint/Leaf.nif"));
+
+        set(&mut game, id, "");
+        set(&mut game, FormId(0x0E51), "Mint/Ignored.nif");
+        sync_script_weapon_fx(&game, weapons, &mut state);
+        assert!(!weapons.contains_key(&FormId(0x0E51)));
+        assert!(weapons[&id].shell_casing_model.is_none());
+        assert!(crate::combat::test_casing_events(id, &weapons[&id]).is_empty());
+        assert_eq!(weapons[&clone].shell_casing_model.as_deref(), Some("Mint/Leaf.nif"));
+        sync_script_weapon_fx(&fresh(), weapons, &mut state);
+        assert!(!weapons.contains_key(&clone));
+        assert_eq!(weapons[&id].shell_casing_model, authored.shell_casing_model);
+        assert_eq!(weapons[&id].shoot_3d, authored.shoot_3d);
     }
 
     #[test]
