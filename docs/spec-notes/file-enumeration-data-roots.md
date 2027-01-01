@@ -82,7 +82,8 @@ enabled mod folder, and the host's VFS already indexes their loose files. From
 the file questions (FileExists, the INI and CompileScript reads, `read_loose`, the
 folder listings, GetFilesInFolder and GetFoldersInFolder, the data-folder INIs) ask the
 host's `lookup` and `reader`, and the listings its `list` (`Vfs::loose_paths_under`, a
-range of the sorted loose keys). Loose files only: archives are still not listed. NVForever's
+range of the sorted loose keys). Loose files only: archives are still not listed, but for
+kNVSE's animation folders (`files_under_with_archives`, knvse-anim-folders.md §3). NVForever's
 own layer and the game's Data are still walked on disk. [observed in FadedLight's
 Nuclear Sunset fork: 1,665 mod folders, FileExists ~133 ms a call and the start's Script
 Runner files holding the loading screen 98 s; 6 s after. A mod's `Config` INI that sits

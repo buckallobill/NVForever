@@ -672,6 +672,11 @@ const RING_POINTS: usize = 48;
 /// together [design: a low wide body keeps an upright side].
 const BODY_CONES: f32 = 0.9;
 
+/// The widths [`PhysWorld::character_way_out`] tries before the character's own, in shares
+/// of its radius [design: at the first a person is 4.4 units in radius, less than half as
+/// wide as the way from a body to a wall 10 units off; each of the others is 4.4 wider].
+const WAY_OUT_WIDTHS: [f32; 4] = [0.2, 0.4, 0.6, 0.8];
+
 impl PhysWorld {
     /// Add a character standing with its feet at `feet`.
     pub fn add_character(&mut self, id: u32, params: CharacterParams, feet: [f32; 3]) -> Character {
@@ -925,12 +930,18 @@ impl PhysWorld {
     /// character has room for itself at `at` (issue #9290). The radius is held to what a
     /// cone of `c`'s slope at each end leaves of the height. `c` is not changed.
     pub fn body_spot(&mut self, c: &Character, radius: f32, height: f32, at: [f32; 3]) -> Result<[f32; 3], SpotRefused> {
+        let body = self.resized(c, radius, height);
+        self.character_spot(&body, at)
+    }
+
+    /// `c` with a body `radius` wide and `height` tall ([`PhysWorld::body_spot`]).
+    fn resized(&self, c: &Character, radius: f32, height: f32) -> Character {
         let mut body = c.clone();
         let p = &mut body.params;
         p.height = height;
         p.radius = if p.bottom_slope > 0.0 { radius.min(p.bottom_flat + BODY_CONES * height / (2.0 * p.bottom_slope)) } else { radius.min(height / 2.0) };
         body.shape = capsule(&body.params, self.k);
-        self.character_spot(&body, at)
+        body
     }
 
     /// Whether `c` could walk the straight line from the feet `from` to `to`, seen from
@@ -965,6 +976,90 @@ impl PhysWorld {
             }
         }
         Ok(feet)
+    }
+
+    /// Whether `c` at `feet`, a place [`PhysWorld::character_spot_but`] gave, has room at the
+    /// gap it rests at too, but for the ground under it, which may be uneven: with its slim
+    /// bottom over a table's edge it fits a step up and would hang there [design, #10995].
+    fn stands_down(&mut self, c: &Character, feet: [f32; 3], passes: &dyn Fn(&crate::world::Owner) -> bool) -> bool {
+        let filter = crate::world::Filter { exclude_layers: c.ignore_layers, no_dynamic: true, no_actors: true, ..Default::default() };
+        let q = self.queries();
+        let Some(ground) = q.ray([feet[0], feet[1], feet[2] + 0.5], [0.0, 0.0, -1.0], c.params.step_height + SPOT_DOWN, &filter) else { return false };
+        let rest = [feet[0], feet[1], ground.point[2] + c.params.rest_gap(ground.shell)];
+        q.character_overlap(c, rest).iter().all(|o| *o == ground.owner || passes(o))
+    }
+
+    /// [`PhysWorld::character_way`] from a place `c` may not fit at: the ground `from` under
+    /// a body that lies against a wall, under a table or on a slope too steep to stand on
+    /// [design, #10995]. The way starts with a body as slim as [`WAY_OUT_WIDTHS`] begins,
+    /// and no taller than the room over `from`. It grows as soon as there is room and never
+    /// shrinks again, so it comes out from beside or under a thing but does not go through
+    /// one. A place where it only fits lifted off the ground by something else, as at a
+    /// table's edge, is none ([`PhysWorld::stands_down`]). Once it is `c` itself the rest is a walk. Until then it goes down ground
+    /// too steep for `c`, but up it no more than a step in all. Its feet at the end, or `None` where it cannot get there whole.
+    pub fn character_way_out(&mut self, c: &Character, from: [f32; 3], to: [f32; 3]) -> Option<[f32; 3]> {
+        use crate::world::Owner;
+        let (dx, dy) = (to[0] - from[0], to[1] - from[1]);
+        let len = dx.hypot(dy);
+        if !len.is_finite() || !from[2].is_finite() {
+            return None;
+        }
+        // Most places refused are refused here, before anything is walked.
+        let end = self.character_spot(c, to).ok()?;
+        if !self.stands_down(c, end, &|_| false) {
+            return None;
+        }
+        let own = c.params;
+        let mut sizes: Vec<Character> = Vec::new();
+        let slim = WAY_OUT_WIDTHS[0] * own.radius;
+        let filter = crate::world::Filter { exclude_layers: c.ignore_layers, no_dynamic: true, no_actors: true, ..Default::default() };
+        let (over, under) = {
+            let q = self.queries();
+            let low = [from[0], from[1], from[2] + 1.0];
+            (q.ray(low, [0.0, 0.0, 1.0], own.height, &filter), q.ray(low, [0.0, 0.0, -1.0], 2.0, &filter))
+        };
+        if let Some(over) = over {
+            let room = over.point[2] - from[2] - own.rest_gap(under.map_or(0.0, |h| h.shell)) - 2.0 * own.skin;
+            if room > 2.0 * slim && room < own.height {
+                sizes.push(self.resized(c, slim, room));
+            }
+        }
+        sizes.extend(WAY_OUT_WIDTHS.iter().map(|share| self.resized(c, share * own.radius, own.height)));
+        sizes.push(c.clone());
+        let whole = sizes.len() - 1;
+        let walker = |o: &Owner| matches!(o, Owner::Character { .. } | Owner::Actor { .. });
+        let riser = own.stair_step_height.max(own.step_height);
+        let (mut feet, mut size, mut gone) = (from, 0, 0.0_f32);
+        loop {
+            let t = if len > 0.0 { gone / len } else { 0.0 };
+            let at = [from[0] + dx * t, from[1] + dy * t, feet[2]];
+            let mut stands = |i: usize, grown: bool| {
+                let body = &sizes[i];
+                let spot = match self.character_spot_but(body, at, &walker) {
+                    Err(SpotRefused::NoSupport) if i < whole => {
+                        let mut steep = body.clone();
+                        steep.params.max_slope_deg = 90.0;
+                        self.character_spot_but(&steep, at, &walker).ok().filter(|s| s[2] <= (at[2] + own.skin).max(from[2] + own.step_height))
+                    }
+                    spot => spot.ok(),
+                };
+                let spot = spot.filter(|s| (s[2] - at[2]).abs() <= riser)?;
+                (!grown || self.stands_down(body, spot, &walker)).then_some(spot)
+            };
+            let mut here = stands(size, false)?;
+            while size < whole {
+                let Some(larger) = stands(size + 1, true) else { break };
+                (size, here) = (size + 1, larger);
+            }
+            if size == whole {
+                return self.character_way(c, here, to).ok().filter(|&end| self.stands_down(c, end, &|_| false));
+            }
+            if gone >= len {
+                return None;
+            }
+            feet = here;
+            gone = (gone + (0.5 * sizes[size].params.radius).max(1.0)).min(len);
+        }
     }
 
     /// Four-stage parkour ledge probe (Code Mods 0.2 Phase 2B — `physics-movement`):

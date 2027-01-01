@@ -8,7 +8,7 @@
 activateanim	nvse_anim	partial	Starts an inactive animation path with playback settings. A nonempty synchronization sequence is rejected.
 actorhasbaseflag	nvse_plugins	implemented	Tests a base flag by bit index, following the actor's base data template.
 actorhaseffect	nvse_lutana	implemented	Returns 1 when the calling actor has an active effect of the given base effect after its effects are synced, else 0.
-actorvaluetostring	nvse_misc	implemented	Resolves a numeric actor-value code (or script name) to the AVIF record's FULL display name, with Guns/Survival mapped to SmallGuns/Throwing editor IDs, else empty text. Tested via the identical ActorValueToStringC handler.
+actorvaluetostring	nvse_misc	implemented	Resolves a numeric actor-value code (or script name) to the FULL display name of its AVIF record, by the masters' FormID for the code, then by editor ID (Guns/Survival mapped to SmallGuns/Throwing), else empty text. Tested via the identical ActorValueToStringC handler.
 actorvaluetostringc	nvse_misc	implemented	Resolves an actor value code to its localized display name or empty text.
 addammoeffect	nvse_jip7	implemented	Adds an RCIL entry once. Script getters, ApplyAmmoEffects and combat shot chains read the list.
 addanimation	nvse_lists	partial	Appends the animation name to the base actor session KFFZ list unless already present ignoring case, storing it for GetNthAnimation. Animation playback still uses the record KFFZ lists.
@@ -1293,7 +1293,7 @@ getloadedsavesize	nvse_sup4	partial	Type 0 returns the engine-tracked loaded sav
 getloadedtype	nvse_jip3	partial	Fills the form list with every loaded form of the type code (optionally one plugin, interiors only for cells), but reference type codes 58-64 add nothing.
 getloadedtypearray	nvse_gaps	implemented	Returns forms of the requested type, optionally filtered by source index. Reference results depend on loaded cells.
 getloadorderchanged	nvse_jip12	review	Returns the flag set on load when save remapping found moved or missing plugins; save.rs::read_for_load leaves it false for PluginCheck::Appended (identity remap). Whether plugins only added after the save count in the original is a hypothesis.
-getloadscreentexture	script	implemented	Reads the load screen form's ICON texture path (empty string when absent), matching documented and observed loadscreen.texture probe. No NVForever behavior test covers this getter.
+getloadscreentexture	script	implemented	Reads the load screen form's ICON texture path (empty string when absent), matching documented and observed loadscreen.texture probe, or the path SetLoadScreenTexture stored.
 getloadscreentype	nvse_lutana	partial	Returns the WMI1 type and its setter stores the session copy, but the loading screen picker reads plugin records so the shown screen does not change.
 getloadscreentypetextrgb	nvse_lu3	implemented	Returns LSCT font 1 r/g/b as a stringmap from the record including session setter changes (raw f32, NaN preserved). Observed in the original and tested.
 getlocalgravity	script	partial	Selects a default per axis. Ignores the vector saved by SetLocalGravityVector.
@@ -2554,7 +2554,7 @@ removeformfromleveledlist	nvse_leveled	implemented	ShowOff spelling of the share
 removehighlightedref	nvse_jg10	review	Clears stored highlight only when caller matches the highlighted actor. Semantics are [hypothesis] (wiki page is empty, inferred from name) and body_part_highlight() has no VATS rendering consumer.
 removeinikey	mod_files	review	Removes Section:Key from the Data\Config file in NVForever's layer (documented, tested for a present key). Writing nothing when the key is absent is [hypothesis] and untested.
 removeinisection	mod_files	implemented	Removes the named section and its keys (case-insensitive) from the Data\Config file in NVForever's layer while preserving retained bytes and line endings verbatim, returning 1 whenever the file exists (present or absent section) and 0 only when the file is absent without creating it (live-verified by tools/capture/probes/remove_ini_section/).
-removeitemtarget	nvse_jip	partial	Transfers quantities of one item but does not expand form lists, preserve stack state or honor clearOwnership.
+removeitemtarget	nvse_jip	partial	Moves quantities of one item with condition, mods and, unless clearOwnership is set, owner. Does not expand form lists.
 removelight	nvse_unlisted	implemented	Removes the light recorded for that node from the mirror and the engine scene and answers 0 whether or not one was there. Tested present and absent.
 removemeir	nvse_items	partial	Removes the inventory reference's whole stack of its item from its container into the optional target (or deletes it with no target) and returns 1 on success, but a transfer recreates the items by base form without the stack's condition, mods or owner.
 removemeiralt	nvse_jip3	partial	Removes or transfers a quantity by base item count. Ignores clearOwnership and does not preserve individual stack data.
@@ -2987,7 +2987,7 @@ setlinearvelocity	nvse_jip13	partial	Sets linear velocity in local or global axe
 setlinkedref	script	implemented	Overrides the linked reference or restores the original link when omitted.
 setlinkedreference	nvse_jip2	implemented	Overrides the linked reference or restores the original link when omitted.
 setliveeffectmagnitudemodifier	nvse_unlisted2	stub	Shared fallback returns 0 without reading arguments or changing state.
-setloadscreentexture	nvse_lu3	partial	Stores the ICON override. The loading screen reads the record texture.
+setloadscreentexture	nvse_lu3	partial	Stores the ICON override for the session. Loading screens in play show it; the screen a run starts behind (a save loading) comes up before the scripts and shows the record's, as do the main menu and the credits.
 setloadscreentype	nvse_lutana	partial	Stores the load screen type for this session and for its getter, but the loading screen actually shown still uses the authored record type.
 setloadscreentypetextrgb	nvse_lu3	partial	Stores LSCT font 1 r/g/b raw f32 (no clamp, NaN preserved, observed and tested) so the getter reads it, but the drawn loading tip colour is decoded from the load-order LSCT record and does not change.
 setlocalgravityvector	nvse_jip13	intentional	Sets gravity for moving bodies only, in exteriors or the player's interior until it is left. Characters keep their own fall.
@@ -3003,7 +3003,7 @@ setmatrpropval	script	partial	Alias of SetMaterialPropertyValue (canonical parti
 setmaxrange	script	partial	Alias of SetWeaponMaxRange. Stores the DNAM maximum range read by the getter, but live weapon range uses the authored maximum range in weapon traits.
 setmcmfloat	ui_functions	implemented	Writes a number to an existing MCM start menu trait.
 setmcmfloatmass	ui_functions	partial	Sets a numeric setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
-setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
+setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23, and the name on the page title of that row. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
 setmcmstring	ui_functions	implemented	Writes formatted text to an existing MCM start menu trait.
 setmcmstringmass	ui_functions	partial	Sets a string setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
 setmedialocationcontrolleroverride	nvse_unlisted2	stub	Always returns 1 without reading arguments or changing state.

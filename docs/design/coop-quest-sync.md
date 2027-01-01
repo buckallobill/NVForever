@@ -441,7 +441,12 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    the Pip-Boy is closed for the host with its close event, so the arm lowers and the new menu
    takes input; a message box, tutorial or book waits over it as it does outside Party mode
    [design, #9274: closing is simpler than holding the guest's menu until the host leaves the
-   Pip-Boy, and the host can always leave the new menu]. Any other host menu (a container, barter, wait, message
+   Pip-Boy, and the host can always leave the new menu]. A message box that a line of the guest's
+   talk shows by script does not end that talk: the run sets it aside, says the rest (the line's end
+   script, its follow-up or its choices) and puts it back for the host to close
+   (`Game::party_run`) [design: a player alone closes the box and the talk goes on; known limit: the
+   box is on the host's screen, not the guest's, and the guest's next pick waits until it is
+   closed]. Any other host menu (a container, barter, wait, message
    box) or a loading screen holds the request: the host answers `HostBusy` (refusal code 8,
    declared as the required wire feature 8167 in `engine/nvf-coop/features/party-host-busy.wire`),
    which the guest shows as "The host is busy. Try again in a moment." and may ask again; a pick
@@ -473,9 +478,9 @@ Party mode on every item the host does not run in the guest's place, is §9's.
 Before, the panel ran in the guest's game on the guest's quests: it said that the console is
 unresponsive while the host's satellites were configured [observed: two games on one build].
 
-**Quest weapons and what a quest supplies** [design, #10012] (`fnv_game::coop_quest_tools`), Party
-mode or not, found in the scripts and never by name; in FalloutNV.esm Euclid's C-Finder is the only
-one of each [observed]:
+**Quest weapons, what a quest supplies and held items' quests** [design, #10012]
+(`fnv_game::coop_quest_tools`), Party mode or not, found in the scripts and never by name; in
+FalloutNV.esm Euclid's C-Finder is the only one of the first two [observed]:
 
 - A weapon whose OnFire block starts a quest: that quest and the objects its scripts place run in the
   game of the player who fired, reading the other story quests as the host has them. The explosion
@@ -487,6 +492,23 @@ one of each [observed]:
   its own items and the host's quest variables, and the host's supply is no longer handed out to
   everyone. **One charge a day, and none while one is held, is the original's own rule** [observed:
   SCPT `0x000E282C`, single player too]: the day of a strike is each player's own.
+- A quest whose script is what makes an item work while the player has it: each player's game runs it
+  for its own player, at the quest's own delay and once per hour that player waits, and an item it
+  uses up is that player's own loss. The rule: GameMode blocks alone, without a variable; conditions
+  that ask only about the player, one of them how many of an item they have; and under that one only
+  calls that change the player (a cast on them, at least one; an item taken from them; a message; a
+  sound; a misc stat). Of the 490 quest scripts of the ten masters two fit: the Vault 13 canteen's
+  (ClassicPack.esm QUST `0x00174095`) and that of the auto-inject stimpaks and the Snakebit
+  Tourniquet (LonesomeRoad.esm QUST `0x0100CDCE`) [observed: FNV 1.4.0.525, every quest script read
+  with `fnvtool script decode --all`, 2027-01-01]. Tale of Two Wastelands 3.4 changes both scripts, and
+  they still fit [observed: the same way, same day].
+
+Not covered by the last: the auto-inject stimpaks still do nothing for a guest, because their part of
+the script also asks whether the player is in combat. `Game::player_in_combat` asks this game's own
+actors, and those in a guest's game notice nobody [hypothesis: read in the code, not run]. Hours only
+the host waits raise a guest's needs without a run of these quests [hypothesis: read at the engine's
+`guest_hours_passed`, not run]. Quests that keep variables (Old World Blues' stealth suit, the
+add-ons' perk quests) stay the host's.
 
 Known limits of the strike [observed: two games on one build]: it has no attacker, as any explosion a
 script places, so it hurts the host's player whatever Friendly fire is set to; and it does not hurt the
@@ -642,7 +664,14 @@ Queue the snapshot and choice together only on the established stream that
 agreed to them. A replacement stream cannot inherit them. With 8652, live
 and catch-up copies have the same award number and amount. The saved receipt
 deducts only what arrived early. Without 8652 the usual unnumbered reward
-rules apply, including no replay protection for loose XP. A guest who leaves
+rules apply, including no replay protection for loose XP.
+An award counts as delivered only when the guest acknowledged it (#11273). When the
+host notices a lost guest, and when that guest's reliable stream ends (it says Hello
+again, or leaves), what it did not acknowledge goes first into its character's catch-up
+(`net::Event::Unacked`, `CoopProgress::keep_unacked`). If only the acknowledgement was
+lost, the guest refuses the second copy by its number. Without 8652 an unacknowledged
+award is not sent again, as the guest could not tell the two apart. Gifts, stage
+offers and quest endings lost the same way are not kept yet. A guest who leaves
 before delivery needs the same host run and its retained catch-up. Loading
 the host starts a fresh ledger.
 

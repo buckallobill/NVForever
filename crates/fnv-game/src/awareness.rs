@@ -2298,10 +2298,20 @@ impl Game<'_> {
         let now = self.time;
         // Knockout and other temporary attack restrictions can empty the target list.
         // A script's order lives separately so a later detection can resume the fight.
+        let restrained = |g: &Self, r: FormId| g.extra.get(&r).is_some_and(|e| e.restrained);
+        // A fixture, a combat-disabled or a restrained actor's fight ends for good (below): it
+        // does not wait for a downed player either, freed again before the revive or not.
+        let drop_ended = |g: &mut Self| {
+            let mut downed = std::mem::take(&mut g.provocations.downed);
+            downed.retain(|&(a, _), _| !g.is_fixture(a) && !g.combat_disabled(a) && !restrained(g, a));
+            g.provocations.downed = downed;
+        };
+        drop_ended(self);
+        self.fights_after_revive();
+        drop_ended(self);
         let mut forced = std::mem::take(&mut self.awareness.forced);
         // A restrained actor's own orders go (#7362); one against a restrained target stays
         // (StartCombat may target it, #4990).
-        let restrained = |g: &Self, r: FormId| g.extra.get(&r).is_some_and(|e| e.restrained);
         forced.retain(|&(actor, target)| {
             self.present(actor) && !self.is_dead(actor) && !self.is_fixture(actor) && !self.combat_disabled(actor) && !restrained(self, actor)
                 && (target == FormId::PLAYER_REF || self.present(target)) && !self.is_dead(target)
@@ -3098,6 +3108,7 @@ impl Game<'_> {
         self.coop_standing.exposed.retain(|&(actor, _), _| actor != guest);
         self.awareness.found_out.retain(|&(_, of)| of != guest);
         self.provocations.held_alarms.retain(|&(_, of)| of != guest);
+        self.provocations.downed.retain(|&(_, of), _| of != guest);
     }
 
     /// Whether a StartCombat set `actor` on `player`: the player, or a guest's stand-in,
@@ -3223,10 +3234,51 @@ impl Game<'_> {
         }
     }
 
+    /// Co-op: a downed player counts as dead, so who fights it forgets it, and with nobody
+    /// else to fight calms down. Why it fought (it was hit, or a script's order) is kept
+    /// while the player is down and holds again once it is up, so a revive does not make
+    /// peace. A fight that ended for another reason meanwhile stays ended
+    /// ([`Game::stop_combat`], the actor's death, or that it was restrained or its combat
+    /// switched off, [`Game::settle_awareness`]) [design].
+    fn fights_after_revive(&mut self) {
+        // In a game alone nobody is downed.
+        if !self.coop_game && self.coop_actors.is_empty() {
+            self.provocations.downed.clear();
+            return;
+        }
+        let players: Vec<FormId> = std::iter::once(FormId::PLAYER_REF).chain(self.coop_actors.keys().copied()).collect();
+        for p in players {
+            if self.is_dead(p) || self.extra.get(&p).is_some_and(|e| e.dead) {
+                let held: Vec<_> = self.provocations.grudges.iter().filter(|((_, o), _)| *o == p).map(|(k, g)| (*k, *g)).collect();
+                for (k, g) in held {
+                    self.provocations.downed.entry(k).or_default().grudge = Some(g);
+                }
+                for &(a, _) in self.awareness.forced.iter().filter(|(_, o)| *o == p) {
+                    self.provocations.downed.entry((a, p)).or_default().ordered = true;
+                }
+            } else {
+                let back: Vec<_> = self.provocations.downed.iter().filter(|((_, o), _)| *o == p).map(|(k, g)| (*k, *g)).collect();
+                for ((a, _), fight) in back {
+                    self.provocations.downed.remove(&(a, p));
+                    if !self.present(a) || self.is_dead(a) {
+                        continue;
+                    }
+                    if let Some(g) = fight.grudge {
+                        self.provocations.grudges.entry((a, p)).or_insert(g);
+                    }
+                    if fight.ordered {
+                        self.awareness.forced.insert((a, p));
+                    }
+                }
+            }
+        }
+    }
+
     /// `actor.StopCombat`: the actor leaves its combat state [documented: catalogue
     /// notes, "Ends the calling actor's combat state so it stops fighting"]; what
     /// StartCombat forced on it is undone. It may start again on what it perceives next.
     pub fn stop_combat(&mut self, actor: FormId) {
+        self.provocations.downed.retain(|(a, _), _| *a != actor);
         self.awareness.forced.retain(|(a, _)| *a != actor);
         self.awareness.unreachable_noticed.retain(|&(a, _), _| a != actor);
         self.provocations.calm(actor);
@@ -3247,6 +3299,7 @@ impl Game<'_> {
     /// tick) is a [hypothesis: §16.5 observed `IsInCombat 0` at knockout; `OnCombatEnd`
     /// was not recorded].
     pub(crate) fn clear_essential_knockout_combat(&mut self, actor: FormId) {
+        self.provocations.downed.retain(|(a, _), _| *a != actor);
         self.awareness.forced.retain(|(a, _)| *a != actor);
         self.awareness.unreachable_noticed.retain(|&(a, _), _| a != actor);
         self.provocations.calm(actor);

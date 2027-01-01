@@ -1740,7 +1740,7 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   scenarios that quote the start line now expect `hand-built HUD hidden` with nothing
   after it.
 
-### 14.3 Script relocation of `HUDMainMenu/Info` and `ReticleCenter` (#6842)
+### 14.3 Script relocation of `HUDMainMenu/Info`, `ReticleCenter` and the other pieces (#6842)
 
 - [design] **Write-on-change layout traits**: `HUDMainMenu/Info` (and its `InfoWrap`
   wrapper when present) and `HUDMainMenu/ReticleCenter` seed their engine-owned `x`/`y`
@@ -1755,6 +1755,12 @@ width, height, alpha, visible, depth); hud_jip for the strings, §14.2]
   `JLMGrabShow.txt`], which toggles `HUDMainMenu/Info/visible` and
   `HUDMainMenu/InfoWrap/Info/visible`) therefore
   persist across steady frames while still updating on resolution or UI-scale changes.
+- [design] **The other pieces**: every piece with a place in §14's table but `Subtitles` is
+  written the same way, so a mod that moves one once keeps it there: Smooth Notifications moves
+  `Messages`, Modern Minimap `RadiationMeter` (its own read-out takes the meter's place)
+  [observed: the mods' files]. Only `Info`, `InfoWrap`, `ReticleCenter` and `Messages` are
+  seeded at build time: another piece moved before the HUD's first write gets its own place at
+  that write. That the original leaves a moved piece alone is [hypothesis].
 - [design] **Suppression of hand-built prompt and crosshair**: in `reticle::draw`, the
   hand-built crosshair prompt is suppressed whenever `hud_info_hide` sees `Info` or
   `InfoWrap` hidden (`visible == 0` while `HUDMainMenu` is visible, or `alpha <= 0`) or

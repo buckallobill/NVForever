@@ -1,0 +1,12 @@
+[[scenario]]
+name = "script-shot-place"
+source = "#9801, #5655: a shot FireWeapon asks for leaves from where its shooter stood at the call, not from where the same script moved it after (fnv-game combat.rs Stand, nvf-play combat.rs script_shot)"
+note = "As B42 Quickthrow throws: a script puts a person beside the player, has them throw a frag grenade and in the same run drops them far under the ground. The player stands in Goodsprings, about 8,500 units up. Before the fix the grenade left from the dropped place, -900 and its middle"
+areas = ["combat", "scripts"]
+paths = ["engine/nvf-play/src/combat.rs", "crates/fnv-game/src/combat.rs", "crates/fnv-game/src/functions/fighting.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:RunScriptSnippet 0 \"ref rC%rlet rC := Player.PlaceAtMe GSEasyPete 1 300 0%rrC.FireWeapon WeapGrenadeFrag%rrC.SetPos Z -900\";8.3:close" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 14
+expect = [
+  { re = 'combat: FireWeapon: \S+ fires WeapGrenadeFrag from \(-?\d+, -?\d+, (?P<n>-?\d+)\)', range = [7500, 9500], label = "the grenade leaves from where the person stood" },
+]

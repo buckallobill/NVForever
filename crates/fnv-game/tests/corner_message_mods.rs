@@ -1,6 +1,6 @@
 //! Mods that show the corner messages in tiles of their own: `ShowOff:OnShowCornerMessage`
-//! and a moved `HUDMainMenu/Messages` (docs/spec-notes/ext-showoff.md), on a synthetic
-//! plugin and menu written for the test.
+//! and a moved `HUDMainMenu/Messages` (docs/spec-notes/ext-showoff.md), and the words every
+//! kind of corner-message handler is given, on a synthetic plugin and menu written for the test.
 
 use crate::common;
 
@@ -8,10 +8,13 @@ use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_extender::traits::*;
 use fnv_game::game::{Game, GameConfig, RunCtx};
+use fnv_game::script_input::KeyCodeWords;
 use fnv_game::GameData;
 use fnv_script::FunctionTable;
 use fnv_sim::{FormStore, RefTable, SimConfig, World};
 use fnv_ui::MemSource;
+
+const KEYS_MESSAGE: u32 = 0x331;
 
 struct Fixture {
     data: GameData,
@@ -21,7 +24,8 @@ struct Fixture {
 
 fn fixture() -> Fixture {
     let npcs = top(b"NPC_", &record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player"))]));
-    let plugins = vec![Plugin::parse(&[tes4(), npcs].concat(), "Empty.esm".into()).unwrap()];
+    let keys = top(b"MESG", &record(b"MESG", 0, KEYS_MESSAGE, &[sub(b"EDID", z("TestKeysMessage")), sub(b"DESC", z("Press &sUActnVats; now")), sub(b"DNAM", u32s(&[0]))]));
+    let plugins = vec![Plugin::parse(&[tes4(), npcs, keys].concat(), "Empty.esm".into()).unwrap()];
     let lo = LoadOrder::new(&plugins).unwrap();
     let schema = Schema::load_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/../../schemas/fnv")).unwrap();
     let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/script/functions.json");
@@ -43,6 +47,51 @@ fn game(f: &Fixture) -> Game<'_> {
     g.ui_tree.update();
     g.ui_files = Some(Box::new(src));
     g
+}
+
+/// The three kinds of corner-message handler, each printing the text it is given.
+const PRINTERS: [&str; 3] = [
+    r#"SetShowOffOnCornerMessageEventHandler 1 (Begin Function {string_var text, int kind, string_var icon, string_var sound, float seconds}
+PrintC "set %z" text
+End)"#,
+    r#"SetEventHandler "ITR:OnCornerMessage" (Begin Function {string_var text, int type, string_var icon, string_var sound, float seconds, int meta}
+PrintC "itr %z" text
+End)"#,
+    r#"SetEventHandlerAlt "ShowOff:OnShowCornerMessage" (Begin Function {string_var text, string_var icon, string_var sound, float seconds}
+PrintC "event %z" text
+End)"#,
+];
+
+/// #11134: every kind of handler is given a message's words with the codes replaced, as the
+/// corner shows them, inside the call that shows the message.
+#[test]
+fn the_handlers_get_the_bound_keys_not_their_codes() {
+    let f = fixture();
+    let mut g = game(&f);
+    for handler in PRINTERS {
+        g.run_source(handler, RunCtx::default()).unwrap();
+    }
+    let show = |g: &mut Game| {
+        g.console_out.clear();
+        g.run_source("ShowMessage TestKeysMessage\nPrintC \"after the call\"", RunCtx::default()).unwrap();
+        g.console_out.clone()
+    };
+    // The engine gives the words of the keys bound now; here two made-up sets.
+    g.input.key_words = Some(KeyCodeWords::new(|text| text.replace("&sUActnVats;", "V")));
+    assert_eq!(show(&mut g), ["set Press V now", "itr Press V now", "event Press V now", "after the call"]);
+    g.input.key_words = Some(KeyCodeWords::new(|text| text.replace("&sUActnVats;", "Left Ctrl")));
+    assert_eq!(show(&mut g), ["set Press Left Ctrl now", "itr Press Left Ctrl now", "event Press Left Ctrl now", "after the call"]);
+
+    // A text that is no record's (MessageEx, a line of the engine's) has its player codes
+    // replaced here too; a code that names nothing stays.
+    g.player.name = Some("Sample".into());
+    g.console_out.clear();
+    g.notify_corner_message("&PCName;: &sUActnVats; &NoSuchCode; & on", "", 2.0);
+    assert_eq!(g.console_out[0], "set Sample: Left Ctrl &NoSuchCode; & on");
+
+    // Without the engine (a headless run) the key codes stay as written.
+    g.input.key_words = None;
+    assert_eq!(show(&mut g)[0], "set Press &sUActnVats; now");
 }
 
 const HANDLER: &str = r#"

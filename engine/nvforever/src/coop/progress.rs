@@ -256,6 +256,21 @@ pub(super) fn take_heard(coop: &mut Coop, p: &mut CoopProgress, now: std::time::
     }
 }
 
+/// The awards player `id` did not acknowledge ([`Event::Unacked`]), kept for its character.
+pub(super) fn keep_unacked(p: &mut CoopProgress, id: u8, items: &[Vec<u8>]) {
+    let awards: Vec<Out> = items
+        .iter()
+        .filter_map(|item| match wire::decode(item) {
+            // One of an earlier catch-up, lost on the way too.
+            Some(Item::Progress(Progress::For { what, .. })) => shared_of(*what),
+            Some(Item::Progress(what)) => shared_of(what),
+            _ => None,
+        })
+        .collect();
+    info!("co-op: player {} did not acknowledge {} award(s): kept for its return", id + 1, awards.len());
+    p.keep_unacked(id, awards);
+}
+
 /// What `nvf_play::coop_progress` has to send, sent.
 fn send_out(coop: &mut Coop, p: &mut CoopProgress) {
     let out = p.take_outbox();
@@ -559,6 +574,175 @@ mod tests {
         p.joint_peers.insert(1, (81, false));
         let (_, back) = p.returns.track(&p.joint_peers, &p.connected, &p.peer_names, now);
         assert_eq!(back[0].items, [Out::For { to: 1, what: Box::new(full) }], "the same award again, by number");
+    }
+
+    /// A host and a guest over a line that can be cut each way. The host's events go to its
+    /// progress as `take_events` passes them, and the guest's game takes what it hears.
+    struct Cut {
+        coop: Coop,
+        p: CoopProgress,
+        guest: Session,
+        game: nvf_play::script::ScriptState,
+        down: Arc<std::sync::atomic::AtomicBool>,
+        up: Arc<std::sync::atomic::AtomicBool>,
+        /// How far the guest's clock is ahead.
+        ahead: std::time::Duration,
+        paid: usize,
+        refused: usize,
+    }
+
+    impl Cut {
+        fn new() -> Cut {
+            use std::net::SocketAddr;
+            use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+            use std::sync::Mutex;
+            type Queue = Arc<Mutex<VecDeque<Vec<u8>>>>;
+            struct End {
+                here: SocketAddr,
+                there: SocketAddr,
+                out: Queue,
+                back: Queue,
+                cut: Arc<AtomicBool>,
+            }
+            impl Transport for End {
+                fn send_to(&self, bytes: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+                    if !self.cut.load(Relaxed) {
+                        self.out.lock().unwrap().push_back(bytes.to_vec());
+                    }
+                    Ok(bytes.len())
+                }
+                fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                    Ok(self.back.lock().unwrap().pop_front().map(|b| {
+                        buf[..b.len()].copy_from_slice(&b);
+                        (b.len(), self.there)
+                    }))
+                }
+                fn local_addr(&self) -> std::io::Result<SocketAddr> { Ok(self.here) }
+            }
+            let (h, g) = (SocketAddr::from(([127, 0, 0, 1], 1)), SocketAddr::from(([127, 0, 0, 1], 2)));
+            let (to_guest, to_host) = (Queue::default(), Queue::default());
+            let (down, up) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+            let secret = || Box::new(SharedSecret::new(7).unwrap());
+            let host = Session::host_on(Box::new(End { here: h, there: g, out: to_guest.clone(), back: to_host.clone(), cut: down.clone() }), secret());
+            let guest = Session::join_on(Box::new(End { here: g, there: h, out: to_host, back: to_guest, cut: up.clone() }), secret(), &[h], 0, "A", 1);
+            let mut coop = Coop::new("Host".into());
+            coop.link = Some(Link::new(host).unwrap());
+            let mut game = nvf_play::script::ScriptState::over_no_plugins();
+            game.rt.as_mut().unwrap().game.new_game();
+            let p = CoopProgress { role: Role::Host, joint_peers: [(1, (81, false))].into(), ..Default::default() };
+            let mut c = Cut { coop, p, guest, game, down, up, ahead: Default::default(), paid: 0, refused: 0 };
+            c.until("the guest joins", |c| c.p.connected.contains(&1) && c.guest.id() == Some(1));
+            c
+        }
+
+        fn xp(&self) -> f64 {
+            self.game.rt.as_ref().unwrap().game.player.xp
+        }
+
+        /// Both games' frames until `done`.
+        fn until(&mut self, what: &str, done: impl Fn(&Cut) -> bool) {
+            let start = std::time::Instant::now();
+            while !done(self) {
+                assert!(start.elapsed() < std::time::Duration::from_secs(20), "{what}");
+                self.frame();
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+
+        fn frame(&mut self) {
+            for e in self.coop.link.as_ref().unwrap().events() {
+                match e {
+                    Event::Joined { id, .. } | Event::Back(id) => {
+                        self.p.connected.insert(id);
+                    }
+                    Event::Lost(id) => {
+                        self.p.connected.remove(&id);
+                    }
+                    Event::Unacked { id, items } => keep_unacked(&mut self.p, id, &items),
+                    _ => {}
+                }
+            }
+            send_out(&mut self.coop, &mut self.p);
+            let (_, back) = self.p.returns.track(&self.p.joint_peers, &self.p.connected, &self.p.peer_names, std::time::Instant::now());
+            self.p.outbox.extend(back.into_iter().flat_map(|b| b.items));
+            self.guest.tick(std::time::Instant::now() + self.ahead);
+            for e in self.guest.take_events() {
+                let Event::Reliable { item, .. } = e else { continue };
+                let what = match wire::from_host(0, &item) {
+                    Some(Item::Progress(Progress::For { to: 1, what })) => *what,
+                    Some(Item::Progress(what)) => what,
+                    _ => continue,
+                };
+                let Progress::Reward { quest, award, xp, caps } = what else { continue };
+                let g = &mut self.game.rt.as_mut().unwrap().game;
+                match g.take_coop_award(FormId(quest), award, f64::from(xp), caps as i32).unwrap() {
+                    Some(_) => self.paid += 1,
+                    None => self.refused += 1,
+                }
+            }
+        }
+
+        /// The guest misses the host for long enough to say Hello again, and is heard again.
+        /// An acknowledgement still due goes while the line is cut, so none comes before it.
+        fn come_back(&mut self) {
+            use std::sync::atomic::Ordering::Relaxed;
+            self.down.store(true, Relaxed);
+            self.up.store(true, Relaxed);
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            for wait in [std::time::Duration::from_secs(1), nvf_coop::net::LOST_AFTER] {
+                self.guest.tick(std::time::Instant::now() + self.ahead);
+                self.ahead += wait;
+            }
+            self.up.store(false, Relaxed);
+            self.guest.tick(std::time::Instant::now() + self.ahead);
+            self.down.store(false, Relaxed);
+        }
+    }
+
+    const AWARD: Out = Out::Reward { quest: 0, award: 7, xp: 100, caps: 0 };
+
+    /// #11273: the host's award is on its way when the link dies, and is never acknowledged.
+    /// The guest is paid once on its return, also when the link dies under the catch-up.
+    #[test]
+    fn an_award_lost_with_the_link_is_paid_once_on_the_guests_return() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut c = Cut::new();
+        let xp = c.xp();
+        c.down.store(true, Relaxed);
+        c.up.store(true, Relaxed);
+        c.p.outbox.push(AWARD);
+        for _ in 0..3 {
+            c.frame();
+        }
+        assert_eq!((pending(&c.coop), c.xp()), (1, xp), "sent, not heard");
+        c.until("the host notices", |c| c.p.returns.away() == 1);
+        // Back for the catch-up, whose stream dies too: the guest hears nothing of it.
+        c.up.store(false, Relaxed);
+        c.ahead += nvf_coop::net::LOST_AFTER;
+        c.until("the catch-up goes out", |c| c.p.returns.away() == 0 && pending(&c.coop) == 1);
+        assert_eq!(c.xp(), xp);
+        c.come_back();
+        c.until("paid and acknowledged", |c| c.paid == 1 && pending(&c.coop) == 0 && !c.p.has_waiting());
+        for _ in 0..50 {
+            c.frame();
+        }
+        assert_eq!((c.paid, c.xp()), (1, xp + 100.0));
+    }
+
+    /// #11273: the award arrived and was paid, and only its acknowledgement was lost. The
+    /// host sends it again on the guest's return, and the guest refuses it by its number.
+    #[test]
+    fn an_award_whose_acknowledgement_was_lost_is_not_paid_again() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut c = Cut::new();
+        let xp = c.xp();
+        c.up.store(true, Relaxed);
+        c.p.outbox.push(AWARD);
+        c.until("paid", |c| c.paid == 1);
+        assert_eq!((pending(&c.coop), c.xp()), (1, xp + 100.0), "not acknowledged");
+        c.come_back();
+        c.until("sent again and refused", |c| c.refused > 0 && pending(&c.coop) == 0);
+        assert_eq!((c.paid, c.xp()), (1, xp + 100.0));
     }
 
     #[test]

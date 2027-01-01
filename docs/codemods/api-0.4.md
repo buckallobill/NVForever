@@ -1,5 +1,40 @@
 # Code Mods API 0.4 authoring guide
 
+## Steering a model part
+
+With `vehicles.control`, read the local driver's signed steering input through
+`vehicle-motion.get-steering`. It ranges from −1 to 1, positive to the right,
+and returns zero unless the local player drives without an AI override.
+
+```luau
+local turn = assert(vehicles.get_steering(cart))
+local half = -turn * 0.5
+assert(vehicles.set_part_transform(cart, "wheel", {x=0,y=0,z=0},
+    {x=0,y=math.sin(half),z=0,w=math.cos(half)}, {x=1,y=1,z=1}))
+```
+
+## Shot-only vehicle boxes
+
+With `vehicles.control`, set up to four boxes on a key after defining it.
+Each replaces part of the area that bullets can pass through, leaving movement,
+melee, prompts and sight queries unchanged. The list replaces all previous boxes
+on current and future instances of that definition. Scripted projectiles use
+ordinary collision geometry only. Weapon rays ignore extra boxes when the
+shooter or ordinary ray target occupies that vehicle. Mounts, transfers and
+dismounts affect this exemption in the same physics step.
+
+```luau
+assert(vehicles.set_shot_boxes("cart", {
+    {center = {x=0,y=-10,z=65}, half_extents = {x=35,y=40,z=12}},
+}))
+-- Remove the extra coverage.
+assert(vehicles.set_shot_boxes("cart", {}))
+```
+
+Use game units from the vehicle origin, with X right, Y forward and Z up.
+Center components must be within ±1000. Half extents must be positive and
+at most 1000. Wasm exposes `vehicle-shot-boxes.set-shot-boxes`.
+
 Code Mods `0.4` (`api = "0.4"`) is a superset of API `0.3.1` (including `0.1`,
 `0.2`, `0.3`, and `0.3.1` interfaces) that adds the character motion tier
 (WebAssembly-only, see
@@ -76,6 +111,10 @@ checks.
 | `content.define` *(0.2+)* | `split-premades-v04` | Premade characters for split screen's player 2 |
 | `game.write` *(0.1+)* | `actor-control-v04` | Knock an actor down and hold it down, the player included |
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
+| `game.write` *(0.1+)* | `container-rules` | Set deposit rules for a container owned by the mod |
+| `game.read` *(0.1+)* | `water` | Read the swimming surface height at a point |
+| `net.sync` *(0.3+)* | `coop-players` | Read the host's friendly fire policy |
+| `ui.overlay` *(0.2+)* | `crosshair` | Replace the local activation prompt for one frame |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -114,9 +153,10 @@ beyond 4,096 units updating every fourth frame. Extra updates require both
 the pose claim and the rig handle that set the root mode. Releasing just
 the pose claim leaves distance measured at the physics root. If another
 handle keeps the rig alive after the driver leaves, the root returns to
-kinematic unless a new driver takes over in that step. Returning the root
-to kinematic restores ordinary distance checks. Suspended distant roots
-use no slot. Only loaded actors qualify. No extra cells are loaded.
+kinematic unless a new driver takes over in that step. If no handle is left,
+the rig itself goes. Either way a living actor stands up where its body lies.
+Returning the root to kinematic restores ordinary distance checks. Suspended
+distant roots use no slot. Only loaded actors qualify. No extra cells are loaded.
 
 ### Luau package
 
@@ -181,12 +221,56 @@ permissions = ["events", "audio.radio"]
 | `split-premades-v04` | `nvf.split_premades_v04` | `v04::split_premades_v04` |
 | `actor-control-v04` | `nvf.actor_control_v04` | `v04::actor_control_v04` |
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
+| `container-rules` | `inventory.set_rules` | `v04::container_rules` |
+| `water` | `spatial.water_height` | `v04::water` |
+| `coop-players` | `coop_net.friendly_fire` | `v04::coop_players` |
+| `crosshair` | `nvf.hud_overlay.prompt` | `v04::crosshair` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
 in Rust). Motion-tier interfaces (`pose-control`, `movement-control`,
 `physical-rig`, `anim-assets`, `motion-kernels`, `anim-events`, `motion-debug`)
 are Wasm-only.
+
+## Deposits in a mod's container
+
+With `game.write`, use `inventory.set_rules` (WIT `container-rules.set-rules`)
+on a live reference made from your mod's `content.define_world_object` of
+kind `"container"`. Defining the base requires `content.define`. Wait until
+a new spawn is in the world before setting its rules.
+
+```luau
+assert(inventory.set_rules(rack, {
+    only = { { item = wrench, most = 2, text = "Both hooks are full." } },
+    text = "Only wrenches fit here.",
+    quest_text = "Keep this for the quest.",
+    max_weight = 12.5,
+    weight_text = "The rack cannot hold that much.",
+}))
+-- Later, remove the restrictions on this reference.
+assert(inventory.set_rules(rack, nil))
+```
+
+Omit `only` to allow every item or pass an empty list to block all deposits.
+List up to 64 different nonzero item IDs. Each optional `most` is an unsigned
+32-bit total, including what's already inside. Zero blocks that item. The
+weight limit is a finite nonnegative total. Supply `quest_text` to keep quest
+items with the player. Items the player couldn't retrieve stay with them.
+Messages take one nonblank line of up to 120 characters. Without a matching
+message the menu uses `text`, then “That does not go in here.”
+
+Stack and Store All move what fits. The menu checks a confirmed quantity
+again and refuses it in full if the rules have changed and it no longer fits.
+Withdrawals and scripted transfers are unaffected. Each new call replaces
+the previous rules for that reference. A callback can make up to 32 changes,
+including replacements and clears. Up to 1,024 references can have rules at
+once. Rules are local to this machine and end with the reference, its definition
+or the mod. Reapply them after a load or a change of exterior worldspace.
+
+These rules apply to the local menu. A host does not apply them to another
+machine's deposit messages. A spawned reference is transient and its contents
+are excluded from the ordinary world snapshot. Arrange separate persistence
+or return the items before removing it. Rules alone do not provide safe storage.
 
 ## Extensions overview
 
@@ -448,6 +532,9 @@ with no mod at all. A mod can do two things around it.
   has no script.
 - Luau: `nvf.world_read_v04.refs_near(ref, 150, { "LIGH", "MSTT" }, 16)`,
   `nvf.world_read_v04.script_forms(base)`.
+- To search by base ID around a point, use `world.find_refs` (0.2+, `game.read`).
+  It skips runtime-created references. `refs_near` searches around a reference
+  and includes created references. Its centre can be a live spawn's `ref_id`.
 
 ### 17. Your mod's words in the player's language (`lang-v04`, no permission)
 - Put one file per language in the package: `assets/lang/<id>.toml`, with the ids of
@@ -506,3 +593,121 @@ with no mod at all. A mod can do two things around it.
   of the screen but their widths and radii in logical pixels; with the size you can
   convert between the two, for example to place a dot at a given distance inside a circle.
 - Luau: `local s = nvf.screen_v04.size()` then `s.width`, `s.height`.
+
+### Swimming water and friendly fire
+
+With `game.read`, `local z, err = spatial.water_height(point)` reads the swimming
+surface at a finite point. Nil without an error means no water. Zero is a valid
+height. Compare with ground height because a dry bank may share a water cell.
+A callback without access to physics returns `not-loaded`. Retry on a gameplay tick.
+
+With `net.sync`, `local allowed, err = coop_net.friendly_fire()` reads the host's
+policy. It returns true outside co-op. While a guest waits for the host's rules
+on a new or restarted stream, it returns `nil, err` with code `not-loaded`.
+Audio callbacks get `wrong-stage`. Apply a scripted hit to a teammate only
+when `allowed == true`.
+
+## Local radio picks
+
+With `audio.radio`, poll your own registered station when you want to react to
+a local Pip-Boy selection. A selection leaves one pending pick. Several picks
+before a read coalesce. Switching off, automatic playback and track changes
+do not create picks. A fresh station returns false.
+
+```luau
+local picked, err = nvf.radio_audio.take_tune(station)
+if picked then
+    log.info("The player selected this station")
+end
+```
+
+The first successful read consumes the pick. A failed callback restores it.
+An uncaught Luau event error logs a warning. The next callback can retry the pick.
+[design] Travel queued by the input stage clears pending picks before physics.
+When the world builder publishes travel after scripts, it clears picks before
+portal and audio callbacks. Loading a save, unregistering and owner retirement
+also clear pending picks.
+An invalid or foreign handle returns an error. In Rust use `radio_audio::take_tune`.
+
+## Replacing the activation prompt for one frame
+
+In 0.4, `nvf.hud_overlay.prompt(spec)` (`ui.overlay`) returns `true` or
+`nil, err`. Call it each tick while the interaction is available.
+Request the prompt during gameplay before the UI pass. Audio callbacks
+and requests after the HUD collects this frame's prompts return
+`wrong-stage`. Renew the request from the next tick if needed.
+
+```luau
+nvf.hud_overlay.prompt({
+    action = "Take", name = "Coolant Pump", weight = 1.5, value = 7,
+    note = "Auxiliary unit", lines = {{key = "inspect", hold = true, action = "Inspect"}},
+})
+```
+
+Only `action` is required (1–64 UTF-8 bytes). `name` allows 0–96 bytes
+and `note` up to 64 bytes below the name. Text cannot contain control
+characters. `key` names your registered input action. Its current binding
+follows the input device, with `?` for an unavailable binding. Omit it to
+show Activate. `lines` accepts up to four more rows, each with `action`
+under the same limit, optional `key` and optional `hold` (default false).
+
+Supply an item base `form` for the game's WG/VAL figures. These take priority
+over optional finite, nonnegative `weight` and `value`. Omit all three for
+a prompt without the divider. Set `grey = true` to dim the text.
+
+This only changes what the player sees. Handle input and hold timing separately.
+A replacement hides the world prompt, including any secondary action on it.
+Use `second_action_v04` to register a real second action. The first mod in load
+order wins, with its last request for the frame. Requests expire on the next
+frame or unload. The normal HUD and Quick Loot visibility rules still apply.
+While any mod holds the prompt with `input.consume_control("prompt")`, no
+replacement shows.
+The prompt stays hidden while the enemy bar names the current target.
+A hidden replacement does not change the crosshair.
+
+## Play a game station at a position
+
+API 0.4 requires `audio.radio`. Use `radio_audio` or the same table under
+`nvf.radio_audio`. The existing station registration and music calls still work.
+
+```luau
+local stations, err = radio_audio.stations()
+if stations then
+    for _, station in ipairs(stations) do
+        if station.receivable then
+            radio_audio.set_source("speaker", {
+                station = station.form, pos = {x=80, y=40, z=20},
+                volume = 0.6, range = 900,
+            })
+            break
+        end
+    end
+end
+-- In a later callback, read the line before stopping the source.
+local line = radio_audio.source_line("speaker")
+radio_audio.set_source("speaker", nil)
+```
+
+Each list read asks for a fresh snapshot on the next radio update. The first
+list can be empty. Entries contain the station base form, name and reception
+flag, even when the player keeps unavailable stations listed. Use a game
+station from that list. Unknown stations are silent.
+
+Keys are local to the calling instance (1–64 bytes, no control characters).
+Set the same key again to move or retune it. Up to eight sources can play
+across all mods, with up to 32 changes per callback. Volume is 0–1. Gain
+falls linearly to zero at `range` (positive, up to 100000 game units).
+Set `listener_inside = true` for flat playback in place of the local
+Pip-Boy. The player's tuning is preserved. A guest's mod receiver can follow
+a programme shared by the host but cannot ask the host to start one. Mod
+receivers give no sound cover while sneaking.
+
+`source_line` returns the last reported line or nil. Pass it as `line` on
+another source to join at the same offset. It contains `file`, `flat_file`,
+`song` and `into` (seconds, 0–86400). Keep `song` so the listener's music
+settings apply. It defaults to false on input. A line outside these limits
+is not reported. Both files must be game sound paths under
+`sound\` with a WAV, Ogg or MP3 extension. Clear or update a supplied line
+when it ends. Omit it to follow the game programme. Sources are local,
+expire on travel or unload and are never saved. The host returns `nil, err`
+for rejected requests. Malformed Luau arguments can raise a script error.

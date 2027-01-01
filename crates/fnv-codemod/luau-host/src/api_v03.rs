@@ -388,8 +388,8 @@ pub(crate) fn extract_render_fx_handle(value: &Value) -> Result<RenderFxOwnedHan
 
 pub(crate) fn checked_i32(v: &Value, field: &str) -> Result<i32> {
     match v {
-        // Luau integer values already have the WIT s32 representation.
-        Value::Integer(n) => Ok(*n),
+        Value::Integer(n) => crate::lua_integer_to_i32(*n)
+            .map_err(|_| Error::runtime(format!("{field} must be an i32 integer"))),
         Value::Number(n) => {
             if !n.is_finite() || n.fract() != 0.0 || *n < f64::from(i32::MIN) || *n > f64::from(i32::MAX) {
                 return Err(Error::runtime(format!("{field} must be an i32 integer")));
@@ -1672,6 +1672,22 @@ pub fn install(lua: &Lua) -> Result<()> {
     )?;
 
     aik.set(
+        "actor_bone",
+        lua.create_function(|lua, (actor, name): (Value, String)| {
+            match anim_ik::actor_bone(checked_u32(&actor, "actor")?, &name) {
+                Ok(Some(pose)) => {
+                    let out = lua.create_table()?;
+                    out.set("pos", vec3_table(lua, pose.pos)?)?;
+                    out.set("rot", quat_table(lua, pose.rot)?)?;
+                    Ok(MultiValue::from_iter([Value::Table(out)]))
+                }
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+
+    aik.set(
         "set_ik_target",
         lua.create_function(|lua, (layer, spec): (LuaString, Table)| {
             let subj_tbl: Table = spec.get("subject")?;
@@ -2281,6 +2297,17 @@ pub fn install(lua: &Lua) -> Result<()> {
             None => Ok(Value::Nil),
         })?,
     )?;
+
+    if crate::is_v04() {
+        use nvforever_codemod::v04::coop_players;
+        coop.set(
+            "friendly_fire",
+            lua.create_function(|lua, ()| match coop_players::friendly_fire_on() {
+                Ok(on) => Ok(MultiValue::from_iter([Value::Boolean(on)])),
+                Err(e) => multi_err(lua, e),
+            })?,
+        )?;
+    }
 
     let globals = lua.globals();
     globals.set("coop_net", coop)?;

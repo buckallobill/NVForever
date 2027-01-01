@@ -306,6 +306,7 @@ mod coop_guest_services;
 mod coop_guest_story_xp_data;
 mod coop_guest_trade_data;
 mod coop_host_story;
+mod coop_bout;
 mod coop_joint;
 mod coop_party;
 mod coop_party_menu;

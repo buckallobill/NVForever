@@ -112,6 +112,20 @@ plugins`).
 To settle these: enter Goodsprings and the Prospector Saloon's neighbours many times in
 the original and count the screens (docs/spec-notes/layer4-captures.md style).
 
+### 3.1 A picture a script sets
+
+- `SetLoadScreenTexture screen path` changes an LSCR's picture, its ICON [documented: GECK
+  wiki, SetLoadScreenTexture]. Which screen is shown does not change [design].
+- NVForever reads the path as a screen comes up, so the last one set counts
+  (`nvf_play::loading`, `picture_path`) [design]. When the original reads it is not captured.
+- An empty path counts as none set: the record's picture [design]. A path with no file gives
+  a black screen with the tip and the emblem, as a record's missing picture does [design].
+- Loading a save starts a new run of the engine (docs/design/save-load.md). That run's screen
+  comes up before its scripts exist, so it shows the record's picture [design: a limit]; the
+  old run's screen, up until the new one takes over, shows the script's. The
+  main menu's and the credits' pictures are the records' too [design].
+- SetLoadScreenTypeTextRGB, the tip's colour, does not reach the screen [not built].
+
 ## 4. The layout
 
 [observed: frames of the original at 1280x720 and 1280x1024, 2026-11-06, private and not

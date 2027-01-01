@@ -1,6 +1,7 @@
 //! The quest weapons, supplies and quest panels a co-op guest's game finds in FalloutNV.esm
 //! (`fnv_game::coop_quest_tools`, `fnv_game::coop_party_menu`, #10012): HELIOS One's are among
-//! them, and the scan keeps to what it is for.
+//! them, and the scan keeps to what it is for. So it does for the quests that make a held item
+//! work, in two add-ons.
 //!
 //! Needs the game data, never in the repository: set `FNVLAB_DATA_DIR` to the game's
 //! `Data` folder. Without it the test prints why it was skipped and passes.
@@ -34,8 +35,8 @@ struct Loaded {
     refs: RefTable,
 }
 
-fn load(dir: &Path) -> Loaded {
-    let plugins = [Plugin::open(dir.join("FalloutNV.esm")).unwrap()];
+fn load(dir: &Path, names: &[&str]) -> Loaded {
+    let plugins: Vec<Plugin> = names.iter().map(|n| Plugin::open(dir.join(n)).unwrap()).collect();
     let lo = LoadOrder::new(&plugins).unwrap();
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let schema = Schema::load_dir(root.join("schemas/fnv")).unwrap();
@@ -48,10 +49,25 @@ fn load(dir: &Path) -> Loaded {
     Loaded { data, forms, refs }
 }
 
+/// [observed: `fnvtool script decode --all`] The quests of Lonesome Road's auto-inject
+/// stimpaks and Snakebit Tourniquet (second in this load order) and of the Classic Pack's
+/// canteen, whose records have the game's own index.
+#[test]
+fn the_canteens_and_the_auto_inject_items_quests_are_found_and_no_other() {
+    let Some(dir) = data_dir() else { return };
+    let names = ["FalloutNV.esm", "LonesomeRoad.esm", "ClassicPack.esm"];
+    if let Some(missing) = names.iter().find(|n| !dir.join(n).is_file()) {
+        eprintln!("skipped: no {missing}");
+        return;
+    }
+    let l = load(&dir, &names);
+    assert_eq!(l.data.quest_tools().item_quests.iter().copied().collect::<Vec<_>>(), [FormId(0x0017_4095), FormId(0x0100_CDCE)]);
+}
+
 #[test]
 fn helios_ones_weapon_supply_and_panel_are_found() {
     let Some(dir) = data_dir() else { return };
-    let l = load(&dir);
+    let l = load(&dir, &["FalloutNV.esm"]);
     let t = l.data.quest_tools();
     eprintln!("procedures {:?}, scripts {:?}, blasts {:?}", t.procedures, t.scripts, t.blasts);
     for s in &t.supplies {

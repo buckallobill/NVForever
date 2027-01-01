@@ -1332,6 +1332,7 @@ fn keep_hints(ui: &mut Ui, hints: &[HintShown]) {
         keep(ui, t, "visible", if hint.is_some() { 1.0 } else { 0.0 });
         if let Some(h) = hint {
             keep_text(ui, t, "string", &h.word);
+            super::key_hints::show_key(ui, t);
             keep_text(ui, t, "_PCButtonText", &h.key);
             keep(ui, t, "target", if h.dim { 0.0 } else { 1.0 });
         }
@@ -4933,5 +4934,18 @@ mod tests {
             rects.iter().any(|r| r.contains(local_tab_box.center())),
             "interactive sibling tab intersecting window must remain excluded"
         );
+    }
+
+    /// #11231: the hints' letters on every DATA tab's buttons.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let mut ui = tree_changed(|x| x.replace(r#"<target>&true;</target><text name="button_text"><string><copy src="parent()" trait="string"/></string></text></image>"#,
+            &format!(r#"<target>&true;</target><text name="button_text"><string><copy src="parent()" trait="string"/></string></text>{}</image>"#, super::super::key_hints::FIXTURE)));
+        let mut t = MapTiles::default();
+        super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(&button_path("MM_ButtonX")).unwrap(), ["X)", "Square)"], |ui, device| {
+            let mut s = shown(3, 1, 2);
+            s.hints[0].key = ["X)", "Square)"][device].into();
+            run(ui, Some(s), &mut t).unwrap();
+        });
     }
 }

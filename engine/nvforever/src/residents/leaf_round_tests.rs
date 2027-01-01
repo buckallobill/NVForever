@@ -40,6 +40,8 @@ struct Yard {
     /// Creatures that only wander (`PhysMover::wandering`).
     wandering: HashSet<u32>,
     wander_ends: HashMap<u32, [f32; 3]>,
+    /// Who stands still (`PhysMover::held`).
+    held: HashSet<u32>,
     now: f32,
     /// Seconds a frame, and a physics step.
     dt: f32,
@@ -106,13 +108,13 @@ fn yard(solid: &[Box3], gate: Option<Box3>, points: &[[f32; 3]], stop: Option<us
     let way = [points[1][0] - points[0][0], points[1][1] - points[0][1]];
     let mut walker = Walker::new(SPACE, points[0], fnv_nav::follow::heading_of(way), 100.0);
     walker.follower = Some(Follower::new(Path { legs: vec![leg], length: 0.0, expanded: 0, start_snap: 0.0, goal_snap: 0.0 }));
-    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), wander_ends: HashMap::new(), now: 0.0, dt: DT }
+    Yard { phys, doors, nav, walker, unstuck: HashMap::new(), rounds: Default::default(), refusals: Default::default(), leaps: HashMap::new(), wandering: HashSet::new(), wander_ends: HashMap::new(), held: HashSet::new(), now: 0.0, dt: DT }
 }
 
 impl Yard {
     fn frame(&mut self) -> Option<WalkEvent> {
         let (mut skip_until, mut hopped, mut barred, mut stats, mut coasting) = (HashMap::new(), HashMap::new(), HashMap::new(), [0; 6], HashMap::new());
-        let (held, searching, creatures, fighting) = (HashSet::new(), HashSet::new(), HashSet::new(), HashMap::new());
+        let (searching, creatures, fighting) = (HashSet::new(), HashSet::new(), HashMap::new());
         let mut mover = PhysMover {
             doors: &mut self.doors,
             phys: Some(&mut self.phys),
@@ -123,7 +125,7 @@ impl Yard {
             barred: &mut barred,
             now: self.now,
             stats: &mut stats,
-            held: &held,
+            held: &self.held,
             staggered: &HashMap::new(),
             refusals: &mut self.refusals,
             rounds: &mut self.rounds,
@@ -516,4 +518,27 @@ fn a_line_passes_a_box_at_its_distance() {
     assert_eq!(to_box(p(40.0, -50.0), p(40.0, 150.0), b), 30.0);
     assert_eq!(to_box(p(5.0, 130.0), p(5.0, 130.0), b), 30.0);
     assert_eq!(corners_off(b, 5.0), [[-5.0, -5.0], [15.0, -5.0], [15.0, 105.0], [-5.0, 105.0]]);
+}
+
+/// A code mod's rig has a walking actor limp for ten seconds and pushes its body aside: it
+/// gets no further on its way meanwhile, and then goes on from its body.
+#[test]
+fn a_walk_waits_for_a_limp_actor_and_goes_on_from_its_body() {
+    let mut y = yard(&[], None, &[[0.0, 600.0, 0.0], [0.0, -600.0, 0.0]], None);
+    y.walk(2.0);
+    let fell = y.walker.feet;
+    assert!((300.0..500.0).contains(&fell[1]), "on its way: {fell:?}");
+    y.held.insert(NPC.0);
+    let w = y.walk(10.0);
+    assert!(!w.arrived && flat(y.walker.feet, fell) < 5.0, "{w:?}, {:?}", y.walker.feet);
+    // Up where its body lies (`codemod_rig::stand_up`).
+    y.held.clear();
+    let body = [400.0, fell[1], fell[2]];
+    assert!(y.phys.place_npc(NPC.0, body));
+    y.walker.feet = body;
+    y.walker.tri = fnv_nav::graph::NONE;
+    let w = y.walk(1.0);
+    assert!(w.jump < 5.0 && flat(y.walker.feet, body) < 150.0, "from its body: {w:?}, {:?}", y.walker.feet);
+    let w = y.walk(30.0);
+    assert!(w.arrived && w.jump < 5.0, "{w:?}");
 }

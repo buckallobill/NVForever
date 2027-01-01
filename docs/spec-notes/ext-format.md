@@ -142,7 +142,10 @@ left as written [hypothesis]. NVForever expands them where the text is shown
 corner messages, message boxes and their buttons, terminals (welcome, items, results,
 notes on screen), the Pip-Boy's notes and quest objectives, the HUD's objective and
 note notices. The data keeps the codes; `fnvtool dialogue` shows and matches the
-data's text.
+data's text. The scripts' corner-message handlers (ext-showoff.md §7 and §12, ext-itr.md)
+are given the words the corner shows: these codes and §2's key codes (`&sUActnVats;`)
+replaced, by the keys bound that frame (`Game::expand_shown_codes`) [design, #11134: what
+the original hands them was not captured].
 
 Where the official data uses them [observed: every `&…;` in the text fields of the ten
 official .esm files, 2026-11-06, issue #1720]: `&PCName;` in topic names (DIAL FULL, 2:

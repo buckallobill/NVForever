@@ -1,4 +1,5 @@
 use super::*;
+use fnv_script::vm::XVal;
 
 #[test]
 fn exhausted_callable_regions_return_no_handle_before_adding_units_or_lambdas() {
@@ -75,7 +76,6 @@ fn non_strict_lambda_exhaustion_keeps_the_existing_recoverable_error_policy() {
 
 #[test]
 fn last_free_handles_keep_cached_lambda_identity_and_refuse_only_new_allocations() {
-    use fnv_script::vm::XVal;
     let (forms, refs, data) = fixture();
     let mut g = Game::new(
         &data,
@@ -180,7 +180,6 @@ fn last_free_handles_keep_cached_lambda_identity_and_refuse_only_new_allocations
 #[test]
 fn package_setters_called_again_with_the_same_values_make_no_new_copy() {
     use crate::package::{Location, LocationKind, PackageDef, Target, TargetKind};
-    use fnv_script::vm::XVal;
     let (forms, refs, mut data) = fixture();
     let p = FormId(0x840);
     data.package_defs.insert(p, PackageDef { target: Some(Target { kind: TargetKind::LinkedReference, count_distance: 3 }), ..Default::default() });
@@ -213,7 +212,6 @@ fn package_setters_called_again_with_the_same_values_make_no_new_copy() {
 #[test]
 fn set_package_flag_uses_package_overrides_and_survives_same_run_session_only() {
     use crate::package::{flags, PackageDef, Target, TargetKind};
-    use fnv_script::vm::XVal;
     let (forms, refs, mut data) = fixture();
     let p = FormId(0x840);
     data.package_defs.insert(p, PackageDef { target: Some(Target { kind: TargetKind::LinkedReference, count_distance: 3 }), ..Default::default() });
@@ -304,6 +302,157 @@ fn temp_ref_refuses_allocation_into_bullet_snap_sound_range() {
     let mut g = Game::new(&data, World::new(&forms, &refs, Default::default()), Default::default());
     g.temp_refs.push((FormId(BULLET_SNAP_SOUND_BASE - 1), (FormId(0), FormId(0))));
     let _ = g.temp_ref(FormId(0x14), FormId(0x0001_0002));
+}
+
+fn call(g: &mut Game, name: &str, on: Option<FormId>, args: &[XVal]) -> Result<XVal, String> {
+    let ctx = Ctx {
+        unit: "mod".into(),
+        opcode: 0,
+        on,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    g.invoke_gameplay_extender(name, &ctx, args).unwrap()
+}
+
+#[test]
+fn code_mod_controls_read_bindings_and_only_physical_holds() {
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(
+        &data,
+        World::new(&forms, &refs, Default::default()),
+        Default::default(),
+    );
+    let key =
+        |g: &mut Game, device| call(g, "GetControl", None, &[XVal::Num(5.0), XVal::Num(device)]);
+    g.input.bindings = vec![(None, None); crate::script_input::CONTROLS];
+    assert_eq!(key(&mut g, 0.0), Ok(XVal::Num(-1.0)));
+    assert_eq!(key(&mut g, 1.0), Ok(XVal::Num(-1.0)));
+    g.input.bindings[5] = (Some(33), Some(257));
+    assert_eq!(key(&mut g, 0.0), Ok(XVal::Num(33.0)));
+    assert_eq!(key(&mut g, 1.0), Ok(XVal::Num(257.0)));
+    for (code, label) in [(33.0, "F"), (257.0, "Mouse2")] {
+        assert_eq!(
+            call(&mut g, "GetKeyName", None, &[XVal::Num(code)]),
+            Ok(XVal::Str(label.into()))
+        );
+    }
+    for name in ["GetControl", "GetKeyName", "IsControlPressed"] {
+        assert!(call(&mut g, name, None, &[]).is_err());
+        for n in [-1.0, 0.5, 512.0, f64::NAN] {
+            assert!(call(&mut g, name, None, &[XVal::Num(n)]).is_err());
+        }
+        assert!(call(&mut g, name, Some(FormId(42)), &[XVal::Num(5.0)]).is_err());
+    }
+    assert!(call(&mut g, "IsControlPressed", None, &[XVal::Num(28.0)]).is_err());
+    let held = |g: &mut Game| call(g, "IsControlPressed", None, &[XVal::Num(5.0)]);
+    g.input.script_held.insert(33);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    g.input.held.insert(33);
+    assert_eq!(held(&mut g), Ok(XVal::Num(1.0)));
+    g.input.disabled_keys.insert(33);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    g.input.held.clear();
+    g.input.pad_controls = 1 << 5;
+    g.input.played_controls = Some(crate::script_input::PlayedControls {
+        pad: 1 << 5,
+        ..Default::default()
+    });
+    assert_eq!(held(&mut g), Ok(XVal::Num(1.0)));
+    g.menu = Some(menus::INVENTORY);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    g.menu = None;
+    assert_eq!(held(&mut g), Ok(XVal::Num(1.0)));
+    g.input.disabled_controls.insert(5);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    g.input.disabled_controls.clear();
+    g.input.pad_closed = 1 << 5;
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    // A blocked pad must leave the other devices available in mixed input mode.
+    g.input.disabled_keys.clear();
+    g.input.held.insert(33);
+    g.input.played_controls.as_mut().unwrap().keys = 1 << 5;
+    assert_eq!(held(&mut g), Ok(XVal::Num(1.0)));
+    g.input.disabled_keys.insert(33);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    g.input.played_controls.as_mut().unwrap().mouse = 1 << 5;
+    assert_eq!(held(&mut g), Ok(XVal::Num(1.0)));
+    g.input.disabled_keys.insert(257);
+    assert_eq!(held(&mut g), Ok(XVal::Num(0.0)));
+    assert!(g.input.taps.is_empty() && g.input.rebinds.is_empty());
+}
+
+#[test]
+fn code_mod_ragdoll_includes_get_up_and_death() {
+    use crate::unconscious::{Cause, KnockOut};
+
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(
+        &data,
+        World::new(&forms, &refs, Default::default()),
+        Default::default(),
+    );
+    let actor = FormId::PLAYER_REF;
+    let down = |g: &mut Game| call(g, "GetIsRagdolled", Some(actor), &[]);
+    assert!(call(&mut g, "GetIsRagdolled", None, &[]).is_err());
+    assert_eq!(down(&mut g), Ok(XVal::Num(0.0)));
+    for rising in [None, Some(3.0)] {
+        g.extra.entry(actor).or_default().knocked_out = Some(KnockOut {
+            cause: Cause::Pushed,
+            at: 0.0,
+            facing_up: None,
+            left_up: None,
+            held: false,
+            rising,
+            pushed: true,
+            shove: None,
+        });
+        assert_eq!(down(&mut g), Ok(XVal::Num(1.0)));
+    }
+    g.finish_getting_up(actor);
+    assert_eq!(down(&mut g), Ok(XVal::Num(0.0)));
+    g.extra.entry(actor).or_default().dead = true;
+    assert_eq!(down(&mut g), Ok(XVal::Num(1.0)));
+}
+
+#[test]
+fn stop_idle_cancels_only_this_actors_requests_and_unresolved_picks() {
+    use crate::idles::{IdleRequest, IdleSource};
+
+    let (forms, refs, data) = fixture();
+    let mut g = Game::new(
+        &data,
+        World::new(&forms, &refs, Default::default()),
+        Default::default(),
+    );
+    let actor = FormId::PLAYER_REF;
+    let other = FormId(42);
+    let request = IdleRequest {
+        actor,
+        idle: FormId(100),
+        source: IdleSource::Script,
+        pov: None,
+        package: None,
+    };
+    g.idle_requests.push(request);
+    g.idle_picks.extend([actor, other]);
+    g.activate_idles.extend([other, actor]);
+    g.set_waiting_script_idles([(actor, request.idle), (other, request.idle)]);
+    assert!(call(&mut g, "StopIdle", None, &[]).is_err());
+    assert!(call(&mut g, "StopIdle", Some(other), &[]).is_err());
+    assert!(call(&mut g, "StopIdle", Some(actor), &[XVal::Num(1.0)]).is_err());
+    assert!(g.gaps.idle_stops.is_empty());
+    assert_eq!(g.pending_idle_request(actor), Some(request.idle));
+    call(&mut g, "StopIdle", Some(actor), &[]).unwrap();
+    assert_eq!(g.pending_idle_request(actor), None);
+    assert_eq!(g.waiting_script_idle(actor), None);
+    assert_eq!(g.waiting_script_idle(other), Some(request.idle));
+    assert_eq!(g.idle_picks, [other]);
+    assert_eq!(g.activate_idles, [other]);
+    assert_eq!(g.gaps.idle_stops, [actor]);
 }
 
 fn fixture() -> (fnv_sim::FormStore, fnv_sim::RefTable, GameData) {

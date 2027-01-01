@@ -183,7 +183,9 @@ pub mod v04 {
         imports: {
             "nvforever:api/forms-v04@0.4.0": async | trappable,
             "nvforever:api/world-read-v04@0.4.0": async | trappable,
+            "nvforever:api/coop-players@0.4.0": async | trappable,
             "nvforever:api/actor-control-v04@0.4.0": async | trappable,
+            "nvforever:api/container-rules@0.4.0": async | trappable,
         },
         exports: { default: async },
         with: {

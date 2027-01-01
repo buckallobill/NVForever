@@ -1379,11 +1379,17 @@ fn sync_script_sounds(game: &fnv_game::Game, sounds: &mut HashMap<FormId, fnv_co
 /// (`fnv_extender::nvse_traits`): a SOUN (or temporary clone) whose file or numeric traits
 /// a script changed plays with those values [documented: SetSoundSourceFile,
 /// SetSoundTraitNumeric, TempCloneForm; observed: Titans of the New West points
-/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)].
-fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, mut state: Local<ScriptSoundSync>) {
+/// FSTArmorPowerL/R at its silence folders (`fx\fst\TNW_SilenceL\`) (#2541)]. The folders
+/// among those files are listed on a worker ([`Sfx::list_folders`]): the index of the start
+/// has only those the records name.
+fn script_sound_files(script: Option<Res<crate::script::ScriptState>>, sfx: Option<ResMut<Sfx>>, data: Option<Res<nvf_assets::GameData>>, mut state: Local<ScriptSoundSync>) {
     let (Some(script), Some(mut sfx)) = (script, sfx) else { return };
     let Some(rt) = script.rt.as_ref() else { return };
-    sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    let changed = sync_script_sounds(&rt.game, &mut sfx.forms.sounds, &mut state);
+    if let (true, Some(data)) = (changed, data) {
+        let files = rt.game.traits.sources.values().map(|f| f.trim()).filter(|f| !f.is_empty());
+        sfx.list_folders(&data.vfs, files);
+    }
 }
 
 /// [design] Session state for syncing casing paths, weapon sound slots 0 through 11 and
@@ -1729,6 +1735,30 @@ mod tests {
         let heard = app.world().resource::<crate::sfx::ScriptSounds>();
         let away: Vec<bool> = heard.plays.iter().map(|p| heard.away.contains(&p.0)).collect();
         assert_eq!(away, [false, true, true, false, false, false]);
+    }
+
+    /// SetSoundSourceFile with a folder no record names: the frame that gives it to the sound
+    /// has a worker list it, so the sound waits for its files and is not taken for empty.
+    #[test]
+    fn a_folder_a_script_gives_a_sound_is_listed_on_a_worker() {
+        let dir = std::env::temp_dir().join(format!("nvf-script-sound-folder-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sound").join("fx").join("takes")).unwrap();
+        let nif = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas/nif");
+        let data = nvf_assets::GameData::new(
+            std::sync::Arc::new(fnv_vfs::Vfs::open(&dir, &[]).unwrap()),
+            std::sync::Arc::new(fnv_nif::Schema::load_dir(&nif).unwrap()),
+        );
+        let mut forms = fnv_combat::fx::FxForms::default();
+        forms.sounds.insert(UP, fnv_combat::fx::Sound { file: Some("fx\\beep.wav".into()), ..Default::default() });
+        let mut script = crate::script::ScriptState::over_plugins(Box::leak(vec![empty_plugin()].into_boxed_slice()));
+        script.rt.as_mut().unwrap().game.traits.sources.insert(UP, "fx\\takes\\".into());
+        let mut app = App::new();
+        app.insert_resource(data).insert_resource(Sfx::new(forms)).insert_resource(script).add_systems(Update, script_sound_files);
+        app.update();
+        let sfx = app.world().resource::<Sfx>();
+        assert_eq!(sfx.forms.sounds[&UP].file.as_deref(), Some("fx\\takes\\"));
+        assert!(crate::sfx::folder_unlisted(sfx, UP), "a worker lists the folder");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A plugin of a header alone.

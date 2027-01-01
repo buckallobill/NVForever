@@ -957,6 +957,13 @@ impl Plugin for CoopPlugin {
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
             )
+            .add_systems(
+                Update,
+                codemod_sync::publish_friendly_fire
+                    .after(take_events)
+                    .before(nvf_play::PlaySet::Scripts)
+                    .before(codemod_sync::pump),
+            )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, sync_coop_game.after(lobby).before(send).before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
@@ -1057,6 +1064,7 @@ const NPC_DELAY: f32 = 2.0 / net::NPC_HZ as f32;
 const NPC_FORGET: f32 = 3.0;
 /// Seconds between the readings of the host's NPCs' Health for the guests ([`share_npcs`]):
 /// five a second, enough for a health bar to follow a fight without a read every frame [design].
+/// Their legs are read as often ([`acts::tell_limps`]).
 const HEALTH_EVERY: f32 = 0.2;
 /// Between two of the host's states of an NPC, a move longer than this (units) and
 /// faster than it runs (at most [`NPC_JUMP_SPEED`], units/s) is a script's move, put there at once, not
@@ -1711,6 +1719,7 @@ impl Coop {
     /// [`loopback::Udp`] with its secret, any other code through [`connect::guest_link`],
     /// with the password typed.
     fn start_joining(&mut self, at: &str) {
+        self.codemod.guest_friendly_fire = None;
         if let Some((addr, secret)) = crate::split::parse_join(at) {
             // One token for every run of player 2's game in this lobby (`split::p2_token`).
             let token = crate::split::p2_token(secret);
@@ -1754,6 +1763,7 @@ impl Coop {
     /// host is not asked about this game again. `code` is the lobby's, joined by when the
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
+        self.codemod.guest_friendly_fire = None;
         self.carried = Some((code.to_string(), *r));
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
@@ -3428,12 +3438,57 @@ fn refresh_slots(host: bool, tables: &mut nvf_play::coop_tables::Tables, inbox: 
 }
 
 fn forget_slots(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
-    use nvf_minigames::coop_tables::slots::{Tell, View};
-    use nvf_play::coop_tables::game::SLOTS;
-    inbox.retain(|(from, item)| *from != id || !item.starts_with(&[nvf_coop::action::ACTION, SLOTS]));
+    use nvf_minigames::coop_tables::{blackjack, game::{BLACKJACK, POKER, ROULETTE, SLOTS}, poker, roulette, slots::{Tell, View}};
+    let casino = |g| matches!(g, SLOTS | BLACKJACK | POKER | ROULETTE);
+    inbox.retain(|(from, item)| {
+        *from != id || !matches!(item.as_slice(), [nvf_coop::action::ACTION, g, ..] if casino(*g))
+    });
     if let Some(t) = tables {
         t.slot_resets.insert(id);
-        t.actions_in.retain(|a| a.0 != id || a.2 != SLOTS);
+        for game in [BLACKJACK, POKER, ROULETTE] {
+            t.seat_resets.entry(game).or_default().insert(id);
+        }
+        t.actions_in.retain(|a| a.0 != id || !casino(a.2));
+        // A broadcast can pay other seats. Remove only the old player's identity.
+        t.actions_out.retain_mut(|(_, game, blob)| {
+            let clean = match *game {
+                BLACKJACK => match blackjack::Tell::decode(blob) {
+                    Some(blackjack::Tell::State(mut v)) => {
+                        v.seats.retain(|s| s.player != id);
+                        blackjack::Tell::State(v).encode()
+                    }
+                    Some(blackjack::Tell::Refused { player, .. }) => return player != id,
+                    None => return false,
+                },
+                ROULETTE => match roulette::Tell::decode(blob) {
+                    Some(roulette::Tell::State(mut v)) => {
+                        v.seats.retain(|s| s.player != id);
+                        roulette::Tell::State(v).encode()
+                    }
+                    Some(roulette::Tell::Refused { player, .. }) => return player != id,
+                    None => return false,
+                },
+                POKER => match poker::Tell::decode(blob) {
+                    Some(poker::Tell::State(mut v)) => {
+                        v.waiting.retain(|&p| p != id);
+                        if let Some(start) = &mut v.start {
+                            for (owner, _) in &mut start.seats {
+                                if *owner == Some(id) {
+                                    *owner = None;
+                                }
+                            }
+                        }
+                        poker::Tell::State(v).encode()
+                    }
+                    Some(poker::Tell::Refused { player, .. } | poker::Tell::Left { player, .. }) => return player != id,
+                    None => return false,
+                },
+                _ => return true,
+            };
+            let Some(clean) = clean else { return false };
+            *blob = clean;
+            true
+        });
         // The table names the machine. The old player is in the queued view or refusal.
         t.actions_out.retain(|(_, game, blob)| {
             *game != SLOTS || !matches!(Tell::decode(blob),
@@ -3610,6 +3665,9 @@ fn take_events(
         coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
     }
     for e in events {
+        if !is_host {
+            coop.codemod.observe_guest_rule(&e);
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
         }
@@ -3948,7 +4006,7 @@ fn take_events(
                 if let Some(sim) = sim.as_deref() {
                     let w = checks::SimWorld { sim, combat: combat.as_deref(), phys: phys.as_deref() };
                     h = clamp_limb(h, checks::limb_cap(&w, hit.weapon, hit.dealt));
-                    // Where it struck counts only near the target as this world has it.
+                    // A blast's centre passed the radius check. Limit direct hits to the body.
                     h.more.hit_pos = checks::hit_point(&w, &hit_view(&h));
                 }
                 info!("co-op: player {} ({by}) hit {} for {:.1}", id + 1, h.target, h.dealt);
@@ -4257,6 +4315,11 @@ fn take_events(
                 coop.progress.early_heard.push(r);
             }
             Event::RewardEarly(_) => {}
+            Event::Unacked { id, items } => {
+                if let Some(p) = progress.as_deref_mut() {
+                    progress::keep_unacked(p, id, &items);
+                }
+            }
             // Code Mods 0.3 Pillar 1 (`coop-net`).
             Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.inbound_rel.push((id, item)),
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
@@ -4651,6 +4714,8 @@ fn stand_ins(
     // players whose blocks stopped a blow since, for the other players' copies of them.
     if let Some(c) = combat.as_deref_mut() {
         let want = if host { guest_guards(actor_world.as_deref(), coop.peers.values().map(|p| (p.actor, p.samples.back().map(|(_, s)| *s)))) } else { HashMap::new() };
+        // A lowered guard can still be recovering. Only forget departed stand-ins.
+        c.coop_guards.down_until.retain(|r, _| kept.contains(r));
         if c.coop_guards.guests != want {
             c.coop_guards.guests = want;
         }
@@ -4953,6 +5018,11 @@ fn share_npcs(
         let others: Vec<FormId> = players.iter().map(|&p| FormId(p)).collect();
         nvf_play::script::with_world(rt, sim, |rt| {
             let g = &mut rt.game;
+            // Drawn, simulated or only sent on for a while: one rule, so the limp stays as it
+            // is when the host starts or stops drawing one.
+            if read_health {
+                acts::tell_limps(&mut coop.npc_attacks, g, refs.iter().chain(coop.sent_npcs.keys()).copied());
+            }
             for r in refs {
                 let id = FormId(r);
                 if g.is_dead(id) {
@@ -5030,11 +5100,8 @@ fn share_npcs(
         // Swimming or in the air, as its clips here have it (`swimming.rs`, `actor_jumps.rs`);
         // a dead or knocked-down body plays neither.
         let (swims, flies) = lo.filter(|_| !dying).map_or((false, false), |l| (l.swimming, l.in_air));
-        let limps = lo.is_some_and(|l| l.limping);
-        if swims || flies || limps || coop.npc_attacks.contains_key(&r) {
-            let acts = coop.npc_attacks.entry(r).or_default();
-            acts.moves(swims, flies);
-            acts.limps(limps);
+        if swims || flies || coop.npc_attacks.contains_key(&r) {
+            coop.npc_attacks.entry(r).or_default().moves(swims, flies);
             moving.insert(r);
         }
         flags |= if dying && !out_cold(r) { npc_flag::DEAD } else { 0 };
@@ -5192,7 +5259,7 @@ fn share_npcs(
         info!("co-op: sending the guests {} NPCs", npcs.len());
     }
     // The replication build sends them on its compact stream (`replication`).
-    // One not drawn here any more is not known to swim or fly; its leg stays as it was.
+    // One not drawn here is not known to swim or fly; its legs were read above.
     let mut states = Vec::new();
     for (&r, acts) in &mut coop.npc_attacks {
         if !moving.contains(&r) {
@@ -7819,6 +7886,34 @@ mod tests {
     }
 
     #[test]
+    fn guard_breaks_belong_only_to_the_current_stand_ins() {
+        use nvf_play::combat::Combat;
+        let (left, stayed) = (FormId(0xFF00_0821), FormId(0xFF00_0822));
+        let mut coop = Coop::new("Host".into());
+        let session = Session::host_on(Box::new(NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        coop.link = Some(Link::new(session).unwrap());
+        coop.peers.entry(2).or_default().actor = Some(stayed);
+        let script = nvf_play::script::ScriptState::over_plugins(&[]);
+        let game = &script.rt.as_ref().unwrap().game;
+        let (forms, refs) = (game.world.forms, game.world.placed);
+        let sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
+        let mut combat = Combat::over_plugins(nvf_play::PlayData {
+            lo: Box::leak(Box::new(fnv_esm::LoadOrder::new(&[]).unwrap())), schema: Box::leak(Box::default()), index: Box::leak(Box::default()),
+            world: 0, interior: None, eye: [0.0; 3], heading_deg: 0.0, pitch_deg: 0.0, auto_walk: 0.0, start_at_cell_spot: false, packages: false,
+        });
+        combat.coop_guards.down_until.extend([(left, 10.0), (stayed, 12.0)]);
+        let mut app = App::new();
+        app.init_resource::<Time>().init_resource::<CombatStats>()
+            .insert_resource(coop).insert_resource(sim).insert_resource(script).insert_resource(combat)
+            .add_systems(Update, stand_ins);
+        app.update();
+        assert_eq!(app.world().resource::<Combat>().coop_guards.down_until, HashMap::from([(stayed, 12.0)]));
+        app.world_mut().resource_mut::<Coop>().link = None;
+        app.update();
+        assert!(app.world().resource::<Combat>().coop_guards.down_until.is_empty());
+    }
+
+    #[test]
     fn a_block_hit_soon_after_this_players_blow_is_that_blows_once() {
         let mut struck = Some(10.0);
         assert!(own_blow_blocked(&mut struck, 10.2));
@@ -8405,6 +8500,50 @@ mod tests {
         fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
             Ok("127.0.0.1:1".parse().unwrap())
         }
+    }
+
+    #[test]
+    fn guest_blast_reports_only_show_nearby_effects_and_never_notify_mods() {
+        use nvf_coop::repl::{pack_blast, Blast};
+        use nvf_play::codemod_hooks::{Phase2bEventQueue, Phase2bHook};
+        use nvf_play::combat::{Combat, ExplosionFx, RemoteImpact};
+
+        let session = Session::host_on(Box::new(NoTransport), Box::new(SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new(String::new());
+        coop.link = Some(Link::new(session).unwrap());
+        let mut sim = nvf_play::sim::SimState::over_placed([]);
+        sim.world.get(FormId::PLAYER_REF).unwrap().cell = Some(FormId(1));
+        let mut combat = Combat::for_test_sighted_gun(FormId(10), 45.0);
+        let mut queue = Phase2bEventQueue::default();
+        queue.subscribe("listener", Phase2bHook::Explosion);
+        // Same coordinates, one guest in the host's room and one elsewhere.
+        for id in [1u8, 2] {
+            let room = u32::from(id);
+            let peer = coop.peers.entry(id).or_default();
+            peer.actor = Some(FormId(0xFF00_0000 + room));
+            peer.samples.push_back((0.0, PlayerState::at(Place::Interior(room), [0.0; 3], 0.0)));
+            let blast = Blast { explosion: 0x700 + room, pos: [0.0; 3], look: Blast::OWN, turn: None };
+            combat.forms.explosions.insert(FormId(blast.explosion), Default::default());
+            coop.repl.inbox.push(Event::Reliable { id, item: pack_blast(&blast) });
+        }
+
+        let mut app = App::new();
+        app.init_resource::<Time>()
+            .insert_resource(coop)
+            .insert_resource(sim)
+            .insert_resource(combat)
+            .insert_resource(queue)
+            .add_message::<nvf_play::RefRepose>()
+            .add_message::<nvf_play::RefChanged>()
+            .add_message::<ExplosionFx>()
+            .add_message::<RemoteImpact>()
+            .add_message::<nvf_play::sfx::PlaySound>()
+            .add_systems(Update, (replication::replicate, replication::blasts_in).chain());
+        app.update();
+        let shown: Vec<_> = app.world_mut().resource_mut::<Messages<ExplosionFx>>().drain().collect();
+        assert_eq!(shown.len(), 1);
+        assert!(shown[0].remote && shown[0].explosion == FormId(0x701));
+        assert!(app.world().resource::<Phase2bEventQueue>().is_empty());
     }
 
     /// A host's progress rules go on its link at once, with no world loaded, and again for
@@ -9716,6 +9855,57 @@ mod tests {
         assert_eq!(tables.actions_out, [(2, game::PARTY, vec![])]);
         assert!(tables.chat_resets.contains(&2));
         assert_eq!(tables.chat_departures.len(), 1, "even without a public tail, retire the old run");
+    }
+
+    #[test]
+    fn a_restarted_guest_gets_no_old_cards_bets_or_stack() {
+        use nvf_minigames::coop_tables::{blackjack as bj, game, poker, roulette, Tables};
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        let mut cards = bj::BlackjackNet::default();
+        let mut wheel = roulette::RouletteNet::default();
+        let mut pot = poker::PokerNet::default();
+        let sit = bj::Intent::Arrive { casino: 7, min: 5, max: 100, chips: 200 };
+        let watch = roulette::Intent::Arrive { visit: 1, casino: 7, min: 1, max: 100 };
+        let buy = poker::Intent::Arrive { casino: 0, buy_in: 150 };
+        for id in [0, 1, 2] {
+            tables.names.insert(id, String::new());
+            cards.host.handle(0.0, id, 42, &sit, &|_| Some(fnv_game::blackjack::CasinoDef { decks: 1, shuffle_share: 0.5, payout: 1.5, ..Default::default() }));
+            wheel.host.handle(0.0, id, 43, &watch, &|_| true, None);
+            pot.host.handle(0.0, id, 44, &buy);
+        }
+        let deck: Vec<_> = "9c 8c 7c 10h 9s 8s 7s 8h".split_whitespace().map(|s| fnv_game::blackjack::Card::parse(s).unwrap()).collect();
+        cards.host.stack(42, &deck);
+        cards.host.handle(0.0, 0, 42, &bj::Intent::Deal { chips: 200 }, &|_| None);
+        wheel.host.handle(0.0, 1, 43, &roulette::Intent::Bets(0, vec![(0, 10)]), &|_| true, None);
+        pot.host.tick(1.0);
+        tables.send(44, game::POKER, poker::Tell::State(pot.host.view(44).unwrap()).encode().unwrap());
+        tables.actions_in.push((1, 44, game::POKER, poker::Intent::Act(poker::Move::AllIn).encode()));
+        for player in [1, 2] {
+            tables.send(44, game::POKER, poker::Tell::Left { player, request: 9 }.encode().unwrap());
+        }
+        forget_slots(1, Some(&mut tables), &mut Vec::new());
+        assert!(tables.actions_in.is_empty());
+        assert_eq!(tables.actions_out.len(), 2);
+        assert_eq!(poker::Tell::decode(&tables.actions_out[1].2), Some(poker::Tell::Left { player: 2, request: 9 }));
+        let Some(poker::Tell::State(old)) = poker::Tell::decode(&tables.actions_out[0].2) else { panic!() };
+        assert!(old.start.unwrap().seats.iter().all(|s| s.0 != Some(1)));
+        tables.actions_in.extend([(1, 42, game::BLACKJACK, sit.encode()), (1, 43, game::ROULETTE, watch.encode()), (1, 44, game::POKER, buy.encode())]);
+        let mut extra = nvf_play::extra_games::ExtraGames::default();
+        extra.set_own(true);
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(extra)
+            .insert_resource(cards).insert_resource(wheel).insert_resource(pot)
+            .add_systems(Update, (bj::pump, roulette::pump, poker::pump).chain());
+        app.update();
+        let world = app.world();
+        let v = world.resource::<bj::BlackjackNet>().host.table(42).unwrap().view();
+        assert!(v.seat(1).unwrap().steps.is_empty());
+        assert!(!v.seat(2).unwrap().steps.is_empty());
+        let wheel = world.resource::<roulette::RouletteNet>().host.view(43).unwrap();
+        assert!(wheel.seats.iter().find(|s| s.player == 1).unwrap().bets.is_empty());
+        let pot = world.resource::<poker::PokerNet>().host.view(44).unwrap();
+        assert_eq!(pot.waiting, [1]);
+        assert!(pot.start.unwrap().seats.iter().all(|s| s.0 != Some(1)));
     }
 
     #[test]
@@ -11209,12 +11399,13 @@ mod tests {
         assert!(!sneaks(state, true, false));
     }
 
-    fn far_fight_app() -> (App, FormId, FormId) {
+    /// A walker beside a guest away from the host; `disabled`: the plugins place it disabled.
+    fn far_fight_app(disabled: bool) -> (App, FormId, FormId) {
         use nvf_play::{script::ScriptState, sim::SimState};
 
         let (actor, target, cell) = (FormId(0x721), FormId(0xFF00_0042), FormId(0x720));
         let mut table = fnv_sim::RefTable::default();
-        let mut p = placed(actor.0, false);
+        let mut p = placed(actor.0, disabled);
         p.sig = *b"ACHR";
         p.cell = Some(cell);
         p.pos = [20.0; 3];
@@ -11243,6 +11434,102 @@ mod tests {
         (app, actor, target)
     }
 
+    /// [`far_fight_app`] sharing its NPCs, the walker's legs whole.
+    fn far_limp_app() -> (App, FormId) {
+        let (mut app, actor, _) = far_fight_app(false);
+        with_game(&mut app, |g| {
+            let e = g.extra.entry(actor).or_default();
+            e.actor_values.extend([(crate::limping::LEGS[0], 100.0), (crate::limping::LEGS[1], 100.0), (fnv_game::actor_values::IGNORE_CRIPPLED_LIMBS, 0.0)]);
+        });
+        app.init_resource::<Fighters>().add_message::<PlayAttack>().add_systems(Update, share_npcs);
+        (app, actor)
+    }
+
+    fn with_game<R>(app: &mut App, f: impl FnOnce(&mut fnv_game::Game<'static>) -> R) -> R {
+        f(&mut app.world_mut().resource_mut::<nvf_play::script::ScriptState>().rt.as_mut().unwrap().game)
+    }
+
+    /// The left leg's damage; 100 cripples it.
+    fn hurt_leg(app: &mut App, actor: FormId, damage: f64) {
+        with_game(app, |g| g.extra.entry(actor).or_default().av_damage.insert(crate::limping::LEGS[0], damage));
+    }
+
+    /// What the guests are told of `actor`'s limp a second on, and how often it changed. The
+    /// actor is sent to them in any case.
+    fn told_limp(app: &mut App, actor: FormId) -> Option<(u16, bool)> {
+        app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(1));
+        app.update();
+        let coop = app.world().resource::<Coop>();
+        assert!(coop.repl.host_npcs.iter().any(|n| n.reference == actor.0), "sent");
+        coop.repl.npc_states.iter().find_map(|a| match (a.who, a.what) {
+            (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Limps { on }) if r == actor.0 => Some((a.count, on)),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn a_limp_is_told_of_an_npc_the_host_does_not_draw() {
+        let (mut app, actor) = far_limp_app();
+        assert_eq!(told_limp(&mut app, actor), None, "whole legs");
+        hurt_leg(&mut app, actor, 100.0);
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)));
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)), "while it lasts");
+        hurt_leg(&mut app, actor, 0.0);
+        assert_eq!(told_limp(&mut app, actor), Some((2, false)), "healed");
+    }
+
+    #[test]
+    fn a_far_npc_dead_or_ignoring_its_legs_is_not_told_as_limping() {
+        let (mut app, actor) = far_limp_app();
+        hurt_leg(&mut app, actor, 100.0);
+        let ignore = |app: &mut App, on: f64| with_game(app, |g| g.extra.entry(actor).or_default().actor_values.insert(fnv_game::actor_values::IGNORE_CRIPPLED_LIMBS, on));
+        ignore(&mut app, 1.0);
+        assert_eq!(told_limp(&mut app, actor), None);
+        ignore(&mut app, 0.0);
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)));
+        with_game(&mut app, |g| g.extra.entry(actor).or_default().dead = true);
+        assert_eq!(told_limp(&mut app, actor), Some((2, false)));
+    }
+
+    /// Its body begins with its standing clips, so what it plays is no word on its legs.
+    #[test]
+    fn a_limp_goes_on_as_the_host_starts_and_stops_drawing_the_npc() {
+        let (mut app, actor) = far_limp_app();
+        hurt_leg(&mut app, actor, 100.0);
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)));
+        let rig = crate::limbs::ActorRig { reference: actor.0, base: 0, body: 0, skeleton: String::new(), skel: default(), nodes: Vec::new(), base_scale: 1.0 };
+        let body = app.world_mut().spawn((RefVisual(actor.0), Transform::from_xyz(20.0, 20.0, 20.0), InheritedVisibility::VISIBLE, rig)).id();
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)), "drawn");
+        app.world_mut().despawn(body);
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)), "not drawn again");
+        // Out of the simulated cells: sent on for a while from where its AI has it.
+        app.world_mut().resource_mut::<Streamer>().coop_areas.clear();
+        assert_eq!(told_limp(&mut app, actor), Some((1, true)), "sent on");
+        hurt_leg(&mut app, actor, 0.0);
+        assert_eq!(told_limp(&mut app, actor), Some((2, false)), "healed meanwhile");
+    }
+
+    /// The legs' pace, for one that is not drawn too (`limping.rs`).
+    #[test]
+    fn a_far_npc_walks_slower_on_a_crippled_leg() {
+        let (mut app, actor) = far_limp_app();
+        app.add_plugins(crate::limping::LimpingPlugin);
+        let pace = |app: &mut App| {
+            // Shared, its legs read, its pace given.
+            for _ in 0..3 {
+                told_limp(app, actor);
+            }
+            crate::residents::tests::pace(app.world().resource::<Residents>(), actor)
+        };
+        assert_eq!(pace(&mut app), 1.0);
+        hurt_leg(&mut app, actor, 100.0);
+        let slow = with_game(&mut app, |g| g.leg_speed_mult(actor)) as f32;
+        assert!(slow < 1.0);
+        assert_eq!(pace(&mut app), slow);
+        hurt_leg(&mut app, actor, 0.0);
+        assert_eq!(pace(&mut app), 1.0, "healed");
+    }
+
     #[test]
     fn a_far_fight_respects_the_pre_start_handler() {
         use nvf_play::script::ScriptState;
@@ -11252,7 +11539,7 @@ mod tests {
             ("SetFunctionValue 0", false, 0),
             ("actor.SetUnconscious 1\nSetFunctionValue 1", true, 0),
         ] {
-            let (mut app, actor, target) = far_fight_app();
+            let (mut app, actor, target) = far_fight_app(false);
             {
                 let mut script = app.world_mut().resource_mut::<ScriptState>();
                 let game = &mut script.rt.as_mut().unwrap().game;
@@ -11278,11 +11565,42 @@ End)"#), default()).unwrap();
         }
     }
 
+    /// The step reads and changes the world that is played (`SimState::world`), not the stand-in
+    /// the game holds between script runs: an enemy placed disabled that a script enabled
+    /// attacks a guest away from the host, and what a pre-start handler changes stays.
+    #[test]
+    fn a_far_fight_is_judged_in_the_played_world() {
+        use nvf_play::{script::ScriptState, sim::SimState};
+
+        for disabled in [true, false] {
+            let (mut app, actor, target) = far_fight_app(disabled);
+            app.world_mut().resource_mut::<SimState>().world.set_enabled(actor, true).unwrap();
+            {
+                let mut script = app.world_mut().resource_mut::<ScriptState>();
+                let game = &mut script.rt.as_mut().unwrap().game;
+                game.coop_actors.insert(target, "Guest".into());
+                assert!(game.start_combat(actor, FormId::PLAYER_REF));
+                game.run_source(r#"SetEventHandler "ITR:OnPreStartCombat" (Begin Function {ref actor, ref target}
+actor.SetScale 2
+End)"#, default()).unwrap();
+            }
+            app.world_mut().resource_mut::<Time>().advance_by(std::time::Duration::from_secs(2));
+            app.update();
+            assert_eq!(app.world().resource::<CombatStats>().coop_hits.len(), 1, "it attacks the guest (placed disabled: {disabled})");
+            let scale = app.world().resource::<SimState>().world.peek(actor).unwrap().scale;
+            assert_eq!(scale, Some(2.0), "the handler's change is in the played world");
+            // The worlds are back in their places.
+            let game = &app.world().resource::<ScriptState>().rt.as_ref().unwrap().game;
+            assert_eq!(game.world.is_enabled(actor).unwrap(), !disabled);
+            assert!(game.world.peek(actor).is_none_or(|s| s.scale.is_none()));
+        }
+    }
+
     #[test]
     fn a_far_fighter_with_a_target_cannot_hit_while_down() {
         use nvf_play::script::ScriptState;
 
-        let (mut app, actor, target) = far_fight_app();
+        let (mut app, actor, target) = far_fight_app(false);
         {
             let mut script = app.world_mut().resource_mut::<ScriptState>();
             assert!(script.rt.as_mut().unwrap().game.start_combat(actor, target));
@@ -11515,6 +11833,19 @@ End)"#), default()).unwrap();
         let heard: HashSet<u32> = [0x0010_4C3A].into();
         let hidden = not_in_hosts_world(&drawn, &heard, [Some(host), None], Some((Place::Exterior(7), host)), |_| false);
         assert_eq!(hidden, [0x0010_4C1D, 0xFF00_0123].into());
+    }
+
+    #[test]
+    fn a_guest_arm_shot_loses_the_same_condition_as_a_local_shot() {
+        nvf_play::combat::check_guest_arm_shot(|sim, combat, sent| {
+            let w = checks::SimWorld { sim, combat: Some(combat), phys: None };
+            let view = hit_view(&sent);
+            let cap = checks::limb_cap(&w, view.weapon, view.dealt);
+            assert_eq!(cap, f64::from(view.dealt));
+            let received = clamp_limb(relayed_hit(&view), cap);
+            assert_eq!(received.limb.unwrap().damage, sent.limb.unwrap().damage);
+            received
+        });
     }
 
     #[test]
