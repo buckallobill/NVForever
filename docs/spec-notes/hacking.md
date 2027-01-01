@@ -247,8 +247,8 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   [hypothesis: the note skips hacking, even after a lockout] opens at its menu; one locked
   out shows the lockout screen; otherwise the hacking game, or a refusal (§4).
 - The activate prompt of a terminal that does not open at its menu reads as a lock's,
-  "Locked (Easy)" (Very Easy … Very Hard, Requires Key, by its difficulty) [the owner,
-  2026-10-22]; one that opens at its menu reads "Access" (§8). When someone else owns the
+  "[Locked - Easy]" under its name, over it "Activate" (Very Easy … Very Hard, Requires Key, by its difficulty) [the owner,
+  2026-10-22]; one that opens at its menu reads "Activate" [hypothesis: as a locked one does] (§8). When someone else owns the
   terminal (its own owner, else its cell's) the prompt is in the crime colour, and
   winning the hacking game is the crime of opening an owned lock (crime-karma.md §3.2).
 - The menu [documented: computers_menu.xml; observed: the owner's screenshot]: centred
@@ -272,6 +272,12 @@ words (§8) are NVForever's own and are shown in the chosen language (`lang/READ
   the note's text in the list's place (16 lines at most [documented]; Up / Down scroll),
   a sub menu item lists the sub menu's items. Back (Tab) goes from a note to the list,
   from a sub menu to its parent, else out [hypothesis].
+- In co-op the item a guest chooses also runs in the host's world [design,
+  `docs/design/coop-quest-sync.md` §9].
+  [design] With terminal choices revision 4, the guest sends the original TERM slot.
+  Removing other rows leaves that slot unchanged. The guest keeps the item's own XP.
+  Only the host awards positive script XP from stages and other nested runs.
+  A refused choice earns no shared XP.
 - Scripts see menu 1055 while hacking and 1057 in the menu [documented: GECK wiki
   GetMenuTargetRef]. The world stands still.
 - A successful hack gives the XP of the terminal's difficulty class
@@ -417,7 +423,8 @@ and "VERSION 1.0". The layout is unchanged.
 Also NVForever's, for lines the original has not been seen showing [hypothesis]: the
 dud removed and error lines of the log, the warning on the last attempt, the refusals
 "You need a Science skill of N to hack this terminal." and "This terminal requires a
-password.", and the prompt word "Access".
+password.", and the prompt word "Activate" [observed on a locked terminal:
+screen-strings-observed.md, "The screens still missing"; hypothesis for an open one].
 
 ## 9. Checks
 

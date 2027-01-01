@@ -14,6 +14,54 @@ pub(crate) fn text(value: &LuaString) -> Result<BorrowedStr> {
     value.to_str()
 }
 
+fn container_rules(t: &Table) -> Result<nvforever_codemod::v04::container_rules::Rules> {
+    use crate::api_v02::{opt_f32, opt_str, opt_u32};
+    use nvforever_codemod::v04::container_rules::{ItemRule, Rules};
+
+    let only = match t.get::<Option<Table>>("only")? {
+        None => None,
+        Some(rows) => {
+            let len = rows.raw_len();
+            if len > 64 {
+                return Err(Error::runtime("at most 64 container items"));
+            }
+            for pair in rows.clone().pairs::<Value, Value>() {
+                let index = inventory_number(pair?.0)? as usize;
+                if index == 0 || index > len {
+                    return Err(Error::runtime("expected a dense item list"));
+                }
+            }
+            let mut only = Vec::with_capacity(len);
+            for index in 1..=len {
+                let row = rows.raw_get::<Table>(index)?;
+                only.push(ItemRule {
+                    item: opt_u32(&row, "item")?.ok_or_else(|| Error::runtime("missing item"))?,
+                    most: opt_u32(&row, "most")?,
+                    text: opt_str(&row, "text")?,
+                });
+            }
+            Some(only)
+        }
+    };
+    Ok(Rules {
+        only,
+        text: opt_str(t, "text")?,
+        quest_text: opt_str(t, "quest_text")?,
+        max_weight: opt_f32(t, "max_weight")?,
+        weight_text: opt_str(t, "weight_text")?,
+    })
+}
+
+fn inventory_number(value: Value) -> Result<u32> {
+    match value {
+        Value::Integer(n) => u32::try_from(n).map_err(Error::external),
+        Value::Number(n) if n.fract() == 0.0 && (0.0..=f64::from(u32::MAX)).contains(&n) => {
+            Ok(n as u32)
+        }
+        _ => Err(Error::runtime("expected unsigned integer")),
+    }
+}
+
 fn next_u64() -> u64 {
     (u64::from(random::next_u32()) << 32) | u64::from(random::next_u32())
 }
@@ -460,6 +508,31 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             },
         )?,
     )?;
+    if crate::api_version_tuple() >= (0, 4, 0) {
+        inv_tbl.set(
+            "set_rules",
+            lua.create_function(|lua, (container, rules): (Value, Option<Table>)| {
+                let parse = || -> Result<_> {
+                    Ok((
+                        inventory_number(container)?,
+                        rules.as_ref().map(container_rules).transpose()?,
+                    ))
+                };
+                let result = parse()
+                    .map_err(|e| types::Error {
+                        code: types::ErrorCode::InvalidArg,
+                        message: e.to_string(),
+                    })
+                    .and_then(|(id, rules)| {
+                        nvforever_codemod::v04::container_rules::set_rules(id, rules.as_ref())
+                    });
+                match result {
+                    Ok(()) => crate::api_v02::multi_ok_unit(),
+                    Err(e) => crate::api_v02::multi_err(lua, e),
+                }
+            })?,
+        )?;
+    }
     env.set("inventory", inv_tbl)?;
 
     let forms_tbl = lua.create_table()?;
@@ -475,6 +548,27 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             Ok(nvforever_codemod::forms::by_editor_id(&text(&name)?))
         })?,
     )?;
+    if crate::is_v03_or_newer() {
+        forms_tbl.set(
+            "weight",
+            lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::weight(id)))?,
+        )?;
+        forms_tbl.set(
+            "keywords_or_flags",
+            lua.create_function(|_, id: u32| {
+                use nvforever_codemod::forms;
+                // Only the Luau helper includes item kinds. Keep the 0.1 import unchanged.
+                let mut flags = forms::keywords_or_flags(id);
+                match forms::form_type(id).as_deref() {
+                    Ok("WEAP") => flags.push("Weapon".into()),
+                    Ok("ARMO") => flags.push("Armor".into()),
+                    _ => return Ok(flags),
+                }
+                flags.sort_unstable();
+                Ok(flags)
+            })?,
+        )?;
+    }
     forms_tbl.set(
         "value",
         lua.create_function(|lua, id: u32| payload::lua_value(lua, types::Value::Form(id)))?,

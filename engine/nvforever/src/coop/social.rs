@@ -359,6 +359,8 @@ impl GameRule for Party {
                 Some(forms) if !forms.explosion(explosion) => Verdict::Drop(Reason::Rule("party: not an explosion")),
                 _ => Verdict::Accept,
             },
+            Some(Msg::TerminalChoice { reference: 0, .. } | Msg::TerminalChoice { menu: 0, .. }) => Verdict::Drop(Reason::Bounds),
+            Some(Msg::TerminalChoice { .. }) => Verdict::Accept,
             Some(Msg::Listeners { lent, .. }) if !lent_in_bounds(&lent) => Verdict::Drop(Reason::Bounds),
             Some(Msg::Items { .. } | Msg::Stats { .. } | Msg::Pick { .. } | Msg::Leave { .. } | Msg::Button { .. } | Msg::Listeners { .. }) => Verdict::Accept,
             Some(Msg::Reply { .. } | Msg::MenuReply { .. } | Msg::Traits { .. }) => Verdict::Drop(Reason::HostOnly),
@@ -696,6 +698,19 @@ pub(super) fn pump(
     };
     let chat_peers = agreed(chat, nvf_coop::net::CHAT_FEATURE);
     let listen_peers = agreed(listen, nvf_coop::net::LISTEN_FEATURE);
+    let queued_stream = tables.terminal_stream;
+    let stream = if on && !host { link.terminal_stream() } else { None };
+    if queued_stream != stream {
+        tables.terminal_stream = stream;
+    }
+    // The last place seen before a loading screen or a lost link is no proof of reach.
+    let mut terminal_peers: Vec<u8> = coop.peers.iter().filter_map(|(&id, peer)| {
+        (host && !peer.lost && !peer.newest()?.loading() && link.supports_peer(id, nvf_coop::net::TERMINAL_CHOICE_FEATURE)).then_some(id)
+    }).collect();
+    terminal_peers.sort_unstable();
+    if tables.terminal_peers != terminal_peers {
+        tables.terminal_peers = terminal_peers;
+    }
     // The guests a Party-mode box's numbers go to (#8621, optional feature 8621).
     let mut box_vars_peers: Vec<u8> = if host { coop.peers.keys().copied().filter(|&id| link.supports_peer(id, nvf_coop::net::PARTY_BOX_VARS_FEATURE)).collect() } else { Vec::new() };
     box_vars_peers.sort_unstable();
@@ -739,7 +754,25 @@ pub(super) fn pump(
     }
     // The host's own drinking contest messages, noted for its checks before they go.
     super::drink::note_own(&tables);
-    for (table, g, blob) in std::mem::take(&mut tables.actions_out) {
+    let mut actions = std::mem::take(&mut tables.actions_out).into_iter();
+    while !actions.as_slice().is_empty() {
+        if let Some(n) = nvf_play::coop_party::terminal_batch_len(actions.as_slice()) {
+            let batch = actions.by_ref().take(n);
+            if let Some(stream) = queued_stream.filter(|s| Some(*s) == stream) {
+                let items: Option<Vec<_>> = batch.map(|(table, game, blob)| Action { game, from: ANYONE, table, blob }.encode()).collect();
+                if !items.is_some_and(|items| link.send_terminal(stream, items)) {
+                    warn!("co-op terminal: could not queue the complete choice");
+                }
+            } else {
+                batch.for_each(drop);
+            }
+            continue;
+        }
+        let Some((table, g, blob)) = actions.next() else { break };
+        // A choice without its snapshot cannot be attached to a new stream.
+        if g == game::PARTY && blob.first() == Some(&action::TERMINAL_CHOICE) {
+            continue;
+        }
         // A guest's sender byte is never read: the host stamps it.
         let from = if host { me.unwrap_or(0) } else { ANYONE };
         // The host's own invitations open a duel or trade its checks know of.
@@ -754,7 +787,8 @@ pub(super) fn pump(
         if !host && g == game::PARTY && !tables.mechanism_peers.contains(&0) && matches!(PartyMsg::decode(&blob), Some(PartyMsg::Mechanism { .. })) {
             continue;
         }
-        let Some(item) = (Action { game: g, from, table, blob }).encode() else {
+        let outgoing = Action { game: g, from, table, blob };
+        let Some(item) = outgoing.encode() else {
             warn!("co-op actions: an action of game {g} is too long to send");
             continue;
         };
@@ -773,7 +807,22 @@ pub(super) fn pump(
         if host && g == game::CHAT && !to.is_some_and(|target| link.supports_peer(target, nvf_coop::net::CHAT_FEATURE)) {
             continue;
         }
-        if !link.send_reliable(to, item) {
+        let sent = if host && g == game::PARTY && nvf_play::coop_party::is_blast(&outgoing.blob) {
+            let Some(id) = to else { continue };
+            match link.send_to_current_guest(id, item) {
+                Some(sent) => sent,
+                // A known token's first pose or ping will settle this. Leave the
+                // reply where forget_quest_blast can still retire it on restart.
+                None if tables.actions_out.len() < nvf_coop::rel::MAX_UNACKED => {
+                    tables.actions_out.push((table, g, outgoing.blob));
+                    continue;
+                }
+                None => false,
+            }
+        } else {
+            link.send_reliable(to, item)
+        };
+        if !sent {
             warn!("co-op actions: the stream refused an action of game {g} (full)");
         }
     }
@@ -1808,6 +1857,11 @@ mod tests {
         let blast = |x| Msg::Blast { explosion: 5, at: [x, 0.0, 0.0] }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(1.0), now), Verdict::Accept);
         assert_eq!(check(&acts, 1, game::PARTY, 0, blast(f32::NAN), now), Verdict::Drop(Reason::Rule("party: unreadable")));
+        let terminal = |reference, menu| Msg::TerminalChoice { seq: 3, reference, menu, item: 0, password: false }.encode();
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0x911), now), Verdict::Accept);
+        assert_eq!(check(&acts, 1, game::PARTY, 1, terminal(0xB10, 0x911), now), Verdict::Drop(Reason::Rule("party: not for the host")));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0, 0x911), now), Verdict::Drop(Reason::Bounds));
+        assert_eq!(check(&acts, 1, game::PARTY, 0, terminal(0xB10, 0), now), Verdict::Drop(Reason::Bounds));
         // A guest cannot give itself karma, perks or reputation: the report is the host's to send (#8660).
         let traits = Msg::Traits { karma: 500.0, perks: vec![(1, 1)], reps: vec![(2, 0.0, 9.0)], source: None }.encode();
         assert_eq!(check(&acts, 1, game::PARTY, 0, traits, now), Verdict::Drop(Reason::HostOnly));
@@ -1846,6 +1900,65 @@ mod tests {
         let overheard = Part { kind: Kind::Overheard, other: 2, sender: 1, id: 4, index: 0, count: 1, text: b"hi".to_vec() }.encode();
         assert_eq!(check(&acts, 1, game::CHAT, 0, overheard, now), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check(&acts, 1, game::CHAT, game::EVERYONE, vec![0, 1], now), Verdict::Drop(Reason::Rule("chat: unreadable")));
+    }
+
+    #[test]
+    fn pump_never_returns_a_strike_to_a_restarted_guest() {
+        use nvf_coop::net::{Event, Link, Session};
+        use nvf_coop::seam::{SharedSecret, Transport};
+        use std::net::SocketAddr;
+
+        // Pass only the Hellos to the host. No acknowledgements can change pending().
+        type Packet = (Vec<u8>, SocketAddr);
+        struct Hellos {
+            here: SocketAddr,
+            host: SocketAddr,
+            queue: Arc<Mutex<VecDeque<Packet>>>,
+        }
+        impl Transport for Hellos {
+            fn send_to(&self, bytes: &[u8], to: SocketAddr) -> std::io::Result<usize> {
+                if to == self.host {
+                    self.queue.lock().unwrap().push_back((bytes.to_vec(), self.here));
+                }
+                Ok(bytes.len())
+            }
+            fn recv_from(&mut self, buf: &mut [u8]) -> std::io::Result<Option<(usize, SocketAddr)>> {
+                if self.here != self.host {
+                    return Ok(None);
+                }
+                Ok(self.queue.lock().unwrap().pop_front().map(|(bytes, from)| {
+                    buf[..bytes.len()].copy_from_slice(&bytes);
+                    (bytes.len(), from)
+                }))
+            }
+            fn local_addr(&self) -> std::io::Result<SocketAddr> { Ok(self.here) }
+        }
+        let host = SocketAddr::from(([127, 0, 0, 1], 1));
+        let guest = SocketAddr::from(([127, 0, 0, 1], 2));
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let endpoint = |here| Box::new(Hellos { here, host, queue: queue.clone() });
+        let secret = || Box::new(SharedSecret::new(7).unwrap());
+        let mut session = Session::host_on(endpoint(host), secret());
+        let hello = |token| Session::join_on(endpoint(guest), secret(), &[host], 0, "A", token).tick(Instant::now());
+        hello(1);
+        session.tick(Instant::now());
+        assert!(session.take_events().iter().any(|e| matches!(e, Event::Joined { id: 1, .. })));
+        hello(2);
+        session.tick(Instant::now());
+
+        let mut coop = Coop::new("Host".into());
+        coop.link = Some(Link::new(session).unwrap());
+        let mut app = App::new();
+        app.insert_resource(coop).init_resource::<Tables>().add_systems(Update, pump);
+        let strike = nvf_play::coop_party::Msg::Blast { explosion: 7, at: [1.0; 3] }.encode();
+        let send = |app: &mut App| {
+            app.world_mut().resource_mut::<Tables>().actions_out.push((1, game::PARTY, strike.clone()));
+            app.update();
+            app.world().resource::<Coop>().link.as_ref().unwrap().traffic()[0].pending
+        };
+        assert_eq!(send(&mut app), 0);
+        assert!(app.world().resource::<Coop>().link.as_ref().unwrap().events().contains(&Event::Restarted { id: 1 }));
+        assert_eq!(send(&mut app), 1);
     }
 
     #[test]
@@ -1901,6 +2014,7 @@ mod tests {
         g_app.update();
         let tables = g_app.world().resource::<Tables>();
         assert!(!tables.chat && !tables.listen);
+        assert!(tables.terminal_stream.is_none(), "no terminal choices to a host that has not agreed");
         assert!(tables.chat_peers.is_empty() && tables.listen_peers.is_empty());
         assert!(tables.actions_in.is_empty());
     }

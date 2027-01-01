@@ -92,6 +92,59 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("pull_request_target", text)
         self.assertIn("python3 tools/release/main_red.py alarm", text)
 
+    def test_release_tests_alarm_target_and_workflow(self):
+        rt = mr.TARGETS["release-tests"]
+        # Titles must stay disjoint so ci and release-tests never share or close each other's issues.
+        self.assertFalse(rt.title.startswith(mr.TITLE))
+        self.assertFalse(mr.TITLE.startswith(rt.title))
+
+        # Event filter keeps schedule and workflow_dispatch only.
+        raw = [
+            {**run(4, "failure"), "event": "pull_request"},
+            {**run(3, "failure"), "event": "schedule"},
+            {**run(2, "success"), "event": "workflow_dispatch"},
+            {**run(1, "success"), "event": "push"},
+        ]
+        filtered = mr.filter_target_runs(raw, rt)
+        self.assertEqual([r["id"] for r in filtered], [3, 2])
+        s = mr.judge(filtered)
+        text = mr.red_text(s, ["release-core", "windows-release-play-tests"], [("c" * 40, "Merge #3")], "o/r", rt)
+        self.assertIn("`release-tests` failed on main at `0000000000`: https://example.test/runs/3", text)
+        self.assertIn("Failed jobs: release-core, windows-release-play-tests.", text)
+        self.assertNotIn("only the fix is merged", text)
+        self.assertIn("--workflow release-tests --repo o/r", text)
+        self.assertIn(mr.RELEASE_TESTS_MARKER, text)
+
+        # Unrelated human issues sharing the title prefix (or missing the marker) must never
+        # be commented on or closed by the release-tests alarm.
+        from unittest import mock
+        import json as _json
+        fake_issues = [
+            {"number": 7, "title": "CI: daily release-tests failed intermittently on Windows", "body": "human report"},
+            {"number": 8, "title": "CI: daily release-tests failed since 0123456789", "body": "missing marker"},
+            {"number": 9, "title": "CI: daily release-tests failed since 0123456789", "body": text},
+        ]
+        with mock.patch.object(mr, "gh", return_value=_json.dumps(fake_issues)):
+            self.assertEqual(mr.open_alarm("o/r", rt), 9)
+        with mock.patch.object(mr, "gh", return_value=_json.dumps(fake_issues[:2])):
+            self.assertIsNone(mr.open_alarm("o/r", rt))
+
+        lines = mr.status_lines(s, [("c" * 40, "Merge #3")], rt)
+        self.assertEqual(lines[0], "release-tests: red at 0000000000 (https://example.test/runs/3)")
+        self.assertIn("before the next stable release", lines[-1])
+        self.assertTrue(mr.status_lines(mr.judge([]), [], rt)[0].startswith("release-tests: unknown"))
+
+        wf = (ROOT / ".github" / "workflows" / "release-tests-red.yml").read_text(encoding="utf-8")
+        self.assertIn("workflows: [release-tests]", wf)
+        self.assertIn("branches: [main]", wf)
+        self.assertIn("github.event.workflow_run.event == 'schedule'", wf)
+        self.assertIn("github.event.workflow_run.event == 'workflow_dispatch'", wf)
+        self.assertIn("persist-credentials: false", wf)
+        self.assertIn("issues: write", wf)
+        self.assertNotIn("contents: write", wf)
+        self.assertNotIn("pull_request_target", wf)
+        self.assertIn("python3 tools/release/main_red.py alarm --workflow release-tests", wf)
+
 
 if __name__ == "__main__":
     unittest.main()

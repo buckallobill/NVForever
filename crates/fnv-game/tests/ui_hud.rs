@@ -262,7 +262,7 @@ fn sneaking_and_radiation_show_through_the_childrens_alpha() {
 }
 
 #[test]
-fn script_values_hold_until_the_next_write() {
+fn script_values_hold_until_the_next_write_and_places_until_the_screen_changes() {
     let mut ui = fixture();
     screen(&mut ui, 1280.0, 800.0);
     ui_hud::write(&mut ui, all_shown(), &texts());
@@ -273,8 +273,12 @@ fn script_values_hold_until_the_next_write() {
     assert_eq!(ui.get_float("HUDMainMenu/HitPoints/visible"), Some(17.0));
     ui_hud::write(&mut ui, all_shown(), &texts());
     ui.update();
-    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(1150.0));
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(17.0), "a place a script gave stays (hud.md §14.3)");
     assert_eq!(ui.get_float("HUDMainMenu/HitPoints/visible"), Some(2.0));
+    screen(&mut ui, 1280.0, 720.0);
+    ui_hud::write(&mut ui, all_shown(), &texts());
+    ui.update();
+    assert_eq!(ui.get_float("HUDMainMenu/ActionPoints/x"), Some(1320.0), "another screen, the piece's own place");
 }
 
 #[test]
@@ -1007,6 +1011,25 @@ fn enemy_ticks_colour_and_engine_visibility() {
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/reticle_center/systemcolor"), Some(1.0));
 }
 
+#[test]
+fn with_uio_a_huds_text_is_as_wide_as_its_zoom_makes_it_and_the_needs_words_keep_their_size() {
+    for (uio, zoom, width) in [(false, 75.0, 30.0), (true, -1.0, 15.0)] {
+        let mut ui = fixture();
+        if uio {
+            ui.configure_uio(&MemSource::default().with("uio/supported.txt", ""), |_| false);
+        }
+        ui_hud::write(&mut ui, all_shown(), &texts());
+        let words = ui.find_tile("HUDMainMenu/HardcoreMode/Dehydration").unwrap();
+        assert_eq!(ui.tile(words).get("zoom").map(fnv_ui::Value::num), Some(zoom));
+        assert_eq!(ui.text_zoom_scale(words), 1.0);
+        // One of the texts the engine measures, with a mod's zoom.
+        let text = ui_hud::measured_texts(&ui).into_iter().find(|&t| ui.tile(t).get("string").is_some()).unwrap();
+        ui.set_trait(text, "zoom", fnv_ui::Value::Num(50.0));
+        ui_hud::write_text_widths(&mut ui, &|_, _| 30.0);
+        assert_eq!(ui.tile(text).get("width").map(fnv_ui::Value::num), Some(width));
+    }
+}
+
 fn animated_tree() -> Ui {
     let mut ui = fixture();
     let src = MemSource::default();
@@ -1153,6 +1176,8 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     assert!(ui.set_float("HUDMainMenu/ReticleCenter/x", -5000.0));
     // A mod that shows the corner messages itself moves the original's off the screen once.
     assert!(ui.set_float("HUDMainMenu/Messages/y", -2000.0));
+    // One with a radiation read-out of its own does the same with the original's meter.
+    assert!(ui.set_float("HUDMainMenu/RadiationMeter/y", -2500.0));
     for _ in 0..3 {
         ui_hud::write(&mut ui, all_shown(), &texts());
         ui.update();
@@ -1160,6 +1185,7 @@ fn script_moved_info_and_reticle_positions_persist_until_screen_or_scale_changes
     assert_eq!(ui.get_float("HUDMainMenu/Info/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/ReticleCenter/x"), Some(-5000.0));
     assert_eq!(ui.get_float("HUDMainMenu/Messages/y"), Some(-2000.0));
+    assert_eq!(ui.get_float("HUDMainMenu/RadiationMeter/y"), Some(-2500.0));
     assert_eq!(ui.get_float("HUDMainMenu/Messages/x"), Some(25.0));
     // A screen-size change recomputes the layout and updates the coordinates.
     screen(&mut ui, 1920.0, 1080.0);

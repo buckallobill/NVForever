@@ -178,6 +178,50 @@ pub const STYLES: &[BuiltIn] = &[BuiltIn {
         "warning_plate.webp",
     ),
     fonts: &[],
+}, BuiltIn {
+    id: "roman",
+    name: "Roman Crimson",
+    made_for: "mojave",
+    json: include_str!("../skins/roman/skin.json"),
+    pictures: pictures!("roman":
+        "bottom_bar.webp",
+        "button.webp",
+        "card_frame.webp",
+        "content_frame.webp",
+        "heading_ornament.webp",
+        "icon_benchmark.webp",
+        "icon_benchmark_open.webp",
+        "icon_code_mods.webp",
+        "icon_code_mods_open.webp",
+        "icon_coop.webp",
+        "icon_coop_open.webp",
+        "icon_game.webp",
+        "icon_game_open.webp",
+        "icon_github.webp",
+        "icon_home.webp",
+        "icon_home_open.webp",
+        "icon_introduction.webp",
+        "icon_introduction_open.webp",
+        "icon_mods.webp",
+        "icon_mods_open.webp",
+        "icon_settings.webp",
+        "icon_settings_open.webp",
+        "icon_website.webp",
+        "main_button.webp",
+        "message_frame.webp",
+        "page_button.webp",
+        "page_button_open.webp",
+        "page_scene.webp",
+        "page_scene_light.webp",
+        "section_ornament.webp",
+        "selected_marker.webp",
+        "side_bar.webp",
+        "text_box_frame.webp",
+        "top_bar.webp",
+        "top_bar_readout.webp",
+        "warning_plate.webp",
+    ),
+    fonts: &[],
 }];
 
 /// A style's `skin.json`. What it draws beside `main_button`, `button`, `page_button` and `icons` stands
@@ -237,6 +281,9 @@ struct Part {
     /// The picture in its place while its page is open.
     selected: Option<Box<Part>>,
     ink: Option<Label>,
+    /// Optional Phase 6a animation (overlay or 2-4 discrete frames).
+    #[serde(default)]
+    anim: Option<crate::skin_anim::Spec>,
 }
 
 fn one() -> u8 {
@@ -359,6 +406,8 @@ pub struct Art {
     pub range: Range,
     /// The style's own words, if it has any.
     pub ink: Option<Ink>,
+    /// Optional Phase 6a animation uploaded alongside the base picture.
+    pub anim: Option<crate::skin_anim::Uploaded>,
 }
 
 /// What the window wears.
@@ -372,6 +421,8 @@ pub struct Worn {
     pub looks: [Option<Look>; 3],
     /// Play keeps the launcher's triangle on the style's picture.
     pub play_mark: bool,
+    /// Animation availability with the regular and the light pictures, respectively.
+    animated: [bool; 2],
     /// Validated heading font bytes (TTF/OTF) for [`crate::fonts::SKIN_TITLE`].
     pub font: Option<std::sync::Arc<Vec<u8>>>,
     /// All its pictures, by the names of [`File::pictures`].
@@ -383,6 +434,12 @@ impl Worn {
     fn get(&self, name: &str, case: &str, so: bool) -> Option<&Rc<Art>> {
         let other = if so { self.art.get(&format!("{name}.{case}")) } else { None };
         other.or_else(|| self.art.get(name))
+    }
+
+    /// Uses the same variant as the painter, even when a palette change reuses these textures.
+    pub fn has_animations(&self) -> bool {
+        let [normal, light] = self.animated;
+        if normal != light && theme::dark_text(&theme::p()) { light } else { normal }
     }
 
     /// The picture of a part, as it suits the theme in use.
@@ -462,12 +519,31 @@ fn marked<R>(home: Option<&Path>, id: &str, read: impl FnOnce() -> R) -> Option<
     result
 }
 
+/// Decoded animation pictures referenced by a [`Read`] part.
+enum ReadAnim {
+    Overlay {
+        file: usize,
+        cut: Slice,
+        mode: crate::skin_anim::OverlayMode,
+        hz: f32,
+        min_alpha: f32,
+        max_alpha: f32,
+        phase: f32,
+    },
+    Frames {
+        files: Vec<usize>,
+        hz: f32,
+        phase: f32,
+    },
+}
+
 /// One picture, read: its file's index, and how it is drawn.
 struct Read {
     file: usize,
     part: Part,
     cut: Slice,
     range: Range,
+    anim: Option<ReadAnim>,
 }
 
 /// A style's files, decoded and measured, ready to become textures.
@@ -515,33 +591,80 @@ fn read(style: &BuiltIn, max_side: u32, p: &Palette) -> Option<Files> {
     let ink = file.ink.or(blend.and_then(|b| b.ink).filter(|_| theme::dark_text(p)));
     let play_mark = file.main_button.get("normal").is_some_and(|part| part.mark);
     let painter = blend.and_then(|b| b.painter(p));
-    let mut pictures: Vec<(String, Decoded, bool)> = Vec::new();
+    struct PicLoader<'a> {
+        style: &'a BuiltIn,
+        max_side: u32,
+        painter: Option<&'a crate::blend::Painter>,
+        pictures: Vec<(String, Decoded, bool)>,
+        total_bytes: usize,
+    }
+    impl PicLoader<'_> {
+        fn load(&mut self, name: &str, pic_file: &str, keep: bool, whole_insets: bool) -> Option<usize> {
+            let known = self.pictures.iter().position(|(n, ..)| n == pic_file);
+            let idx = known.unwrap_or(self.pictures.len());
+            if known.is_none() {
+                let &(_, bytes) = self.style.pictures.iter().find(|(n, _)| *n == pic_file)?;
+                let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
+                if width.max(height) > self.max_side {
+                    return None;
+                }
+                let mut d = pic::decode(bytes, self.max_side).ok()?;
+                let bytes_len = (d.width as usize).checked_mul(d.height as usize)?.checked_mul(4)?;
+                self.total_bytes = self.total_bytes.checked_add(bytes_len)?;
+                if self.total_bytes > crate::skin_anim::MAX_STYLE_BYTES {
+                    return None;
+                }
+                if let Some(painter) = self.painter {
+                    painter.paint(if keep { Role::Keep } else { role(name) }, &mut d);
+                }
+                self.pictures.push((pic_file.to_string(), d, true));
+            }
+            let (_, _, whole) = &mut self.pictures[idx];
+            *whole &= whole_insets;
+            Some(idx)
+        }
+    }
+    let mut loader = PicLoader { style, max_side, painter: painter.as_ref(), pictures: Vec::new(), total_bytes: 0 };
     let mut parts = Vec::new();
     for (name, part) in file.pictures() {
-        let known = pictures.iter().position(|(n, ..)| *n == part.file);
-        let file = known.unwrap_or(pictures.len());
-        if known.is_none() {
-            let &(_, bytes) = style.pictures.iter().find(|(n, _)| *n == part.file)?;
-            let (width, height) = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?.into_dimensions().ok()?;
-            if width.max(height) > max_side {
-                return None;
-            }
-            let mut d = pic::decode(bytes, max_side).ok()?;
-            if let Some(painter) = &painter {
-                painter.paint(if part.keep { Role::Keep } else { role(&name) }, &mut d);
-            }
-            pictures.push((part.file.clone(), d, true));
-        }
-        let (_, d, whole) = &mut pictures[file];
-        *whole &= part.insets == Insets::ZERO;
+        let file = loader.load(&name, &part.file, part.keep, part.insets == Insets::ZERO)?;
         // A small button's label reaches over the frame at the top and the bottom, to 3 points from them.
         let edge = 3 * u32::from(part.density);
         let usual = if name.contains("button.") { Insets { top: edge, bottom: edge, ..part.insets } } else { part.insets };
         let text = part.text.unwrap_or(usual);
-        let cut = Slice { size: [d.width, d.height], insets: part.insets, text, face: part.face.unwrap_or(text), corner: part.corner, density: part.density, edge: part.edge };
-        parts.push((name, Read { file, cut, range: range_inside(d, text), part }));
+        let cut = Slice { size: [loader.pictures[file].1.width, loader.pictures[file].1.height], insets: part.insets, text, face: part.face.unwrap_or(text), corner: part.corner, density: part.density, edge: part.edge };
+        let mut range = range_inside(&loader.pictures[file].1, text);
+        let anim = match &part.anim {
+            None => None,
+            Some(spec) => {
+                if !spec.validate() {
+                    return None;
+                }
+                match spec {
+                    crate::skin_anim::Spec::Overlay { file: ov_file, mode, hz, min_alpha, max_alpha, phase } => {
+                        let ov_idx = loader.load(&name, ov_file, true, part.insets == Insets::ZERO)?;
+                        let od = &loader.pictures[ov_idx].1;
+                        let ov_cut = Slice { size: [od.width, od.height], insets: part.insets, text, face: part.face.unwrap_or(text), corner: part.corner, density: part.density, edge: part.edge };
+                        let ov_range = range_inside(od, text);
+                        range = crate::skin_anim::overlay_range(range, ov_range, *min_alpha, *max_alpha);
+                        Some(ReadAnim::Overlay { file: ov_idx, cut: ov_cut, mode: *mode, hz: *hz, min_alpha: *min_alpha, max_alpha: *max_alpha, phase: *phase })
+                    }
+                    crate::skin_anim::Spec::Frames { files: frame_files, hz, phase } => {
+                        let mut idxs = Vec::with_capacity(frame_files.len());
+                        for ff in frame_files {
+                            let fi = loader.load(&name, ff, part.keep, part.insets == Insets::ZERO)?;
+                            let fr = range_inside(&loader.pictures[fi].1, text);
+                            range = range.union(fr);
+                            idxs.push(fi);
+                        }
+                        Some(ReadAnim::Frames { files: idxs, hz: *hz, phase: *phase })
+                    }
+                }
+            }
+        };
+        parts.push((name, Read { file, cut, range, part, anim }));
     }
-    Some(Files { metrics, colours: blend.map(|b| b.colours(p)), shade: blend.and_then(|b| b.page_shade(p)), play_mark, ink, font, pictures, parts })
+    Some(Files { metrics, colours: blend.map(|b| b.colours(p)), shade: blend.and_then(|b| b.page_shade(p)), play_mark, ink, font, pictures: loader.pictures, parts })
 }
 
 /// A picture that is cut keeps its size, so it needs no mipmaps; one drawn whole (an icon) may be
@@ -557,17 +680,31 @@ fn upload(id: &str, files: Files, ctx: &Context) -> Worn {
     });
     let (textures, ink) = (textures.collect::<Vec<_>>(), files.ink);
     let (mut art, mut pics) = (BTreeMap::new(), BTreeMap::new());
-    for (name, Read { file, part, cut, range }) in files.parts {
+    for (name, Read { file, part, cut, range, anim }) in files.parts {
         let texture = textures[file].clone();
         let label = part.ink.map(|own| (own.plate, own.text)).or(ink.map(|i| (i.plate, i.text)));
+        let uploaded_anim = anim.map(|a| match a {
+            ReadAnim::Overlay { file: ov_file, cut: ov_cut, mode, hz, min_alpha, max_alpha, phase } => {
+                crate::skin_anim::Uploaded::Overlay { texture: textures[ov_file].clone(), cut: ov_cut, mode, hz, min_alpha, max_alpha, phase }
+            }
+            ReadAnim::Frames { files: frame_files, hz, phase } => {
+                crate::skin_anim::Uploaded::Frames { frames: frame_files.into_iter().map(|i| textures[i].clone()).collect(), hz, phase }
+            }
+        });
         pics.insert(name.clone(), Pic { id: texture.id(), range, slice: Some(cut), ink: label });
-        art.insert(name, Rc::new(Art { texture, cut, anchor: part.anchor, around: part.around, clear: part.clear, range, ink }));
+        art.insert(name, Rc::new(Art { texture, cut, anchor: part.anchor, around: part.around, clear: part.clear, range, ink, anim: uploaded_anim }));
     }
     let looks = ["main_button", "button", "page_button"].map(|kind| {
         let of = |state: &str| pics.get(&format!("{kind}.{state}")).copied();
         of("normal").map(|normal| Look { normal, hover: of("hovered"), pressed: of("pressed"), selected: of("selected"), disabled: of("disabled"), on_page: true })
     });
-    Worn { metrics: files.metrics, colours: files.colours, shade: files.shade, looks, play_mark: files.play_mark, font: files.font, art }
+    let mut worn = Worn { metrics: files.metrics, colours: files.colours, shade: files.shade, looks, play_mark: files.play_mark, animated: [false; 2], font: files.font, art };
+    // Buttons use static Pic objects. Only parts drawn through Art can make the switch useful.
+    let icon = worn.art.iter().any(|(key, a)| key.starts_with("icon.") && a.anim.is_some());
+    worn.animated = [false, true].map(|light| {
+        icon || PARTS.iter().any(|(key, _)| worn.get(key, "light", light).is_some_and(|part| part.anim.is_some()))
+    });
+    worn
 }
 
 /// Which style the player wants, how far it has got, and its textures.
@@ -1040,13 +1177,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// All files a built-in part uses. Frames follow the base picture's colouring, while
+    /// an overlay keeps its own colours. The first use of a file decides how it is uploaded.
+    fn picture_uses(style: &BuiltIn) -> Vec<(String, String, Role)> {
+        let mut uses = Vec::new();
+        for (name, part) in file(style).pictures() {
+            let base = if part.keep { Role::Keep } else { role(&name) };
+            let mut add = |file, role| uses.push((name.clone(), file, role));
+            add(part.file, base);
+            match part.anim {
+                Some(crate::skin_anim::Spec::Overlay { file, .. }) => add(file, Role::Keep),
+                Some(crate::skin_anim::Spec::Frames { files, .. }) => {
+                    for file in files {
+                        add(file, base);
+                    }
+                }
+                None => {}
+            }
+        }
+        uses
+    }
+
     #[test]
     fn a_picture_that_does_two_jobs_is_coloured_for_one() {
         // The first part that names a file decides; no style of ours has a file that is used as two things.
         for style in STYLES {
             let mut roles: BTreeMap<String, Role> = BTreeMap::new();
-            for (name, Part { file, .. }) in file(style).pictures() {
-                let role = role(&name);
+            for (_, file, role) in picture_uses(style) {
                 assert_eq!(*roles.entry(file.clone()).or_insert(role), role, "{}: {file}", style.id);
             }
         }
@@ -1070,10 +1227,10 @@ pub(crate) mod tests {
     #[test]
     fn the_built_in_pictures_keep_their_sizes() {
         for style in STYLES {
-            let most: BTreeMap<String, u32> = file(style).pictures().into_iter().map(|(name, part)| {
+            let most: BTreeMap<String, u32> = picture_uses(style).into_iter().map(|(name, file, _)| {
                 let small = ["icon.", "content_decoration", "selected_marker", "heading_ornament", "section_ornament", "title_ornament"].iter().any(|n| name.starts_with(n));
                 let long = ["top_bar", "side_bar", "bottom_bar", "page_scene"].iter().any(|n| name.starts_with(n));
-                (part.file, if small { 256 } else if long { 3840 } else { 1024 })
+                (file, if small { 256 } else if long { 3840 } else { 1024 })
             }).collect();
             let read = read(style, 8192, &mojave()).unwrap();
             for (name, d, _) in &read.pictures {
@@ -1158,13 +1315,14 @@ pub(crate) mod tests {
         let (s, ctx) = load(one(), "plain");
         set(s.worn());
         let mut seen = Vec::new();
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
             egui::CentralPanel::default().show(ui, |ui| {
                 seen.push(("page", worn(ui).is_some()));
                 crate::theme::scoped(ui.ctx(), crate::theme::builtin("classic").palette, || seen.push(("scoped", worn(ui).is_some())));
             });
             egui::Window::new("dialog").show(ui.ctx(), |ui| seen.push(("window", worn(ui).is_some())));
         });
+        out.drop_without_applying_deltas();
         set(None);
         for (place, on) in seen {
             assert_eq!(on, place == "page", "{place}");
@@ -1179,7 +1337,7 @@ pub(crate) mod tests {
     /// As the owner of the launcher picked them from pictures, one for each style.
     #[test]
     fn every_built_in_style_blends_as_picked() {
-        let picked = [("riveted", [216, 203, 166]), ("atomic", [230, 219, 189]), ("dusk", [233, 204, 156])];
+        let picked = [("riveted", [216, 203, 166]), ("atomic", [230, 219, 189]), ("dusk", [233, 204, 156]), ("roman", [226, 207, 174])];
         assert_eq!(STYLES.len(), picked.len());
         for (id, [r, g, b]) in picked {
             let style = STYLES.iter().find(|s| s.id == id).unwrap();
@@ -1198,7 +1356,7 @@ pub(crate) mod tests {
             for key in map.keys() {
                 assert!(KEYS.contains(&key.as_str()) || PARTS.iter().any(|p| p.0 == key), "{}: no part is called {key}", s.id);
             }
-            let named: BTreeSet<String> = file(s).pictures().into_iter().map(|(_, part)| part.file).collect();
+            let named: BTreeSet<String> = picture_uses(s).into_iter().map(|(_, file, _)| file).collect();
             let embedded: BTreeSet<String> = s.pictures.iter().map(|(n, _)| n.to_string()).collect();
             assert_eq!(named, embedded, "{}: files named and files embedded", s.id);
             let (loaded, _ctx) = load(STYLES, s.id);
@@ -1207,6 +1365,70 @@ pub(crate) mod tests {
             let m = worn.metrics.fit(egui::vec2(900.0, 560.0));
             assert!(896.0 - SIDE_BAR_WIDTH - 2.0 * m.content_margin >= MIN_CONTENT_WIDTH, "{}: the smallest window", s.id);
         }
+    }
+
+    #[test]
+    fn only_the_displayed_variant_offers_animations() {
+        let pictures = [("base.png", framed(32, 16, 0, 20)), ("lit.png", framed(32, 16, 0, 240))];
+        let still = r#""file":"base.png""#;
+        let moving = r#""file":"base.png","anim":{"kind":"overlay","file":"lit.png","hz":1}"#;
+        for (normal, light) in [(still, moving), (moving, still)] {
+            let json = format!(r#"{{"format":1,"top_bar_centre":{{{normal},"light":{{{light}}}}}}}"#);
+            let (skins, ctx) = load(styles(&[("s", &json, &pictures)]), "s");
+            let worn = skins.worn().unwrap();
+            for (p, expected) in [(mojave(), normal == moving), (crate::skin_paint::tests::parchment(), light == moving)] {
+                theme::scoped(&ctx, p, || {
+                    assert_eq!(worn.art("top_bar_centre").unwrap().anim.is_some(), expected);
+                    assert_eq!(worn.has_animations(), expected);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn animation_files_count_towards_their_parts_picture_checks() {
+        let json = r#"{"format":1,"top_bar_centre":{"file":"lamp.webp","anim":{"kind":"overlay","file":"glow.webp","hz":1}},
+            "title_ornament":{"file":"first.webp","anim":{"kind":"frames","files":["first.webp","second.webp"],"hz":1}}}"#;
+        let style = &styles(&[("animated", json, &[])])[0];
+        let uses = picture_uses(style);
+        let files: BTreeSet<_> = uses.iter().map(|(_, file, _)| file.as_str()).collect();
+        assert_eq!(files, BTreeSet::from(["first.webp", "second.webp", "lamp.webp", "glow.webp"]));
+        assert!(uses.contains(&("top_bar_centre".into(), "glow.webp".into(), Role::Keep)));
+        assert!(uses.contains(&("title_ornament".into(), "second.webp".into(), Role::Ornament)));
+    }
+
+    #[test]
+    fn anim_overlay_and_frames_load_union_range_and_enforce_limits() {
+        let base = framed(32, 16, 0, 20);
+        let glow = framed(32, 16, 0, 240);
+        let ov_json = r#"{"format":1,"author":"A","top_bar_centre":{"file":"base.png","keep":true,"anim":{"kind":"overlay","file":"glow.png","mode":"pulse","hz":1.0,"min_alpha":0.0,"max_alpha":1.0}}}"#;
+        let ov_styles = styles(&[("ov", ov_json, &[("base.png", base.clone()), ("glow.png", glow.clone())])]);
+        let (loaded, _ctx) = load(ov_styles, "ov");
+        let worn = loaded.worn().expect("overlay style loads");
+        assert!(worn.has_animations());
+        let art = worn.art("top_bar_centre").unwrap();
+        assert_eq!(art.range.lo, [20, 20, 20]);
+        assert_eq!(art.range.hi, [240, 240, 240]);
+
+        let fr_json = r#"{"format":1,"author":"A","bottom_bar_strip":{"file":"f0.png","keep":true,"anim":{"kind":"frames","files":["f0.png","f1.png"],"hz":2.0}}}"#;
+        let fr_styles = styles(&[("fr", fr_json, &[("f0.png", base.clone()), ("f1.png", glow.clone())])]);
+        let (loaded, _ctx) = load(fr_styles, "fr");
+        let worn = loaded.worn().expect("frames style loads");
+        assert!(worn.has_animations());
+        let art = worn.art("bottom_bar_strip").unwrap();
+        assert_eq!(art.range.lo, [20, 20, 20]);
+        assert_eq!(art.range.hi, [240, 240, 240]);
+
+        // > 2 Hz is rejected whole.
+        let fast_json = r#"{"format":1,"author":"A","top_bar_centre":{"file":"base.png","anim":{"kind":"overlay","file":"glow.png","hz":2.5}}}"#;
+        let fast_styles = styles(&[("fast", fast_json, &[("base.png", base.clone()), ("glow.png", glow.clone())])]);
+        assert!(read(&fast_styles[0], 4096, &theme::builtin("classic").palette).is_none());
+
+        // > 64 MiB total RGBA across a style is rejected whole (2500 x 2500 x 4 = 25 MiB each; 3 = 75 MiB).
+        let big = framed(2500, 2500, 0, 10);
+        let big_json = r#"{"format":1,"author":"A","top_bar_centre":{"file":"a.png","anim":{"kind":"frames","files":["b.png","c.png"],"hz":1.0}}}"#;
+        let big_styles = styles(&[("big", big_json, &[("a.png", big.clone()), ("b.png", big.clone()), ("c.png", big)])]);
+        assert!(read(&big_styles[0], 4096, &theme::builtin("classic").palette).is_none());
     }
 
     #[test]

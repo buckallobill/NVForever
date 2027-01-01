@@ -403,8 +403,10 @@ pub fn texts(ui: &Ui) -> Vec<TileId> {
 /// 281 wide, under the 330 the hand-built HUD wraps at; the width of a copy holding a
 /// wrapped string was not read].
 ///
+/// With UIO a copy's zoom scales it ([`Ui::text_zoom_scale`]).
+///
 /// `last` keeps what each copy was last measured from: a copy whose string, font, wrap
-/// width and written width are all as they were is not measured again (#1062; seven or
+/// width, zoom and written width are all as they were is not measured again (#1062; seven or
 /// more text layouts a frame otherwise, with nothing changed).
 pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64, &str, Option<f64>) -> f64) {
     let tiles = texts(ui);
@@ -415,14 +417,16 @@ pub fn write_widths(ui: &mut Ui, last: &mut WidthsWritten, measure: &dyn Fn(f64,
         let font = t.get("font").map_or(0.0, Value::num);
         let wrap = t.get("wrapwidth").map(Value::num).filter(|w| *w > 0.0);
         let width = t.get("width").map(Value::num);
+        let scale = ui.text_zoom_scale(tile);
         if let Some(w) = last.get(&tile) {
-            if w.string == string && w.font == font && w.wrap == wrap && Some(w.width) == width {
+            if w.string == string && w.font == font && w.wrap == wrap && w.scale == scale && Some(w.width) == width {
                 continue;
             }
         }
-        let width = measure(font, &string, wrap);
+        // Made smaller first and wrapped then (menu-xml.md "Text and zoom").
+        let width = measure(font, &string, wrap.map(|w| w / scale)) * scale;
         ui.set_trait(tile, "width", Value::Num(width));
-        last.insert(tile, Written { string, font, wrap, width });
+        last.insert(tile, Written { string, font, wrap, scale, width });
     }
 }
 
@@ -432,6 +436,7 @@ pub struct Written {
     string: String,
     font: f64,
     wrap: Option<f64>,
+    scale: f64,
     width: f64,
 }
 
@@ -824,6 +829,41 @@ mod tests {
         ui.set_trait(text, "font", Value::Num(3.0));
         write_widths(&mut ui, &mut last, &measure);
         assert_eq!(calls.get(), 5);
+    }
+
+    /// Every area's text copies follow their zoom with UIO, made smaller first and wrapped
+    /// then, and are measured again when only the zoom changed; without UIO it does nothing.
+    #[test]
+    fn a_text_copys_width_follows_its_zoom_only_with_uio() {
+        for uio in [true, false] {
+            let mut ui = hud();
+            if uio {
+                ui.configure_uio(&MemSource::default().with("uio/supported.txt", ""), |_| false);
+            }
+            let list = vec![("x".repeat(69), false)];
+            write(&mut ui, &Notices { quest: Some(Quest::Objectives { list, strength: 1.0 }), subtitles: vec!["Hi.".into()], ..message("Bomb disarmed.", 1.0) }, &lines);
+            write(&mut ui, &Notices { subtitles: vec!["Hi.".into()], ..discovery("Dustyhollow", 1.0) }, &lines);
+            let measure = |_: f64, text: &str, wrap: Option<f64>| (10.0 * text.chars().count() as f64).min(wrap.unwrap_or(f64::MAX));
+            let mut last = WidthsWritten::new();
+            write_widths(&mut ui, &mut last, &measure);
+            let widths = |ui: &Ui| texts(ui).into_iter().map(|t| ui.tile(t).get("width").map(Value::num)).collect::<Vec<_>>();
+            let full = widths(&ui);
+            assert_eq!(full.iter().flatten().count(), texts(&ui).len(), "every copy holds a text");
+            for zoom in [50.0, 0.0, -1.0] {
+                for t in texts(&ui) {
+                    ui.set_trait(t, "zoom", Value::Num(zoom));
+                }
+                write_widths(&mut ui, &mut last, &measure);
+                let long = copies(&ui, "QuestReminder", "objective")[0];
+                let want: Vec<_> = texts(&ui)
+                    .into_iter()
+                    .zip(&full)
+                    // 690 long and wrapped at 570: at half size it stands in one line of 345.
+                    .map(|(t, w)| if uio && zoom > 0.0 { Some(if t == long { 345.0 } else { w.unwrap() / 2.0 }) } else { *w })
+                    .collect();
+                assert_eq!(widths(&ui), want, "uio {uio}, zoom {zoom}");
+            }
+        }
     }
 
     #[test]

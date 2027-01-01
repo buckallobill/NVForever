@@ -281,16 +281,21 @@ pub(crate) fn call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XV
             }
         }
         // [documented: ActorValueToString] the actor value's display name: the FULL of its
-        // AVIF record, found by Editor ID "AV" + the value's name [observed: AVIF Editor
-        // IDs, functions/actor.rs]; "" when none matches.
+        // AVIF record. The record is the one at the value's place in the masters
+        // (`item_text::avif_form`), whatever its Editor ID; a load order without it is
+        // asked for Editor ID "AV" + the value's name [design]; "" when none matches.
         "actorvaluetostring" | "actorvaluetostringc" => {
             let code = match args.first() {
-                Some(XVal::Num(x)) => usize::try_from(*x as i64).ok(),
-                Some(XVal::Str(s)) => fnv_game::functions::av_code(g, s).ok().map(usize::from),
+                Some(XVal::Num(x)) => u16::try_from(*x as i64).ok(),
+                Some(XVal::Str(s)) => fnv_game::functions::av_code(g, s).ok(),
                 _ => None,
             };
+            let info = code.and_then(fnv_game::item_text::avif_form).and_then(|id| g.data.actor_value_infos.get(&FormId(id)));
+            if let Some(info) = info.filter(|i| !i.name.is_empty()) {
+                return Some(Ok(XVal::Str(info.name.clone())));
+            }
             // Guns is AVSmallGuns and Survival AVThrowing [observed: functions/actor.rs].
-            let edid = code.and_then(|c| fnv_game::functions::actor::AV_NAMES.get(c)).map(|n| match *n {
+            let edid = code.and_then(|c| fnv_game::functions::actor::AV_NAMES.get(usize::from(c))).map(|n| match *n {
                 "Guns" => "SmallGuns".to_string(),
                 "Survival" => "Throwing".to_string(),
                 n => n.replace(' ', ""),

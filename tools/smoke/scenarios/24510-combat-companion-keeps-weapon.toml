@@ -1,0 +1,17 @@
+[[scenario]]
+name = "combat-companion-keeps-weapon"
+source = "issue #10132 (player report: Raul took better weapons and ammunition in his fights; owner 2027-01-01: companions keep their own weapon, everybody else goes for a clearly better one; docs/design/combat-ai.md §22)"
+note = "Violet (FiendVioletRef 0x000F570B, placed at -46910,64897), made the player's teammate at 2 s, loses all her items at 3 s (scripts' clock) and gets a 9mm Pistol and 50 rounds; a 9mm Submachine Gun is laid 200 units from her. As a teammate she leaves the player, whom she fought until then, and turns on the fiends' dogs beside her (0x000F5741 in the run of 2027-01-01): she fights them with the pistol and leaves the other gun (`combat-npc-better-gun` is the same without the teammate flag)"
+areas = ["combat", "followers"]
+paths = ["crates/fnv-ai/src/rearm.rs", "crates/fnv-game/src/rearm.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "2:call:FiendVioletRef:SetPlayerTeammate:1,3:call:FiendVioletRef:RemoveAllItems,3.2:call:FiendVioletRef:AddItem:WeapNV9mmPistol:1,3.3:call:FiendVioletRef:AddItem:Ammo9mm:50,3.4:call:FiendVioletRef:PlaceAtMe:WeapNV9mmSubmachineGun:1:200:1" }
+args = ["--cell", "Goodsprings", "--pos=-45900,64896,7000", "--play", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "FiendVioletRef"]
+run_seconds = 25
+expect = [
+  { re = 'npc combat: FiendVioletRef \S+ fights \S+ with WeapNV9mmPistol \(gun\)', label = "the companion fights the dogs with her own pistol" },
+]
+forbid = [
+  { re = 'npc combat: FiendVioletRef \S+ fights .* with WeapNV9mmSubmachineGun', label = "the companion fights with the gun from the ground" },
+  { re = 'rearm: goes for', label = "a companion goes for another weapon" },
+  { re = 'rearm: picks up', label = "a companion picks something up" },
+]

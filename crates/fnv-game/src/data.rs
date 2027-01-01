@@ -1159,6 +1159,8 @@ struct GameDataRuntimeOverlay {
     full_names: HashMap<FormId, String>,
     actors: HashMap<FormId, ActorDef>,
     template_base: HashMap<FormId, u32>,
+    // A request with neither a valid donor nor a fallback still owns its factions.
+    face_donors: HashMap<FormId, Option<u32>>,
     leveled_actor_injections: HashMap<FormId, Vec<(u64, FormId, u16, u16)>>,
     recipes: HashMap<FormId, crate::crafting::RecipeDef>,
     /// The perks code mods registered (`content.define`'s `define-perk`), by FormID.
@@ -3014,8 +3016,8 @@ impl GameData {
         self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
     }
 
-    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
-    /// found once, the first time it is asked.
+    /// The quest weapons' procedures, the quests' supplies and held items' quests
+    /// (`crate::coop_quest_tools`): found once, the first time it is asked.
     pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
         self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
@@ -3376,7 +3378,15 @@ impl GameData {
                 ov.full_names.insert(id, n);
             }
             if let Some(a) = actor {
+                // A donor belongs to one definition. Preserve the legacy clone
+                // association when an old caller only updates actor metadata.
+                ov.face_donors.remove(&id);
                 ov.actors.insert(id, a);
+            } else if sig != *b"NPC_" && sig != *b"CREA" {
+                // A mod may reuse its durable key for a different kind of form.
+                ov.actors.remove(&id);
+                ov.face_donors.remove(&id);
+                ov.template_base.remove(&id);
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -3386,9 +3396,45 @@ impl GameData {
     /// can build its 3D humanoid rig/appearance when spawned via `spawn-world-ref`.
     pub fn set_runtime_template_base(&self, id: FormId, template_base: u32) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.face_donors.remove(&id);
             ov.template_base.insert(id, template_base);
+            self.has_runtime_overlay
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Replace the previous appearance for an explicit face request. A missing
+    /// donor with no clone must not fall back to an unrelated older definition.
+    pub fn set_runtime_face_donor(&self, id: FormId, donor: Option<u32>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.template_base.remove(&id);
+            ov.face_donors.insert(id, donor);
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// The selected NPC for an explicit face request, including a matching clone fallback.
+    pub(crate) fn runtime_face_donor(&self, id: FormId) -> Option<FormId> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.face_donors.get(&id).copied().flatten().map(FormId)
+    }
+
+    /// Includes an explicit request for which neither donor nor fallback was available.
+    pub(crate) fn has_runtime_face_request(&self, id: FormId) -> bool {
+        fnv_save::is_codemod_runtime_form(id.0)
+            && self.runtime_overlay.read().is_ok_and(|ov| ov.face_donors.contains_key(&id))
+    }
+
+    /// Only face-enabled definitions replace the clone's faction inheritance.
+    pub(crate) fn runtime_face_factions(&self, id: FormId) -> Option<Vec<(FormId, i8)>> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        let ov = self.runtime_overlay.read().ok()?;
+        ov.face_donors.get(&id)?;
+        Some(ov.actors.get(&id)?.factions.clone())
     }
 
     /// Return the visual template base FormID for a runtime-defined NPC, if any.
@@ -3396,10 +3442,12 @@ impl GameData {
         if !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        self.runtime_overlay
-            .read()
-            .ok()
-            .and_then(|ov| ov.template_base.get(&id).copied())
+        self.runtime_overlay.read().ok().and_then(|ov| {
+            ov.face_donors
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| ov.template_base.get(&id).copied())
+        })
     }
 
     /// Remove a runtime-defined form from `GameData`'s runtime overlay.
@@ -3410,6 +3458,7 @@ impl GameData {
             ov.full_names.remove(&id);
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
+            ov.face_donors.remove(&id);
             ov.perks.remove(&id);
             ov.coop_only_perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);
@@ -3616,16 +3665,20 @@ fn chain_continuations(infos: &HashMap<FormId, InfoDef>) -> HashSet<FormId> {
 /// line's place in that quest's lines of the topic, dialogue.md §1.2].
 ///
 /// [design] Each listing quest's list is its own lines of the topic, in stored order,
-/// with its shared lines inserted at their Info Index (pairs in index order; a negative,
-/// missing or past-the-end index puts the line last). In the topic's list a shared line
+/// with its shared lines inserted at their Info Index one after another, as the record
+/// stores the pairs (a negative, missing or past-the-end index puts the line last). So
+/// lines of a quest with no own line in the topic keep the stored order when each index
+/// is at or past the end of the list so far [observed: OldWorldBlues.esm's 0x01014324
+/// and 0x01014328 in the original, 2026-12-31, dialogue.md §1.2; hypothesis: every other
+/// topic]. In the topic's list a shared line
 /// then goes just before the quest's own line that follows it in that list, or right
 /// after the quest's last own line when none follows; lines that meet at one place keep
-/// index order, then QSTI order. The own lines keep their stored order here;
+/// QSTI order, then the order of the quest's list. The own lines keep their stored order here;
 /// [`GameData::lines_tried`] then sorts by quest (dialogue.md §4). A quest with no
 /// own line in the topic has its shared lines appended after the own lines, quests in
-/// QSTI order. A line already in the topic is not added twice (the first pair in index
-/// order wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
-/// the topic-wide merge (the index as a place in the whole list). Maps here are lookups
+/// QSTI order. A line already in the topic is not added twice (the first stored
+/// pair wins); missing INFOs are skipped. A topic with a valid pair under no QSTI keeps
+/// the topic-wide merge (the index as a place in the whole list, pairs in index order). Maps here are lookups
 /// only: the order comes from the stored lines, the QSTI list and sorted keys.
 fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, TopicDef>, infos: &HashMap<FormId, InfoDef>) -> HashMap<FormId, Vec<FormId>> {
     let mut out = HashMap::new();
@@ -3634,11 +3687,10 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
         if pairs.is_empty() {
             continue;
         }
-        let index_order = |s: &SharedInfo| s.index.filter(|&x| x >= 0).unwrap_or(i32::MAX);
-        pairs.sort_by_key(|s| index_order(s));
         if pairs.iter().any(|s| s.quest.is_none()) {
             // No listing quest can be assigned without guessing. Keep the entire
             // malformed topic's old merge, including equal-index insertion order.
+            pairs.sort_by_key(|s| s.index.filter(|&x| x >= 0).unwrap_or(i32::MAX));
             let mut lines = topics.get(id).cloned().unwrap_or_default();
             for s in pairs {
                 let i = s.info.unwrap();
@@ -3660,8 +3712,8 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
             }
         }
         // Each listing quest's list: None for one of its own lines, Some for a shared
-        // line with its index order.
-        let mut quest_lines: HashMap<FormId, Vec<Option<(FormId, i32)>>> = HashMap::new();
+        // line.
+        let mut quest_lines: HashMap<FormId, Vec<Option<FormId>>> = HashMap::new();
         for s in pairs {
             let i = s.info.unwrap(); // Filtered above.
             if !seen.insert(i) {
@@ -3670,25 +3722,25 @@ fn shared_lines(topics: &HashMap<FormId, Vec<FormId>>, defs: &HashMap<FormId, To
             let quest = s.quest.unwrap(); // Unscoped topics use the fallback above.
             let lines = quest_lines.entry(quest).or_insert_with(|| vec![None; own_at.get(&quest).map_or(0, Vec::len)]);
             let at = usize::try_from(s.index.unwrap_or(-1)).map_or(lines.len(), |x| x.min(lines.len()));
-            lines.insert(at, Some((i, index_order(s))));
+            lines.insert(at, Some(i));
         }
-        // Shared lines among the own lines, keyed (place in `own`, index order, QSTI
-        // rank, place in the quest's list); shared lines of quests with no own line.
-        let mut placed: Vec<((usize, i32, usize, usize), FormId)> = Vec::new();
+        // Shared lines among the own lines, keyed (place in `own`, QSTI rank,
+        // place in the quest's list); shared lines of quests with no own line.
+        let mut placed: Vec<((usize, usize, usize), FormId)> = Vec::new();
         let mut appended = Vec::new();
         for (rank, quest) in t.quests.iter().enumerate() {
             let Some(lines) = quest_lines.remove(quest) else { continue };
             let Some(at) = own_at.get(quest) else {
-                appended.extend(lines.into_iter().flatten().map(|(i, _)| i));
+                appended.extend(lines.into_iter().flatten());
                 continue;
             };
             let mut own_before = 0;
             for (pos, line) in lines.into_iter().enumerate() {
                 match line {
                     None => own_before += 1,
-                    Some((i, index)) => {
+                    Some(i) => {
                         let place = at.get(own_before).copied().unwrap_or(at[at.len() - 1] + 1);
-                        placed.push(((place, index, rank, pos), i));
+                        placed.push(((place, rank, pos), i));
                     }
                 }
             }

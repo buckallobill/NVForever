@@ -17,6 +17,8 @@ when the host loads the cells around the guest (`Game::set_coop_cells`).
 | --- | --- |
 | asks `player.HasPerk` and names no story (a perk trigger) | each player, for itself, once |
 | only sets the world up (below) | any player, for all |
+| an arena's, while a guest's fight is on (below, "Arena fights") | the guest who signed up, as the player; nobody else |
+| one that locks an arena's door behind whoever steps out, fight or no fight | any player |
 | anything else: it moves or reads a quest, or does something to the player | the host's own player |
 | any, where the volume is the model's own (a trap) | each game's own player, as before |
 
@@ -104,3 +106,36 @@ stay the host's.
   host. (In a perk trigger such a message is dropped for a guest, as before.)
 - A save made while a guest stands in a trigger: the guest's Leave after the load is not the
   player's.
+
+## Arena fights [design]
+
+`fnv_game::coop_bout`. The Thorn's fights are one object's script (SCPT 0x00134FF0) [observed:
+FalloutNV.esm, `fnvtool script decompile`]: a line marks in the quest that the player fights, the
+script then moves the player into the cage, triggers for the player bring the beasts on, and they
+fight the player. With "the player" the host's, a guest that signed up sent the host into the cage
+from another town and stayed behind [observed: a two-player game of NVForever, 2026-12-31; the
+original has no co-op].
+
+- An **arena** is a quest's variable that a line's script gives a value, and an object's script
+  that moves the player in GameMode while the variable has it and that starts combat with the
+  player. In the official masters that is the Thorn alone (20 lines) [observed:
+  `the_thorn_is_the_masters_only_arena`].
+- While a guest's fight is on, "the player" in the scripts that ask the variable is that guest's
+  actor: moves (sent to its own game), factions, combat, trigger blocks, who set a trigger off.
+  A run about another player (one who hits the audience) is still about that player.
+- The move into the cage takes the fighter alone, the host's own fight too.
+- Triggers that change the fight without asking whether the player is in it (a bet's) are closed to everybody meanwhile.
+- A fighter that died and came back more than 512 units off, or that is missing for 20 seconds,
+  has lost: the variables, doors and beasts are put back as before the sign-up, as loading a
+  save would do alone. The fight is kept in the save for the same reason.
+- When the fight begins the script also restrains the host's companions that are in the arena's
+  cell, and tells them to wait; a won fight, the walk out (SCPT 0x00135B40) or the trigger that
+  locks the cage (SCPT 0x00135ACF) lets them go [observed: FalloutNV.esm, `fnvtool script
+  decompile`]. A fight that is called off lets go whoever the arena's scripts restrain, but for
+  those restrained before the sign-up. They still wait, as after any fight there.
+- The script puts the fighter into one faction (0x001347CC) and the beasts into another
+  (0x001347CD). The last beast's death (SCPT 0x001347D1) takes them out, "the player" among them
+  [observed: FalloutNV.esm, `fnvtool script decompile`]; when somebody else kills that beast, this
+  is not the fighter. So when the fight ends, won, called off or otherwise, the fighter and the
+  beasts are in the factions the arena's scripts give only as they were before the sign-up.
+- Not covered: who is paid. Red Lucy pays whoever talks to her first.

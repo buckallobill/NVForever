@@ -147,31 +147,22 @@ fn a_tutorial_over_rad_holds_a_through_the_frame_it_closes_in() {
 }
 
 #[test]
-fn cnd_x_cycles_all_limbs_and_wraps_to_the_body() {
-    // With the keyboard's names; a controller's X goes into the limb mode (#10068).
-    let at = crate::pad::MenuAt { code: Some(fnv_game::game::menus::STATS), tab: 0 };
-    let key = crate::pad::menu_buttons(at).iter().find(|(b, _)| *b == GamepadButton::West).unwrap().1;
+fn cnd_x_and_the_limb_hint_do_nothing_with_the_keyboard_and_mouse() {
+    // The original has them with a controller only (#11160).
+    let _labels = crate::pad::labels_at(crate::pad::Labels::Keys);
     let mut view = StatsView::default();
-    for expected in (0..6).map(Some).chain([None, Some(0)]) {
+    for limb in [None, Some(2)] {
+        view.limb = limb;
         let mut input = ButtonInput::default();
-        input.press(key);
+        input.press(KeyCode::KeyX);
         assert_eq!(keys(&input, &mut view, 0, false), None);
-        assert_eq!(view.limb, expected);
-        assert_eq!(view.aimed(), expected);
-        assert_eq!(hint_pressed(&view, model::STIMPAK, false).unwrap().limb, expected);
-        assert_eq!(hint_pressed(&view, model::DOCTORS_BAG, true).unwrap().limb, expected);
+        view.click_limbs();
+        assert_eq!((view.limb, view.choosing_limb()), (limb, false));
     }
-    // A pointer left on a limb must not mask the new choice.
+    // A digit still chooses, over the pointer on another limb.
     view.hover = Some(Spot::Limb(2));
-    view.cycle_limb();
+    view.choose_limb(3);
     assert_eq!(view.aimed(), Some(3));
-    for (tab, status) in [(0, 1), (0, 2), (1, 0), (2, 0), (3, 0), (4, 0)] {
-        let mut view = StatsView { status, ..default() };
-        let mut input = ButtonInput::default();
-        input.press(key);
-        keys(&input, &mut view, tab, false);
-        assert_eq!(view.limb, None);
-    }
 }
 
 #[test]
@@ -384,23 +375,30 @@ fn hardcore_use_hints_targets_selected_hurt_limb_and_refuses_unhurt_limb() {
 }
 
 #[test]
-fn cnd_draws_three_hints_in_the_existing_slots() {
+fn cnd_draws_the_limb_hint_with_a_controller_only() {
     // The page lays out in the Pip-Boy screen's own units, as `prepare` draws it (#1631).
     let _canvas = crate::interface::original_units();
-    let mut world = World::new();
-    world.run_system_once(|mut commands: Commands| {
-        let mut kit = Kit::default();
-        let mut images = Assets::<Image>::default();
-        let glyphs = crate::pad::PadGlyphs::default();
-        let mut c = Ctx::new(&mut kit, None, &mut images, None, &glyphs);
-        let s = Snapshot { switch_limbs: "Test target".into(), ..default() };
-        commands.spawn(Node::default()).with_children(|p| status(p, &mut c, &mut StatsView::default(), &s));
-    }).unwrap();
-    let mut hints: Vec<_> = world.query::<(&Spot, &Node)>().iter(&world).filter_map(|(spot, node)| {
-        if let Spot::Hint(i) = spot { Some((*i, node.top)) } else { None }
-    }).collect();
-    hints.sort_by_key(|(i, _)| *i);
+    let drawn = |labels| {
+        let _labels = crate::pad::labels_at(labels);
+        let mut world = World::new();
+        world.run_system_once(|mut commands: Commands| {
+            let mut kit = Kit::default();
+            let mut images = Assets::<Image>::default();
+            let glyphs = crate::pad::PadGlyphs::default();
+            let mut c = Ctx::new(&mut kit, None, &mut images, None, &glyphs);
+            let s = Snapshot { switch_limbs: "Test target".into(), ..default() };
+            commands.spawn(Node::default()).with_children(|p| status(p, &mut c, &mut StatsView::default(), &s));
+        }).unwrap();
+        let mut hints: Vec<_> = world.query::<(&Spot, &Node)>().iter(&world).filter_map(|(spot, node)| {
+            if let Spot::Hint(i) = spot { Some((*i, node.top)) } else { None }
+        }).collect();
+        hints.sort_by_key(|(i, _)| *i);
+        hints
+    };
+    let hints = drawn(crate::pad::Labels::Xbox);
     assert_eq!(hints.len(), 3);
+    let kept: Vec<_> = hints.iter().copied().filter(|(i, _)| *i != SWITCH_LIMBS).collect();
+    assert_eq!(drawn(crate::pad::Labels::Keys), kept, "no limb hint, the others where they were (#11160)");
     let top = |i| hints.iter().find(|(hint, _)| *hint == i).unwrap().1;
     // Spots are placed in interface units (`crate::interface::at`, a part of the view's
     // height), not pixels.

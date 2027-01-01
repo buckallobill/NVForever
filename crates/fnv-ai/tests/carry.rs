@@ -56,6 +56,8 @@ mod two_banks;
 mod shut_gate_creature;
 #[path = "carry/random_choice.rs"]
 mod random_choice;
+#[path = "carry/fade_move_end.rs"]
+mod fade_move_end;
 
 // ---- plugin builders ---------------------------------------------------------------
 
@@ -1472,6 +1474,9 @@ fn an_open_planned_door_closed_before_arrival_rechecks_live_permissions() {
             assert!(events.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{permission}: {events:?}");
             assert!(!events.iter().any(|e| matches!(e, AiEvent::DoorRefused { .. })), "{permission}: {events:?}");
             assert_eq!(s.ai.agents[&actor].walker.space, B, "{permission}");
+            // Its key or its being the owner unlocks it for good (#11173); our own leave to
+            // pass a lock does not.
+            assert_eq!(s.game.world.lock_of(door).unwrap().locked, permission == "configured-locks", "{permission}");
         }
     }
 }
@@ -6961,6 +6966,93 @@ fn an_armed_fighter_drops_its_fetch_when_its_target_comes_near() {
     assert!(ev.iter().any(|e| matches!(e, AiEvent::FetchDropped { why: "its target is near", .. })), "{ev:?}");
     assert!(!s.game.rearms.fetches.contains_key(&me));
     assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)));
+}
+
+/// A dead actor 200 units from `s`'s fighter, carrying `items`.
+fn body_with(s: &mut Sim, items: &[u32]) -> FormId {
+    let feet = s.feet(R_SB_NOTHING);
+    let body = lay(s, N_HOUND_MAN, [feet[0] + 200.0, feet[1], 0.0]);
+    for &i in items {
+        s.game.world.add_item(body, FormId(i), 1).unwrap();
+    }
+    s.game.extra.entry(body).or_default().dead = true;
+    body
+}
+
+/// #10132 (owner 2027-01-01): a companion keeps its own weapon, whether the better one lies
+/// on the ground or on a body; anybody else goes for it.
+#[test]
+fn a_teammate_keeps_its_own_weapon_and_another_fighter_goes_for_the_better_one() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    for on_body in [false, true] {
+        for teammate in [true, false] {
+            let mut s = sim(&f, &[R_SB_NOTHING]);
+            s.run(1.0);
+            s.game.world.add_item(me, FormId(KNIFE), 1).unwrap();
+            assert!(s.game.world.outfit(me).unwrap());
+            s.game.extra.entry(me).or_default().teammate = teammate;
+            let feet = s.feet(R_SB_NOTHING);
+            if on_body {
+                body_with(&mut s, &[AXE]);
+            } else {
+                lay(&mut s, AXE, [feet[0] + 200.0, feet[1], 0.0]);
+            }
+            fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+            s.run(6.0);
+            let ev = s.events(R_SB_NOTHING);
+            let case = format!("on a body {on_body}, teammate {teammate}: {ev:?}");
+            assert_eq!(ev.iter().any(|e| matches!(e, AiEvent::Fetch { .. })), !teammate, "{case}");
+            assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(if teammate { KNIFE } else { AXE })), "{case}");
+        }
+    }
+}
+
+/// #10132: a companion with no usable weapon still goes for one, but never for a body's
+/// ammunition: a gun whose rounds only a body carries is left, one with rounds on the
+/// ground is taken. Anybody else copies the body's.
+#[test]
+fn an_unarmed_teammate_takes_a_gun_but_no_ammunition_from_a_body() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    for (teammate, loose_rounds, armed) in [(true, false, false), (true, true, true), (false, false, true)] {
+        let mut s = sim(&f, &[R_SB_NOTHING]);
+        s.run(1.0);
+        s.game.extra.entry(me).or_default().teammate = teammate;
+        let feet = s.feet(R_SB_NOTHING);
+        let body = body_with(&mut s, &[PISTOL, ROUNDS]);
+        if loose_rounds {
+            lay(&mut s, ROUNDS, [feet[0] + 300.0, feet[1], 0.0]);
+        }
+        fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+        s.run(8.0);
+        let ev = s.events(R_SB_NOTHING);
+        let case = format!("teammate {teammate}, rounds on the ground {loose_rounds}: {ev:?}");
+        assert_eq!(s.game.held_weapon(me).map(|w| w.0), armed.then_some(FormId(PISTOL)), "{case}");
+        let from_body = ev.iter().any(|e| matches!(e, AiEvent::FetchGot { item, from, got: true, .. } if *item == FormId(ROUNDS) && *from == body));
+        assert_eq!(from_body, !teammate, "{case}");
+    }
+}
+
+/// #10132: a companion handed a weapon on its way to another stops and keeps it.
+#[test]
+fn a_teammate_given_a_weapon_gives_its_fetch_up() {
+    let f = with_arms(fixture());
+    let me = FormId(R_SB_NOTHING);
+    let mut s = sim(&f, &[R_SB_NOTHING]);
+    s.run(1.0);
+    s.game.extra.entry(me).or_default().teammate = true;
+    let feet = s.feet(R_SB_NOTHING);
+    let axe = lay(&mut s, AXE, [feet[0] - 700.0, feet[1], 0.0]);
+    fighting(&mut s, R_SB_NOTHING, [feet[0], feet[1] + 2000.0, 0.0]);
+    s.ai.update(&mut s.game, &s.nav, 0.5);
+    assert!(s.game.rearms.fetches.contains_key(&me), "{:?}", s.events(R_SB_NOTHING));
+    s.game.world.add_item(me, FormId(KNIFE), 1).unwrap();
+    assert!(s.game.world.outfit(me).unwrap());
+    s.run(8.0);
+    assert!(!s.game.rearms.fetches.contains_key(&me));
+    assert_eq!(s.game.held_weapon(me).map(|w| w.0), Some(FormId(KNIFE)), "{:?}", s.events(R_SB_NOTHING));
+    assert!(s.game.present(axe));
 }
 
 #[test]

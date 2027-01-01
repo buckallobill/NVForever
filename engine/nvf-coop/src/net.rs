@@ -142,14 +142,21 @@ pub const CHAT_FEATURE: u32 = features::CHAT;
 pub const MECHANISMS_FEATURE: u32 = features::MECHANISMS;
 /// Negotiated optional Listen to Conversation (`engine/nvf-coop/features/coop-listen.wire`).
 pub const LISTEN_FEATURE: u32 = features::LISTEN;
+/// Negotiated: a guest tells the host which terminal item it chose
+/// (`engine/nvf-coop/features/guest-terminal-choice.wire`).
+pub const TERMINAL_CHOICE_FEATURE: u32 = features::TERMINAL_CHOICE;
 /// Negotiated optional Party-mode box numbers (`engine/nvf-coop/features/party-box-vars.wire`, #8621).
 pub const PARTY_BOX_VARS_FEATURE: u32 = features::PARTY_BOX_VARS;
 /// Negotiated optional early quest reward lane (`engine/nvf-coop/features/reward-early.wire`).
 pub const REWARD_EARLY_FEATURE: u32 = features::REWARD_EARLY;
 /// Temporary scene placements with guest-local base identities.
 pub const SCENE_CLONES_FEATURE: u32 = features::SCENE_CLONES;
+/// Negotiated optional hits on held weapons (`engine/nvf-coop/features/weapon-hits.wire`, #11002).
+pub const WEAPON_HITS_FEATURE: u32 = features::WEAPON_HITS;
 /// Negotiated optional items through a trap's volume (`engine/nvf-coop/features/item-crossings.wire`, #10904).
 pub const CROSSINGS_FEATURE: u32 = features::CROSSINGS;
+/// Negotiated optional lost body parts as state (`engine/nvf-coop/features/parts-gone.wire`, #11126).
+pub const PARTS_GONE_FEATURE: u32 = features::PARTS_GONE;
 /// Lock changes and digests name the reference that owns the lock.
 pub const OWN_LOCKS_FEATURE: u32 = features::OWN_LOCKS;
 
@@ -187,9 +194,10 @@ const BYE_GAP: Duration = Duration::from_millis(15);
 /// Addresses whose bytes are counted ([`Session::traffic`]), at most: past it, those not
 /// of a current peer are forgotten [design: the peers and a few the guest still tries].
 pub const TRAFFIC_ADDRS: usize = MAX_GUESTS + 4;
-/// Events waiting for the game, at most [design: a game takes them every frame; a stalled
-/// one still has room for a long load]. A state or a look replaces the same player's one
-/// still waiting; past the bound other events are dropped (and counted), and reliable
+/// The event queue's high-water mark [design: room for a long load]. A state or
+/// look replaces one still waiting. A host keeps a bounded tail for guest changes
+/// and their new poses. Excess events outside that tail
+/// are counted and dropped, and reliable
 /// frames are not taken (nor acknowledged) until the game takes its events, so the
 /// sender keeps them.
 pub const EVENTS_MAX: usize = 4096;
@@ -442,7 +450,8 @@ pub mod revive_perk {
 /// host's NPCs' on a guest's player (to that guest). `target` is the reference hit (in
 /// the load order every game runs), `dealt` the damage the hitter's game rolled,
 /// `weapon` the WEAP FormID (0: none, unarmed), `location` the body part hit (-1: none;
-/// [`HitView::OBJECT`]: a placed object that is not an actor), and `limb` what the hit
+/// [`HitView::OBJECT`]: a placed object that is not an actor; [`HitView::WEAPON`]: the weapon
+/// an actor holds), and `limb` what the hit
 /// did to the part's condition.
 ///
 /// The rest says what the hit was, for the game that applies it to give it the effects
@@ -507,6 +516,10 @@ impl HitView {
     /// [`HitView::location`] of a shot on a placed object that is not an actor: its hit
     /// blocks run on the host.
     pub const OBJECT: i32 = -1000;
+    /// [`HitView::location`] of a hit on the weapon the target actor holds: the host's world
+    /// wears that weapon and the actor is not hurt. Sent only to a host with
+    /// [`WEAPON_HITS_FEATURE`].
+    pub const WEAPON: i32 = -1001;
     /// [`HitView::location`] of a hit on no body part.
     pub const NO_PART: i32 = -1;
 }
@@ -990,6 +1003,12 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
+    /// The host: numbered awards sent to guest `id` that it did not
+    /// acknowledge, oldest first, when it is lost and when its stream ends (#11273). They are
+    /// of the character the game knew there before this drain, so they come ahead of every
+    /// other event. The guest may have some of them already, and the same award may be
+    /// reported twice.
+    Unacked { id: u8, items: Vec<Vec<u8>> },
     /// The host recognized a new run for guest `id`: by a new token, by a local port handoff,
     /// or by a known token whose states then count from the start, or that has no state yet.
     /// The guest's counters start over. A known token coming back that counts on (the host
@@ -1084,9 +1103,17 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Unacked { id, .. } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::WrongPassword | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostNewRun | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::KeyUnlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::Cloak(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
+        }
+    }
+
+    /// A host must retire the previous occupant's pending replies at this point.
+    fn guest_change(&self) -> Option<u8> {
+        match *self {
+            Event::Joined { id, .. } | Event::Left(id) | Event::Restarted { id } => Some(id),
+            _ => None,
         }
     }
 
@@ -1300,11 +1327,18 @@ pub struct Session {
     own_name: String,
     last_names: Option<Instant>,
     events: Vec<Event>,
+    /// Host only, after the last admitted reliable frame until the next drain.
+    guest_changes: Vec<Event>,
+    /// Host only: the [`Event::Unacked`] to go ahead of [`Self::events`] at the next drain. At
+    /// most what the streams held, so an award is not dropped past [`EVENTS_MAX`].
+    unacked: Vec<Event>,
     /// Events dropped past [`EVENTS_MAX`].
     events_dropped: u64,
     /// A guest's reliable stream with the host, and the host's number for it once heard.
     rel: Reliable,
     host_epoch: Option<u16>,
+    /// Local identity, fresh even if a replacement host reuses the same epoch.
+    stream_id: u64,
     /// The host's number for the stream before a Welcome, until the new stream is heard.
     host_epoch_before: Option<u16>,
     /// Bytes sent to and heard from each address (the perf lines), at most
@@ -1397,9 +1431,12 @@ impl Session {
             own_name: String::new(),
             last_names: None,
             events: Vec::new(),
+            guest_changes: Vec::new(),
+            unacked: Vec::new(),
             events_dropped: 0,
             rel: Reliable::new(),
             host_epoch: None,
+            stream_id: 0,
             host_epoch_before: None,
             sent: RefCell::new(HashMap::new()),
             heard: HashMap::new(),
@@ -1622,17 +1659,25 @@ impl Session {
     /// ([`crate::rel::MAX_UNACKED`]): the other side is not acknowledging, and the layer
     /// above sends its whole state again when the stream starts again
     /// ([`Event::RelReset`]).
+    /// Guest vendor traffic also waits for the new stream and any host change
+    /// notice to reach the game, so a queued retry cannot cross host runs.
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&mut self, to: Option<u8>, item: Vec<u8>) -> bool {
         // Filter before numbering items, including targeted relays. Skipping a
         // feature must never leave a hole in another peer's reliable stream.
+        if crate::action::is_terminal_choice(&item) && self.terminal_stream().is_none() {
+            return true;
+        }
         let radio = crate::action::is_audio(&item);
         let spawn = crate::progress::is_spawn(&item);
+        let loan = crate::progress::is_loan(&item);
         if self.is_host() {
             // A guest that did not agree to award numbers gets the reward without one.
             let plain = crate::progress::reward_without_award(&item);
             // One that did not agree to a placed blast's angles gets the blast without them.
             let unturned = crate::repl::blast_without_turn(&item);
+            // One that did not agree to the host's barter settings gets the stock without them.
+            let bare = crate::vendor::stock_without_terms(&item);
             let mut all = true;
             for p in self.peers.iter_mut().filter(|p| to.is_none_or(|t| t == p.id)) {
                 if radio && !p.agreed.as_ref().is_some_and(|a| a.has(features::RADIO_SYNC)) {
@@ -1641,17 +1686,64 @@ impl Session {
                 if spawn && !p.agreed.as_ref().is_some_and(|a| a.has(features::GUEST_PLACE)) {
                     continue;
                 }
+                if loan && !p.agreed.as_ref().is_some_and(|a| a.has(features::QUEST_LOANS)) {
+                    continue;
+                }
                 let numbered = p.agreed.as_ref().is_some_and(|a| a.has(features::REWARD_EARLY));
                 let turned = p.agreed.as_ref().is_some_and(|a| a.has(features::BLAST_TURN));
-                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).unwrap_or(&item);
+                let priced = p.agreed.as_ref().is_some_and(|a| a.has(features::VENDOR_TERMS));
+                let item = plain.as_ref().filter(|_| !numbered).or(unturned.as_ref().filter(|_| !turned)).or(bare.as_ref().filter(|_| !priced)).unwrap_or(&item);
                 all &= p.rel.push(item.clone());
             }
             all
+        } else if item.first() == Some(&crate::repl::kind::VENDOR)
+            && (self.host_epoch_before.is_some()
+                || self.events.iter().any(|e| matches!(e, Event::HostNewRun | Event::HostRestarting)))
+        {
+            // A Welcome can precede the first frame by several ticks. Items
+            // queued in that interval survive the change of epoch.
+            false
         } else if radio && !self.radio_sync() {
             true
         } else {
-            !spawn && self.rel.push(item)
+            !spawn && !loan && self.rel.push(item)
         }
+    }
+
+    fn terminal_stream(&self) -> Option<u64> {
+        (self.host_epoch.is_some() && self.supports_peer(0, features::TERMINAL_CHOICE)).then_some(self.stream_id)
+    }
+
+    // The snapshot and choice share the same lock, agreement and stream capacity.
+    fn send_terminal(&mut self, stream: u64, items: Vec<Vec<u8>>) -> bool {
+        if self.terminal_stream() != Some(stream) {
+            return true;
+        }
+        if items.len() > crate::rel::MAX_UNACKED - self.rel.pending() {
+            return false;
+        }
+        items.into_iter().all(|item| self.send_reliable(None, item))
+    }
+
+    fn send_to_current_guest(&mut self, id: u8, item: Vec<u8>) -> Option<bool> {
+        // A departure or restart may have followed the game's last drain. Discard
+        // the old reply just as send_reliable does for a guest that has left.
+        if !self.is_host() || self.events.iter().chain(&self.guest_changes).any(|e| e.guest_change() == Some(id)) {
+            return Some(true);
+        }
+        // A known token can also start a new run. Only its next state or ping
+        // tells us, even if the game already took the stream reset.
+        if self.peers.iter().any(|p| p.id == id && p.seq_before.is_some()) {
+            return None;
+        }
+        Some(self.send_reliable(Some(id), item))
+    }
+
+    // Progress is one character's. While its slot may hold another run, keep it with the
+    // caller instead of discarding it: the next event drain moves it to that character.
+    fn send_to_same_guest(&mut self, id: u8, item: Vec<u8>) -> bool {
+        let changed = self.events.iter().chain(&self.guest_changes).any(|e| e.guest_change() == Some(id));
+        !changed && self.send_to_current_guest(id, item) == Some(true)
     }
 
     fn radio_sync(&self) -> bool {
@@ -2168,7 +2260,17 @@ impl Session {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
-        std::mem::take(&mut self.events)
+        // A guest lost may come back in another slot, before this one's stream ends. Looked at
+        // here, not when it was lost: the game sends to it until it takes that event.
+        for p in &self.peers {
+            if p.lost && self.events.iter().chain(&self.guest_changes).any(|e| *e == Event::Lost(p.id)) {
+                keep_unacked(&mut self.unacked, p);
+            }
+        }
+        let mut events = std::mem::take(&mut self.unacked);
+        events.append(&mut self.events);
+        events.append(&mut self.guest_changes);
+        events
     }
 
     /// Read every waiting packet, send this game's state when it is due, say Hello while
@@ -2512,14 +2614,52 @@ impl Session {
         }
     }
 
+    // Once full, no new reliable frame can intervene. Keep the last leave,
+    // join, stream reset and restart per slot, then its latest state, look and
+    // connection status. A state must never replace one before a slot change.
+    fn keep_guest_change(&mut self, e: &Event) -> bool {
+        let Some(id) = e.about() else { return false };
+        let status = matches!(e, Event::Lost(_) | Event::Back(_));
+        if e.guest_change().is_none() && !matches!(e, Event::RelReset { .. }) {
+            if !(status || matches!(e, Event::State { .. } | Event::Look { .. })) {
+                return false;
+            }
+            if !self.guest_changes.iter().any(|old| old.about() == Some(id)) {
+                return false;
+            }
+        }
+        self.guest_changes.retain(|old| {
+            if old.about() != Some(id) {
+                return true;
+            }
+            if matches!(e, Event::Left(_)) || (matches!(e, Event::Restarted { .. }) && matches!(old, Event::State { .. })) {
+                return false;
+            }
+            if status {
+                return !matches!(old, Event::Lost(_) | Event::Back(_));
+            }
+            std::mem::discriminant(old) != std::mem::discriminant(e)
+        });
+        true
+    }
+
     /// Note an event for the game (module notes: bounded).
     fn push_event(&mut self, e: Event) {
+        // A Hello, a reset state counter or a ping can reveal a new run. Retire the old
+        // character before the next reliable item, even if the game has not read the event.
+        if let Event::Restarted { id } = &e {
+            self.guard.end_run(*id);
+        }
         // A player that left starts its voice and item-use runs from the start when it comes back.
         if let Event::Left(id) = &e {
             self.voice_in.forget(*id);
             self.item_use_in.forget(*id);
             self.cloak_in.forget(*id);
             self.acts_in.forget(*id);
+        }
+        if self.events.len() >= EVENTS_MAX && self.is_host() && self.keep_guest_change(&e) {
+            self.guest_changes.push(e);
+            return;
         }
         if let Event::State { id, .. } | Event::Look { id, .. } = &e {
             let (id, state) = (*id, matches!(e, Event::State { .. }));
@@ -2714,6 +2854,7 @@ impl Session {
                     // A Hello starts the reliable stream again (the guest may have started
                     // again, or lost what was on the way).
                     p.epoch = p.epoch.wrapping_add(1);
+                    keep_unacked(&mut self.unacked, p);
                     p.rel = Reliable::new();
                     // Its newest hits' ids are kept, so a late copy is not taken twice: a
                     // game started again numbers from a new random start, not likely
@@ -2858,6 +2999,9 @@ impl Session {
                 let id = p.id;
                 for item in p.rel.receive_at(frame, now) {
                     if crate::action::is_audio(&item) && !self.supports(from, features::RADIO_SYNC) {
+                        continue;
+                    }
+                    if crate::action::is_terminal_choice(&item) && !self.supports(from, features::TERMINAL_CHOICE) {
                         continue;
                     }
                     // Each item passes the host's rules for its kind before the game has it.
@@ -3035,6 +3179,9 @@ impl Session {
 
     /// The host drops guest `id`: the others are told, and the game.
     fn drop_peer(&mut self, id: u8) {
+        if let Some(p) = self.peers.iter().find(|p| p.id == id) {
+            keep_unacked(&mut self.unacked, p);
+        }
         self.peers.retain(|p| p.id != id);
         self.guard.drop_guest(id);
         self.relay_bye(id);
@@ -3356,6 +3503,7 @@ impl Session {
                         let before = was.or(self.host_epoch_before);
                         self.host_epoch_before = None;
                         self.host_epoch = Some(epoch);
+                        self.stream_id = new_token();
                         if before.is_some_and(|b| new_host_run(b, epoch)) {
                             self.push_event(Event::HostNewRun);
                         }
@@ -3370,6 +3518,9 @@ impl Session {
                         continue;
                     }
                     if crate::progress::names_award(&item) && !self.supports(from, features::REWARD_EARLY) {
+                        continue;
+                    }
+                    if crate::progress::is_loan(&item) && !self.supports(from, features::QUEST_LOANS) {
                         continue;
                     }
                     self.push_event(Event::Reliable { id: 0, item });
@@ -3668,6 +3819,15 @@ impl Session {
     }
 }
 
+/// Note for the game the awards guest `p` did not acknowledge ([`Event::Unacked`]). An award
+/// sent without its number is left out: the guest could not tell it from one it has.
+fn keep_unacked(out: &mut Vec<Event>, p: &Peer) {
+    let items: Vec<Vec<u8>> = p.rel.unacked().filter(|i| crate::progress::names_award(i)).map(<[u8]>::to_vec).collect();
+    if !items.is_empty() {
+        out.push(Event::Unacked { id: p.id, items });
+    }
+}
+
 /// Whether `a` is a current peer's address: a host's guest, a guest's host.
 fn known_addr(role: &Role, peers: &[Peer], a: SocketAddr) -> bool {
     match role {
@@ -3728,6 +3888,17 @@ impl Link {
 
     pub fn is_host(&self) -> bool {
         self.with(|s| s.is_host())
+    }
+
+    /// A guest's established stream with terminal support. Local to this process.
+    pub fn terminal_stream(&self) -> Option<u64> {
+        self.with(|s| s.terminal_stream())
+    }
+
+    /// Discard a replaced stream's choice, or enqueue the whole request on that stream.
+    #[must_use = "a full stream refuses the request"]
+    pub fn send_terminal(&self, stream: u64, items: Vec<Vec<u8>>) -> bool {
+        self.with(|s| s.send_terminal(stream, items))
     }
 
     /// Hosts publish their timeline. Guests follow only an agreed radio stream.
@@ -3856,6 +4027,21 @@ impl Link {
     #[must_use = "a full stream refuses the item"]
     pub fn send_reliable(&self, to: Option<u8>, item: Vec<u8>) -> bool {
         self.with(|s| s.send_reliable(to, item))
+    }
+
+    /// Check the guest run and enqueue under one lock. As for [`Self::send_reliable`],
+    /// a stale target counts as done and a full stream refuses. Retry `None` after
+    /// the next event drain, when a known token's run may have been identified.
+    #[must_use = "retry an unresolved run and handle a full stream"]
+    pub fn send_to_current_guest(&self, id: u8, item: Vec<u8>) -> Option<bool> {
+        self.with(|s| s.send_to_current_guest(id, item))
+    }
+
+    /// As [`Self::send_to_current_guest`], for progress kept for one character: false, and
+    /// nothing sent, while the slot may have changed hands or the stream is full.
+    #[must_use = "keep what was not sent for its character"]
+    pub fn send_to_same_guest(&self, id: u8, item: Vec<u8>) -> bool {
+        self.with(|s| s.send_to_same_guest(id, item))
     }
 
     /// [`Session::send_codemod_unreliable`].
@@ -5589,6 +5775,26 @@ mod tests {
         assert!(!host.take_events().iter().any(|e| matches!(e, Event::Hit { .. })));
     }
 
+    #[test]
+    fn a_new_run_can_identify_its_character_before_the_game_drains_events() {
+        let (_, mut host, a, now) = host_with_raw_guest();
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        let choice = |character| crate::progress::Progress::JointChoice { character, on: false, sat_out: 0 }.encode();
+        assert_eq!(host.guard.admit_item(1, &choice(81), now), Verdict::Accept);
+        let Role::Guest { token, .. } = &a.role else { panic!() };
+        let hello = |token| encode(&Msg::Hello { token, lobby: 0, proof: a.admission.hello(), name: String::new(), offer: Default::default() });
+        host.handle(&hello(*token), addr(2), now);
+        assert_eq!(checks.character(1), Some(81));
+        host.handle(&hello(*token ^ 0x5555), addr(2), now);
+        assert_eq!(host.guard.admit_item(1, &choice(82), now), Verdict::Accept);
+        assert_eq!(checks.character(1), Some(82));
+        host.drop_peer(1);
+        assert_eq!(checks.character(1), None);
+    }
+
     /// A known token's Hello (the host was silent a while) starts the stream again but is
     /// not a game started again; a new token at the guest's address is.
     #[test]
@@ -6706,6 +6912,96 @@ mod tests {
         assert!(s.events_dropped() > 0);
     }
 
+    #[test]
+    fn a_reply_cannot_cross_a_guest_restart_between_events_and_send() {
+        let (hub, mut host, _a, mut clock) = host_with_raw_guest();
+        host.take_events();
+        let hello = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() };
+        hub.endpoint(addr(2)).send_to(&encode(&hello), addr(1)).unwrap();
+        clock += Duration::from_millis(10);
+        host.tick(clock);
+        assert_eq!(host.send_to_current_guest(1, vec![7]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+        host.push_event(Event::Left(2));
+        host.push_event(Event::Back(1));
+        assert_eq!(host.send_to_current_guest(1, vec![8]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        for _ in 0..EVENTS_MAX {
+            host.push_event(Event::Lost(2));
+        }
+        host.push_event(Event::Restarted { id: 1 });
+        assert_eq!(host.send_to_current_guest(1, vec![9]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1, "a restart in overflow also blocks the reply");
+    }
+
+    #[test]
+    fn a_characters_progress_is_kept_until_its_slot_is_known_to_be_its_own() {
+        let (_hub, mut host, _a, clock) = host_with_raw_guest();
+        host.take_events();
+        assert!(host.send_to_same_guest(1, vec![7]));
+        // The same key, perhaps with another character: its first state or ping tells.
+        let hello = Msg::Hello { token: 1, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() };
+        host.host_take(hello, Some(1), addr(2), clock);
+        host.take_events();
+        assert!(!host.send_to_same_guest(1, vec![8]));
+        host.host_take(Msg::Ping, Some(1), addr(2), clock);
+        assert!(!host.send_to_same_guest(1, vec![8]), "the game has not heard of the new run");
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+        assert!(host.send_to_same_guest(1, vec![9]));
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        host.drop_peer(1);
+        assert!(!host.send_to_same_guest(1, vec![10]), "nobody is there to take it");
+    }
+
+    #[test]
+    fn a_reply_waits_for_a_known_tokens_first_state_or_ping() {
+        let (_hub, mut host, _a, clock) = host_with_raw_guest();
+        host.take_events();
+        let hello = Msg::Hello { token: 1, lobby: 0, proof: secret().hello(), name: "A".into(), offer: Default::default() };
+        host.host_take(hello.clone(), Some(1), addr(2), clock);
+        assert!(host.take_events().contains(&Event::RelReset { id: 1 }));
+        assert_eq!(host.send_to_current_guest(1, vec![7]), None);
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        host.host_take(Msg::State { id: 1, seq: 5000, state: state(1.0) }, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![7]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 1);
+        host.host_take(hello, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![8]), None);
+        host.host_take(Msg::Ping, Some(1), addr(2), clock);
+        assert_eq!(host.send_to_current_guest(1, vec![8]), Some(true));
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        assert!(host.take_events().contains(&Event::Restarted { id: 1 }));
+    }
+
+    #[test]
+    fn a_full_event_queue_keeps_guest_changes_after_the_old_items() {
+        let (_hub, mut host, _a, _) = host_with_raw_guest();
+        host.take_events();
+        host.push_event(Event::Reliable { id: 1, item: vec![7] });
+        host.push_event(Event::State { id: 1, seq: 5000, state: state(1.0) });
+        for _ in 2..EVENTS_MAX {
+            host.push_event(Event::Lost(2));
+        }
+        for _ in 0..10 {
+            host.push_event(Event::Left(1));
+            host.push_event(Event::Joined { id: 1, name: String::new() });
+            host.push_event(Event::RelReset { id: 1 });
+            host.push_event(Event::Restarted { id: 2 });
+            host.push_event(Event::State { id: 1, seq: 1, state: state(2.0) });
+            host.push_event(Event::State { id: 1, seq: 2, state: state(3.0) });
+        }
+        let events = host.take_events();
+        assert!(matches!(events[0], Event::Reliable { id: 1, .. }));
+        assert!(matches!(events[1], Event::State { id: 1, seq: 5000, .. }));
+        assert!(matches!(&events[EVENTS_MAX..], [
+            Event::Left(1), Event::Joined { id: 1, .. }, Event::RelReset { id: 1 },
+            Event::Restarted { id: 2 }, Event::State { id: 1, seq: 2, .. },
+        ]));
+        assert!(host.take_events().is_empty());
+    }
+
     /// The reliable streams: the host's items reach a guest once and in order, the
     /// guest's reach the host, and the traffic is counted.
     #[test]
@@ -6905,6 +7201,50 @@ mod tests {
         assert_ne!(other.id(), Some(id));
     }
 
+    /// The host's barter settings are an optional part of its stock (#10692): a guest
+    /// without them joins all the same and gets the stock an older build sends.
+    #[test]
+    fn an_older_guest_gets_the_vendor_stock_without_the_hosts_terms() {
+        use crate::vendor::{self, BarterTerms, Body, Vendor};
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut new = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "New", 1);
+        let mut old = Session::join_on(Box::new(hub.endpoint(addr(3))), Box::new(secret()), &[addr(1)], 0, "Old", 2);
+        old.offer.without_feature(features::VENDOR_TERMS);
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut new, &mut old], &mut clock, step, |seen| welcomed(&seen[1]) && welcomed(&seen[2]));
+        let stock = |barter| vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Stock { repair: None, barter, caps: 3, last: true, lines: vec![] } });
+        let priced = stock(Some(BarterTerms { no_selling: true, ..Default::default() }));
+        assert!(host.send_reliable(None, priced.clone()));
+        let seen = settle(&mut [&mut host, &mut new, &mut old], &mut clock, step);
+        for (g, want) in [(1, priced), (2, stock(None))] {
+            let got: Vec<_> = seen[g].iter().filter_map(|e| match e {
+                Event::Reliable { id: 0, item } if item.first() == Some(&crate::repl::kind::VENDOR) => Some(item.clone()),
+                _ => None,
+            }).collect();
+            assert_eq!(got, [want], "guest {g}");
+        }
+    }
+
+    #[test]
+    fn vendor_retries_wait_for_the_replacement_stream_and_host_notice() {
+        use crate::vendor::{self, Body, Vendor};
+        let hub = Hub::new();
+        let mut guest = Session::join_on(Box::new(hub.endpoint(addr(2))), Box::new(secret()), &[addr(1)], 0, "A", 1);
+        let order = vendor::pack(&Vendor { merchant: 42, id: 7, body: Body::Open { repair: false } });
+        guest.host_epoch = Some(9);
+        guest.hear_anew();
+        assert!(!guest.send_reliable(None, order.clone()));
+        guest.host_epoch_before = None;
+        guest.host_epoch = Some(5000);
+        guest.push_event(Event::HostNewRun);
+        assert!(!guest.send_reliable(None, order.clone()));
+        assert_eq!(guest.rel.pending(), 0);
+        assert!(guest.take_events().contains(&Event::HostNewRun));
+        assert!(guest.send_reliable(None, order));
+    }
+
     /// The host's game closed and started again (a new session on the same port, with
     /// the same lobby, knowing nobody) while a guest stayed in. The guest says Hello, is
     /// welcomed as the same player, and hears the new host's reliable items, and the new
@@ -6995,16 +7335,26 @@ mod tests {
     #[test]
     fn a_guests_states_tell_a_new_run_with_its_old_token() {
         let (hub, mut host, a, mut clock) = host_with_raw_guest();
+        let checks = crate::progress::HostChecks::default();
+        for (kind, rule) in checks.rules() {
+            host.add_rule(kind, rule);
+        }
+        let choice = crate::progress::Progress::JointChoice { character: 81, on: false, sat_out: 0 }.encode();
         let raw = hub.endpoint(addr(2));
         let Role::Guest { token, .. } = &a.role else { panic!("a guest") };
         let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: a.admission.hello(), name: "A".into(), offer: Default::default() });
         let mut say = |msgs: &[Vec<u8>]| {
+            if checks.character(1).is_none() {
+                assert_eq!(host.guard.admit_item(1, &choice, clock), Verdict::Accept);
+            }
             for m in msgs {
                 raw.send_to(m, addr(1)).unwrap();
             }
             clock += Duration::from_millis(10);
             host.tick(clock);
-            host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count()
+            let restarts = host.take_events().iter().filter(|e| matches!(e, Event::Restarted { id: 1 })).count();
+            assert_eq!(checks.character(1), (restarts == 0).then_some(81));
+            restarts
         };
         let at = |seq| encode(&Msg::State { id: 1, seq, state: state(1.0) });
         assert_eq!(say(&[at(5_000)]), 0);

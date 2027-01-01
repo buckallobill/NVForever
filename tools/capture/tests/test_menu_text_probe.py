@@ -51,14 +51,24 @@ class MenuTextProbeTests(unittest.TestCase):
         self.assertIn(b"::HUDMainMenu::NVFP_Target50", uio["uio/public/nvfprobe.txt"])
         self.assertEqual(mod["menus/message_menu.xml"], b"mod")
         self.assertNotIn(b"lk_hud", mod["NVSE/user_defined_functions/lk_loop.gek"])
+        self.assertNotIn(b"lk_set", mod["NVSE/user_defined_functions/lk_loop.gek"])
+
+    def test_a_script_writes_the_zoom_of_two_texts_before_they_are_read(self):
+        uio = self.files("uio")
+        written = uio["NVSE/user_defined_functions/lk_set.gek"].decode()
+        for name in ("NVFP_Set50", "NVFP_Over50"):
+            self.assertIn(f'SetUIFloat "HUDMainMenu/{name}/zoom" 50', written)
+            self.assertIn((name, "width"), probe.ZOOM_READS)
+        loop = uio["NVSE/user_defined_functions/lk_loop.gek"]
+        self.assertLess(loop.index(b"lk_set.gek"), loop.index(b"lk_zoom.gek"))
 
     def test_every_tile_read_is_in_the_files_and_every_script_called_is_written(self):
         uio = self.files("uio")
         xml = uio["menus/main/hud_main_menu.xml"].decode() + uio["menus/prefabs/nvfprobe/made.xml"].decode()
-        for tile, _ in probe.HUD_READS + probe.ZOOM_READS:
+        for tile, _ in probe.HUD_READS + [r for r in probe.ZOOM_READS if r[0].startswith("NVFP_")]:
             self.assertIn(f'name="{tile}"', xml)
         loop = uio["NVSE/user_defined_functions/lk_loop.gek"].decode()
-        for name in ("lk_hud", "lk_zoom", "lk_box", "lk_show0", "lk_show1", "lk_show2"):
+        for name in ("lk_hud", "lk_zoom", "lk_set", "lk_box", "lk_show0", "lk_show1", "lk_show2"):
             self.assertIn(f'"{name}.gek"', loop)
             self.assertIn(f"NVSE/user_defined_functions/{name}.gek", uio)
         for rel, text in uio.items():

@@ -721,7 +721,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
         // ForceFireWeapon]; nothing without one.
         "forcefireweapon" => {
             if let Some(w) = fnv_game::functions::items::equipped_weapon(g, a) {
-                g.combat_requests.push(fnv_game::combat::CombatRequest::Fire { from: a, weapon: w, muzzle: None, aim: None });
+                let stand = fnv_game::combat::Stand::of(g, a);
+                g.combat_requests.push(fnv_game::combat::CombatRequest::Fire { from: a, weapon: w, stand, muzzle: None, aim: None });
             }
             zero
         }

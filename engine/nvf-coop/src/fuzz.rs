@@ -70,6 +70,9 @@ fn check_item(item: &[u8], guard: &mut Guard, now: Instant) -> Result<(), TestCa
     if let Some(l) = repl::unpack_loose(item) {
         prop_assert_eq!(repl::unpack_loose(&repl::pack_loose(&l)), Some(l));
     }
+    if let Some(v) = crate::vendor::unpack(item) {
+        prop_assert_eq!(crate::vendor::unpack(&crate::vendor::pack(&v)), Some(v));
+    }
     if let Some(l) = crate::loot::unpack_loot(item) {
         prop_assert_eq!(crate::loot::unpack_loot(&crate::loot::pack_loot(&l)), Some(l));
     }

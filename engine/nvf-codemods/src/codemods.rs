@@ -1214,6 +1214,9 @@ impl Session {
             if let Some(bridge) = launch.phase4a_bridge() {
                 bridge.set_draw_clock(0.0);
             }
+            if let Some(bridge) = launch.phase4b_bridge() {
+                bridge.clear_radio_picks();
+            }
             game.expect_code_mods();
             session.index(launch);
             if !launch.plan.order.is_empty()

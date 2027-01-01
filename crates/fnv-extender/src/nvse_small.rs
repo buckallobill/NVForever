@@ -727,7 +727,16 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             // references, and an explicit empty/null form argument does not fall back to
             // implicit `self`; omitted form arguments use `subject` and unwrap to base.
             let f = if args.get(at).is_some() {
-                form(args, at).map(|explicit| g.unclone(explicit))
+                // A quoted form is its Editor ID or hex FormID, as the compiler reads one in a
+                // form's place [hypothesis: ySI reads a quoted form as its Editor ID or hex
+                // FormID; Pip-Boy UI Tweaks relies on it, read in its scripts shipped as plain
+                // text, `NVSE/user_defined_functions/PipBoyUITweaks/MouseDefaultMenu.gek` and
+                // `MouseRecipeMenu.gek`].
+                let quoted = match args.get(at) {
+                    Some(XVal::Str(s)) => g.data.by_edid(s).or_else(|| fnv_game::functions::console::hex_form_id(s)).filter(|&f| f.0 != 0 && g.data.sig(f).is_some()),
+                    _ => None,
+                };
+                form(args, at).or(quoted).map(|explicit| g.unclone(explicit))
             } else {
                 subject.map(|s| {
                     let orig = g.unclone(s);

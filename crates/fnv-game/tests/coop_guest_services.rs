@@ -486,6 +486,45 @@ fn the_data_finds_the_doctors_service_lines_and_the_repair_line() {
 }
 
 #[test]
+fn shared_vendor_checks_the_specific_menu_even_without_service_flags() {
+    let mut f = fixture();
+    // The fixture normally assigns every INFO to this doctor. Force the
+    // store to be found through the links, independently of the speaker shortcut.
+    f.data.infos.get_mut(&FormId(I_STORE)).unwrap().speaker = None;
+    {
+        let mut host = game(&f, false);
+        assert_eq!(host.services(doctor()), 0);
+        assert!(host.guest_barter_vendor(doctor()), "store reached through added topics");
+        assert!(host.guest_repair_vendor(doctor()));
+    }
+    f.data.infos.get_mut(&FormId(I_REPAIR)).unwrap().end = None;
+    {
+        let mut host = game(&f, false);
+        assert!(host.guest_can_talk(doctor()));
+        assert!(host.guest_barter_vendor(doctor()));
+        assert!(!host.guest_repair_vendor(doctor()));
+    }
+    f.data.infos.get_mut(&FormId(I_GUNS)).unwrap().add_topics.clear();
+    assert!(!game(&f, false).guest_barter_vendor(doctor()), "no path to the unassigned shop");
+    f.data.infos.get_mut(&FormId(I_GUNS)).unwrap().add_topics.push(FormId(T_STORE));
+    f.data.infos.get_mut(&FormId(I_STORE)).unwrap().end = None;
+    let mut host = game(&f, false);
+    assert!(host.guest_can_talk(doctor()));
+    assert!(!host.guest_barter_vendor(doctor()));
+    assert!(!host.guest_repair_vendor(doctor()));
+}
+
+#[test]
+fn shared_vendor_fixed_speaker_does_not_need_the_hosts_learned_topics() {
+    let mut f = fixture();
+    f.data.infos.get_mut(&FormId(I_HELLO)).unwrap().choices = vec![FormId(T_HEAL)];
+    f.data.infos.get_mut(&FormId(I_STORE)).unwrap().speaker = Some(FormId(DOCTOR));
+    let mut host = game(&f, false);
+    assert!(host.guest_barter_vendor(doctor()));
+    assert!(host.guest_repair_vendor(doctor()), "the repair line is the speaker's own too");
+}
+
+#[test]
 fn a_guest_is_offered_the_doctors_services_and_repair_and_no_quest_topic() {
     let f = fixture();
     // The host is offered all of it.
@@ -821,22 +860,20 @@ fn party_pick(g: &mut Game, info: u32) {
 
 /// Party mode no longer leaves a doctor's services out of the host's list (#9275): they are
 /// offered, and the host refuses to run one itself (it would heal the host and run the
-/// doctor's procedure on the host's player). The repair menu is still the host's screen's.
+/// doctor's procedure on the host's player). The same goes for a repair.
 #[test]
 fn party_mode_offers_a_guest_the_doctors_services_and_the_host_never_runs_them() {
     let f = fixture();
     let (mut host, stand_in) = party_host(&f);
-    for i in [I_HEAL, I_RADS, I_PAY_HEAL, I_IMPLANT] {
+    for i in [I_HEAL, I_RADS, I_PAY_HEAL, I_IMPLANT, I_REPAIR] {
         assert!(!host.party_host_only().contains(&FormId(i)), "0x{i:X} is offered in Party mode");
     }
-    assert!(host.party_host_only().contains(&FormId(I_REPAIR)), "the repair menu would open on the host's screen");
     let carried = [(FormId(CASH), 500)].into_iter().collect();
     let r = host.party_open(1, Some(stand_in), &carried, doctor());
     let offered = infos(&r);
-    for i in [I_HEAL, I_RADS, I_IMPLANT, I_BUY_IMPLANT, I_WOUNDED] {
+    for i in [I_HEAL, I_RADS, I_IMPLANT, I_BUY_IMPLANT, I_WOUNDED, I_REPAIR] {
         assert!(offered.contains(&i), "0x{i:X} in {offered:X?}");
     }
-    assert!(!offered.contains(&I_REPAIR), "{offered:X?}");
     let host_caps = caps(&mut host);
     let at = offered.iter().position(|i| *i == I_IMPLANT).unwrap();
     let r = host.party_pick(1, Some(stand_in), &carried, at, FormId(I_IMPLANT));

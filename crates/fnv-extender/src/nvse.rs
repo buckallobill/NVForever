@@ -706,6 +706,13 @@ const OWN_NAMES: [&str; 12] = [
 /// The extender functions Code Mods may call by name (lower case), on `subject`: the
 /// Pip-Boy toggle, and the families of `Game::invoke_gameplay_extender`.
 pub(crate) fn gameplay_call(g: &mut Game, name: &str, subject: Option<FormId>, args: &[XVal]) -> Option<Result<XVal, String>> {
+    // Only the two weapon record getters, with an explicit form or a calling reference.
+    if matches!(name, "getattackdamage" | "getweaponnumprojectiles") {
+        if !(matches!(args, [XVal::Ref(_)]) || args.is_empty() && subject.is_some()) {
+            return Some(Err(format!("{name} needs a weapon form")));
+        }
+        return call(g, &RunCtx::default(), name, subject, args);
+    }
     if name == "togglepipboy" {
         return crate::nvse_jg7::call(g, &RunCtx::default(), name, subject, args);
     }

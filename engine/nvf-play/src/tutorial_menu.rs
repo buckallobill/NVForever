@@ -218,7 +218,7 @@ pub(crate) fn pages_with(g: &fnv_game::Game<'_>, text: fn(&str) -> String, keys:
         .iter()
         .map(|&m| {
             let def = g.data.messages.get(&m);
-            let body = text(def.and_then(|d| d.text.as_deref()).unwrap_or_default());
+            let body = text(g.message_text(m).as_deref().unwrap_or_default());
             Page {
                 message: m,
                 title: def.and_then(|d| d.title.clone()).unwrap_or_default(),
@@ -935,5 +935,8 @@ mod tests {
         // Block names its first key (the defaults: Left Alt, Right Mouse), as the lockpick
         // help does. Without bindings (none loaded yet) the text is as it was.
         assert!(pages_of(&g, None)[0].text.contains("&-sUActnUse;"));
+        // The text a script gave the message (SetFormDescription) is the page's.
+        g.field_overrides.insert((page, "DESC/".into()), fnv_script::vm::XVal::Str("nvf set".into()));
+        assert_eq!(pages_of(&g, None)[0].text, "nvf set");
     }
 }

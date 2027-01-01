@@ -66,6 +66,9 @@ pub struct HandOut {
 pub struct CoopStory {
     /// What the host's quests handed out and this guest took, in order.
     pub hand_outs: Vec<HandOut>,
+    /// Direct grants in a shared terminal stage. Their inventory changes
+    /// are already in `items`, with the exact condition needed for undo.
+    pub terminal_grants: Vec<(HandOut, Extra)>,
     /// Items by base form and extra data (not equipped), net count added (taken: < 0).
     pub items: Vec<(FormId, Extra, i32)>,
     /// Perks changed, with the rank the player had before the first change.
@@ -137,6 +140,31 @@ impl CoopStory {
         self.hand_outs.push(h);
     }
 
+    /// `n` of `item` went back while the guest is still here (`crate::coop_loans`): the
+    /// newest hand-outs of it are not to be undone again.
+    pub fn returned(&mut self, item: FormId, mut n: i32) {
+        for h in self.hand_outs.iter_mut().rev().filter(|h| h.kind == HandOutKind::Item && h.item == item) {
+            let c = h.count.min(n);
+            h.count -= c;
+            n -= c;
+        }
+        self.hand_outs.retain(|h| h.kind != HandOutKind::Item || h.count > 0);
+        // A gift matched to a local terminal grant is in the net change
+        // instead. Retire only the positive change, never create a refund.
+        if n > 0 {
+            for (h, extra) in self.terminal_grants.iter_mut().rev().filter(|(h, _)| h.item == item) {
+                if let Some((_, _, net)) = self.items.iter_mut().find(|(i, e, _)| *i == item && *e == *extra) {
+                    let c = n.min(h.count).min((*net).max(0));
+                    *net -= c;
+                    h.count -= c;
+                    n -= c;
+                }
+            }
+            self.terminal_grants.retain(|(h, _)| h.count > 0);
+            self.items.retain(|g| g.2 != 0);
+        }
+    }
+
     /// This record with the hand-outs `earned` returns true for left out (they stay in
     /// the character), and the items among the rest turned into given items, so
     /// [`CoopStory::undo_on`] takes those back like the story's own. Notes and cards stay
@@ -144,6 +172,17 @@ impl CoopStory {
     pub fn with_hand_outs_settled(&self, earned: impl Fn(&HandOut) -> bool) -> CoopStory {
         let mut s = self.clone();
         s.hand_outs.clear();
+        // A local AddItem can cover some or all of the host's Gift.
+        // Keep only the claimed part of a positive net change. Never create a refund.
+        for (h, extra) in std::mem::take(&mut s.terminal_grants) {
+            if !earned(&h) {
+                continue;
+            }
+            if let Some((_, _, n)) = s.items.iter_mut().find(|(i, e, _)| *i == h.item && *e == extra) {
+                *n -= h.count.min((*n).max(0));
+            }
+        }
+        s.items.retain(|g| g.2 != 0);
         for h in &self.hand_outs {
             if earned(h) {
                 continue;
@@ -243,6 +282,8 @@ impl CoopStory {
                     // Given: take it back, those units first, then any of the item.
                     let took: i32 = inv.take_like(item, n, extra).iter().map(|g| g.1).sum();
                     if took > 0 {
+                        // Not lent any more either (`crate::coop_loans`).
+                        crate::coop_loans::settle(&mut s.player.coop_loans.lent, crate::coop_loans::Loan { item, count: took, quest: None }, true);
                         undone.took(item, took);
                         done.push(format!("{took} x {item} given by the story taken back"));
                     }

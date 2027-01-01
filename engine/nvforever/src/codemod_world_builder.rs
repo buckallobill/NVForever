@@ -20,6 +20,7 @@ use nvf_codemods::codemod_p2a::{decode_asset_bytes, Phase2aBridge, MAX_MOD_ASSET
 use nvf_codemods::codemod_p3b::{
     EnvironmentKind, NavmeshPatchOp, Phase3bBridge, INTERIOR_SHELL_COLLIDER_FORM_ID,
 };
+use nvf_codemods::codemod_p4b::Phase4bBridge;
 use nvf_play::phys::PhysState;
 use nvf_play::player::Player;
 use nvf_play::script::ScriptState;
@@ -147,6 +148,7 @@ fn track_exterior_position(
 
 fn drive_world_builder_travels_and_events(
     p3b: Option<Res<Phase3bBridge>>,
+    p4b: Option<Res<Phase4bBridge>>,
     mut travel_out: MessageWriter<Travel>,
     mut script: Option<ResMut<ScriptState>>,
     mut sim: Option<ResMut<SimState>>,
@@ -154,6 +156,13 @@ fn drive_world_builder_travels_and_events(
     let Some(p3b) = p3b else { return };
 
     let travels = p3b.drain_ready_travels();
+    // The pre-physics Travel reader has already run. Invalidate picks before
+    // portal callbacks here and the audio callbacks in PostUpdate.
+    if !travels.is_empty() {
+        if let Some(bridge) = p4b {
+            bridge.clear_radio_picks();
+        }
+    }
     let mut events = p3b.drain_events();
     for pending in travels {
         travel_out.write(pending.travel);
@@ -1583,20 +1592,8 @@ mod tests {
     };
     use nvf_codemods::codemod_p3b::EnvironmentSpec;
 
-    #[test]
-    fn zero_esp_environment_policy_and_sky_indoors_distinguish_exterior_sheltered_and_interior() {
-        let bridge = Phase3bBridge::new();
-        let owner = OwnerScope::new(
-            SessionEpoch(1),
-            "mod.env",
-            InstanceGeneration(1),
-            TierKind::Gameplay,
-        );
-        let tok_int = HandleToken::new(1).unwrap();
-        let tok_ext = HandleToken::new(2).unwrap();
-        let tok_shelt = HandleToken::new(3).unwrap();
-
-        let make_cell = |key: &str| InteriorCellSpec {
+    fn make_cell(key: &str) -> InteriorCellSpec {
+        InteriorCellSpec {
             cell_key: key.into(),
             name: key.into(),
             bounds_min: [-512.0, -512.0, -64.0],
@@ -1610,7 +1607,108 @@ mod tests {
             default_spawn: SpawnPoint { pos: [0.0, 0.0, 10.0], yaw: 0.0 },
             shell_asset: None,
             allow_fast_travel: false,
+        }
+    }
+
+    #[test]
+    fn late_world_builder_travel_clears_radio_picks_before_post_update() {
+        use nvf_codemods::codemod_p4b::CodemodPhase4bPlugin;
+        use nvf_codemods::codemods::host_api::phase4b::{
+            Phase4bCommand, Phase4bHost, RadioStationSpec, RadioTrack,
         };
+
+        #[derive(Resource, Default)]
+        struct Reads(Vec<(usize, bool)>);
+
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "mod.travel",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let station = HandleToken::new(1).unwrap();
+        let radio = Phase4bBridge::new();
+        radio
+            .execute(Phase4bCommand::RegisterRadioStation {
+                owner: owner.clone(),
+                token: station,
+                spec: RadioStationSpec {
+                    key: "test".into(),
+                    name: "Test".into(),
+                    transmitter: None,
+                    tracks: vec![RadioTrack {
+                        id: "one".into(),
+                        asset: "assets/one.ogg".into(),
+                        title: "One".into(),
+                        artist: None,
+                        duration_secs: Some(60.0),
+                    }],
+                    shuffle: false,
+                    loop_playlist: true,
+                    initial_enabled: true,
+                },
+            })
+            .unwrap();
+        let world = Phase3bBridge::new();
+        let reader = owner.clone();
+        let mut app = App::new();
+        app.insert_resource(world.clone())
+            .insert_resource(radio.clone())
+            .init_resource::<Time>()
+            .init_resource::<Reads>()
+            .add_message::<Travel>()
+            .add_plugins(CodemodPhase4bPlugin)
+            .configure_sets(Update, (PlaySet::Physics, PlaySet::Scripts).chain())
+            .add_systems(
+                Update,
+                drive_world_builder_travels_and_events.after(PlaySet::Scripts),
+            )
+            .add_systems(
+                PostUpdate,
+                move |mut travels: MessageReader<Travel>,
+                      radio: Res<Phase4bBridge>,
+                      mut reads: ResMut<Reads>| {
+                    let count = travels.read().count();
+                    reads.0.push((count, radio.take_tune(&reader, station)));
+                },
+            );
+
+        radio.restore_tune(&owner, station);
+        app.update();
+        world.apply_actions(&[
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::DefineInteriorCell {
+                    token: HandleToken::new(2).unwrap(),
+                    spec: make_cell("destination"),
+                },
+            },
+            Phase3bAction::Command {
+                owner: owner.clone(),
+                command: Phase3bCommand::TeleportToInterior {
+                    cell_key: "destination".into(),
+                    pos: None,
+                    yaw: None,
+                },
+            },
+        ]);
+        radio.restore_tune(&owner, station);
+        app.update();
+        assert_eq!(app.world().resource::<Reads>().0, [(0, true), (1, false)]);
+    }
+
+    #[test]
+    fn zero_esp_environment_policy_and_sky_indoors_distinguish_exterior_sheltered_and_interior() {
+        let bridge = Phase3bBridge::new();
+        let owner = OwnerScope::new(
+            SessionEpoch(1),
+            "mod.env",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let tok_int = HandleToken::new(1).unwrap();
+        let tok_ext = HandleToken::new(2).unwrap();
+        let tok_shelt = HandleToken::new(3).unwrap();
         bridge.apply_actions(&[
             Phase3bAction::Command {
                 owner: owner.clone(),

@@ -74,9 +74,10 @@ name = "launcher-look"
 always = true
 why = "#6949: the launcher's styles and button pictures. No scenario starts the launcher, so none tests these files: the launcher's own tests do. A change selects the crate's baseline, as it would without this rule."
 paths = [
+  "crates/nvf-launcher/src/motion.rs",
   "crates/nvf-launcher/src/app/parts.rs", "crates/nvf-launcher/src/app/styles.rs", "crates/nvf-launcher/src/blend.rs",
-  "crates/nvf-launcher/src/button_look.rs", "crates/nvf-launcher/src/skin.rs", "crates/nvf-launcher/src/skin_geometry.rs",
-  "crates/nvf-launcher/src/skin_paint.rs",
+  "crates/nvf-launcher/src/button_look.rs", "crates/nvf-launcher/src/skin.rs", "crates/nvf-launcher/src/skin_anim.rs",
+  "crates/nvf-launcher/src/skin_geometry.rs", "crates/nvf-launcher/src/skin_paint.rs",
 ]
 scenarios = ["settings-launcher-menu"]
 

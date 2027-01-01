@@ -64,7 +64,7 @@ struct Body {
 
 /// Rounded, so that a save is not filled with digits nobody sees: to 1/128 of a unit, and a
 /// rotation to 1/65536.
-fn packed(i: &Iso) -> [f32; 7] {
+pub(crate) fn packed(i: &Iso) -> [f32; 7] {
     let r = &i.rotation;
     let q = Quat::from_mat3(&Mat3::from_cols_array(r).transpose()).normalize();
     let t = i.translation.map(|v| (v * 128.0).round() / 128.0);
@@ -72,7 +72,7 @@ fn packed(i: &Iso) -> [f32; 7] {
     [t[0], t[1], t[2], x, y, z, w]
 }
 
-fn unpacked(p: &[f32; 7]) -> Option<Iso> {
+pub(crate) fn unpacked(p: &[f32; 7]) -> Option<Iso> {
     let q = Quat::from_xyzw(p[3], p[4], p[5], p[6]);
     let ok = p.iter().all(|v| v.is_finite()) && q.length() > 0.5;
     ok.then(|| Iso { translation: [p[0], p[1], p[2]], rotation: Mat3::from_quat(q.normalize()).transpose().to_cols_array() })

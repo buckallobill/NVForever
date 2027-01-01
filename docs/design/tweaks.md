@@ -224,7 +224,7 @@ saves load, and the frame's sync sets them from the settings again.
 | Grabbing Is Stealing (+ Min Value, 0–500 caps) | `bGrabbingItemsIsCrime` (`fMinValue`) | `grab::grab` (`Game::grab_triggers_theft`, `Game::player_stole`) |
 | Merchants Keep to Their Lists | `bBarterCheckActorBuySellFlags` | `MenuModel::refresh_trade` (`vendor_lists_both`) |
 | Name the Key | `bLockNeedsKeyShowName` | `lockpick::open` refusal line |
-| No Skill Tags | `bNoSkillTags` | `dialogue` topic tags |
+| Skill Check Tags (Skill and number, Skill only, Hidden; a switch, No Skill Tags, until 2026-12-31) | `bNoSkillTags` (1: Hidden; Skill only is NVForever's own) | `dialogue::choice_check`: "[Speech 35/50]", "[Speech]" or no tag. With Skill only and Hidden a check the player falls short of keeps the plain frame, as the red one would give the result away [design]. The words of a choice stay the data's in every state. The INI key stays `tweak-no-skill-tags`; its older 1 and 0 load as Hidden and Skill and number. A co-op listener sees the tag and frame the speaker's game shows |
 | No NPC Addiction | `bPreventNPCAddiction` | `Game` aid addiction chance |
 | Pickpocket the Fleeing | `bPickpocketFleeingActors` | `Game::pickpocket_refusal` |
 | Full Reload Swaps Ammo | `bReloadingWithFullClipSwitchesAmmoType` | `combat::fire` |
@@ -305,7 +305,10 @@ saves load, and the frame's sync sets them from the settings again.
 
 The plugin's hotkeys are controls on the Controls page, not rows of the Tweaks tab:
 eight new `Control`s after Lower Weapon (`bindings::TWEAK_CONTROLS` on), none bound
-unless the player binds them, so nothing changes until then.
+unless the player binds them, so nothing changes until then. A key that switches what a row
+of the settings page also sets (Show/Hide Sneak Label: No Sneak Label; True Iron Sights) does
+so for the run: `NVForever.ini` keeps the row as the page left it
+(`settings::keep_saved`) [design].
 
 | Control | INI key | Where |
 |---|---|---|
@@ -481,7 +484,7 @@ unless the player binds them, so nothing changes until then.
 | Ammo Label Under the Count | `bMoveAmmoTypeLabel` | `hud::texts` puts the label right-aligned `AMMO_LABEL_DROP` below the count, inside the panel |
 | Companion Compass Colour | `bCompanionPipColorChange` | `compass::Mark::Companion` for teammates, drawn in `tweaks::COMPANION_COLOURS` (a choice of ours in place of the tweak's RGB value) |
 | Facial Hair for Women | `bRaceMenuAllowFemaleFacialHair` | `creator::model::Model::female_beards` (set by `creator::sync`) keeps the facial hair row and its shading for a woman; a change of sex to female still clears the beard |
-| Show Use Password | `bShowUsePasswordOnTerminalsWithNote` | `fnv_game::terminal::opens_by_password` gives `Action::UsePassword` ("Locked (Use Password)", our words) until the terminal has been opened (`Terminals::opened`, this session only) |
+| Show Use Password | `bShowUsePasswordOnTerminalsWithNote` | `fnv_game::terminal::opens_by_password` gives `Action::UsePassword` (the prompt says "Activate" and under the name "[Locked - Use Password]", our words) until the terminal has been opened (`Terminals::opened`, this session only) |
 | Lockpicking With the Movement Keys | `bLockPickMenuKeyboardMovement` | `lockpick::keys` moves the pin with the strafe keys (Shift twice as fast, Ctrl half: ours); `torque_held` takes Forward, Back and Jump |
 | Store All | `bContainerMenuStoreAllHotkey` | `menu::model::Command::StoreAll`, sent for Shift with Take All while `MenuModel::store_all`; the player's listed rows go in, worn and quest items stay |
 | Map Recentre Key | `bMapRecenterHotkey` | `pipboy::data::take_input`: C (our key) clears the dragged map's centre, which falls back on the player; at once, no easing |
@@ -790,7 +793,7 @@ may override NVForever tweak settings and load-order GMSTs at startup beneath
 | `bNoLockEncounterZoneLevels` | done |  |  | No Encounter Zone Level Lock: encounter zones recompute their level from the player's current level instead of freezing on first visit (`fnv_sim::zones`, `fnv_game::zones`, `GetZoneLevel`; [documented: lStewieAl's Tweaks 10.05 (`https://www.nexusmods.com/newvegas/mods/66347`) `nvse_stewie_tweaks.ini` `[Tweaks]`: `; don't freeze the level of encounter zones when they are first visited` / `bNoLockEncounterZoneLevels = 0`; no DLL or source consulted]; [design: respects zone `min_level` and `Match PC Below Minimum Level` including session overrides, while already-fixed references keep their fixed levels until cell reset]) |
 | `bNoLockFailedTerminals` | done |  |  | No Terminal Lockout |
 | `bNoPlayerStaggerAnims` | done |  |  | No Player Stagger |
-| `bNoSkillTags` | done |  | 6 | No Skill Tags (the outline, percent and XP options not built) |
+| `bNoSkillTags` | done |  | 6 | Skill Check Tags: Hidden (the percent and XP options not built; the frame is never red with it, no option of its own) |
 | `bNPCsDetectMineExplosions` | done |  |  | Mine Blasts Are Heard |
 | `bNPCsDropLiveGrenades` | done |  |  | NPCs Drop Live Grenades: an NPC that dies holding a grenade (the only ones that throw, `npc_grenades`) lets one fall live from its hand, a throw at 5 % of its speed downwards, in place of the dead weapon dropped |
 | `bNPCsEarnAmmoCasings` | done |  |  | NPCs Keep Spent Cases (the ammo's own chance, no perks) |

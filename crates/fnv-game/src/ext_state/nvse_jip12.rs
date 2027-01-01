@@ -93,6 +93,17 @@ pub struct QuantityAsk {
     pub initial: i32,
 }
 
+/// The sky's climate in an interior where a script asked for another one, until the player
+/// changes cell (`Game::player_entered`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RoomClimate {
+    pub cell: FormId,
+    /// The one the player came in with.
+    pub held: Option<FormId>,
+    /// SetCurrentClimate's, set in here.
+    pub set: Option<FormId>,
+}
+
 /// What this batch keeps; all of it for the session [hypothesis: the pages say nothing
 /// of saving, but the climate the page's ForceClimate locks is also lost to a load].
 #[derive(Debug, Default)]
@@ -101,6 +112,8 @@ pub struct Jip12State {
     pub forced_climate: Option<FormId>,
     /// SetCurrentClimate's climate, and the worldspace it was set in.
     pub set_climate: Option<(FormId, FormId)>,
+    /// What ForceClimate and SetCurrentClimate left alone or changed in this interior.
+    pub room: Option<RoomClimate>,
     /// Incremented by `RefreshCurrentClimate` so the outdoor sky consumer rebuilds the
     /// active climate even when its FormID has not changed.
     pub climate_refresh_gen: u64,

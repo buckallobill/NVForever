@@ -1,11 +1,13 @@
 //! Label the nearest available seat or trunk. The mod handles the key press.
 
 use bevy::prelude::*;
-use crate::codemod_hooks::SeatRoleView as SeatRole;
 use fnv_util::words::{tr, trf};
 
 use crate::activate::{Target, Targeted, outcome::Action, pick::Source};
-use crate::codemod_hooks::{CodemodVehicleHooks, VehicleSeatSnapshotView as VehicleSeatSnapshot};
+use crate::codemod_hooks::{
+    CodemodVehicleHooks, SeatRoleView as SeatRole, VehicleSeatSnapshotView as VehicleSeatSnapshot,
+    VehicleUsePromptView as VehicleUsePrompt,
+};
 use crate::furniture::PlayerSeat;
 use crate::player::Player;
 
@@ -59,6 +61,9 @@ fn chassis_distance(v: &VehicleSeatSnapshot, p: Vec3) -> f32 {
 /// The use E takes on `v` for a player standing at `player`, and the chassis distance;
 /// `None` when it is out of range or has no free seat and no trunk.
 fn choose_use(v: &VehicleSeatSnapshot, player: Vec3) -> Option<(VehicleUse, f32)> {
+    if v.use_prompt == VehicleUsePrompt::None {
+        return None;
+    }
     let p = local_point(v, player);
     let d = chassis_distance(v, p);
     if !d.is_finite() || d > USE_RANGE {
@@ -109,7 +114,10 @@ fn prompt_for(v: &VehicleSeatSnapshot, u: VehicleUse, distance: f32) -> Targeted
     Targeted {
         form_id: u32::default(),
         name,
-        action: Action::Custom(u.verb().into()),
+        action: Action::Custom(match &v.use_prompt {
+            VehicleUsePrompt::Label(label) => label.clone(),
+            _ => u.verb().into(),
+        }),
         distance,
         source: Source::Mod,
         crime: false,
@@ -179,6 +187,7 @@ mod tests {
             occupant: None,
         };
         VehicleSeatSnapshot {
+            use_prompt: VehicleUsePrompt::Default,
             name: "Test Car".into(),
             pos: [1000.0, 2000.0, 0.0],
             rot: Quat::IDENTITY.to_array(),
@@ -190,6 +199,20 @@ mod tests {
                 seat(SeatRole::Passenger, -30.0, -36.0),
             ],
         }
+    }
+
+    #[test]
+    fn custom_prompt_can_be_hidden_and_reset() {
+        let mut v = car();
+        let feet = Vec3::from_array(v.pos);
+        let (u, d) = choose_use(&v, feet).unwrap();
+        let original = prompt_for(&v, u, d).action;
+        v.use_prompt = VehicleUsePrompt::Label("Board".into());
+        assert_eq!(prompt_for(&v, u, d).action, Action::Custom("Board".into()));
+        v.use_prompt = VehicleUsePrompt::None;
+        assert!(choose_use(&v, feet).is_none());
+        v.use_prompt = VehicleUsePrompt::Default;
+        assert_eq!(prompt_for(&v, u, d).action, original);
     }
 
     #[test]

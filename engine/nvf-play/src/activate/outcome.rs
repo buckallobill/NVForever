@@ -45,6 +45,8 @@ pub enum Action {
     Drink,
     /// A bed (FURN marker flag Sleep): the player sleeps in it.
     Sleep,
+    /// Furniture to sit on (FURN marker flag Sit).
+    Sit,
     /// A placed explosive (PGRE).
     Disarm,
     /// A creature with nothing to say, not hostile to the player. The prompt shows only
@@ -128,20 +130,24 @@ impl Action {
             Action::Unlock => tr("Unlock (key)").into(),
             Action::Locked { level } => format!("{} ({})", verb("sLocked", "Locked"), lock_text(*level)),
             // Our words for the tweak's prompt.
-            Action::UsePassword => tr("Locked (Use Password)").into(),
+            Action::UsePassword => format!("{} ({})", verb("sLocked", "Locked"), tr("Use Password")),
             Action::Talk => verb("sTargetTypeTalk", "Talk").into(),
             // [hypothesis: the original's word for picking a pocket]
             Action::Steal => verb("sSteal", "Steal").into(),
             Action::Search => verb("sSearch", "Search").into(),
             Action::Activate => verb("sTargetTypeActivate", "Activate").into(),
-            // [hypothesis, hacking.md §8: the original's word for a terminal]
-            Action::Access => tr("Access").into(),
+            // [observed: over a terminal still to hack, docs/spec-notes/screen-strings-observed.md,
+            // `screens3` q_terminal; hypothesis: an open one says the same]
+            Action::Access => verb("sTargetTypeActivate", "Activate").into(),
             // [hypothesis: the original's word; activators.md §9]
             Action::Drink => verb("sTargetTypeDrink", "Drink").into(),
             // [observed: "E) Sleep" over "Bed", captures `o50g_bed_prompt_9607` and
             // `o50m_bed_prompt_9607`, 2026-12-23, docs/spec-notes/crime-karma.md §3.8]. No
             // setting naming it is known.
             Action::Sleep => tr("Sleep").into(),
+            // [observed: "E) Sit" over a stool, screen-strings-observed.md, `screens3` q_stool].
+            // No setting naming it is known.
+            Action::Sit => tr("Sit").into(),
             Action::Disarm => tr("Disarm").into(),
             Action::Name | Action::Hostile => String::new(),
             // [hypothesis: the flag's name, cells-refs.md §2]
@@ -172,8 +178,27 @@ pub fn prompt(name: &str, action: &Action) -> (String, String) {
         Action::Travel { to: Some(to) } => (verb("sTargetTypeOpenDoor", "Open").into(), to.clone()),
         // [design: "E) Revive <name> (Stimpak)"]
         Action::Revive { with: Some(with) } => (action.label(), format!("{name} ({with})")),
+        // A locked thing keeps the word it has unlocked; the lock stands on a line of its
+        // own ([`lock_line`]) [observed: a safe, a door and a terminal,
+        // docs/spec-notes/screen-strings-observed.md, `screens3`]. A terminal still to hack
+        // is `Locked` too: `crate::reticle::Prompt::of` gives it its word.
+        Action::Locked { .. } => (Action::Open.label(), name.to_string()),
+        Action::UsePassword => (Action::Access.label(), name.to_string()),
         _ => (action.label(), name.to_string()),
     }
+}
+
+/// The line under a locked thing's name: "[Locked - Average]", or "[Requires Key]" for a
+/// lock no pick opens [observed: docs/spec-notes/screen-strings-observed.md, `screens3`].
+pub fn lock_line(action: &Action) -> Option<String> {
+    let how = match action {
+        Action::Locked { level: KEY_ONLY_LEVEL } => return Some(format!("[{}]", lock_text(KEY_ONLY_LEVEL))),
+        Action::Locked { level } => lock_text(*level),
+        // The tweak's own words.
+        Action::UsePassword => tr("Use Password").into(),
+        _ => return None,
+    };
+    Some(format!("[{} - {how}]", verb("sLocked", "Locked")))
 }
 
 /// Where a door's destination cell is, from the world index.
@@ -466,7 +491,14 @@ mod tests {
         assert_eq!(prompt("Stimlet", &Action::Take { count: 1 }), p("Take", "Stimlet"));
         assert_eq!(prompt("Door", &Action::Travel { to: Some("Dustyhollow".into()) }), p("Open", "Dustyhollow"));
         assert_eq!(prompt("Door", &Action::Travel { to: None }), p("Open", "Door"));
-        assert_eq!(prompt("Safe", &Action::Locked { level: 50 }), p("Locked (Average)", "Safe"));
+        assert_eq!(prompt("Safe", &Action::Locked { level: 50 }), p("Open", "Safe"));
+        assert_eq!(prompt("Stool", &Action::Sit), p("Sit", "Stool"));
+        assert_eq!(prompt("Terminal", &Action::Access), p("Activate", "Terminal"));
+        assert_eq!(prompt("Terminal", &Action::UsePassword), p("Activate", "Terminal"));
+        assert_eq!(lock_line(&Action::Locked { level: 50 }).as_deref(), Some("[Locked - Average]"));
+        assert_eq!(lock_line(&Action::Locked { level: 255 }).as_deref(), Some("[Requires Key]"));
+        assert_eq!(lock_line(&Action::UsePassword).as_deref(), Some("[Locked - Use Password]"));
+        assert_eq!(lock_line(&Action::Open), None);
         assert_eq!(Action::Locked { level: 255 }.label(), "Locked (Requires Key)");
         // A terminal still to hack reads as a lock of its difficulty's name.
         assert_eq!(Action::Locked { level: terminal_lock_level(1) }.label(), "Locked (Easy)");

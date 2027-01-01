@@ -27,7 +27,6 @@ them.
 | `recoil_base_deg`, `recoil_per_damage_deg`, `recoil_auto_mult` | 0.6°, 0.04°/damage, × 0.5 for automatics | view kick up per shot, with Camera Recoil on (off by default) |
 | `recoil_jitter`, `recoil_side_share`, `recoil_lean_flip` | ±25 %, up to 0.4 × the kick up, 30 % per shot | the climb's random pattern |
 | `melee_window`, `melee_rays`, `melee_arc_deg` | 0.1 s, 5, 35° | melee swing |
-| `explosion_edge` | 0.25 | blast damage at the edge of the radius |
 | `default_bounce` | 0.3 | lobbers whose PROJ has no bounce value |
 | `auto_reload`, `fallback_reload` | true, 2 s | empty-trigger reload; reload without a clip length |
 | `stagger_cooldown` | 3 s | after a hit reaction ends, how long hits on a crippled part start no other (§12) |
@@ -114,13 +113,14 @@ For one projectile (or one swing) that hits [documented unless marked]:
      defender's DT perk hooks. A weapon with "Ignores Normal Weapon Resistance" skips
      DT and DR [design: the page says the flag did not work in the original].
    - DR (after ammo DR Mod effects, capped at `fMaxArmorRating`) takes its percentage
-     of what DT leaves, for every damage type; a weapon's own resistance (§ the damage
-     type, weapon-data-fields.md §3) cuts it as well.
+     first and DT comes off what it leaves, for every damage type; a weapon's own
+     resistance (§ the damage type, weapon-data-fields.md §3) cuts it as well.
    - The hit never deals less than `dt_floor` of its damage and critical bonus before
      the ammunition's Damage Mod, whatever DT and DR took.
    - The body part's multiplier comes last, on what armour let through.
-   - These four in this order are the original's [observed 2026-11-21:
-     damage-armour.md §1, §2 and §4].
+   - DR, DT, the floor and the part in this order are the original's without JIP LN's
+     patches [observed 2026-12-29: damage-armour.md §2, the player with DR 20 to 70 as the target;
+     the floor and the part also 2026-11-21, §1 and §2]. Explosions take DT first [design].
    - A teammate's DT and DR are × (1 + Companion Nerve) before the ammo effects and
      perks [hypothesis: as step 3; that it raises both, and the order] (`Target::nerve`). Its energy and fire resistances are not changed.
 8. **Child flag.** A target whose race has the Child flag takes nothing.
@@ -130,7 +130,7 @@ Also in `damage.rs`:
 - Knockdown chance for explosions [documented: Explosion Knockdown Formula, with both
   health thresholds].
 - Melee knockback force [documented: Melee Knockback Formula].
-- Blast damage falloff [design].
+- Blast damage falloff [observed, §11].
 
 Perks: the `PerkHooks` trait has one method per combat entry point (weapon damage,
 critical chance and damage, enemy critical chance, DT attacker/defender, gun spread),
@@ -544,7 +544,9 @@ between them in the original [observed: owner playtest, #2739].
   - **A thrown grenade rolls** (issue #1785; owner 2026-11-06: only thrown grenades
     roll, launcher rounds go off where they first land). At a contact the speed into the
     surface keeps `fGrenadeRestitution` of itself, out of it (0.01 in FalloutNV.esm
-    [observed]; its meaning [hypothesis: from its name]), the speed along it keeps
+    [observed]; its meaning [hypothesis: from its name]; held between none and all of the
+    speed, as is every share a contact keeps, so one never adds speed: a mod may set it far
+    below 0 [design; what the original does with such a value is not checked]), the speed along it keeps
     `grenade_roll_keep` (0.6) at the first landing, and the grenade goes on along the
     surface; on ground (a normal at least 0.7 up) it rolls, losing 140 units/s every
     second (`grenade_roll_friction`), until it is slower than 40 units/s or its fuse
@@ -568,8 +570,11 @@ between them in the original [observed: owner playtest, #2739].
     fit over the nine throws' figures, rms 124 units against 157 for the 0.9 and e^(−0.66 t)
     fitted before to o26 frag0, whose speeds were misread]; the taps, which kept only a
     third, roll about 150 units too far, and the 60-loop throw, which skimmed on at its
-    full speed, about 400 short (smoke `frag-grenade-roll`, `frag-grenade-tap`). `fGrenadeFriction` (5.0 in FalloutNV.esm) is
-    not used [hypothesis: a Havok friction; our grenade is no rigid body]. The grenade
+    full speed, about 400 short (smoke `frag-grenade-roll`, `frag-grenade-tap`). `fGrenadeFriction`: the 140 is
+    for FalloutNV.esm's 5.0 [observed], and the roll loses its speed as many times faster or
+    slower as a load order's value is above or below that [design: a Havok friction in the
+    original, our grenade is no rigid body; Vanilla SWEEP.esp sets 2000 with its -1000, meant
+    to keep it where it lands [hypothesis]]. The grenade
     model's own body (`GrenadeFrag.NIF` bhkRigidBody: mass 5, friction 0.5, restitution
     0.4, linear damping 0.1, angular damping 0.05) is not used either [observed values].
   - **Throw speed: by how long attack is held** (issue #1785). In the original a thrown
@@ -602,8 +607,8 @@ between them in the original [observed: owner playtest, #2739].
   world blocks that ray (walls, ground, doors); another body, living or dead, does not,
   or the front of a pack shielded all behind it (`CombatWorld::cover_ray`) [design;
   owner's playtest 2026-10-23, a grenade into a mantis swarm killed half]. The damage
-  falls off [design]; the push is away from the centre with the EXPL force. In play the
-  player counts, at the middle of its capsule (design/combat.md §5.8).
+  falls off with the square of the distance (§11) [observed]; the push is away from the
+  centre with the EXPL force. In play the player counts (design/combat.md §5.8).
 
 ## 6. CLI contract
 
@@ -957,6 +962,50 @@ Examples [observed: `fnvtool combat sim`, 2026-12-29, FalloutNV.esm alone, seed 
     allows (its clip's next-attack key, else its end) (#5684). Its hold is never a power
     attack [hypothesis, issue #5684: the hold is taken by the sustained attack; Power
     Attack If Blocking still gives one].
+  - **Held against someone** (#10479). The original hits on every frame, each hit with the
+    frame's share of a second's damage [observed: p205_held_melee_hits_10479, p207]:
+
+    | frames a second | Ripper: hits a second, Health a hit | Chainsaw |
+    |---|---|---|
+    | 62.5 | 63.5, 0.568 | 64.0, 0.890 |
+    | 21.3 | 22.1, 1.669 | 22.0, 2.613 |
+    | 12.8 | 13.6, 2.769 | not run |
+
+    That is the same Health a second at every rate, and near what one blow of the damage
+    formula gives. The Thermic Lance hits once a frame as well (p205); that its damage goes
+    by the frame's time is [hypothesis]. A critical adds its whole damage to the one hit, so
+    the original's criticals come faster at a higher frame rate, and so does the wear.
+    - NVForever deals a blow's damage per 1 ÷ Fire Rate, spread over the time the blade
+      touches the target (`fnv_combat::melee::HeldBlow`), and rolls for a critical 60 times a
+      second at every frame rate: the original's pace at about 60 frames [design].
+    - Everything else a blow does keeps the blows' rate, one a second [design]: impact sound
+      and mark, hit reaction, limb damage, wear of weapon and armour, crime and
+      detection, the target's and the mods' hit scripts, the weapon's effects, and co-op
+      messages. A target touched for the first time in a hold, and one the next part would
+      bring down, get a blow at once.
+    - **The push** is a hit's, not a blow's. The original's target goes back from 91 units to
+      about 130 in the first second and the hits stop once it is out of reach, at 115 to 175
+      units [observed: p164c, p205]. The Melee Knockback Formula for one frame's share of the
+      damage gives about 30 units a second, most of it its part for no damage; for a whole
+      blow it gives 186 and more, which throws the target out of reach at once. So the
+      contact pushes with the force of one of 60 hits a second, renewed every frame
+      (`held_blade::held_push`) [hypothesis: that the original renews it so].
+    - The impact's effect (blood and dust) is one short burst a blow, not one that lasts
+      (particles.md §2 "A held blade's effect").
+    - Not spread: a tap of Use (one whole blow), V.A.T.S., NPCs' attacks, a co-op guest's
+      hits and those on another player (whole blows, one a second). Such a blow is worth the
+      time touched since the last one, and the first half a second's, so a hold pays what the
+      host's would to within half a blow, over as often as under [design]. Before, each was
+      worth a full second, the first too: 3.07 s paid as 4 [observed in NVForever, #10818].
+    - **Let go early:** before the clip's `Fire` key it is a tap, one whole blow; just after
+      it, a hold that pays only the few hundredths of a second it touched [design].
+    - **Whether a blow counts as a critical** (scripts, challenges, the weapon's critical
+      effect, Fatal Crits Always Gib) is rolled once a blow, at the weapon's chance, for a
+      guest's blow of a whole second too [design]. Apart from it, the criticals' damage comes
+      with the time touched, as above.
+    - **Real-time V.A.T.S.** (vats-mode.md §22): with a part lit within reach the blows come
+      whole, at the weapon's rate, each with its roll and its Action Points; nothing is taken
+      between them and nobody gets a blow out of turn [design].
   - **Combos.** An attack clip's `a:` text key names the attack group to play next,
     and its time is when the clip may be interrupted for it [documented: GECK wiki
     NiTextKeyExtraData: `a:R` plays AttackRight, `a:7` Attack7, a blank key a random
@@ -1389,10 +1438,10 @@ with the critical's damage added (a creature's own attack: its damage again). Wh
 - **DR 30** [observed: radscorpion]: 42 at DT 0, **22** at DT 20 (a critical on Hard 96), 12 at
   DT 200. So DR came off before DT, and it did not cut the 20 % minimum. With 40 DR and armor on:
   31 at DT 5, 21 at DT 15, 12 at DT 25 and 40, the same rule. Both
-  NVForever versions took **28** at DT 20 (Hard 42, critical 105), the rest the same: they follow
-  damage-armour.md §2, whose rows with both do not state JIP's settings. A branch with DR first
-  (a5c59519ec, the same scripts, 2026-12-30) took 22, on Hard 33 and 96, a 10mm Pistol's 6.24 and a
-  Laser Rifle's 5.86. Which order is the target is open in #10893.
+  NVForever versions took **28** at DT 20 (Hard 42, critical 105), the rest the same: they still took
+  DT first. Since #10929 NVForever takes DR first (damage-armour.md; owner decision 2026-12-31: the
+  game without JIP's patches is the target). With that change it took 22, on Hard 33 and 96
+  (a5c59519ec, the same scripts, 2026-12-30).
 - **With JIP's defaults** (no settings file) the original took 28 at DR 30 and DT 20, on seven of
   seven hits in two runs: DT first [observed]. Its rows without DR were the same as with the patches off. The defaults
   switch several patches together. A 10mm Pistol on 40 DR and armor: 6.64 at DT 5 with the
@@ -1401,13 +1450,14 @@ with the critical's damage added (a creature's own attack: its damage again). Wh
   first with the defaults. That `bIgnoreDTDRFix` is the one is a [hypothesis].
 - **Guns** [observed: an NCR trooper with a 10mm Pistol and with a Laser Rifle, Normal; body hits]:
 
-  | DR, DT | 10mm, original | 10mm, NVForever | Laser, original | Laser, NVForever |
+  | DR, DT | 10mm, original | 10mm, NVForever before #10929 | Laser, original | Laser, NVForever before #10929 |
   |---|---|---|---|---|
   | 0, 0 | 16.06 | 16.06 | 12.65 | 12.65 |
   | 0, 5 | 11.06 | 11.06 | 9.65 | 9.65 |
   | 30, 0 | 11.24 | 11.24 | 8.86 | 8.86 |
   | 30, 5 | **6.24** | **7.74** | **5.86** | **6.75** |
 
+  Since #10929 NVForever's last row is the original's, 6.24 and 5.86 (a5c59519ec and 11bb7890c, 2026-12-30).
   At DT 5 the laser lost 3, not 5: its Microfusion Cell takes DT down (damage-armour.md §5). A head hit was twice the
   body's, after armor (12.48 and 11.71 at DR 30, DT 5). A second run on the 30th gave the same. A deathclaw's blow that landed
   on the head was not doubled (three hits in the wear runs below). The original's gun criticals added
@@ -1453,8 +1503,8 @@ with the critical's damage added (a creature's own attack: its damage again). Wh
   the defaults, and each run followed its own rule (two hits show extra wear from hits before the
   log began: README.md). Without DR the second is the rule NVForever has. So §17's 1.75, 1.12, 6.30 and 1.50 are what
   the original gives with JIP's defaults, measured again; its 2.116 fits too, but the game crashed before that case.
-  With the patches off the same five hits wore 1.75, 0, 4.36, 2.75 and 7.08. Which is the target is open,
-  as in #10893. Not covered: blasts, energy weapons, other armor, NPCs' armor.
+  With the patches off the same five hits wore 1.75, 0, 4.36, 2.75 and 7.08. NVForever's wear
+  rule is not changed yet (#6157). Not covered: blasts, energy weapons, other armor, NPCs' armor.
 - **GetAV and SetAV DamageThreshold** [observed]: in the original GetAV counts the worn armor (25), in
   NVForever it read 0. SetAV to 0 before the armor went on left the original's player with no DT
   from it (60 a hit, no wear); NVForever's kept it (35).
@@ -1624,6 +1674,50 @@ poison; a moving player; third person; co-op.
     (C4Explosion). Both explosions went off away from actors: the grenade bounced far
     before its fuse ran out. Throw arcs and bounce are part of the planned projectile
     captures.
+
+### 11.1 How a blast falls off [observed, #11176]
+
+**damage × (1 − (distance / radius)²)**, and nothing at the radius or beyond. The distance is
+from the explosion to the point the target stands on (its reference's position), in all three
+axes; its size and the part nearest to the blast do not count.
+
+Measured in the original (Fallout: New Vegas 1.4.0.525, xNVSE, JIP LN; jobs p391 and p392,
+December 31, 2026): explosions placed at the runway of the Searchlight Airport, no armor, DT
+and DR 0, Normal; Health lost and `GetHitBaseWeaponDamage` agree. A restrained NCR trooper, a
+deathclaw and the player gave the same numbers to 0.01, on two sides, and with the blast at the
+feet, level with the body and straight overhead.
+
+| GrenadeFragExplosion (125, radius 900): distance | Lost | MineFragExplosion (100, radius 192): distance | Lost |
+|---|---|---|---|
+| 64 | 124.37 | 5 | 99.93 |
+| 234 | 116.56 | 64 | 88.89 |
+| 454 | 93.12 | 96 | 74.83 |
+| 603 | 68.81 | 128 | 55.56 |
+| 753 | 37.56 | 150 | 38.90 |
+| 852 | 12.87 | 180 | 12.33 |
+| 892 | 2.13 | 190 | 2.07 |
+| 922 and more | 0 | 197 and more | 0 |
+
+- One older reading does not fit: 82.03 from the mine at a noted distance of 160.7
+  (jip-hit-info.md §1, probe `w4d_13_explosion_falloff_outdoor`), which is this rule's value at
+  81 units. That run placed the marker and set off the blast a frame or two apart and read the
+  distance only to the marker; why it differs is not known.
+- Before, ours fell in a straight line to a quarter at the radius, over the distance to the
+  nearest body part. The new rule is stronger up to three quarters of the radius and weaker
+  beyond.
+- Measured a second time, independently, by BruTalc, with the same rule as the result: the
+  player, a trooper and a giant radscorpion [observed:
+  https://github.com/Forever-Engine/NVForever/issues/11176#issuecomment-8270471908].
+- Every EXPL uses this rule [hypothesis: two were measured].
+- Destructible objects, references without a body and corpses use the same rule here, but that
+  was not measured for them [design]. Their distance is a different one, too: for an object the
+  one to its collision, for a corpse the one to its nearest part [design].
+- A co-op player's stand-in is met where its hit volume is, not where its drawn body is
+  [design].
+- The Explosion Radius Buff tweak keeps its own line (docs/design/tweaks.md) and is nowhere
+  weaker than this.
+- Code: `fnv_combat::damage::explosion_damage`, `projectile::blast`,
+  `CombatWorld::stands_at`.
 
 ## 11a. Mines
 
@@ -2453,13 +2547,19 @@ Owner's request, 2026-10-11. Code: `fnv_combat::condition`, `fnv_sim::inventory`
   - **Armour with DR** (the rule was found later: §10.2, 2026-12-29) [observed: batch o44, 2026-12-13, #7739, observer check
     6157-armour-wear-rate rerun, posted on #7947]. Settler outfit and combat helmet
     (total DT 5) with `player.ModAV DamageResist 40`, the same NCR trooper's 10mm
-    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6) and **1.50** body
+    Pistol, 38 hits: body hits took 6.64 Health (= (16.06 − 5) × 0.6, so DT before DR:
+    damage-armour.md §2, JIP LN's patches not stated) and **1.50** body
     condition in 29 of 29 plain hits; head hits took 13.27 Health and 1.50 off the
     helmet; a larger hit (19.84 Health) took 2.116. So DR lowers the wear, and with DR
-    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The rule is not
-    found. Ruled out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
+    the larger hit was not held to a ceiling of 0.35 × DT as in o41. The run
+    did not give the rule; one was measured on 2026-12-29, for the plain game and for JIP
+    LN's defaults, whose figures these are (#6157, comment of that day; not built). Ruled
+    out against these figures: 0.35 × min(D, DT) (1.75), 0.35 × D (2.32),
     0.35 × min(D before DR, DT) (1.75), 0.35 × min(D, DT) × (1 − DR) (1.05); and any
-    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours takes 1.75.
+    rule capped at 0.35 × DT, which the 2.116 exceeds. Ours took 1.75, and since #10893
+    takes 1.62 (0.35 × (16.06 × 0.6 − 5)), as DR now comes off first. The same hit wore 1.50
+    again with JIP LN's defaults, and 2.75 with its patches off [observed 2026-12-29,
+    damage-armour.md's second capture].
   - **Open: blasts** [observed: batch o44, same run; `player.PlaceAtMe` of an explosion
     on the player, Health raised by 3000 and healed between]. Body condition lost; the
     helmet lost nothing in any blast (ours shares a blast's wear between head and body,
@@ -2640,8 +2740,7 @@ npc-behaviour-compare.md §9.
 - **The rule is the player's rule, §2.**
   - Weapon damage × `fDamageWeaponMult` × the condition multiplier × the skill bonus.
   - Plus the weapon's Crit Damage on a critical, before armour.
-  - Then the target's DT. At least 20 % of the hit is left after DT.
-  - Then its DR.
+  - Then the target's DR, then its DT. At least 20 % of the hit is left after both.
   - [documented: Weapon Damage Formula; observed: Cook-Cook's hits were exactly 0.2 ×
     10.9375, a critical added the full Crit Damage, npc-behaviour-compare.md §9.]
 - **The attacker's values** are its own, read when it attacks:

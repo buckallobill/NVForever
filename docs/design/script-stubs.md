@@ -179,7 +179,7 @@ decompile` over the six masters [observed].
 | SetCombatStyle | 0x10B1 | 92 | 0 | `RefExtra::combat_style`, read first by `Game::combat_style` [documented: the reference only, not its base] | the combat AI reads `combat_style` already (melee only, attack chances, flee by personal survival) |
 | GetGroupMemberCount | 0x11A0 | 0 | 66 | `Game::combat_group`; 0 outside a combat state | none |
 | GetKnockedState | 0x106B | 5 | 35 | 1 while unconscious, else 0 [documented codes; fatigue −1 and knockdown 2 not built] | none |
-| FireWeapon | 0x11E2 | 24 | 0 | `CombatRequest::Fire` | `nvf_play::combat`: an `ActorFire` from the reference's origin (an actor's raised 64) along its rotation, no spread [hypothesis: the angles' sense]; the model's projectile node not used |
+| FireWeapon | 0x11E2 | 24 | 0 | `CombatRequest::Fire` | `nvf_play::combat`: an `ActorFire` from where the reference stood at the call, in the cell it was in then (`combat::Stand`, #9801), raised to its middle (a person's 64, a creature's bounds or else its drawn body's) along its rotation, no spread [hypothesis: the angles' sense]; the model's projectile node not used |
 | Exists | 0x119F | 0 | 21 | the condition's target (`Game::condition_target`) differs from the subject; in a combat state, another member in its combat group [hypothesis: our combat lines target the foe, the game's a group member] | none |
 | GetShouldAttack | 0x1042 | 7 | 4 | `Game::would_attack` [hypothesis: no wiki page; the six decompiled uses are `GetShouldAttack player == 0`] | none |
 | ForceFlee | 0x10F5 | 8 | 0 | `Game::start_flight` from the combat target or the first foe; a destination reference's place as the spot; a conversation with the actor ends; no threat, nothing | `fnv_ai` runs the flight |
@@ -288,7 +288,7 @@ outstanding.md §1 rows 6, 7, 9 and 18; the menu codes in `fnv_game::game::menus
   scripts' "from load" flags]. NVForever's VATS marking is 1056 beside GameMode
   [design]. The pause menu's 1013 is not reported (scripts do not run under it). The
   blackjack table moved from 1035 (the repair list's) to its own 1102.
-  The companion wheel reports 1075 (2026-10-19, [hypothesis], docs/spec-notes/companion-wheel.md §3).
+  The companion wheel reports 1075 ([observed] 2026-12-31, docs/spec-notes/companion-wheel.md §3).
 - **ShowTutorialMenu** (2 calls, CGTutorial's crippled-limb help from its
   `Begin MenuMode 1` block): the tutorial menu, MenuMode 1059 [observed: capture mh1_tutorial], over the menu
   that is open, which it gives back when closed (docs/spec-notes/tutorial-menu.md).

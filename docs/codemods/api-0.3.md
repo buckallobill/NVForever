@@ -1,5 +1,88 @@
 # Code Mods API 0.3 authoring guide
 
+## Vehicle setup and ground contact
+
+These calls use `vehicles.control` and are inherited from 0.2. Define the key first.
+Set the model convention before spawning. Scale is game units per model unit
+(0.001 to 1000). Forward accepts `+x`, `-x`, `+z` or `-z` in the Y-up model.
+When only one field is set, the renderer estimates the other from `wheel_fl`
+and `wheel_rl`, falling back to scale 1 and `-z`. Without a call the original
+placement stays in effect. Physics mounts and seat coordinates stay in game units.
+
+```luau
+assert(vehicles.set_model_transform("cart", { scale = 70, forward = "+x" }))
+local cart = assert(vehicles.spawn_vehicle("cart", pos, rot))
+assert(vehicles.set_use_prompt(cart, { label = "Board" }))
+assert(vehicles.set_use_prompt(cart, "none"))
+assert(vehicles.set_use_prompt(cart, "default"))
+```
+
+A label replaces the action word only. Use 1 to 160 UTF-8 bytes without control
+characters or all-blank text. Hiding the prompt leaves Activate alone. Default
+restores the nearest free seat or trunk action.
+
+The host can scale propulsion, including VTOL lift, from 0 to 1 without changing
+steering or braking.
+Only the host can replace the list of up to 64 references ignored by this
+vehicle's chassis and wheel rays. Both settings last for the current handle.
+Reads return committed values, so read back changes in a later callback.
+If the callback's command queue is full, the model, prompt, power and
+pass-through setters return an error and leave earlier requests in place.
+
+```luau
+assert(vehicles.set_power_limit(cart, 0.4))
+assert(vehicles.set_pass_through(cart, { gateRef }))
+-- In a later callback, restore full power and ordinary collisions.
+local previous = assert(vehicles.get_power_limit(cart))
+assert(vehicles.set_power_limit(cart, 1))
+assert(vehicles.set_pass_through(cart, {}))
+```
+
+`vehicles.get_vehicle_state(cart, true)` adds `surface` to the vehicle and each
+wheel in definition order. Only the boolean `true` requests the surface
+query. If that query fails, the call returns `nil` and the error.
+The values are `road`, `dirt`, `rock` and `sand`. Only grounded wheels
+vote. The first wheel breaks ties. On open ground a wheel reads the landscape
+texture under it. Other materials and no contact give `road`. Wasm callers can
+read the pair with `get-vehicle-surfaces` alongside the unchanged state record.
+
+```luau
+local state = assert(vehicles.get_vehicle_state(cart, true))
+for i, wheel in ipairs(state.wheels) do
+    if wheel.grounded then print(i, wheel.surface, state.surface) end
+end
+```
+
+## Shots on an owned vehicle
+
+Subscribe with `events` (inherited from 0.2). The live vehicle's owner receives
+the shot without needing `combat.write`. This notification cannot change damage.
+The existing `vehicle-impact` event continues to describe physical collisions.
+
+```luau
+function on_init()
+    assert(events_v02.subscribe("vehicle-hit"))
+end
+
+function on_event_v02(kind, hit)
+    if kind == "vehicle-hit" and hit.vehicle == mod_scope.token(cart) then
+        print(hit.kind, hit.damage, hit.shooter, hit.weapon, hit.projectile)
+        print(hit.point.x, hit.point.y, hit.point.z, hit.normal.z)
+    end
+end
+```
+
+`cart` is the handle your mod spawned. The point and normal are in world space.
+`kind` is `"hitscan"` or `"projectile"`. Unavailable form IDs are zero.
+A harmless weapon hit still reports contact with zero damage.
+A scripted projectile reports only its first vehicle contact. Subscribing
+after that contact does not produce an event on a later bounce. Use
+`events_v02.unsubscribe("vehicle-hit")` to stop. Wasm uses
+`set-vehicle-hit-subscription` and the optional `on-vehicle-hit` export, whose
+record carries a `hitscan` boolean. Ordinary gunfire from a co-op guest does
+not generate a vehicle-hit callback on either peer. Remote flight replay
+only draws effects.
+
 Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly
 Component Model platform (`0.1` + `0.2`) across eight pillars. API `0.1` is
 frozen; APIs `0.2` and `0.3` are unstable until a named release freezes them and
@@ -12,6 +95,18 @@ The canonical WIT contract lives in
 [`crates/nvforever-codemod/wit-v03/world.wit`](../../crates/nvforever-codemod/wit-v03/world.wit));
 the architecture specification is in
 [`docs/design/code-mods-0.3.md`](../design/code-mods-0.3.md).
+
+## Luau numeric keys and script values
+
+All 32-bit form IDs work as numeric keys, including IDs with the high bit set.
+For example, `local seen = { [0xFF000001] = true }` makes `seen[0xFF000001]` true.
+When Luau encodes a numeric `ScriptValue`, whole numbers from −2,147,483,648
+through 2,147,483,647 use `int`. Other finite numbers use `number` (f64).
+For numeric results returned to Luau by `script.call`, a registered `int`
+return type selects `int`. All other numeric results use `number`, even 1.
+Every integer from −2^53 through 2^53 is exact. Beyond that range, consecutive
+integers can share a key. Use strings for larger identifiers. Signed 32-bit
+fields still require values in range.
 
 ## Manifest (`codemod.toml`) & capabilities
 
@@ -172,8 +267,45 @@ and the [Render FX design](../design/code-mods-0.3.md) for the budgets and
   `set-widget-value`, and `destroy-panel`.
 - Widget kinds: `label`, `tabs`, `button`, `slider`, `toggle`, `text-input`,
   `scroll-list`, `inventory-grid` (drag-and-drop & gamepad move), and
-  `preview-3d` (isolated `.glb`/`.gltf` turntable viewport, `<= 2`/panel,
-  `<= 4` global).
+  `preview-3d` (`<= 2`/panel, `<= 4` global). By default the preview shows
+  an isolated `.glb` or `.gltf` model on a turntable.
+- Start the title with `layout:carousel|` or `layout:split_work|` and then
+  the caption. Both use a column and hide the main HUD and reticle while
+  visible and modal. Up/Down moves focus, including out of a text field.
+  In a carousel, Left/Right (or A/D outside text entry) selects a list
+  item or uses the corresponding `nav_prev`/`nav_next` button if present.
+  Sliders and grids keep their arrows. Split work puts previews on the
+  right. Up/Down browses a focused list and leaves it at either end.
+- Append up to 512 bytes after `?` in the asset path, for example
+  `assets/car.glb?focus_node=hood&distance=1.5&fov_deg=40`.
+  `distance` (0.05–50 m) overrides orbit zoom. `fov_deg` sets the vertical
+  angle (10–120°, default 38°). Use `first_person=1&eye_node=seat` for
+  a fixed eye. Node names accept 1–64 ASCII letters, digits, dots, dashes
+  or underscores. A missing focus falls back to the bounds centre and a
+  missing eye to orbit. `focus_offset` and `eye_offset` add local `x,y,z`
+  metres to the respective named point (each component within ±100).
+- On a modal panel, add `vehicle=` and the decimal token of your own
+  spawned vehicle (`mod_scope.token(handle)` in Luau). Upsert requires
+  `input.bind` and `vehicles.control` in addition to `ui.menus`.
+  While playing, the first visible shot with a vehicle root and transform
+  uses the game camera, hides the player body and holds movement. Releasing
+  that vehicle lets the next available shot take over. While the player is
+  dead or knocked down the shot is dropped. The base path must
+  still be valid. A non-modal panel loads that path as an isolated model
+  without looking up the vehicle. Hosts predating framing reject queries.
+  Retry with a plain path there.
+- [design] A live shot is centred in the space the menu leaves for it: right
+  of the list in split work, else the preview's own box. Without `distance`
+  and `focus_node` the camera stands just far enough for the whole vehicle
+  to fit that space in width and height, with a tenth to spare, on any
+  window shape. `zoom` divides that distance, so a zoom above 1 may cut the
+  vehicle off. With `distance`, fitting is up to the mod. The horizon stays
+  level, so a view from over about 60° above or below can leave a narrow
+  column at the side of the screen.
+- [design] For isolated `preview-3d` models, use 1 model unit per metre
+  without `vehicle=` and 70 model units per metre with `vehicle=`. Supply
+  `distance`, `focus_offset` and `eye_offset` in metres in both cases.
+  The host converts these values before scaling the model to fit the preview.
 - Modal panels automatically unlock the cursor and isolate gameplay movement,
   look, and controls until closed; interactions emit `events-v03::ui-menu`.
 
@@ -322,6 +454,76 @@ Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
 See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L2364).
 
+## Holding the activation prompt and pause key
+
+[design] Give the Luau mod `input.bind` and `events` in both `permissions` and
+`script-permissions`. Register the action and subscribe once in `on_init`.
+`"Esc"` also works. In gameplay, `Escape` follows the pause key, including
+controller Start. A separate `PadStart` action can see the same press.
+Here `menu_open` is the mod's own flag, set when it opens its menu.
+
+```luau
+function on_init()
+    input.register_action("dismiss", "Escape")
+    events.subscribe("tick")
+end
+
+function on_event(kind, data)
+    if kind ~= "tick" then return end
+    if menu_open and input.just_pressed("dismiss") then menu_open = false end
+    if menu_open then
+        input.consume_control("prompt")
+        input.consume_control("pause")
+    end
+end
+```
+
+`prompt` hides the game's activation prompt for this draw. Activate still works.
+It also hides a replacement prompt that another mod requests with API 0.4.
+`pause` applies to the next frame's pause key in gameplay, so closing the mod's
+menu does not also pause. Renew each request only while needed. The third pause
+press gets through if each gap is at most three real seconds. Leaving gameplay
+or unloading the owner releases these requests.
+
+`prompt` and `pause` belong to `input.consume_control`. API 0.3.1 also offers
+`input.set_control_blocked` for persistent blocks on INI controls. Blocking
+`"Menu Mode"` affects the Pip-Boy and leaves the pause key alone.
+
+## Gameplay functions through `script.call`
+
+These calls use `game.write` even for reads. Pass `nil` or the player
+reference (`0x14`) for local queries. A co-op guest reads their own player.
+Use `pcall` on older hosts, before a game is attached or when a call might
+be refused. Flags return the number 1 or 0, both truthy in Luau.
+
+The host provides `IsToldToWait` and `GetCoopLeader` as fallbacks. If a mod
+registers either name, calls to that name use the mod's function.
+
+| Example | Result |
+| --- | --- |
+| `script.call("GetDebugModeState", nil, {0})` | Local god mode. Only mode 0 is accepted. |
+| `script.call("GetIsRagdolled", actor, {})` | 1 during a knockdown or knockout, through the end of get-up, and for a dead actor. |
+| `script.call("IsToldToWait", actor, {})` | On the host, 1 if the actor has been told to stay behind. Guests get an error. |
+| `script.call("GetCoopLeader", actor, {})` | On the host, the numeric reference of the guest leading this companion. Returns 0 for no current guest leader, including after disconnect. Guests get an error. |
+| `script.call("GetControl", nil, {5, 0})` | Activate's key code. Use 1 for the mouse button, or omit the second argument for the key. An unbound input returns −1. |
+| `script.call("GetKeyName", nil, {code})` | The game's label for a key or mouse code. Skip this call when the binding is −1. |
+| `script.call("IsControlPressed", nil, {9})` | 1 while Run is held on the selected device. Returns 0 in menus, while typing, without focus or when disabled. A mod consuming a control can still read it. |
+| `script.call("GetAttackDamage", nil, {{form = weapon}})` | Base damage for the whole shot, shared across pellets, before skill, condition, ammo or perks. |
+| `script.call("GetWeaponNumProjectiles", nil, {{form = weapon}})` | Base projectile count. Ammo and weapon mods can change the number fired. |
+| `script.call("GetIsActivationPromptShown", nil, {})` | 1 outside menus when the target qualifies for a prompt, including mod interactables and portals. Quick Loot can replace the prompt and HUD settings can hide it while this still returns 1. Game scripts use the native target. |
+| `script.call("IsAiming", nil, {})` | Reads the shared aim/block flag. Held or toggled gun aim returns 1. Holding Block with fists or a melee weapon ready also returns 1, even with no sights up. |
+| `script.call("StopIdle", actor, {})` | Cancels this actor's pending special idles, including earlier script and activation picks. The animation driver stops the current idle on its next pass and can start a later request in that same pass. On a guest this affects only the local copy. |
+
+Control numbers run from 0 to 27. Movement uses 0–3, attack 4, activate 5,
+aim 6, ready item 7, crouch 8, run 9 and jump 12. Check the binding before
+showing a hint, for example when Activate has only a mouse button.
+
+```luau
+local code = script.call("GetControl", nil, {5})
+if code == -1 then code = script.call("GetControl", nil, {5, 1}) end
+local label = if code == -1 then nil else script.call("GetKeyName", nil, {code})
+```
+
 ## Quest notices
 
 With `content.define`, the first active objective of a new quest shows its
@@ -417,3 +619,45 @@ repeat notices. The game's quest message setting applies.
   package LIP and channels to a map of channel names to targets. Set jaw to a
   target for an amplitude-only fallback without a LIP. Optional fade_ms blends
   facial weights at the ends (0–5000 ms). Explicit weights take priority.
+
+### Loaded references and actor bones
+
+With `game.read` (0.2+), call
+`local rows, err = world.find_refs{base_ids = {base}, center = point, radius = 512, max = 16}`.
+Supply 1–64 nonzero base IDs. The live search scans up to 65,536 entries before
+filtering, first NPCs by reference ID and then loaded cells in cell order.
+Repeated entries count toward the limit. Results skip disabled and runtime-created
+references and list each match once, with `ref`, `base` and `pos` ordered by
+distance then reference ID. Radius is 0–100,000 game units.
+The default limit is 64 rows, with 1–256 allowed. No matches gives an empty list.
+Use the gameplay tick for a live search. A callback without the world or physics
+returns `not-loaded`. Audio, motion and visual callbacks return `wrong-stage`.
+
+With `anim.rig` (0.3+), use `local pose, err = anim_ik.actor_bone(actor, "Hand")`
+each gameplay frame. The first request schedules a sample after transforms propagate.
+A missing body or bone gives nil. If present, `pose.pos` and `pose.rot` give the
+bone's position and orientation in game space. Requests expire each frame.
+Each mod can request 16 distinct samples per frame, up to 128 across mods.
+An uncaught event error logs a warning and discards that callback's pending
+samples. Later callbacks can request them again.
+
+## Pre-damage positions
+
+The inherited API 0.2 combat callback requires `combat.write`. During the callback,
+`blast_center` is the detonation point when known. `source_pos` and `victim_pos`
+are optional world positions of the attacker and target. Each can be absent.
+The existing `hit_pos` field keeps its meaning. For one notification per blast,
+including misses, use the [explosion event](explosion-event.md).
+
+```luau
+combat.on_pre_damage(function(hit)
+    if hit.blast_center and hit.victim_pos then
+        log.info("Height above blast " .. (hit.victim_pos.z - hit.blast_center.z))
+    end
+    return nil
+end)
+```
+
+Compiled mods call `combat_pipeline::get_damage_origins()` inside
+`on_pre_damage`. It returns `None` outside the callback. The original event
+record and damage decision are unchanged.

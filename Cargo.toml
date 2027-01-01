@@ -30,10 +30,11 @@ wasmtime-internal-fiber = { path = "vendor/wasmtime-internal-fiber" }
 
 [profile.release]
 debug = 1
-# Integer overflow panics in the project's own crates instead of wrapping (#7913): CI tests
-# them with --release, which otherwise leaves overflow unchecked wherever tests run. Every
-# root test passed with it on (2026-12-14). Only this workspace's builds (its tests,
-# fnvtool, the launcher); the engine's release profile is unchanged until it is measured.
+# Integer overflow panics in the project's own crates instead of wrapping (#7913): both
+# `--release` and CI's `[profile.ci-test]` (which inherits from `release`) keep overflow
+# checked wherever root tests run. Every root test passed with it on (2026-12-14). Only this
+# workspace's builds (its tests, fnvtool, the launcher); the engine's release profile is
+# unchanged until it is measured.
 overflow-checks = true
 
 # Dependencies keep the release default (unchecked).
@@ -52,3 +53,16 @@ incremental = true
 
 [profile.release-quick.package."*"]
 opt-level = 3
+
+# For CI test jobs: release semantics (debug-assertions = false, overflow-checks = true,
+# dependencies at opt-level = 3) with fast non-incremental workspace codegen (opt-level = 1,
+# debug = 0) so CI avoids LLVM opt-level = 3 compilation bottlenecks while keeping release
+# binaries and AppImages on `--release`.
+[profile.ci-test]
+inherits = "release"
+opt-level = 1
+debug = 0
+
+[profile.ci-test.package."*"]
+opt-level = 3
+overflow-checks = false

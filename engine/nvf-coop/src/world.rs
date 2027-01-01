@@ -11,7 +11,8 @@
 //!
 //! The checks here, each [design]:
 //! - **Hit** ([`check_hit`]): `dealt` finite, at least 0 and at most [`HIT_DEALT_MAX`];
-//!   `location` -1 (no part), [`HitView::OBJECT`] or a body part, 0 to [`HIT_PART_MAX`];
+//!   `location` -1 (no part), [`HitView::OBJECT`], [`HitView::WEAPON`] (with no limb, blast or
+//!   poison) or a body part, 0 to [`HIT_PART_MAX`];
 //!   a limb's values finite, its health 0 to 100 percent; `weapon` 0 or one the host's
 //!   [`crate::guard::FormCheck::carriable`] takes; and `weapon` the guest's weapon in hand by its last
 //!   accepted state, or the one it held before for [`WEAPON_SWITCH_GRACE`] after a
@@ -144,6 +145,7 @@ pub fn add_world_rules(add: &mut impl FnMut(Kind, Box<dyn Rule>)) {
     add(Kind::Item(kind::CARRY), Box::new(CarryRule));
     add(Kind::Item(kind::LOOSE), Box::new(LooseRule));
     add(Kind::Item(kind::LOOT), Box::new(LootRule));
+    add(Kind::Item(kind::VENDOR), Box::new(VendorRule));
     add(Kind::Item(kind::BLAST), Box::new(BlastRule));
     add(Kind::Item(kind::IMPACT), Box::new(ImpactRule));
     add(Kind::Item(kind::PERKS), Box::new(PerksRule));
@@ -177,13 +179,17 @@ pub fn check_hit(ctx: &Ctx, hit: &HitView) -> Verdict {
     if !(hit.dealt.is_finite() && (0.0..=HIT_DEALT_MAX).contains(&hit.dealt)) {
         return rule(why::HIT_DEALT);
     }
-    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || (0..=HIT_PART_MAX).contains(&hit.location)) {
+    if !(hit.location == HitView::NO_PART || hit.location == HitView::OBJECT || hit.location == HitView::WEAPON || (0..=HIT_PART_MAX).contains(&hit.location)) {
         return rule(why::HIT_LOCATION);
     }
     if let Some(l) = hit.limb {
         if !(l.damage.is_finite() && l.health_percent.is_finite() && (0.0..=100.0).contains(&l.health_percent)) {
             return rule(why::HIT_LIMB);
         }
+    }
+    // A held weapon takes a shot or a blow, and nothing else of the hit counts (#11002).
+    if hit.location == HitView::WEAPON && (hit.limb.is_some() || hit.blast != 0 || hit.poison != 0) {
+        return rule(why::HIT_LOCATION);
     }
     let (gas, spark) = (hit.flags & hit_flag::GAS != 0, hit.flags & hit_flag::SPARK != 0);
     if (spark && !gas) || (gas && (hit.location != HitView::OBJECT || hit.dealt != 0.0 || hit.limb.is_some())) {
@@ -459,6 +465,27 @@ impl Rule for LooseRule {
     }
 }
 
+struct VendorRule;
+
+impl Rule for VendorRule {
+    fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict {
+        use crate::vendor::Body;
+        let v = match item(subject, crate::vendor::unpack) {
+            Ok(v) => v,
+            Err(why) => return why,
+        };
+        let lines = match v.body {
+            Body::Open { .. } | Body::Close => return Verdict::Accept,
+            Body::Trade { lines, .. } | Body::Repair { lines, .. } => lines,
+            _ => return Verdict::Drop(Reason::HostOnly),
+        };
+        if ctx.forms.is_some_and(|f| lines.iter().any(|l| !f.vendor_item(l.base) || !f.item_data(l.base, &l.data))) {
+            return Verdict::Drop(Reason::Bounds);
+        }
+        Verdict::Accept
+    }
+}
+
 /// [`check_loot`] on [`kind::LOOT`] items.
 pub struct LootRule;
 
@@ -518,6 +545,7 @@ mod tests {
     const GUN: u32 = 0x0E37;
     const KNIFE: u32 = 0x0E38;
     const BAD: u32 = 0x0BAD;
+    const CARD: u32 = 0x0C01;
 
     struct Forms;
 
@@ -532,7 +560,10 @@ mod tests {
             true
         }
         fn item(&self, form: u32) -> bool {
-            form != BAD
+            form != BAD && form != CARD
+        }
+        fn vendor_item(&self, form: u32) -> bool {
+            self.item(form) || form == CARD
         }
         /// A gun has mod slots 1 and 2 only; a knife none.
         fn item_data(&self, form: u32, data: &ItemData) -> bool {
@@ -610,9 +641,21 @@ mod tests {
     fn a_hits_location_must_be_known() {
         let now = Instant::now();
         let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
-        for location in [-2, -999, -1001, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
+        for location in [-2, -999, -1002, HIT_PART_MAX + 1, i32::MAX, i32::MIN] {
             assert_eq!(check_hit(&c, &HitView { location, ..hit() }), refused(why::HIT_LOCATION), "{location}");
         }
+    }
+
+    /// #11002: a hit on a held weapon names no limb, blast or poison.
+    #[test]
+    fn a_hit_on_a_held_weapon_is_that_alone() {
+        let now = Instant::now();
+        let c = ctx(Kind::Hit, Some(last(GUN, now)), now, Some(&Forms));
+        let on = HitView { location: HitView::WEAPON, limb: None, blast: 0, poison: 0, ..hit() };
+        assert_eq!(check_hit(&c, &on), Verdict::Accept);
+        let limb = Some(LimbView { condition: 25, health_percent: 50.0, damage: 1.0, points: false });
+        assert_eq!(check_hit(&c, &HitView { limb, ..on }), refused(why::HIT_LOCATION));
+        assert_eq!(check_hit(&c, &HitView { dealt: HIT_DEALT_MAX * 2.0, ..on }), refused(why::HIT_DEALT));
     }
 
     #[test]
@@ -753,7 +796,7 @@ mod tests {
         assert_eq!(check_loose(&c, &Loose::Took { reference: 0xFF00_0042 }), Verdict::Accept);
         assert_eq!(check_loose(&c, &Loose::Made { local: 1, host: 2 }), Verdict::Drop(Reason::HostOnly));
         assert_eq!(check_loose(&c, &Loose::Refused { reference: 1, base: 2, count: 3, data: ItemData::default() }), Verdict::Drop(Reason::HostOnly));
-        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
+        assert_eq!(check_loose(&c, &Loose::Granted { reference: 1, count: 1 }), Verdict::Drop(Reason::HostOnly), "a guest cannot grant itself a pickup");
     }
 
     #[test]
@@ -978,6 +1021,28 @@ mod tests {
         // Changes are the host's.
         let change = repl::pack_changes(&[repl::Change { reference: 1, value: repl::Value::Open(true) }], 1100).remove(0);
         assert_eq!(g.admit_item(1, &change, now), Verdict::Drop(Reason::HostOnly));
+    }
+
+    #[test]
+    fn vendor_orders_are_bounded_and_only_the_host_can_grant_them() {
+        use crate::vendor::{self, Body, Line, Vendor};
+        let now = Instant::now();
+        let mut g = guard(0, now);
+        let item = |body| vendor::pack(&Vendor { merchant: 12, id: 1, body });
+        let line = Line { base: GUN, count: 1, data: ItemData { condition: Some(0.5), mods: 1, ..Default::default() } };
+        let order = |lines| item(Body::Trade { skill: 50.0, discount: 0, paid: -10, lines });
+        let bytes = order(vec![line; vendor::LINES]);
+        assert!(bytes.len() <= crate::rel::ITEM_MAX);
+        assert_eq!(g.admit_item(1, &bytes, now), Verdict::Accept);
+        let card = Line { base: CARD, count: 1, data: ItemData::default() };
+        assert!(!Forms.item(CARD));
+        assert_eq!(g.admit_item(1, &order(vec![card]), now), Verdict::Accept);
+        assert_eq!(g.admit_item(1, &order(vec![Line { base: BAD, ..card }]), now), Verdict::Drop(Reason::Bounds));
+        assert!(vendor::unpack(&bytes[..bytes.len() - 1]).is_none());
+        assert!(vendor::unpack(&order(vec![line; vendor::LINES + 1])).is_none());
+        assert!(vendor::unpack(&order(vec![Line { count: i32::MIN, ..line }])).is_none());
+        assert_eq!(g.admit_item(1, &item(Body::Granted(vec![line])), now), Verdict::Drop(Reason::HostOnly));
+        assert_eq!(g.admit_item(1, &item(Body::Stock { repair: None, barter: None, caps: 3, last: true, lines: vec![] }), now), Verdict::Drop(Reason::HostOnly));
     }
 
     #[test]

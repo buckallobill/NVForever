@@ -14,7 +14,9 @@
 //!   actor that holds a usable weapon (#7228) looks only while its target is farther
 //!   than [`ENGAGED_DISTANCE`], takes a weapon of the class it holds only for a gain of
 //!   [`ARMED_GAIN`] in damage per second, and sets off only when the way there along the
-//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. Before
+//!   navmesh is within [`ARMED_WAY`]; an unarmed actor keeps the plain rule. The player's
+//!   teammate keeps its own weapon: it looks only with no usable one, and takes no
+//!   ammunition from a body (owner 2027-01-01, #10132). Before
 //!   looking, a weapon that does not fire at its target's distance gives way to a
 //!   carried one of its class that does (`Game::take_up_for_distance`); an explosive
 //!   weapon with its target too close for its blast, after a while, to one of any class
@@ -237,6 +239,11 @@ impl Ai {
         let w = &self.agents[&actor].walker;
         let feet = Place { space: w.space, pos: w.feet };
         let held = game.held_rank(actor);
+        // A companion keeps its own weapon, and leaves the bodies' ammunition alone (#10132).
+        let teammate = game.is_teammate(actor);
+        if teammate && held.is_some() {
+            return None;
+        }
         let reach = if held.is_none() { UNARMED_REACH } else { ARMED_REACH };
         let given_up = game.rearms.given_up.get(&actor).cloned().unwrap_or_default();
         let actor_base = game.world.placed.get(actor).map(|p| p.base);
@@ -290,7 +297,7 @@ impl Ai {
                                 let c = best.entry(item).or_insert(0.0);
                                 *c = c.max(extra.condition_or_whole());
                             }
-                            Some(ItemKind::Ammo) if n > 0 => rounds.push(item),
+                            Some(ItemKind::Ammo) if n > 0 && !teammate => rounds.push(item),
                             _ => {}
                         }
                     }
@@ -406,6 +413,11 @@ impl Ai {
         let feet = self.agents[&actor].walker.feet;
         if target_at(game, actor).is_some_and(|at| goal::dist(feet, at) <= ENGAGED_DISTANCE) && game.held_rank(actor).is_some() {
             self.drop_fetch(game, actor, leg.from, "its target is near");
+            return false;
+        }
+        // A companion that came by a usable weapon on the way, as from the player (#10132).
+        if game.is_teammate(actor) && game.held_rank(actor).is_some() && game.held_weapon(actor).is_some_and(|(w, _)| w != f.weapon) {
+            self.drop_fetch(game, actor, leg.from, "a companion keeps its own weapon");
             return false;
         }
         if !game.leg_open(actor, &leg) {

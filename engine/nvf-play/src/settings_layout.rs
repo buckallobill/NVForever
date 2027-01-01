@@ -407,6 +407,7 @@ mod shared_table_tests {
         // Persistent actors behind child-worldspace doors handed to the AI, off by default (#3052, #4286).
         ("child-world-door-handoff", "Gameplay"),
         ("menu-pause", "Gameplay"),
+        ("native-mcm", "Gameplay"),
         ("dialogue-goodbye-hint", "Gameplay"),
         ("reload-slows", "Gameplay"),
         ("localized-dt-dr", "Gameplay"),
@@ -582,6 +583,7 @@ mod shared_table_tests {
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),
         ("decal-limit", "Graphics"),
+        ("near-dust", "Graphics"),
         ("light-shafts", "Graphics"),
         ("heat-haze", "Graphics"),
         ("desert-haze", "Graphics"),
@@ -1037,6 +1039,7 @@ mod shared_table_tests {
         assert_eq!(at("caravan-tips"), "Display > Interface");
         assert_eq!(at("localized-dt-dr"), "Gameplay > Rules", "#3843");
         assert_eq!(at("location-load-screens"), "Display > Interface", "#3844");
+        assert_eq!(at("native-mcm"), "Display > Interface");
         assert_eq!(at("npc-weapon-mods"), "Gameplay > Rules", "#3876");
         assert_eq!(at("quantity-select-short-keys"), "Display > Interface", "#3799");
         assert_eq!(at("restart-prompt"), "Display > Interface", "#5091");

@@ -176,16 +176,25 @@ pub struct CameraLayerState {
     /// `DialogueZoom` never mistake cosmetic mod FOV for a permanent user FOV change.
     applied_fov: Option<f32>,
     underlying_fov: Option<f32>,
+    /// Absolute lens requested for this frame by the modal vehicle preview.
+    preview_fov: Option<f32>,
+    underlying_near: Option<f32>,
     /// Previously applied cosmetic rotation delta so non-placed frames never accumulate roll.
     applied_rot_delta: Option<Quat>,
 }
 
 impl CameraLayerState {
+    /// Absolute vertical angle in radians for the engine's live menu shot, including easing.
+    pub fn set_preview_fov(&mut self, fov: Option<f32>) {
+        self.preview_fov = fov;
+    }
+
     pub fn is_empty(&self) -> bool {
         self.pose_layers.is_empty()
             && self.roll_rad.is_empty()
             && self.fov_offset_deg.is_empty()
             && self.fov_multiplier.is_empty()
+            && self.preview_fov.is_none()
             && self.trauma.is_empty()
     }
 
@@ -204,6 +213,7 @@ impl CameraLayerState {
         !self.roll_rad.is_empty()
             || !self.fov_offset_deg.is_empty()
             || !self.fov_multiplier.is_empty()
+            || self.preview_fov.is_some()
             || !self.trauma.is_empty()
     }
 
@@ -560,6 +570,11 @@ impl CameraLayerState {
         if let Some(delta) = self.applied_rot_delta.take() {
             transform.rotation = (transform.rotation * delta.inverse()).normalize();
         }
+        if let (Some(near), Projection::Perspective(p)) = (self.underlying_near.take(), &mut *projection) {
+            if p.near == 0.1 {
+                p.near = near;
+            }
+        }
         if let (Some(applied), Some(base)) = (self.applied_fov.take(), self.underlying_fov.take()) {
             if let Projection::Perspective(p) = projection {
                 if (p.fov - applied).abs() < 1e-6 {
@@ -589,10 +604,20 @@ impl CameraLayerState {
             transform.rotation = (transform.rotation * delta).normalize();
             self.applied_rot_delta = Some(delta);
         }
-        if !self.fov_offset_deg.is_empty() || !self.fov_multiplier.is_empty() {
+        if self.preview_fov.is_some() || !self.fov_offset_deg.is_empty() || !self.fov_multiplier.is_empty() {
             if let Projection::Perspective(p) = projection {
                 let base = p.fov;
-                let target = self.effective_fov_rad(base);
+                // The preview's screen offset uses this exact vertical angle. Apply it
+                // after zoom and leave the normal layer limits unchanged for gameplay.
+                let target = if let Some(fov) = self.preview_fov.take() {
+                    if p.near > 0.1 {
+                        self.underlying_near = Some(p.near);
+                        p.near = 0.1;
+                    }
+                    fov
+                } else {
+                    self.effective_fov_rad(base)
+                };
                 if (target - base).abs() > 1e-6 {
                     self.underlying_fov = Some(base);
                     self.applied_fov = Some(target);
@@ -603,13 +628,15 @@ impl CameraLayerState {
     }
 }
 
+// The camera can still need restoration after the mod host shuts down.
+pub fn camera_needs_restore(state: Res<CameraLayerState>) -> bool {
+    state.applied_fov.is_some() || state.applied_rot_delta.is_some() || state.underlying_near.is_some()
+}
+
 pub fn restore_camera_cosmetics(
     mut state: ResMut<CameraLayerState>,
     mut cams: Query<(&mut Transform, &mut Projection), With<PlayerCamera>>,
 ) {
-    if state.applied_fov.is_none() && state.applied_rot_delta.is_none() {
-        return;
-    }
     if let Ok((mut t, mut p)) = cams.single_mut() {
         state.restore_pre_cosmetic(&mut t, &mut p);
     }
@@ -631,13 +658,13 @@ pub fn apply_camera_cosmetics(
 }
 
 // ---------------------------------------------------------------------------
-// 3. Expanded Gameplay Hook Capture Queue (`hooks` — 11 commit boundaries)
+// 3. Expanded Gameplay Hook Capture Queue (`hooks`)
 // ---------------------------------------------------------------------------
 
 /// Maximum buffered Phase 2B hook events before dropping oldest.
 pub const MAX_HOOK_EVENTS: usize = 4096;
 
-/// One of the 11 Phase 2B gameplay hooks.
+/// A Phase 2B gameplay hook.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u16)]
 pub enum Phase2bHook {
@@ -652,9 +679,35 @@ pub enum Phase2bHook {
     CrosshairTarget = 1 << 8,
     WeatherTick = 1 << 9,
     MovementTick = 1 << 10,
+    VehicleHit = 1 << 11,
+    Explosion = 1 << 12,
 }
 
-/// Typed payload captured at each of the 11 audited commit boundaries.
+/// One explosion as a mod is told of it, in world game units.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BlastContact {
+    pub point: [f32; 3],
+    pub radius: f32,
+    pub damage: f32,
+    pub force: f32,
+    pub weapon: u32,
+    pub explosion: u32,
+    pub shooter: u32,
+}
+
+/// A world-space contact before resolving the collider to its live vehicle.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VehicleContact {
+    pub point: [f32; 3],
+    pub normal: [f32; 3],
+    pub damage: f32,
+    pub weapon: u32,
+    pub projectile: u32,
+    pub shooter: u32,
+    pub hitscan: bool,
+}
+
+/// Typed payload captured at a gameplay hook.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Phase2bEvent {
     WeaponFire {
@@ -665,6 +718,8 @@ pub enum Phase2bEvent {
         origin: Option<[f32; 3]>,
         dir: Option<[f32; 3]>,
     },
+    Explosion(BlastContact),
+    VehicleHit(u64, VehicleContact),
     ProjectileHit {
         shooter: FormId,
         weapon: FormId,
@@ -738,6 +793,8 @@ impl Phase2bEvent {
     pub fn hook(&self) -> Phase2bHook {
         match self {
             Self::WeaponFire { .. } => Phase2bHook::WeaponFire,
+            Self::Explosion(..) => Phase2bHook::Explosion,
+            Self::VehicleHit(..) => Phase2bHook::VehicleHit,
             Self::ProjectileHit { .. } => Phase2bHook::ProjectileHit,
             Self::Jump { .. } => Phase2bHook::Jump,
             Self::Reload { .. } => Phase2bHook::Reload,
@@ -770,6 +827,27 @@ pub struct Phase2bEventQueue {
 }
 
 impl Phase2bEventQueue {
+    pub fn vehicle_hit(
+        &mut self,
+        combat: &super::CodemodCombatHooks,
+        object: u32,
+        hit: VehicleContact,
+    ) -> bool {
+        if !self.wants(Phase2bHook::VehicleHit) {
+            return false;
+        }
+        let Some((_, token)) = combat.0.vehicle_binding_for_hit(object) else {
+            return false;
+        };
+        self.push(Phase2bEvent::VehicleHit(token.get(), hit));
+        true
+    }
+
+    /// Drop only contacts whose vehicle handles belong to the outgoing session.
+    pub(super) fn discard_vehicle_hits(&mut self) {
+        self.events.retain(|ev| !matches!(ev, Phase2bEvent::VehicleHit(..)));
+    }
+
     /// Subscribe `owner` to one hook.
     pub fn subscribe(&mut self, owner: &str, hook: Phase2bHook) {
         if owner.is_empty() {
@@ -938,6 +1016,7 @@ pub struct SpatialRefHit {
 /// Candidate input for the pure deterministic spatial sorter/filter.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SpatialCandidate {
+    pub placed: bool,
     pub form_id: FormId,
     pub base_id: Option<FormId>,
     pub form_type: Option<[u8; 4]>,
@@ -1053,6 +1132,7 @@ pub fn collect_loaded_candidates(
         };
         let is_actor = id == FormId::PLAYER_REF || sim.is_actor(raw);
         out.push(SpatialCandidate {
+            placed: sim.refs.get(id).is_some() && id != FormId::PLAYER_REF,
             form_id: id,
             base_id,
             form_type,
@@ -1064,11 +1144,16 @@ pub fn collect_loaded_candidates(
     out
 }
 
+/// Upper bound on placements examined before filtering and sorting.
+pub const MAX_FIND_REFS_CANDIDATES: usize = 65_536;
+
 pub struct SpatialQuery<'a> {
     pub origin: [f32; 3],
     pub radius: f32,
     pub actors_only: bool,
     pub form_types: Option<&'a [[u8; 4]]>,
+    /// When set, only loaded placements matching these sorted base IDs qualify.
+    pub placed_bases: Option<&'a [u32]>,
     pub max_count: usize,
 }
 
@@ -1078,21 +1163,57 @@ pub fn query_loaded_spatial_on_world(
     player: Option<&Player>,
     query: SpatialQuery<'_>,
 ) -> Vec<SpatialRefHit> {
-    let SpatialQuery { origin, radius, actors_only, form_types, max_count } = query;
-    if !origin.iter().all(|v| v.is_finite()) || !radius.is_finite() || radius < 0.0 || max_count == 0 {
+    if query.placed_bases.is_some() {
+        // Apply the scan limit in stable order, before filtering and sorting hits.
+        let ids = phys.npcs.keys().copied()
+            .chain(phys.cells.values().flat_map(|cell| cell.refs.iter().copied()))
+            .take(MAX_FIND_REFS_CANDIDATES);
+        return query_spatial_ids(world, phys, player, query, ids);
+    }
+    let ids = std::iter::once(FormId::PLAYER_REF.0)
+        .chain(phys.npcs.keys().copied())
+        .chain(phys.created.keys().copied())
+        .chain(phys.ref_cell.keys().copied());
+    query_spatial_ids(world, phys, player, query, ids)
+}
+
+fn query_spatial_ids(
+    world: &fnv_sim::World<'_>,
+    phys: &PhysState,
+    player: Option<&Player>,
+    query: SpatialQuery<'_>,
+    raw_ids: impl Iterator<Item = u32>,
+) -> Vec<SpatialRefHit> {
+    let SpatialQuery {
+        origin,
+        radius,
+        actors_only,
+        form_types,
+        placed_bases,
+        max_count,
+    } = query;
+    if !origin.iter().all(|v| v.is_finite())
+        || !radius.is_finite()
+        || radius < 0.0
+        || max_count == 0
+    {
         return Vec::new();
     }
     let r2 = f64::from(radius) * f64::from(radius);
     let mut seen: BTreeSet<FormId> = BTreeSet::new();
     let mut hits: Vec<(f64, SpatialRefHit)> = Vec::new();
 
-    let raw_ids = std::iter::once(FormId::PLAYER_REF.0)
-        .chain(phys.npcs.keys().copied())
-        .chain(phys.created.keys().copied())
-        .chain(phys.ref_cell.keys().copied());
-
     for raw in raw_ids {
         let id = FormId(raw);
+        if let Some(bases) = placed_bases {
+            let Some(placed) = world.placed.get(id) else {
+                continue;
+            };
+            let base = world.peek(id).map_or(placed.base, |s| s.base);
+            if id == FormId::PLAYER_REF || bases.binary_search(&base.0).is_err() {
+                continue;
+            }
+        }
         let (is_actor, pos, base_id, form_type) = if id == FormId::PLAYER_REF {
             if let Some(allowed) = form_types {
                 if !allowed.contains(b"NPC_") {
@@ -1210,7 +1331,14 @@ pub fn actors_in_radius(
         &sim.world,
         phys,
         player,
-        SpatialQuery { origin, radius, actors_only: true, form_types: None, max_count },
+        SpatialQuery {
+            origin,
+            radius,
+            actors_only: true,
+            form_types: None,
+            placed_bases: None,
+            max_count,
+        },
     )
 }
 
@@ -1229,7 +1357,14 @@ pub fn refs_in_radius(
         &sim.world,
         phys,
         player,
-        SpatialQuery { origin, radius, actors_only: false, form_types, max_count },
+        SpatialQuery {
+            origin,
+            radius,
+            actors_only: false,
+            form_types,
+            placed_bases: None,
+            max_count,
+        },
     )
 }
 
@@ -1469,32 +1604,106 @@ pub fn parse_control_name(name: &str) -> Option<Control> {
 }
 
 /// Per-frame vanilla control intercept state (`consume_control(owner, control_name)`).
-/// Cleared automatically every frame in `PreUpdate` AND on owner retirement so no vanilla
-/// control can ever remain permanently suppressed!
+/// Scripts run after input and before the HUD and pause menu. A prompt request
+/// applies to this draw. A pause request applies to the next input sample.
 #[derive(Resource, Debug, Default, Clone)]
 pub struct ControlConsumeState {
     pub wheel: [bool; 2],
     entries: Vec<(String, Control)>,
-    /// Controls a mod holds shut until it lets them go or ends (`game-controls.set-blocked`,
-    /// #8669): not cleared each frame.
+    prompts: BTreeMap<(u32, String), crate::reticle::Prompt>,
+    /// Persistent game-controls.set-blocked requests survive frame and menu changes.
     blocked: Vec<(String, Control)>,
+    prompt: Vec<String>,
+    pause: PauseHold,
+}
+
+#[derive(Debug, Default, Clone)]
+struct PauseHold {
+    asked: Vec<String>,
+    held: Vec<String>,
+    presses: u8,
+    last: f64,
 }
 
 impl ControlConsumeState {
+    /// Whether there are no frame requests to advance. Persistent blocks are separate.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && !self.wheel.contains(&true)
+        self.entries.is_empty()
+            && !self.wheel.contains(&true)
+            && self.prompts.is_empty()
+            && self.prompt.is_empty()
+            && self.pause.asked.is_empty()
+            && self.pause.held.is_empty()
+    }
+
+    pub fn request_prompt(
+        &mut self,
+        order: u32,
+        owner: String,
+        prompt: crate::reticle::Prompt,
+    ) {
+        self.prompts.insert((order, owner), prompt);
+    }
+
+    pub fn requested_prompt(&self) -> Option<&crate::reticle::Prompt> {
+        self.prompts.first_key_value().map(|(_, prompt)| prompt)
     }
 
     pub fn wheel_consumed(&self, delta: f32) -> bool {
         delta != 0.0 && self.wheel[usize::from(delta > 0.0)]
     }
 
-    /// Suppress a named vanilla [`Control`] for the current frame only.
-    pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
-        let Some(control) = parse_control_name(control_name) else {
+    pub fn holds_prompt_off(&self) -> bool {
+        !self.prompt.is_empty()
+    }
+
+    /// Release the previous draw's prompt before the next tile snapshot.
+    pub fn clear_prompt(&mut self) {
+        self.prompt.clear();
+    }
+
+    /// Travel and leaving play end both requests, including the pause press count.
+    pub fn clear_menu_requests(&mut self) {
+        self.clear_prompt();
+        self.pause = PauseHold::default();
+    }
+
+    /// Count only presses that would otherwise open pause. The third gets through
+    /// if consecutive presses are at most three real seconds apart [design].
+    pub fn takes_pause_press(&mut self, now: f64) -> bool {
+        let pause = &mut self.pause;
+        if pause.held.is_empty() {
             return false;
+        }
+        if now - pause.last > 3.0 {
+            pause.presses = 0;
+        }
+        pause.last = now;
+        if pause.presses >= 2 {
+            pause.presses = 0;
+            return false;
+        }
+        pause.presses += 1;
+        true
+    }
+
+    /// Request a one-shot control, prompt or pause suppression.
+    pub fn consume_control(&mut self, owner: &str, control_name: &str) -> bool {
+        if owner.is_empty() {
+            return false;
+        }
+        let name = control_name.trim();
+        let holders = if name.eq_ignore_ascii_case("prompt") {
+            &mut self.prompt
+        } else if name.eq_ignore_ascii_case("pause") {
+            &mut self.pause.asked
+        } else {
+            return parse_control_name(name).is_some_and(|control| self.consume(owner, control));
         };
-        self.consume(owner, control)
+        if !holders.iter().any(|o| o == owner) {
+            holders.push(owner.to_owned());
+        }
+        true
     }
 
     /// Suppress `control` for the current frame only.
@@ -1527,23 +1736,48 @@ impl ControlConsumeState {
         }
     }
 
-    /// Clear all per-frame suppressions (runs automatically every `PreUpdate`).
+    /// After activation, keep last frame's pause request through the UI pass,
+    /// even when the mod closes its menu on this press and stops asking.
     pub fn clear_frame(&mut self) {
         self.wheel = [false; 2];
+        self.prompts.clear();
         self.entries.clear();
+        self.prompt.clear();
+        std::mem::swap(&mut self.pause.held, &mut self.pause.asked);
+        self.pause.asked.clear();
     }
 
-    /// Retire all suppressions owned by `owner`.
+    /// Retire all requests and blocks owned by `owner`.
     pub fn retire_owner(&mut self, owner: &str) -> usize {
-        let before = self.entries.len() + self.blocked.len();
+        let before = self.entries.len() + self.blocked.len() + self.prompts.len();
         self.entries.retain(|(o, _)| o != owner);
+        self.prompts.retain(|(_, o), _| o != owner);
         self.blocked.retain(|(o, _)| o != owner);
-        before - self.entries.len() - self.blocked.len()
+        let mut removed = before - self.entries.len() - self.blocked.len() - self.prompts.len();
+        for holders in [
+            &mut self.prompt,
+            &mut self.pause.asked,
+            &mut self.pause.held,
+        ] {
+            let before = holders.len();
+            holders.retain(|o| o != owner);
+            removed += before - holders.len();
+        }
+        removed
     }
 }
 
-pub fn clear_consumed_controls(mut consumed: ResMut<ControlConsumeState>) {
-    if !consumed.is_empty() {
+pub fn clear_consumed_controls(
+    mut consumed: ResMut<ControlConsumeState>,
+    script: Option<Res<crate::script::ScriptState>>,
+) {
+    if consumed.is_empty() && consumed.blocked.is_empty() {
+        return;
+    }
+    if !super::host_active_or_standalone(script) {
+        // The last host went away before it could publish owner retirements.
+        *consumed = ControlConsumeState::default();
+    } else if !consumed.is_empty() {
         consumed.clear_frame();
     }
 }
@@ -1608,6 +1842,37 @@ mod tests {
     use super::*;
 
     #[test]
+    fn find_refs_applies_the_cutoff_in_cell_order() {
+        use crate::phys::cells::PhysCell;
+
+        let sim = SimState::over_placed([crate::sim::placed_ref(0x300), crate::sim::placed_ref(0x301)]);
+        let mut phys = PhysState::default();
+        // Insert the later cell first. Its lower ID would win a distance tie.
+        for (cell, id) in [(PhysCell::Exterior(2, 0), 0x300), (PhysCell::Exterior(1, 0), 0x301)] {
+            phys.insert_ref_cell_for_test(id, cell);
+            phys.cells.entry(cell).or_default().refs.push(id);
+        }
+        // Missing records still count against the scan budget.
+        let first = PhysCell::Exterior(0, 0);
+        phys.cells.entry(first).or_default().refs.extend(0x1000..0x1000 + 65_535);
+        let rows = query_loaded_spatial_on_world(
+            &sim.world,
+            &phys,
+            None,
+            SpatialQuery {
+                origin: [0.0; 3],
+                radius: 1.0,
+                actors_only: false,
+                form_types: None,
+                placed_bases: Some(&[0x100]),
+                max_count: 2,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].form_id, FormId(0x301));
+    }
+
+    #[test]
     fn lazy_spatial_query_matches_precollected_candidates() {
         use crate::phys::cells::PhysCell;
         use crate::phys::NpcBody;
@@ -1635,6 +1900,7 @@ mod tests {
         let cell = PhysCell::Interior(1);
         for id in [0x100, 0x101, 0x102, 0x103, 0x200] {
             phys.insert_ref_cell_for_test(id, cell);
+            phys.cells.entry(cell).or_default().refs.push(id);
         }
         // Actor 0x101 also exists in phys.npcs at a moved position (closer than 0x100) to verify
         // live NPC feet override placed pos and deduplicate across phys.npcs + phys.ref_cell.
@@ -1672,6 +1938,21 @@ mod tests {
             vec![FormId::PLAYER_REF, FormId(0x101), FormId(0x100)]
         );
 
+        let rows = query_loaded_spatial_on_world(
+            &sim.world,
+            &phys,
+            Some(&player),
+            SpatialQuery {
+                origin: [0.0; 3],
+                radius: 200.0,
+                actors_only: false,
+                form_types: None,
+                placed_bases: Some(&[0x10]),
+                max_count: 1,
+            },
+        );
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].form_id, FormId(0x101));
         let expected_refs = filter_and_sort_spatial(precollected, [0.0; 3], 200.0, false, None, 10);
         let actual_refs = refs_in_radius(&sim, &phys, Some(&player), [0.0; 3], 200.0, None, 10);
         assert_eq!(actual_refs, expected_refs);

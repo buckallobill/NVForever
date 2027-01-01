@@ -195,6 +195,9 @@ pub struct Lists {
     pub entries: Vec<Entry>,
     pub warnings: Vec<String>,
     pub duplicates: usize,
+    /// A list was found at all, so UIO (or a mod that needs it) is installed [design: the
+    /// plugin's file is not looked for, as its lists are followed without it too].
+    pub installed: bool,
 }
 
 impl Lists {
@@ -212,7 +215,7 @@ impl Lists {
         if src.read("uio/supported.txt").is_some() {
             paths.insert(0, "uio\\supported.txt".into());
         }
-        let mut out = Self::default();
+        let mut out = Self { installed: !paths.is_empty(), ..Self::default() };
         let mut seen = HashSet::new();
         for path in paths {
             let Some(bytes) = src.read(&path) else {
@@ -310,6 +313,8 @@ pub struct Decision {
 
 #[derive(Default, Debug)]
 pub struct Report {
+    /// [`Lists::installed`].
+    pub installed: bool,
     pub decisions: Vec<Decision>,
     pub duplicates: usize,
     pub warnings: Vec<String>,
@@ -318,7 +323,7 @@ pub struct Report {
 impl Report {
     pub fn read(src: &dyn Source, plugin: &dyn Fn(&str) -> bool) -> Self {
         let lists = Lists::read(src);
-        let mut out = Self { duplicates: lists.duplicates, warnings: lists.warnings, ..Self::default() };
+        let mut out = Self { installed: lists.installed, duplicates: lists.duplicates, warnings: lists.warnings, ..Self::default() };
         for entry in lists.entries {
             if matches!(&entry.target, Target::Prefab(path) if !src.allows_uio_prefab_edits(path)) {
                 out.decisions.push(Decision {

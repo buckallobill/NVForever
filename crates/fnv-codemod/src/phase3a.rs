@@ -396,10 +396,23 @@ pub enum Phase3aAction {
     Scope(ScopeEvent),
 }
 
+/// A live co-op session can know the rule before a game is created.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FriendlyFirePolicy {
+    #[default]
+    FromGame,
+    WaitingForHost,
+    Known(bool),
+}
+
 /// Engine bridge trait implemented by `nvf_play::codemod_p3a::Phase3aBridge`
 /// (and test doubles in `fnv-codemod` unit tests).
 pub trait Phase3aHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3aAction]);
+
+    fn friendly_fire_policy(&self) -> FriendlyFirePolicy {
+        FriendlyFirePolicy::FromGame
+    }
 
     fn lobby_status(&self) -> LobbyStatus {
         LobbyStatus::default()

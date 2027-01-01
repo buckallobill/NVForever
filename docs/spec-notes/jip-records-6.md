@@ -85,6 +85,10 @@ from its whole list (follow-up: drawing only the models toggled on).
 | Get/SetMessageDisabled `messageOrList [0/1]` | a disabled message is never shown [documented]: by ShowMessage, nor as the box the engine shows on refusing power armour without the training; a form list disables or enables each message in it [documented] |
 | ToggleCraftingMessages `0/1` | the recipe menu's "added" corner lines off or on [documented]; returns the state before the call, 1 shown [observed: jip6 msg.crafting, jip6b msg.crafting.twice] |
 
+A message's text is the one SetFormDescription gave it this session, else its record's DESC
+(`Game::message_text`): ShowMessage's corner lines and boxes, the tutorial menu's pages and a
+message a co-op host sends show it [hypothesis: the boxes show what GetFormDescription reads].
+
 ToggleCraftingMessages' page names its argument's type but not the argument, and the
 compiler counts only named ones, so the catalogue row got a name
 (`tools/capture/script_functions.py` PARAM_FIXES).

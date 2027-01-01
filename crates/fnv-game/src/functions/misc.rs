@@ -21,7 +21,7 @@ pub fn show_message(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     let m = a.form(0)?;
     let def = g.data.messages.get(&m).ok_or_else(|| format!("{} is not a message", g.data.name(m)))?;
     // SetMessageFlags' Message Box bit (`nvse_jip6`).
-    let (text, buttons, is_box) = (def.text.clone(), def.buttons.clone(), g.message_flags(m) & 1 != 0);
+    let (text, buttons, is_box) = (g.message_text(m).map(std::borrow::Cow::into_owned), def.buttons.clone(), g.message_flags(m) & 1 != 0);
     let (icon, seconds) = (def.icon, def.display_seconds);
     // "A disabled message will never be displayed by the game" [documented:
     // SetMessageDisabled].
@@ -443,7 +443,7 @@ pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
-fn is_actor_ref(g: &Game, who: FormId) -> bool {
+pub(super) fn is_actor_ref(g: &Game, who: FormId) -> bool {
     who == FormId::PLAYER_REF
         || super::base_of(g, who)
             .and_then(|base| g.data.sig(g.unclone(base)))
@@ -983,6 +983,11 @@ pub struct FadeMove {
     pub marker: fnv_sim::FormId,
     pub offset: [f64; 3],
     pub at: f64,
+    /// The package that ended during the wait, or whose end script asked for the move: it is
+    /// not begun and ended again before the move (`Game::ended_before_its_move`, #11207).
+    /// Not saved: a load makes the move at once.
+    #[serde(skip)]
+    pub ended: Option<fnv_sim::FormId>,
 }
 
 impl ScriptLooks {

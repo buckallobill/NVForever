@@ -1,0 +1,80 @@
+What menu_text_probe.py printed for the original, 2026-12-30: Steam's exe 1.4.0.525, xNVSE 6.4.8,
+JIP LN 57.30 (all patches 0), UIO 2.30 in the job uio, 1280 x 720. The tables only, without the
+boxes (as in original.txt). STOCK and UIO stand for the folders.
+
+== menu_text_probe.py COPY stock uio --stock STOCK --uio UIO        (commit dd88b5e6c, two starts)
+RUN stock 6.48 57.3
+  NVFP_Plain: brightness 255 alpha 255
+  NVFP_Dim: brightness 204 alpha 255
+  NVFP_Dim40: brightness 102 alpha 255
+  NVFP_Dim40Copy: brightness 102 alpha 255
+  NVFP_Sub: brightness 200 alpha 255
+  NVFP_Fade: brightness 255 alpha 102
+  NVFP_FadeCopy: brightness 255 alpha 102
+  NVFP_Image: brightness 204 alpha 102
+  NVFP_Rect: brightness 40 alpha 40
+  NVFP_Other: _mul 0 _add 5 _nest 15
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own75: zoom 75 width 70 height 32
+  NVFP_Own50: zoom 50 width 70 height 32
+  NVFP_Own200: zoom 200 width 84 height 32
+  NVFP_Own0_1: zoom 0.1 width 79 height 32
+  NVFP_Target50: zoom none width 108 height 32
+  NVFP_Target0_1: zoom none width 117 height 32
+  NVFP_Made50: zoom none width none height none
+  NVFP_Zero: zoom 0 x 900 width 57 height 32
+  NVFP_Minus: zoom -1 x 900 width 65 height 32
+  NVFP_Scale: zoom -1 x 900 width 66 height 32
+  NVFP_One: zoom 1 x 900 width 44 height 32
+  NVFP_Ten: zoom 10 x 900 width 43 height 32
+  NVFP_Left50: zoom 50 x 900 width 78 height 32
+  NVFP_Center50: zoom 50 x 900 width 108 height 32
+  NVFP_Right50: zoom 50 x 900 width 92 height 32
+  NVFP_Wrap: zoom none x 900 width 102 height 102
+  NVFP_Wrap50: zoom 50 x 900 width 102 height 102
+  HardcoreMode/Dehydration: zoom 75 x 0 width 45 height 42
+  HardcoreMode/Hunger: zoom 75 x 55 width 44 height 42
+RUN uio 6.48 57.3
+  NVFP_Plain: brightness 255 alpha 255
+  NVFP_Dim: brightness 204 alpha 255
+  NVFP_Dim40: brightness 102 alpha 255
+  NVFP_Dim40Copy: brightness 102 alpha 255
+  NVFP_Sub: brightness 200 alpha 255
+  NVFP_Fade: brightness 255 alpha 102
+  NVFP_FadeCopy: brightness 255 alpha 102
+  NVFP_Image: brightness 204 alpha 102
+  NVFP_Rect: brightness 40 alpha 40
+  NVFP_Other: _mul 0 _add 5 _nest 15
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own75: zoom 75 width 52 height 24
+  NVFP_Own50: zoom 50 width 35 height 16
+  NVFP_Own200: zoom 200 width 168 height 64
+  NVFP_Own0_1: zoom 0.1 width 0 height 0
+  NVFP_Target50: zoom 50 width 54 height 16
+  NVFP_Target0_1: zoom 0.1 width 0 height 0
+  NVFP_Made50: zoom 50 width 42 height 16
+  NVFP_Zero: zoom 0 x 900 width 57 height 32
+  NVFP_Minus: zoom -1 x 900 width 65 height 32
+  NVFP_Scale: zoom -1 x 900 width 66 height 32
+  NVFP_One: zoom 1 x 900 width 0 height 0
+  NVFP_Ten: zoom 10 x 900 width 4 height 3
+  NVFP_Left50: zoom 50 x 900 width 39 height 16
+  NVFP_Center50: zoom 50 x 900 width 54 height 16
+  NVFP_Right50: zoom 50 x 900 width 46 height 16
+  NVFP_Wrap: zoom none x 900 width 102 height 102
+  NVFP_Wrap50: zoom 50 x 900 width 104 height 34
+  HardcoreMode/Dehydration: zoom -1 x 0 width 45 height 42
+  HardcoreMode/Hunger: zoom -1 x 55 width 44 height 42
+
+== the same, 2026-12-31, two more starts: a script wrote 50 into the zoom of NVFP_Set50, which has none of its own,
+and of NVFP_Over50, whose file says 100. Those two and two of the texts above, for comparison.
+RUN stock 6.48 57.3
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own50: zoom 50 width 70 height 32
+  NVFP_Set50: zoom none width 67 height 32
+  NVFP_Over50: zoom 50 width 83 height 32
+RUN uio 6.48 57.3
+  NVFP_Own100: zoom 100 width 79 height 32
+  NVFP_Own50: zoom 50 width 35 height 16
+  NVFP_Set50: zoom none width 67 height 32
+  NVFP_Over50: zoom 50 width 42 height 16

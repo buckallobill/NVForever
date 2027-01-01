@@ -75,8 +75,10 @@ from JIP LN's plugin):
 - **[design] No separate `bIgnoreDTDRFix` gate:** JIP LN's INI comment notes
   `(Note: Requires bIgnoreDTDRFix to be enabled)` because unpatched Fallout: New Vegas
   applied DR before DT and broke the Ignore DT/DR weapon flag. NVForever's
-  `fnv_combat::damage::hit` already subtracts DT before DR and honors `WEAP`
-  `Ignores Normal Weapon Resistance` (`docs/spec-notes/weapon-data-fields.md` §6), so
+  `fnv_combat::damage::hit` takes DR before DT too since #10893, as the game measured
+  without JIP LN's patches (`docs/spec-notes/damage-armour.md` §2), and honors `WEAP`
+  `Ignores Normal Weapon Resistance` (`docs/spec-notes/weapon-data-fields.md` §6). The
+  zones only choose which armor's DT and DR a hit meets, in either order, so
   `localized-dt-dr` is a single standalone switch.
 - **[design] Head vs. body slot classification and hit-zone routing:**
   `CombatForms::armor_values_worn_in_zone_with` filters worn `ARMO` pieces by

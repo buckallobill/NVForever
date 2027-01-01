@@ -498,6 +498,27 @@ impl Cycle {
 
     /// Replay a tick only through the shot that interrupted the attack.
     pub fn step_through(&mut self, t: &CombatTuning, i: Input, shot_limit: u32) -> Vec<Event> {
+        self.advance(t, i, shot_limit, false)
+    }
+
+    /// A ready gun fires immediately in real-time V.A.T.S. No pull is buffered,
+    /// including one left over on entry.
+    /// Use the same rule when replaying through a jam or a break [design: vats-mode.md §22].
+    pub fn step_realtime(&mut self, t: &CombatTuning, i: Input, shot_limit: u32) -> Vec<Event> {
+        self.queued = None;
+        let events = self.advance(t, i, shot_limit, true);
+        // A long automatic tick can hit the phase-change limit between starting a
+        // zero-delay shot and emitting it. Don't leave that shot armed on release.
+        if matches!(self.phase, Phase::WindUp { left: 0.0 }) {
+            self.phase = Phase::Ready;
+        }
+        events
+    }
+
+    fn advance(&mut self, t: &CombatTuning, i: Input, shot_limit: u32, real_time: bool) -> Vec<Event> {
+        // Shift the Hit delay into recovery for this tick only. A wind-up begun
+        // outside Real Time keeps its original timing. Spin-up still needs a hold.
+        let fire_delay = if real_time && !matches!(self.phase, Phase::WindUp { .. }) { 0.0 } else { self.timing.fire_delay };
         let mut fired = 0;
         let mut out = Vec::new();
         let fresh = i.trigger && !self.held;
@@ -524,10 +545,10 @@ impl Cycle {
         // A queued shot ages; past the grace it is dropped.
         self.queued = self.queued.map(|q| q + i.dt).filter(|q| *q <= SHOT_GRACE);
         // A fresh pull stops a round-by-round reload, unless that pull started it; once
-        // it is stopped, a fresh pull is queued.
+        // it is stopped, a fresh pull is queued outside real-time V.A.T.S.
         let mut stop_pull = fresh;
         let stopped = matches!(self.phase, Phase::ReloadOpen { stop: true, .. } | Phase::ReloadRound { stop: true, .. } | Phase::ReloadClose { .. });
-        if fresh && stopped {
+        if !real_time && fresh && stopped {
             self.queued = Some(0.0);
             stop_pull = false;
         }
@@ -552,7 +573,7 @@ impl Cycle {
                                 self.phase = Phase::SpinUp { left: self.timing.spin_up };
                                 out.push(Event::SpinUp);
                             } else {
-                                self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                                self.phase = Phase::WindUp { left: fire_delay };
                             }
                         } else if t.auto_reload && self.can_reload(i.carried) {
                             self.phase = self.start_reload();
@@ -581,7 +602,7 @@ impl Cycle {
                     }
                     dt -= left;
                     self.spun = true;
-                    self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                    self.phase = Phase::WindUp { left: fire_delay };
                 }
                 Phase::WindUp { left } => {
                     if left > dt {
@@ -603,7 +624,7 @@ impl Cycle {
                     let rounds = if self.no_ammo || free { 0 } else { self.ammo_use };
                     self.magazine -= rounds;
                     out.push(Event::Fired { rounds });
-                    self.phase = Phase::Cooldown { left: (self.timing.interval - self.timing.fire_delay).max(0.0) };
+                    self.phase = Phase::Cooldown { left: (self.timing.interval - fire_delay).max(0.0) };
                     fired += 1;
                     if fired >= shot_limit {
                         break;
@@ -621,7 +642,7 @@ impl Cycle {
                         out.push(Event::ReloadStarted);
                         continue;
                     }
-                    if fresh && !self.automatic && self.semi_auto_queue > 0.0 && left <= self.semi_auto_queue {
+                    if !real_time && fresh && !self.automatic && self.semi_auto_queue > 0.0 && left <= self.semi_auto_queue {
                         self.queued = Some(0.0);
                     }
                     if left > dt {
@@ -713,7 +734,7 @@ impl Cycle {
                     // Closed: a shot asked for within the grace follows, without a new
                     // pull; the pull that stopped the reload fires nothing (module docs).
                     if self.queued.take().is_some() && self.has_round() {
-                        self.phase = Phase::WindUp { left: self.timing.fire_delay };
+                        self.phase = Phase::WindUp { left: fire_delay };
                     } else {
                         break;
                     }

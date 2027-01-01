@@ -67,7 +67,7 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   in the air plays the jump clips (`nav::Who::air`), with the take-off and landing sounds.
 - The copy is drawn a little behind the newest pose, so it takes the change at the moment it
   is drawn at: it leaves the ground as its pose does.
-- An NPC near a guest and not drawn on the host is told as walking.
+- An NPC near a guest and not drawn on the host is told as walking (its limp is told, below).
 - The other players' copies already swim and jump by their state (`more_flag::SWIMMING`,
   `flag::AIR`).
 
@@ -87,7 +87,12 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   own player's (`acts::check` lets a guest tell that). `limping::RemoteLimps` overrides this
   game's own limb conditions for those actors; one nothing was told of is left to them, as
   before the lane.
-- A copy is not slowed by its leg here: it moves as fast as its pose does.
+- [design] The host tells it by the game's rule (`limping::limps`: alive, a crippled leg, no
+  Ignore Crippled Limbs) and not by what its drawn copy plays, so an NPC near a guest and not
+  drawn on the host limps there too, and the limp does not change as the host starts or stops
+  drawing it. The legs are read five times a second.
+- A copy is not slowed by its leg here: it moves as fast as its pose does. The host slows the
+  NPC itself, drawn or not [design].
 
 ## A killed NPC (#6406)
 
@@ -108,8 +113,11 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   for half a second, and the body not being looted. One the guest carried stays where it was
   put down until the host's body moves: the host is not told of a carried body, so each game
   has it in its own place then. A piece shot off on the guest stays where it lies, and a body
-  in other pieces than the host's stays as it fell. One drawn dead, or drawn alive for less
-  than a second, can take the host's pose as soon as nobody is looting it.
+  in other pieces than the host's stays as it fell. A piece that has not come to rest on the
+  guest goes where the host's lies: one lost while the body was not drawn there (below), or one
+  of a body that left the guest's world in a fall. So does any piece when the host's trunk lies
+  more than 256 units from the guest's: the host has moved the body since (#10950). One drawn
+  dead, or drawn alive for less than a second, can take the host's pose as soon as nobody is looting it.
 - [design] The host's rest already includes the fall and its blow. The guest puts it back
   asleep without lifting or dropping it to fit local ground. A later hit, grab or scripted
   move can move it again. A new destination starts its own half second out of view.
@@ -117,6 +125,16 @@ them, as short records on an optional kind 32 lane ([coop-net-core](coop-net-cor
   of. A blast strikes no one part of the body, and this engine does not throw somebody the
   blast itself kills, on the host either, so the body drops where it stood in both games. An
   NPC that a blast knocks down and does not kill is #9904.
+
+- [design] A part that comes off is told once, as it happens (`Effect::Dismember`), with its
+  gore. For a guest that joins, comes back or walks up later the parts an actor has lost are
+  also part of its state (`Value::Gone`, #11126), told once they have been gone for a second and
+  before the pose the body lies in. That guest takes them off without the gore. They are told
+  again after each change of `Value::Life`: the guest makes a revived actor whole, the host may
+  not (ResurrectActor 1). The two can come in either order, so the guest keeps the host's word
+  for the actor's present life and takes the parts off again after its own revive. The state goes
+  only where both sides have the optional feature 11126 (`features/parts-gone.wire`); an older
+  guest still sees such a body whole.
 
 ## Knockdowns that throw
 
@@ -212,6 +230,19 @@ these go in one.
   separate turn from the clip's pelvis-to-head line to the local ragdoll's.
 - **A peer without the tag** skips it. One without the lane is sent no acts. The falling copy
   gets no steering from this tag. Whole resting poses still travel on the reliable stream.
+
+## A weapon out of the hand (#11002)
+
+| Tag | Act | What it says |
+|---|---|---|
+| 10 | disarmed | The weapon that fell out of the living NPC's hand |
+
+- The weapon on the ground is the host's and goes as any shared drop does. This act takes the
+  one in the hand off the copy: one unit leaves the copy's inventory, with nothing placed, and
+  the hand lets go. A spare stays, and what the NPC draws next is its pose's to say.
+- Told once more 0.15 s later, as a kill is; a guest takes one of the two. Lost both times, or
+  by a guest not near the NPC, the copy keeps the weapon until its pose names another.
+- Not told for the dead, whose hands each game empties itself.
 
 ## Not covered
 

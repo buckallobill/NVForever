@@ -844,14 +844,15 @@ impl Plugin for PipBoyPlugin {
             .init_resource::<data::travel::WeatherHold>()
             .init_resource::<data::WaveScope>()
             .init_resource::<script_toggle::UnshownHold>()
+            .init_resource::<script_toggle::ScriptTab>()
             .add_systems(Startup, setup_screen)
             .add_systems(Update, route_app_input.before(crate::menu::MenuSystems)
                 .before(PlaySet::Input).before(PointerSet).before(PlaySet::Ui).run_if(crate::codemod_hooks::host_active))
-            .add_systems(First, clear_keys_taken)
+            .add_systems(First, (clear_keys_taken, script_toggle::turn_script_tab))
             // Before the menus open this frame's requests (`crate::menu::open_menus`).
             // The scripts' requests in the frame they were made, before the menus act on
             // them: unordered, it could run before the scripts and act a frame late (#6113).
-            .add_systems(Update, script_toggle::scripts_toggle.after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
+            .add_systems(Update, (script_toggle::note_script_tab, script_toggle::scripts_toggle).after(crate::script::run_scripts).after(PlaySet::Scripts).before(crate::menu::MenuSystems))
             .add_systems(Update, sync_pipboy_lowering_before_scripts.in_set(crate::ScriptStep::PipBoy).before(crate::script::run_scripts))
             .add_systems(Update, hotkey_panel::controller.after(PlaySet::Physics).before(crate::tiles::inventory_menu::feed).before(PlaySet::Activation))
             .add_systems(
@@ -1357,8 +1358,8 @@ pub(crate) fn close_keys(
     keys: crate::pad::PageKeys,
     prompt: Res<crate::menu::PromptKeys>,
     active: Res<crate::menu::ActiveMenu>,
-    (pip, repair, modding): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>),
-    (taken, pad, stats): (Res<KeysTaken>, Option<Res<crate::pad::MenuKeys>>, Option<Res<stats::StatsView>>),
+    (pip, repair, modding, stats): (Res<PipBoy>, Res<repair::PipRepair>, Res<item_mod::PipItemMod>, Option<Res<stats::StatsView>>),
+    (taken, pad, script_tab): (Res<KeysTaken>, Option<Res<crate::pad::MenuKeys>>, Option<Res<script_toggle::ScriptTab>>),
     mut menu: MessageWriter<crate::menu::MenuInput>,
 ) {
     let keys = keys.snapshot();
@@ -1375,7 +1376,9 @@ pub(crate) fn close_keys(
     let back = keys.just_pressed(Escape) && pad.is_some_and(|p| p.esc_is_back());
     // In STATS' limb mode B goes back to the body first (#10068, `stats::prepare`).
     let back = back && !choosing_limb(&pip, stats.as_deref());
-    if (keys.just_pressed(Tab) && !pip.live) || (back && !repair.is_open() && !modding.is_open()) {
+    // Nor does a Tab a script tapped while the Pip-Boy was down (`script_toggle`, #10998).
+    let tab = keys.just_pressed(Tab) && !pip.live && !script_tab.is_some_and(|t| t.opens());
+    if tab || (back && !repair.is_open() && !modding.is_open()) {
         menu.write(crate::menu::MenuInput(crate::menu::model::Command::Close));
     }
 }

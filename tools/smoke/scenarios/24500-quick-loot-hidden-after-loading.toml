@@ -1,0 +1,12 @@
+[[scenario]]
+name = "quick-loot-hidden-after-loading"
+source = "[design] #11172, docs/design/quick-loot.md: with Hide HUD Key: Hidden After Loading on and none of the key's parts chosen nothing is hidden, so Quick Loot still lists a container"
+note = "the Refrigerator of quick-loot-container; the settings are the fixture home's. A new game takes the switch as a load does (tweaks.rs hide_hud_key); the load itself is a unit test in quick_loot.rs"
+areas = ["activate", "menus", "hud"]
+paths = ["engine/nvf-play/src/quick_loot.rs", "engine/nvf-play/src/hud.rs", "engine/nvf-play/src/tweaks.rs", "tools/smoke/fixtures/quick-loot-hud-load-home/"]
+env = { NVFOREVER_HOME = "{repo}/tools/smoke/fixtures/quick-loot-hud-load-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_NEAR = "00105658" }
+args = ["--cell", "GSHouseInterior03", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 14
+expect = [
+  { re = 'quick loot: shown on 0x00105658 "Refrigerator" \(Container', label = "the list shows though the switch is on" },
+]

@@ -11,16 +11,18 @@
 //!   or the AP falling below one round's. Nothing is queued: it is real time. The mode
 //!   itself stays off ([`Phase::Off`]): the world runs at its own speed, the player walks
 //!   and turns the view as always.
-//! - **The lit limb**: the actor under the crosshair, else the nearest within
-//!   [`PREVIEW_CONE`] (`preview_target`, Mark and Fire's preview), and of its parts the
-//!   one under the crosshair, else the one nearest the crosshair's line ([`nearest`]).
+//! - **The lit limb**: the actor under the crosshair, else the best one in sight within
+//!   [`CONE`] ([`target`]: enemies and the actor already lit get a head start, and the
+//!   latter stays eligible out to [`HOLD_CONE`]), and of its parts the one under the crosshair,
+//!   else the one in sight nearest the crosshair's line ([`nearest`]).
 //!   That part is lit by nvforever's `vats_highlight` (`VatsMode::highlighted`), and its
-//!   chance is the one label drawn (`draw_previews`), worked out as Mark and Fire's are
+//!   chance is the one label drawn (`draw_previews`), over its head in the HUD's colour
+//!   [design: the fork owner 2026-12-29], worked out as Mark and Fire's are
 //!   (§17). Other co-op players are never lit.
 //! - **Rounds**: with a part lit and the trigger held, every round the weapon fires on
 //!   its own cycle (an automatic's whole stream) goes at the part: rolled on the shown
 //!   chance (§17.4), a hit straight at it, a miss wide of it ([`wide_point`]), through
-//!   `crate::combat::fire` (`VatsMode::rt_gun_cycle`). Each round takes the attack's AP
+//!   `crate::combat::fire` (`VatsMode::rt_gun_fired`). Each round takes the attack's AP
 //!   shared out over a burst's rounds ([`round_cost`]).
 //! - **Melee**: a swing's blow with a part lit within reach lands on it on the shown
 //!   chance, or on no one (`VatsMode::melee_mark`); each blow takes the attack's AP,
@@ -41,6 +43,147 @@ pub const DRAIN: f32 = 2.0;
 /// How much wider than a first draw a missed round is drawn when every first draw's line
 /// still meets the target (a big creature's other parts) [design].
 const WIDER: [f32; 3] = [1.0, 2.0, 3.0];
+
+/// How far off the crosshair an actor in sight is still lit, degrees [design: the fork
+/// owner 2026-12-29, "it should have some more forgiveness"; Mark and Fire's 10 asked the
+/// player to aim at the target already].
+pub const CONE: f32 = 25.0;
+/// How far off the crosshair the actor lit already stays lit [design].
+pub const HOLD_CONE: f32 = 35.0;
+/// An enemy counts as this much nearer the crosshair than a bystander, degrees [design].
+const ENEMY_LEAD: f32 = 12.0;
+/// The actor lit already counts as this much nearer than another [design].
+const HELD_LEAD: f32 = 8.0;
+/// How far to each side of its middle and top an actor's body reaches, game units: one at
+/// arm's length fills more of the view than its middle's angle says [design].
+const BODY_HALF: f32 = 20.0;
+/// An actor counts as a degree further off the crosshair for every so many units away, so
+/// the near one of two goes first [design].
+const FAR_DEGREE: f32 = 400.0;
+/// The label's point is this far over the middle of the highest part, game units [design].
+const OVER_HEAD: f32 = 16.0;
+
+/// An actor near the crosshair: its `angle` off the line in degrees ([`body_angle`]) and
+/// how `far` it is.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Near {
+    pub actor: u32,
+    pub angle: f32,
+    pub far: f32,
+    pub enemy: bool,
+    pub held: bool,
+}
+
+/// Degrees between the line from `from` along `dir` (a unit vector) and the nearest of the
+/// body's `points`, less what [`BODY_HALF`] covers at that distance; `None` without points.
+pub fn body_angle(from: [f32; 3], dir: [f32; 3], points: impl IntoIterator<Item = [f32; 3]>) -> Option<f32> {
+    let one = |p: [f32; 3]| {
+        let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
+        let angle = ((d[0] * dir[0] + d[1] * dir[1] + d[2] * dir[2]) / len).clamp(-1.0, 1.0).acos();
+        (angle - (BODY_HALF / len).atan()).max(0.0).to_degrees()
+    };
+    points.into_iter().map(one).min_by(f32::total_cmp)
+}
+
+/// The actors to try, best first; those too far off the crosshair are left out. `widest`
+/// is the angular limit used when the sighted camera has no viewport.
+pub fn ranked(mut near: Vec<Near>, widest: f32) -> Vec<Near> {
+    let lead = |n: &Near| n.angle + n.far / FAR_DEGREE - if n.enemy { ENEMY_LEAD } else { 0.0 } - if n.held { HELD_LEAD } else { 0.0 };
+    near.retain(|n| n.angle <= (if n.held { HOLD_CONE } else { CONE }).min(widest));
+    near.sort_by(|a, b| lead(a).total_cmp(&lead(b)));
+    near
+}
+
+/// The ray can just graze an exposed end of a part whose centre is hidden.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct Contact {
+    pub part: Option<u8>,
+    pub point: [f32; 3],
+}
+
+/// The actor real time lights and, with the crosshair on it, the part it is on: the one
+/// under the crosshair, else the first of [`ranked`] whose middle or highest part is in sight. A
+/// companion is lit only under the crosshair, another player never ([`preview_actor`]).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn target(
+    v: &VatsMode,
+    phys: &mut PhysState,
+    mut script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    eye: [f32; 3],
+    from: [f32; 3],
+    dir: [f32; 3],
+    reach: f32,
+    filter: &Filter,
+    sight_fov: f32,
+) -> Option<(u32, Option<Contact>)> {
+    let rt = v.rt.as_ref()?;
+    if let Some((Owner::Actor { form_id, part, .. }, point)) = phys.ray(from, dir, reach, filter.clone()).map(|h| (h.owner, h.point)) {
+        if !crate::combat::is_dead(script.as_deref(), form_id) {
+            if !rt.in_view(point) {
+                return None;
+            }
+            preview_actor(true, Some(ClassicTarget::Actor(form_id)), script.as_deref())?;
+            barred(v, script.as_deref_mut(), sim, form_id).ok()?;
+            let part = (part != fnv_phys::actors::WHOLE).then_some(part);
+            return Some((form_id, Some(Contact { part, point })));
+        }
+    }
+    let held = rt.lit.map(|(actor, _)| actor);
+    let widest = if sight_fov > 0.0 { sight_fov / 2.0 } else { f32::MAX };
+    let visible = |p: &[f32; 3]| rt.in_view(*p);
+    let mut near = Vec::new();
+    for actor in phys.world.actor_volumes() {
+        if actor == FormId::PLAYER_REF.0 {
+            continue;
+        }
+        let Some(p) = phys.world.actor_aim_point(actor) else { continue };
+        let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
+        let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+        if !(1.0..=reach).contains(&len) {
+            continue;
+        }
+        let top = phys.world.actor_highest_part_center(actor);
+        let Some(angle) = body_angle(from, dir, std::iter::once(p).chain(top).filter(visible)) else { continue };
+        let limit = if held == Some(actor) { HOLD_CONE } else { CONE };
+        if angle > limit.min(widest) || crate::combat::is_dead(script.as_deref(), actor) {
+            continue;
+        }
+        let id = FormId(actor);
+        let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|s| &s.game);
+        if fnv_game::coop::is_player_actor(actor, game.is_some_and(|g| g.is_coop_actor(id))) || game.is_some_and(|g| g.is_teammate(id)) {
+            continue;
+        }
+        near.push(Near { actor, angle, far: len, enemy: false, held: held == Some(actor) });
+    }
+    if let Some(s) = script.as_deref_mut().and_then(|s| s.rt.as_mut()).filter(|_| !near.is_empty()) {
+        with_world(s, sim, |s| {
+            for n in &mut near {
+                n.enemy = crate::hud_target::hostile_to_player(&mut s.game, FormId(n.actor));
+            }
+        });
+    }
+    let winner = ranked(near, widest).into_iter().find(|n| {
+        let actor = n.actor;
+        let points = [phys.world.actor_aim_point(actor), phys.world.actor_highest_part_center(actor)];
+        if !points.into_iter().flatten().filter(visible).any(|p| in_sight(phys, from, p)) {
+            return false;
+        }
+        // Around a shoulder camera's cover the eye may see only a limb, or nothing.
+        // In the latter case try the next actor before building a preview or calling mods.
+        if eye != from && !points.into_iter().flatten().filter(visible).any(|p| in_sight(phys, eye, p))
+            && !phys.world.actor_part_centers(actor).into_iter().filter(visible).any(|p| in_sight(phys, eye, p))
+        {
+            return false;
+        }
+        barred(v, script.as_deref_mut(), sim, actor).is_ok()
+    })?;
+    if v.preview.target != Some(ClassicTarget::Actor(winner.actor)) {
+        info!("vats realtime: acquired {:08X} off ray at {:.1} degrees after body allowance", winner.actor, winner.angle);
+    }
+    Some((winner.actor, None))
+}
 
 /// Why the style ends when the AP run out (also the HUD's line).
 const OUT_OF_AP: &str = "out of action points";
@@ -69,6 +212,8 @@ struct Out {
 /// The style's state while it is on.
 #[derive(Debug, Default, Clone)]
 pub(super) struct Rt {
+    /// Last projected view down the sights.
+    pub(super) view: Option<EntryFrustum>,
     /// The actor and part lit now.
     pub lit: Option<(u32, Option<u8>)>,
     /// AP one round or blow takes ([`round_cost`]).
@@ -85,11 +230,13 @@ pub(super) struct Rt {
     /// The melee blow on the lit part within reach (`VatsMode::melee_mark`): its actor,
     /// point, reach and whether the roll lets it land.
     pub blow: Option<(u32, [f32; 3], f32, bool)>,
-    /// The aim and outcome when the gun actually began a wind-up.
-    wind_up: Option<([f32; 3], Out)>,
 }
 
 impl Rt {
+    pub(super) fn in_view(&self, point: [f32; 3]) -> bool {
+        self.view.as_ref().is_none_or(|view| view.contains(point).is_some())
+    }
+
     /// Record any attack for the holster tweak and charge AP only for an aimed attack.
     pub(super) fn fired(&mut self, rounds: u32) {
         self.attacked = true;
@@ -104,7 +251,6 @@ impl Rt {
         if let Some(out) = self.out.last_mut() {
             out.rounds = processed;
         }
-        self.wind_up = None;
     }
 
     /// A melee blow: one at the lit part takes AP, an ordinary swing only counts as an attack.
@@ -113,32 +259,6 @@ impl Rt {
             self.fired(1);
         } else {
             self.attacked = true;
-        }
-    }
-
-    /// Carry aim across the cycle's wind-up after a tap, even with an empty preview.
-    pub(super) fn gun_cycle(
-        &mut self,
-        mut aim: Option<[f32; 3]>,
-        was_winding: bool,
-        winding: bool,
-        trigger: bool,
-        rounds: u32,
-    ) -> Option<[f32; 3]> {
-        if rounds > 0 {
-            if let (false, true, Some((point, out))) = (trigger, was_winding, self.wind_up.take()) {
-                aim = Some(point);
-                self.shown = Some(out);
-            }
-            self.fired(rounds);
-            aim
-        } else {
-            if !winding {
-                self.wind_up = None;
-            } else if !was_winding {
-                self.wind_up = aim.zip(self.shown.clone());
-            }
-            None
         }
     }
 
@@ -199,9 +319,10 @@ pub fn wide_point(eye: [f32; 3], point: [f32; 3], draws: &[(f32, f32)], mut meet
 
 /// Of the parts' points, the one nearest the crosshair's line from `from` along `dir` (a
 /// unit vector), by angle; points behind the eye are skipped.
-pub fn nearest(from: [f32; 3], dir: [f32; 3], points: &[[f32; 3]]) -> Option<usize> {
+fn nearest(from: [f32; 3], dir: [f32; 3], parts: &[PreviewPart]) -> Option<usize> {
     let mut best: Option<(f32, usize)> = None;
-    for (i, p) in points.iter().enumerate() {
+    for (i, part) in parts.iter().enumerate().filter(|(_, p)| p.shown) {
+        let p = part.spot.point;
         let d = [p[0] - from[0], p[1] - from[1], p[2] - from[2]];
         let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
         if len < 1e-3 {
@@ -215,9 +336,18 @@ pub fn nearest(from: [f32; 3], dir: [f32; 3], points: &[[f32; 3]]) -> Option<usi
     best.map(|b| b.1)
 }
 
-/// Which preview part is lit: the one under the crosshair, else the one nearest its line.
-pub fn lit_part(under: Option<usize>, from: [f32; 3], dir: [f32; 3], points: &[[f32; 3]]) -> Option<usize> {
-    under.or_else(|| nearest(from, dir, points))
+/// A direct hit wins only with a valid aim point, just like an off-ray choice.
+fn lit_part(from: [f32; 3], dir: [f32; 3], parts: &[PreviewPart]) -> Option<usize> {
+    parts.iter().position(|p| p.under && p.shown).or_else(|| nearest(from, dir, parts))
+}
+
+fn label_point(phys: &PhysState, actor: u32) -> Option<[f32; 3]> {
+    if let Some([x, y, z]) = phys.world.actor_highest_part_center(actor) {
+        return Some([x, y, z + OVER_HEAD]);
+    }
+    let body = phys.world.actor_volume(actor)?;
+    let [x, y, z] = body.feet;
+    Some([x, y, z + body.height.max(2.0 * body.radius)])
 }
 
 /// The social list follows snapshots. The runtime already identifies host stand-ins,
@@ -292,7 +422,7 @@ pub(super) struct FrameState<'w> {
 type RuntimeIn<'w> = (ResMut<'w, SimState>, Option<ResMut<'w, ScriptState>>, ResMut<'w, PhysState>);
 
 pub(super) fn frame(
-    state: FrameState,
+    (state, cameras): (FrameState, Query<(&Camera, &GlobalTransform), With<PlayerCamera>>),
     mut vats: ResMut<VatsMode>,
     (combat, parts): (Option<Res<Combat>>, Res<ActorParts>),
     (mut sim, mut script, mut phys): RuntimeIn,
@@ -338,6 +468,9 @@ pub(super) fn frame(
             return refuse(v, Refusal::ActionPoints.message(), &mut hud, &mut sounds);
         }
         deduct_entry_ap(script.as_deref_mut(), &mut sim, ready.entry_ap);
+        if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
+            rt.game.vats_opened = true;
+        }
         let sight_fov = combat.sight_fov().filter(|&(id, _)| id == w.id).map_or(0.0, |(_, f)| f);
         v.weapon = Some(InHand { id: w.id, reach: w.reach, style: w.style, melee_reach: w.melee_reach, sight_fov, skill: ready.skill, hit: combat.rules.vats_hit, special: None });
         v.style = VatsStyle::RealTime;
@@ -354,7 +487,9 @@ pub(super) fn frame(
             w.cost,
             ready.ap_raw.map_or_else(|| "unlimited".to_string(), |a| format!("{:.0}", a.0))
         );
-        return;
+        // A shot on the entry frame uses this frame's preview too. Passive drain
+        // still starts on the following frame.
+        return aim(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, &cameras);
     }
     // What left since the last frame takes its AP, and the stay drains more [design: the
     // fork owner 2026-12-11, "drains per shot, plus a slow drain the whole time you're
@@ -425,16 +560,34 @@ pub(super) fn frame(
         // A drink in hand keeps the weapon as it is (the classic styles' exit too).
         return leave(v, why, same_weapon_out && !drinking, &mut sounds);
     }
-    // The part lit: Mark and Fire's preview of the actor at the crosshair, one part of it.
-    preview(v, &combat, &parts, None, None, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, None);
+    aim(v, &combat, &parts, script.as_deref_mut(), &mut sim, &mut phys, &player, &control, &cameras);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn aim(
+    v: &mut VatsMode,
+    combat: &Combat,
+    parts: &ActorParts,
+    script: Option<&mut ScriptState>,
+    sim: &mut SimState,
+    phys: &mut PhysState,
+    player: &Player,
+    control: &PlayerControl,
+    cameras: &Query<(&Camera, &GlobalTransform), With<PlayerCamera>>,
+) {
+    // Sample here so the first preview also uses the projected view.
+    let Some(rt) = v.rt.as_mut() else { return };
+    let melee = rt.melee;
+    let camera = if control.aiming { cameras.single().ok() } else { None };
+    rt.view = camera.and_then(|(c, t)| EntryFrustum::from_camera(c, t));
+    // Share the preview's points and sight checks, then show just the lit choice.
+    preview(v, combat, parts, None, None, script, sim, phys, player, control, None);
     let (from, dir) = Crosshair::ray(control.crosshair.as_ref(), player.eye(), player.look_dir());
-    let points: Vec<[f32; 3]> = v.preview.parts.iter().map(|p| p.spot.point).collect();
-    let under = v.preview.parts.iter().position(|p| p.under);
-    // The part is looked for only with an actor targeted.
-    let lit = match v.preview.target.and_then(ClassicTarget::actor) {
-        Some(actor) => lit_part(under, from, dir, &points).map(|i| (actor, i)),
-        None => None,
-    };
+    let eye = player.eye();
+    let part = lit_part(from, dir, &v.preview.parts);
+    let lit = v.preview.target.and_then(ClassicTarget::actor).zip(part);
+    // The label stands over the highest part, a person's head.
+    v.preview.above = lit.and_then(|(actor, _)| label_point(phys, actor));
     for (i, p) in v.preview.parts.iter_mut().enumerate() {
         let on = lit.is_some_and(|(_, l)| l == i);
         (p.under, p.shown) = (on, on);
@@ -474,7 +627,6 @@ pub(super) fn frame(
     // The roll on the chance shown now (§17.4); the test aid forces it.
     let hit = forced_roll().unwrap_or_else(|| rolled_hit(chance, roll.u));
     let shown = Out { name, part, chance, rolled: roll.u * 100.0, hit, rounds: 1 };
-    let eye = player.eye();
     if melee {
         // Within the swing's reach across the ground, as Mark and Fire's blow (§16.2).
         let close = v.weapon.as_ref().map_or(0.0, |w| w.melee_reach) + CLOSE_SLACK;
@@ -493,7 +645,7 @@ pub(super) fn frame(
     } else {
         // Wide of the part, on a line that meets the target nowhere [design: the fork
         // owner 2026-12-11, "show the bullet actually going wide"].
-        let filter = shot_filter(&phys);
+        let filter = shot_filter(phys);
         wide_point(eye, point, &roll.draws, |p| {
             let d = [p[0] - eye[0], p[1] - eye[1], p[2] - eye[2]];
             let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt().max(1e-3);
@@ -512,43 +664,399 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_released_pull_keeps_its_aim_without_a_lit_part_until_the_cycle_fires() {
-        use fnv_combat::attack::{Cycle, Event, Input, Phase, Timing};
-
-        let tuning = fnv_combat::CombatTuning::default();
-        let timing = Timing { interval: 1.0, fire_delay: 0.75, reload: 1.0, spin_up: 0.0, rounds: None, attach: None };
-        let mut cycle = Cycle::new(&Default::default(), timing, true, 0);
-        let point = [1.0, 2.0, 3.0];
-        let out = Out { name: "Target".into(), part: "Arm".into(), chance: 50.0, rolled: 10.0, hit: true, rounds: 1 };
-        let mut rt = Rt { shown: Some(out), ..Default::default() };
-
-        for (trigger, dt, aim, want) in [
-            (true, 0.0625, Some(point), None),
-            (false, 0.625, None, None),
-            (false, 0.125, None, Some(point)),
-        ] {
-            let was_winding = matches!(cycle.phase, Phase::WindUp { .. });
-            let events = cycle.step(&tuning, Input { trigger, dt, reload: false, carried: 0 });
-            let winding = matches!(cycle.phase, Phase::WindUp { .. });
-            let rounds = events.iter().filter(|e| matches!(e, Event::Fired { .. })).count() as u32;
-            assert_eq!(rt.gun_cycle(aim, was_winding, winding, trigger, rounds), want);
-            rt.shown = None;
+    fn ranking_uses_the_played_world_and_skips_a_barred_winner() {
+        use crate::sim::test_world;
+        use fnv_phys::HitVolume;
+        let mut base = test_world::item_base(0x570);
+        base.sig = *b"NPC_";
+        base.data = fnv_sim::forms::BaseData::Actor(fnv_sim::forms::ActorBase { entries: Vec::new(), attributes: None });
+        let mut sim = test_world::sim(vec![base], Vec::new());
+        let [near, foe] = [50.0, -120.0].map(|y| sim.world.place(FormId(0x570), None, [500.0, y, 0.0], [0.0; 3], 1).unwrap());
+        let mut script = ScriptState::over_no_plugins();
+        script.rt.as_mut().unwrap().game.player.crime_enemies.insert(foe);
+        let mut phys = PhysState::default();
+        for (id, y) in [(near, 50.0), (foe, -120.0)] {
+            phys.world.set_actor_volume(id.0, HitVolume { feet: [500.0, y, 0.0], radius: 10.0, height: 160.0, dead: false });
         }
-        assert_eq!(rt.out.len(), 1);
-        assert_eq!((rt.out[0].rolled, rt.out[0].rounds), (10.0, 1));
-        assert!(rt.wind_up.is_none());
+        phys.world.update_queries();
+        let player = Player { heading: std::f32::consts::FRAC_PI_2, pitch: 0.0, eye_height: 80.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        let gun = InHand { id: FormId(1), reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 0.0, skill: 50.0, hit: HitTuning::default(), special: None };
+        let mut v = VatsMode { rt: Some(Rt::default()), style: VatsStyle::RealTime, weapon: Some(gun), ..Default::default() };
+        let mut pick = |v: &mut VatsMode, script: &mut ScriptState| {
+            preview(v, &combat, &ActorParts::default(), None, None, Some(script), &mut sim, &mut phys, &player, &PlayerControl::default(), None);
+            v.preview.target.and_then(ClassicTarget::actor).map(FormId)
+        };
+        assert_eq!(pick(&mut v, &mut script), Some(foe), "enabled in the simulation, outside combat");
+        assert_eq!(v.previewed().count(), 1);
+        // Same frame clock, so the cached parts would otherwise be reused.
+        v.rt.as_mut().unwrap().lit = Some((foe.0, None));
+        script.rt.as_mut().unwrap().game.other.jip14.vats_off.insert(foe);
+        assert_eq!(pick(&mut v, &mut script), Some(near), "the held actor is no longer legal");
+        script.rt.as_mut().unwrap().game.other.jip14.vats_off.clear();
+        v.rt.as_mut().unwrap().lit = None;
+        let g = &mut script.rt.as_mut().unwrap().game;
+        g.coop_guest = true;
+        g.coop_verdicts.insert(foe);
+        assert_eq!(pick(&mut v, &mut script), Some(near), "a host neutral verdict overrides local crime");
+        script.rt.as_mut().unwrap().game.coop_hostile.insert(foe);
+        assert_eq!(pick(&mut v, &mut script), Some(foe), "the host now reports hostility");
+        script.rt.as_mut().unwrap().game.extra.entry(foe).or_default().teammate = true;
+        assert_eq!(pick(&mut v, &mut script), Some(near), "no companion off the ray");
     }
 
     #[test]
-    fn an_interrupted_wind_up_does_not_aim_a_later_round() {
-        let point = [1.0, 2.0, 3.0];
-        let out = Out { name: "Target".into(), part: "Arm".into(), chance: 50.0, rolled: 10.0, hit: true, rounds: 1 };
-        let mut rt = Rt { shown: Some(out), ..Default::default() };
-        assert_eq!(rt.gun_cycle(Some(point), false, true, true, 0), None);
-        rt.shown = None;
-        assert_eq!(rt.gun_cycle(None, true, false, false, 0), None);
-        assert_eq!(rt.gun_cycle(None, true, false, false, 1), None);
-        assert!(rt.out.is_empty());
+    fn sighted_acquisition_checks_the_view_before_body_allowance_and_hold() {
+        use bevy::camera::CameraProjection;
+        use fnv_phys::HitVolume;
+        let eye = [0.0, 0.0, 80.0];
+        let dir = [1.0, 0.0, 0.0];
+        let mut sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
+        let mut phys = PhysState::default();
+        let id = 0x574;
+        phys.world.set_actor_volume(id, HitVolume { feet: [3000.0, 0.0, 495.0], radius: 8.0, height: 160.0, dead: false });
+        phys.world.update_queries();
+        assert_eq!(label_point(&phys, id), Some([3000.0, 0.0, 655.0]));
+        let filter = shot_filter(&phys);
+        let mut v = VatsMode { rt: Some(Rt { lit: Some((id, None)), ..Default::default() }), ..Default::default() };
+        let mut pick = |v: &VatsMode| {
+            let fallback = if v.rt.as_ref().unwrap().view.is_some() { 0.0 } else { 20.0 };
+            target(v, &mut phys, None, &mut sim, eye, eye, dir, REACH, &filter, fallback)
+        };
+        assert_eq!(pick(&v), Some((id, None)), "inside the nominal ten-degree half angle");
+        let view = |degrees, aspect| EntryFrustum {
+            clip_from_view: PerspectiveProjection { fov: crate::free_cam::vertical_fov(degrees), aspect_ratio: aspect, ..Default::default() }.get_clip_from_view(),
+            transform: GlobalTransform::from(Transform::from_translation(space::to_bevy(eye)).looking_to(space::to_bevy(dir), Vec3::Y)),
+            aspect,
+        };
+        v.rt.as_mut().unwrap().view = Some(view(20.0, 16.0 / 9.0));
+        assert_eq!(pick(&v), None, "the entire capsule is above the top edge");
+        v.rt.as_mut().unwrap().view = Some(view(40.0, 16.0 / 9.0));
+        assert_eq!(pick(&v), Some((id, None)), "zooming out brings it back");
+    }
+
+    #[test]
+    fn an_unlit_preview_gets_no_hold_and_a_covered_winner_gives_way() {
+        use fnv_phys::HitVolume;
+        let eye = [0.0, 0.0, 80.0];
+        let from = [0.0, 40.0, 80.0];
+        let dir = [1.0, 0.0, 0.0];
+        let mut sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
+        let mut phys = PhysState::default();
+        let body = |y| HitVolume { feet: [500.0, y, 0.0], radius: 8.0, height: 160.0, dead: false };
+        phys.world.set_actor_volume(7, body(340.0));
+        let filter = shot_filter(&phys);
+        let preview = Preview { target: Some(ClassicTarget::Actor(7)), ..Default::default() };
+        let mut v = VatsMode { rt: Some(Rt::default()), preview, ..Default::default() };
+        let mut pick = |v: &VatsMode, phys: &mut PhysState| {
+            phys.world.update_queries();
+            target(v, phys, None, &mut sim, eye, from, dir, REACH, &filter, 0.0)
+        };
+        assert_eq!(pick(&v, &mut phys), None, "29 degrees after the body allowance");
+        v.rt.as_mut().unwrap().lit = Some((7, None));
+        assert_eq!(pick(&v, &mut phys), Some((7, None)));
+        // At x=100 the eye's ray to actor 7 crosses y=12, the shoulder's crosses y=44.
+        phys.world.set_actor_volume(7, body(60.0));
+        assert!(phys.world.add_static_box(0x900, [100.0, 12.0, 80.0], [5.0, 6.0, 30.0]));
+        assert_eq!(pick(&v, &mut phys), None, "no aim through cover");
+        phys.world.set_actor_volume(8, body(180.0));
+        assert_eq!(pick(&v, &mut phys), Some((8, None)), "the other actor is open");
+        phys.world.set_actor_volume(fnv_game::coop::PUPPET_BASE, body(40.0));
+        assert_eq!(pick(&v, &mut phys), None, "a direct player hit cannot redirect to another actor");
+    }
+
+    #[test]
+    fn a_direct_hit_uses_the_exposed_contact_only_when_the_eye_can_reach_it() {
+        use bevy::camera::CameraProjection;
+        let mut sim = crate::sim::test_world::sim(Vec::new(), Vec::new());
+        let mut phys = PhysState::default();
+        phys.world.set_actor_volume(7, fnv_phys::HitVolume { feet: [18.0, 300.0, 0.0], radius: 25.0, height: 160.0, dead: false });
+        let mut player = Player { heading: 0.0, pitch: 0.0, eye_height: 80.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None };
+        let eye = player.eye();
+        let control = PlayerControl { crosshair: Some(Crosshair::placed(eye, 0.0, 0.0, eye)), ..Default::default() };
+        let combat = Combat::from_forms(fnv_combat::CombatForms::default());
+        let gun = InHand { id: FormId(1), reach: REACH, style: AttackStyle::Single, melee_reach: 0.0, sight_fov: 0.0, skill: 50.0, hit: HitTuning::default(), special: None };
+        let mut v = VatsMode { rt: Some(Rt::default()), style: VatsStyle::RealTime, weapon: Some(gun), ..Default::default() };
+        let mut pick = |v: &mut VatsMode, phys: &mut PhysState, player: &Player| {
+            phys.world.update_queries();
+            preview(v, &combat, &ActorParts::default(), None, None, None, &mut sim, phys, player, &control, None);
+            assert_eq!(v.preview.target, Some(ClassicTarget::Actor(7)));
+            lit_part(eye, [0.0, 1.0, 0.0], &v.preview.parts).map(|i| v.preview.parts[i].spot.point)
+        };
+        assert_eq!(pick(&mut v, &mut phys, &player), Some([18.0, 300.0, 80.0]));
+        // A narrow sight view contains the contact on the ray, but not the centre.
+        v.rt.as_mut().unwrap().view = Some(EntryFrustum {
+            clip_from_view: PerspectiveProjection { fov: 0.06, aspect_ratio: 1.0, ..default() }.get_clip_from_view(),
+            transform: GlobalTransform::from_translation(space::to_bevy(eye)),
+            aspect: 1.0,
+        });
+        let contact = pick(&mut v, &mut phys, &player).unwrap();
+        assert!(contact[0].abs() < 0.01 && (275.0..300.0).contains(&contact[1]));
+        // The same preview, now with a post between the eye and the centre.
+        v.rt = Some(Rt::default());
+        assert!(phys.world.add_static_box(0x900, [9.0, 150.0, 80.0], [3.0, 5.0, 30.0]));
+        assert_eq!(pick(&mut v, &mut phys, &player), Some(contact));
+        // The shoulder camera still sees the edge. Both firing lines are blocked.
+        player.feet[0] = -40.0;
+        assert!(phys.world.add_static_box(0x901, [-16.0, 150.0, 80.0], [8.0, 5.0, 30.0]));
+        assert_eq!(pick(&mut v, &mut phys, &player), None);
+    }
+
+    #[test]
+    fn an_enemy_wide_of_the_crosshair_is_lit_and_stays_lit() {
+        let near = |actor, angle, enemy, held| Near { actor, angle, far: 400.0, enemy, held };
+        let first = |list: &[Near], widest| ranked(list.to_vec(), widest).first().map(|n| n.actor);
+        assert_eq!(first(&[near(1, 20.0, true, false)], f32::MAX), Some(1), "wide of the old 10 degrees");
+        assert_eq!(first(&[near(1, 30.0, true, false)], f32::MAX), None);
+        assert_eq!(first(&[near(1, 30.0, true, true)], f32::MAX), Some(1), "lit already: kept further out");
+        assert_eq!(first(&[near(1, 5.0, false, false), near(2, 14.0, true, false)], f32::MAX), Some(2), "an enemy before a bystander");
+        assert_eq!(first(&[near(1, 5.0, false, false), near(2, 20.0, true, false)], f32::MAX), Some(1), "the enemy advantage is twelve degrees");
+        assert_eq!(first(&[near(1, 12.0, true, true), near(2, 8.0, true, false)], f32::MAX), Some(1), "no flicker between two");
+        assert_eq!(first(&[near(1, 20.0, true, true), near(2, 2.0, true, false)], f32::MAX), Some(2), "aiming at another takes it");
+        assert_eq!(first(&[near(1, 20.0, true, true)], 10.0), None, "out of the scope's view");
+        let far = Near { far: 4000.0, ..near(1, 6.0, true, false) };
+        assert_eq!(first(&[far, near(2, 10.0, true, false)], f32::MAX), Some(2), "the near one of two");
+    }
+
+    #[test]
+    fn someone_at_arms_length_is_measured_to_the_head_too() {
+        // 18 degrees to the side: the middle alone, below the eye, is further off.
+        let (sin, cos) = 18f32.to_radians().sin_cos();
+        let (middle, head) = ([80.0 * cos, 80.0 * sin, -45.0], [80.0 * cos, 80.0 * sin, -4.0]);
+        let angle = |points: &[[f32; 3]]| body_angle([0.0; 3], [1.0, 0.0, 0.0], points.iter().copied()).unwrap();
+        assert!(angle(&[middle, head]) < angle(&[middle]) && angle(&[middle, head]) < CONE);
+        let mut phys = PhysState::default();
+        let volume = fnv_phys::HitVolume { feet: [middle[0], middle[1], -90.0], radius: 10.0, height: 90.0, dead: false };
+        let capsule = |part, p, radius| fnv_phys::PartCapsule { part, a: p, b: p, radius };
+        phys.world.set_actor_parts(7, volume, &[capsule(1, middle, 10.0), capsule(2, head, 5.0)]);
+        assert_eq!(phys.world.actor_highest_part_center(7), Some(head));
+        assert_eq!(label_point(&phys, 7), Some([head[0], head[1], head[2] + OVER_HEAD]));
+    }
+
+    /// Exercise Use through the live input, V.A.T.S. and combat systems. Each
+    /// update is 50 ms, the pistol's interval is 500 ms and its Hit key is late.
+    fn shooting_app(automatic: bool, target: bool) -> (App, Entity) {
+        use crate::{bindings::InputDevice, combat::{CasingFx, CombatStats, PlayerLimbs, ShotFired}, pad::device::tests::playing_app, sfx::ScaledSound, sim::test_world};
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_sim::forms::{BaseData, ItemKind};
+
+        const GUN: FormId = FormId(0x650);
+        const AMMO: FormId = FormId(0x651);
+        const PROJ: FormId = FormId(0x652);
+        let mut weapon = test_world::item_base(GUN.0);
+        weapon.sig = *b"WEAP";
+        if let BaseData::Item(item) = &mut weapon.data {
+            item.kind = ItemKind::Weapon;
+            item.health = Some(100);
+        }
+        let mut ammo = test_world::item_base(AMMO.0);
+        ammo.sig = *b"AMMO";
+        if let BaseData::Item(item) = &mut ammo.data {
+            item.kind = ItemKind::Ammo;
+        }
+        let mut sim = test_world::sim(vec![weapon, ammo], Vec::new());
+        sim.world.add_item(FormId::PLAYER_REF, GUN, 1).unwrap();
+        sim.world.add_item(FormId::PLAYER_REF, AMMO, 12).unwrap();
+        sim.world.equip(FormId::PLAYER_REF, GUN).unwrap();
+
+        let mut forms = fnv_combat::CombatForms::default();
+        forms.weapons.insert(GUN, fnv_combat::data::WeaponStats {
+            health: 100, clip_size: 12, ammo_use: 1, ammo: Some(AMMO), projectile: Some(PROJ), projectile_count: 1,
+            anim_type: Some("Pistol - Ballistic (1 Hand)".into()), attack_mult: 1.0, anim_mult: 1.0,
+            automatic, fire_rate: 8.0, attack_shots_per_sec: 2.0, action_points: Some(12.0),
+            ..Default::default()
+        });
+        forms.ammo.insert(AMMO, Default::default());
+        forms.projectiles.insert(PROJ, fnv_combat::data::ProjectileStats { kind: Some("Missile".into()), speed: 2000.0, range: 4000.0, ..Default::default() });
+        let mut phys = PhysState::default();
+        if target {
+            phys.world.set_actor_volume(0x501, fnv_phys::HitVolume { feet: [0.0, 300.0, 0.0], radius: 25.0, height: 180.0, dead: false });
+            phys.world.update_queries();
+        }
+        let (mut app, pad) = playing_app(InputDevice::KeyboardMouse);
+        let mut anim = WeaponAnim { ready: true, ..Default::default() };
+        anim.timing.hit_time = Some(0.3);
+        app.insert_resource(VatsStyle::RealTime)
+            .init_resource::<VatsSlowdown>().init_resource::<VatsMode>()
+            .insert_resource(Combat::from_forms(forms)).insert_resource(sim).insert_resource(phys)
+            .insert_resource(anim).init_resource::<ActorParts>().init_resource::<PlayerLimbs>().init_resource::<CombatStats>()
+            .insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 112.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None })
+            .insert_resource(PlayerControl { weapon_out: true, ..Default::default() })
+            .init_resource::<ControlLocks>().init_resource::<MoveIntent>().init_resource::<HudMessage>()
+            .add_message::<ShotFired>().add_message::<CasingFx>().add_message::<ScaledSound>()
+            .add_message::<PlaySound>().add_message::<LoopSound>().add_message::<ActorFire>()
+            .add_systems(Update, (read_keys, update, frame, crate::combat::fire).chain().after(crate::control::read_controls));
+        app.world_mut().run_system_once(crate::combat::equip_sync).unwrap();
+        app.update();
+        (app, pad)
+    }
+
+    fn press(app: &mut App, pad: Entity, key: Control, down: bool) {
+        crate::pad::device::tests::control_button(app, pad, crate::bindings::InputDevice::KeyboardMouse, key, down);
+    }
+
+    fn shots(app: &App) -> u32 {
+        let v = app.world().resource::<VatsMode>();
+        assert!(v.real_time_active() && !v.holds_input() && !v.playing_back() && v.queue.is_empty());
+        app.world().resource::<crate::combat::CombatStats>().shots
+    }
+
+    #[test]
+    fn three_fast_presses_in_one_cycle_fire_once() {
+        let (mut app, pad) = shooting_app(false, true);
+        press(&mut app, pad, Control::Vats, true);
+        for _ in 0..3 {
+            press(&mut app, pad, Control::Use, true);
+            app.update();
+            assert_eq!(shots(&app), 1, "the first shot leaves even on the entry frame");
+            press(&mut app, pad, Control::Use, false);
+            app.update();
+        }
+        for _ in 0..30 {
+            app.update();
+        }
+        assert_eq!(shots(&app), 1, "nothing plays back after release");
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.stats.shots, 1, "the entry shot used the lit part");
+        assert_eq!(v.stats.ap_spent, 12.0);
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        assert_eq!(shots(&app), 2, "a fresh pull after recovery works");
+    }
+
+    #[test]
+    fn letting_go_stops_the_automatic_stream() {
+        let (mut app, pad) = shooting_app(true, true);
+        press(&mut app, pad, Control::Vats, true);
+        press(&mut app, pad, Control::Use, true);
+        for _ in 0..6 {
+            app.update();
+        }
+        assert_eq!(shots(&app), 3, "at 0, 125 and 250 ms");
+        press(&mut app, pad, Control::Use, false);
+        for _ in 0..12 {
+            app.update();
+        }
+        assert_eq!(shots(&app), 3);
+        assert_eq!(app.world().resource::<VatsMode>().stats.shots, 3);
+    }
+
+    #[test]
+    fn a_jam_interrupts_an_unassisted_burst_at_the_first_round() {
+        for jam in [false, true] {
+            let (mut app, pad) = shooting_app(true, false);
+            // The automatic can fire at 0, 125 and 250 ms in this one update.
+            app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(250)));
+            if jam {
+                let mut combat = app.world_mut().resource_mut::<Combat>();
+                combat.tuning.jam_condition = 2.0;
+                combat.tuning.jam_curve = 1.0;
+                combat.tuning.jam_chance_max = 3.0;
+            }
+            press(&mut app, pad, Control::Vats, true);
+            press(&mut app, pad, Control::Use, true);
+            app.update();
+            let fired = if jam { 1 } else { 3 };
+            assert_eq!(shots(&app), fired);
+            assert_eq!(app.world().resource::<crate::combat::CombatStats>().jams, u32::from(jam));
+            let combat = app.world().resource::<Combat>();
+            assert_eq!(combat.player_magazine(app.world().resource::<SimState>()), Some((12 - fired, 0, 1)));
+            assert!(app.world().resource::<VatsMode>().rt.as_ref().unwrap().out.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_press_without_a_lit_target_still_fires() {
+        let (mut app, pad) = shooting_app(false, false);
+        press(&mut app, pad, Control::Vats, true);
+        app.update();
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        assert_eq!(shots(&app), 1);
+        assert_eq!(app.world().resource::<crate::combat::CombatStats>().projectiles, 1);
+        let v = app.world().resource::<VatsMode>();
+        assert!(v.highlighted().is_none() && v.rt.as_ref().unwrap().out.is_empty());
+    }
+
+    #[test]
+    fn a_miss_still_launches_a_round_and_spends_its_ap() {
+        let (mut app, pad) = shooting_app(false, true);
+        press(&mut app, pad, Control::Vats, true);
+        app.update();
+        // Above the hit chance cap. Keep the lit part and the miss draws.
+        app.world_mut().resource_mut::<VatsMode>().rt.as_mut().unwrap().next.as_mut().unwrap().u = 0.999;
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        assert_eq!(shots(&app), 1);
+        assert_eq!(app.world().resource::<crate::combat::CombatStats>().projectiles, 1);
+        press(&mut app, pad, Control::Use, false);
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert_eq!(v.stats.misses, 1);
+        assert_eq!(v.stats.ap_spent, 12.0);
+    }
+
+    #[test]
+    fn drawing_drops_a_tap_but_the_ready_frame_can_fire() {
+        for fresh in [false, true] {
+            let (mut app, pad) = shooting_app(false, false);
+            app.world_mut().resource_mut::<PlayerControl>().weapon_out = false;
+            app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+            press(&mut app, pad, Control::Vats, true);
+            app.update();
+            assert_eq!(app.world().resource::<VatsMode>().phase, Phase::Drawing);
+            press(&mut app, pad, Control::Use, true);
+            app.update();
+            press(&mut app, pad, Control::Use, false);
+            app.update();
+            assert_eq!(app.world().resource::<crate::combat::CombatStats>().shots, 0);
+            app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+            if fresh {
+                press(&mut app, pad, Control::Use, true);
+            }
+            app.update();
+            assert_eq!(shots(&app), u32::from(fresh));
+        }
+    }
+
+    #[test]
+    fn holding_a_pistol_pull_from_the_draw_does_not_fire_on_entry() {
+        let (mut app, pad) = shooting_app(false, false);
+        app.world_mut().resource_mut::<PlayerControl>().weapon_out = false;
+        app.world_mut().resource_mut::<WeaponAnim>().ready = false;
+        press(&mut app, pad, Control::Vats, true);
+        app.update();
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        app.world_mut().resource_mut::<WeaponAnim>().ready = true;
+        app.update();
+        assert_eq!(shots(&app), 0);
+        press(&mut app, pad, Control::Use, false);
+        app.update();
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        assert_eq!(shots(&app), 1);
+    }
+
+    #[test]
+    fn switching_to_real_time_discards_a_marked_volley_before_its_first_shot() {
+        let (mut app, pad) = shooting_app(false, true);
+        app.insert_resource(VatsStyle::DeadEye);
+        press(&mut app, pad, Control::Vats, true);
+        app.update();
+        press(&mut app, pad, Control::Vats, false);
+        press(&mut app, pad, Control::Use, true);
+        app.update();
+        assert_eq!(app.world().resource::<VatsMode>().queue.len(), 1);
+        press(&mut app, pad, Control::Use, false);
+        press(&mut app, pad, Control::Activate, true);
+        app.update();
+        assert!(app.world().resource::<VatsMode>().playing_back());
+        app.insert_resource(VatsStyle::RealTime);
+        app.update();
+        let v = app.world().resource::<VatsMode>();
+        assert!(!v.active() && v.queue.is_empty() && v.run.is_none());
+        assert_eq!(app.world().resource::<crate::combat::CombatStats>().shots, 0);
     }
 
     #[test]
@@ -571,7 +1079,7 @@ mod tests {
         assert!(rt.restore_holster(true));
         assert!(!rt.restore_holster(false), "the weapon was switched or put away");
         // An ordinary round outside the lit preview costs no AP and still counts as firing.
-        assert_eq!(rt.gun_cycle(None, false, false, true, 1), None);
+        rt.fired(1);
         assert!(rt.out.is_empty());
         assert!(!rt.restore_holster(true));
         assert!(!Rt::default().restore_holster(true), "the weapon was already out at entry");
@@ -605,13 +1113,22 @@ mod tests {
 
     #[test]
     fn the_part_nearest_the_crosshair_is_lit_when_none_is_under_it() {
-        let parts = [[100.0, 30.0, 0.0], [100.0, 5.0, 0.0], [100.0, -20.0, 0.0]];
-        assert_eq!(lit_part(None, [0.0; 3], [1.0, 0.0, 0.0], &parts), Some(1));
-        // The part the ray strikes wins over a nearer centre.
-        assert_eq!(lit_part(Some(2), [0.0; 3], [1.0, 0.0, 0.0], &parts), Some(2));
-        // Nothing behind the eye.
-        assert_eq!(nearest([0.0; 3], [1.0, 0.0, 0.0], &[[-100.0, 0.0, 0.0]]), None);
-        assert_eq!(nearest([0.0; 3], [1.0, 0.0, 0.0], &[]), None);
+        let (eye, dir) = ([0.0; 3], [1.0, 0.0, 0.0]);
+        let mut parts = [30.0, 5.0, -20.0].map(|y| PreviewPart {
+            shown: true, spot: Spot { point: [100.0, y, 0.0], ..Default::default() }, ..Default::default()
+        });
+        assert_eq!(lit_part(eye, dir, &parts), Some(1));
+        parts[2].under = true;
+        assert_eq!(lit_part(eye, dir, &parts), Some(2), "the ray beats a nearer centre");
+        parts[2].under = false;
+        parts[1].shown = false;
+        assert_eq!(lit_part(eye, dir, &parts), Some(2));
+        parts[2].shown = false;
+        parts[0].spot.point[0] = -100.0;
+        assert_eq!(lit_part(eye, dir, &parts), None, "only hidden points ahead");
+        parts[2].under = true;
+        assert_eq!(lit_part(eye, dir, &parts), None, "the camera hit alone cannot make a hidden point valid");
+        assert_eq!(nearest(eye, dir, &[]), None);
     }
 
     #[test]
@@ -771,7 +1288,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!v.rt_weapon_matches(FormId(2)));
-        assert_eq!(v.rt_gun_cycle(FormId(2), false, false, true, 1), None);
+        assert_eq!(v.rt_gun_fired(FormId(2), 1), None);
         assert!(!v.rt.as_ref().unwrap().attacked);
     }
 

@@ -526,7 +526,7 @@ impl Game<'_> {
                 let def = self.data.messages.get(&message);
                 // Formatted with the host's numbers, as `ShowMessage` formats it; a text that
                 // wants more than were sent shows as written [design].
-                let text = def.and_then(|d| d.text.clone()).map(|t| crate::functions::misc::format_message(&t, &vars).unwrap_or(t)).map(|t| self.expand_codes(&t));
+                let text = self.message_text(message).map(std::borrow::Cow::into_owned).map(|t| crate::functions::misc::format_message(&t, &vars).unwrap_or(t)).map(|t| self.expand_codes(&t));
                 let names = def.map(|d| d.buttons.clone()).unwrap_or_default();
                 self.message_box = Some(MessageBox { message, buttons, pressed: None, owner: Some(HOST_BOX.into()), hidden: hidden.clone() });
                 self.emit(EventKind::MessageShown { message, text, buttons: names, hidden });

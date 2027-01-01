@@ -165,6 +165,12 @@ pub struct Clock {
     extract: Acc,
     render: Acc,
     wait: Acc,
+    /// Separate accumulators drained by `profile.rs` every 60 s so the profiler logs full-window
+    /// thread splits without disturbing the HUD overlay's 0.5 s `take()`.
+    profile_main: Acc,
+    profile_extract: Acc,
+    profile_render: Acc,
+    profile_wait: Acc,
     /// When the row last started to show (read by the main world only).
     began: Mutex<Option<Instant>>,
 }
@@ -190,7 +196,16 @@ impl Clock {
         // The generation and the empty accumulators first: a span stamped once the row
         // is on is stamped with this showing's.
         let generation = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        for a in [&self.main, &self.extract, &self.render, &self.wait] {
+        for a in [
+            &self.main,
+            &self.extract,
+            &self.render,
+            &self.wait,
+            &self.profile_main,
+            &self.profile_extract,
+            &self.profile_render,
+            &self.profile_wait,
+        ] {
             a.start(generation);
         }
         if let Ok(mut b) = self.began.lock() {
@@ -211,6 +226,16 @@ impl Clock {
             extract: self.extract.take_mean_ms(),
             render: self.render.take_mean_ms(),
             wait: self.wait.take_mean_ms(),
+        }
+    }
+
+    /// The means since the last profile window (`profile.rs`), independent of the overlay's `take`.
+    pub(crate) fn take_profile(&self) -> Means {
+        Means {
+            main: self.profile_main.take_mean_ms(),
+            extract: self.profile_extract.take_mean_ms(),
+            render: self.profile_render.take_mean_ms(),
+            wait: self.profile_wait.take_mean_ms(),
         }
     }
 
@@ -406,7 +431,9 @@ fn main_begin(clock: Res<SplitClock>, mut span: ResMut<MainSpan>) {
 
 fn main_end(clock: Res<SplitClock>, mut span: ResMut<MainSpan>) {
     if let Some(s) = span.0.take() {
-        clock.0.main.add(s.generation, s.at.elapsed());
+        let d = s.at.elapsed();
+        clock.0.main.add(s.generation, d);
+        clock.0.profile_main.add(s.generation, d);
     }
 }
 
@@ -418,7 +445,9 @@ fn extract_begin(clock: Res<SplitClock>, mut span: ResMut<ExtractSpan>) {
 
 fn extract_end(clock: Res<SplitClock>, mut span: ResMut<ExtractSpan>) {
     if let Some(s) = span.0.take() {
-        clock.0.extract.add(s.generation, s.at.elapsed());
+        let d = s.at.elapsed();
+        clock.0.extract.add(s.generation, d);
+        clock.0.profile_extract.add(s.generation, d);
     }
 }
 
@@ -434,13 +463,17 @@ fn wait_begin(mut span: ResMut<RenderSpan>) {
 
 fn wait_end(clock: Res<SplitClock>, mut span: ResMut<RenderSpan>) {
     if let (Some(s), Some(at)) = (span.began, span.wait_began.take()) {
-        clock.0.wait.add(s.generation, at.elapsed());
+        let d = at.elapsed();
+        clock.0.wait.add(s.generation, d);
+        clock.0.profile_wait.add(s.generation, d);
     }
 }
 
 fn render_end(clock: Res<SplitClock>, mut span: ResMut<RenderSpan>) {
     if let Some(s) = span.began.take() {
-        clock.0.render.add(s.generation, s.at.elapsed());
+        let d = s.at.elapsed();
+        clock.0.render.add(s.generation, d);
+        clock.0.profile_render.add(s.generation, d);
     }
 }
 
@@ -799,5 +832,38 @@ mod tests {
         let added = crate::graphics::add_render_diagnostics(&mut tracy);
         tracy.insert_resource(OverlayAddedDiagnostics(added));
         assert!(!gates_recorder(&tracy));
+    }
+
+    #[test]
+    fn profile_take_is_independent_of_overlay_take_and_resets_on_new_showing() {
+        let c = Clock::default();
+        c.set_on(true);
+        let g = c.stamp().expect("on").generation;
+        for (main_us, ext_us, ren_us, wait_us) in [(2_000, 1_000, 3_000, 500), (4_000, 3_000, 5_000, 1_500)] {
+            assert!(c.main.add(g, Duration::from_micros(main_us)));
+            assert!(c.profile_main.add(g, Duration::from_micros(main_us)));
+            assert!(c.extract.add(g, Duration::from_micros(ext_us)));
+            assert!(c.profile_extract.add(g, Duration::from_micros(ext_us)));
+            assert!(c.render.add(g, Duration::from_micros(ren_us)));
+            assert!(c.profile_render.add(g, Duration::from_micros(ren_us)));
+            assert!(c.wait.add(g, Duration::from_micros(wait_us)));
+            assert!(c.profile_wait.add(g, Duration::from_micros(wait_us)));
+            // Draining the HUD overlay window after each frame must not disturb `take_profile()`.
+            let _ = c.take();
+        }
+        assert_eq!(c.take(), Means::default(), "overlay accumulators were already drained");
+        assert_eq!(
+            c.take_profile(),
+            Means { main: Some(3.0), extract: Some(2.0), render: Some(4.0), wait: Some(1.0) },
+            "profile accumulators keep the full multi-frame mean independently"
+        );
+        assert_eq!(c.take_profile(), Means::default(), "take_profile drains its own accumulators");
+
+        // A new showing resets profile accumulators as well and rejects stale generations.
+        assert!(c.profile_main.add(g, Duration::from_micros(9_000)));
+        c.set_on(false);
+        c.set_on(true);
+        assert!(!c.profile_main.add(g, Duration::from_micros(9_000)));
+        assert_eq!(c.take_profile(), Means::default());
     }
 }

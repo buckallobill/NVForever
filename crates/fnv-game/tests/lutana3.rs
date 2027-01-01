@@ -177,7 +177,9 @@ fn record_setters_read_back() {
     assert!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"r\"]").is_nan(), "NaN must be stored verbatim");
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"g\"]"), 123.5);
     assert_eq!(n(&mut g, "let aR := GetLoadScreenTypeTextRGB TestLoadType\nSetFunctionValue aR[\"b\"]"), 45.0);
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\a.dds");
     q(&mut g, "SetLoadScreenTexture TestLoadScreen \"interface\\loading\\b.dds\"");
+    assert_eq!(s(&mut g, "GetLoadScreenTexture TestLoadScreen"), "interface\\loading\\b.dds");
     // Race, template and template flag on the base.
     q(&mut g, "SetRace TestNpcA TestRaceB");
     assert_eq!(n(&mut g, "GetRace TestNpcA"), f64::from(RACE_B));
@@ -508,4 +510,25 @@ fn perk_level_and_flag_overrides_reach_consumers_and_session() {
     assert_eq!(fnv_game::chargen::requirement_line(&same_run, FormId(PERK)), "Level 8--");
     assert!(fnv_game::chargen::TraitSheet::of_player(&same_run).traits.contains(&FormId(PERK)));
     assert!(!fnv_game::levelup::PerkSheet::of_player(&mut same_run, 10).perks.contains(&FormId(PERK)));
+}
+
+/// RemoveItemTarget moves the items themselves: condition and owner go along, the owner unless
+/// the script clears it.
+#[test]
+fn remove_item_target_moves_items_with_their_state() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut g = game(&f);
+    let owned = Extra { condition: Some(0.5), owner: Some(FormId(NPC_A)), ..Extra::default() };
+    g.world.add_item_extra(FormId::PLAYER_REF, FormId(MISC), 2, owned).unwrap();
+    let held = |g: &Game, of: FormId| -> Vec<_> {
+        g.world.peek(of).unwrap().inventory.as_ref().unwrap().groups().filter(|(i, ..)| *i == FormId(MISC)).map(|(_, e, n)| (e, n)).collect()
+    };
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1");
+    assert_eq!(held(&g, FormId(NPC_REF)), [(owned, 1)]);
+    q(&mut g, "player.RemoveItemTarget TestJunk TestNpcRef 1 1");
+    let mut both = held(&g, FormId(NPC_REF));
+    both.sort_by_key(|(e, _)| e.owner.is_some());
+    assert_eq!(both, [(Extra { owner: None, ..owned }, 1), (owned, 1)]);
+    assert_eq!(g.world.item_count(FormId::PLAYER_REF, FormId(MISC)).unwrap(), 0);
 }

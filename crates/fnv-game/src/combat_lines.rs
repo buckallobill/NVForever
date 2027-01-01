@@ -450,6 +450,11 @@ impl Game<'_> {
         if self.keeps_saying(actor) {
             return;
         }
+        // Nor over a conversation's line that kills its own speaker: in co-op it is said to
+        // its end (`Game::killed_by_own_line`), and one voice says both [design].
+        if self.killed_by_own_line(actor) {
+            return;
+        }
         self.cut_line(actor);
         // A death by drowning (`Game::hit_without_lines`) is silent [design: owner
         // 2026-10-25, "remove the death sound effect from drowning to death"].

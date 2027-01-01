@@ -502,11 +502,12 @@ fn no_casino_bans_restore_keeps_raw_standing_and_reapplies_only_the_existing_opt
     assert_eq!(back.player.casino_earnings[&FormId(CSNO)], 1000);
 }
 
-/// #7219: the casino's winnings quest (CSNO DATA) is started once the winnings level is 1
-/// or more, and again after a comp line's StopQuest when the level rises (blackjack.md §4
-/// "The winnings quest"); a casino without one, or a level of 0, starts nothing.
+/// #7219, #10997: the casino's winnings quest (CSNO DATA) is started by the first round won
+/// at each winnings level, also after a comp line's StopQuest; a lost round, no round, the
+/// script setters and another win at the same level start nothing (measured in the original, blackjack.md §4 "The
+/// winnings quest"), nor does a casino without one, or a level of 0.
 #[test]
-fn winnings_quest_starts_at_each_level_after_a_comp_stops_it() {
+fn winnings_quest_starts_with_the_first_round_won_at_each_level() {
     let f = fixture();
     let mut g = game(&f);
     let running = |g: &Game| g.quest_state(FormId(QUST_COMPS)).running;
@@ -531,18 +532,113 @@ fn winnings_quest_starts_at_each_level_after_a_comp_stops_it() {
     assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 2);
     assert!(running(&g), "level 2: started again after the comp line stopped it");
 
-    // The script setters do the same: SetCasinoWinnings (JG), SetCasinoWinningsLevel, SetCasinoBan (ITR).
-    for set in ["SetCasinoWinnings TestCompsCasino 800", "SetCasinoWinningsLevel TestCompsCasino 3", "SetCasinoBan TestCompsCasino 1"] {
-        q(&mut g, "StopQuest TestWinningsQuest");
-        q(&mut g, set);
-        assert!(running(&g), "{set}");
+    // Stopped by a comp line: no round, a lost one or one that wins nothing leaves it so.
+    q(&mut g, "StopQuest TestWinningsQuest");
+    for _ in 0..3 {
+        g.tick();
     }
+    assert!(!running(&g), "no round");
+    for net in [-1, 0, 1] {
+        fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), net, 1000);
+        assert!(!running(&g), "a round of {net}");
+    }
+    assert_eq!(g.player.casino_levels[&FormId(CSNO_COMPS)], 2);
+
+    // The script setters raise the level and start nothing: SetCasinoWinnings (JG),
+    // SetCasinoWinningsLevel, SetCasinoBan (ITR).
+    for set in ["SetCasinoWinnings TestCompsCasino 800", "SetCasinoWinningsLevel TestCompsCasino 3", "SetCasinoBan TestCompsCasino 1"] {
+        q(&mut g, set);
+        g.tick();
+        assert!(!running(&g), "{set}");
+    }
+    // Banned there, and let in again at level 3: the next win starts it, also after a save.
+    q(&mut g, "SetCasinoBan TestCompsCasino 0");
+    let saved = g.checked_snapshot().unwrap();
+    let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+    let mut g = fnv_extender::restore(&f.data, world, g.cfg, &saved).unwrap();
+    assert_eq!(g.player.casino_comp_levels[&FormId(CSNO_COMPS)], 2);
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), -10, 1000);
+    assert!(!running(&g), "a lost round leaves the level for the next win");
+    fnv_game::casino::add_earnings(&mut g, FormId(CSNO_COMPS), 5, 1000);
+    assert!(running(&g), "the first win at level 3");
 
     // The other casino names no quest: its rounds start none.
     let others = |g: &Game| [QUST, QUST_NO_DELAY].map(|id| g.quest_state(FormId(id)).running);
     let before = others(&g);
     fnv_game::casino::add_earnings(&mut g, FormId(CSNO), 900, 1000);
     assert_eq!(others(&g), before);
+}
+
+/// A save written before `casino_comp_levels`: no reward twice, and none lost where the
+/// quest never ran (`casino::read_older_save`).
+#[test]
+fn an_older_save_counts_its_level_as_started_when_the_quest_ran() {
+    use fnv_game::game::{GameSnapshot, InstKey, Instance};
+    let f = fixture();
+    let (casino, quest) = (FormId(CSNO_COMPS), FormId(QUST_COMPS));
+    let mut g = game(&f);
+    // Level 2 won while the quest still runs for level 1 (the floor manager on his way).
+    fnv_game::casino::add_earnings(&mut g, casino, 300, 1000);
+    fnv_game::casino::add_earnings(&mut g, casino, 300, 1000);
+    assert!(g.quest_state(quest).running);
+    let old = |g: &Game| -> GameSnapshot {
+        let mut raw = serde_json::to_value(g.checked_snapshot().unwrap()).unwrap();
+        raw["player"].as_object_mut().unwrap().remove("casino_comp_levels").expect("the field is saved");
+        serde_json::from_value(raw).unwrap()
+    };
+    let load = |s: &GameSnapshot| {
+        let world = World::restore(&f.forms, &f.refs, &s.sim).unwrap();
+        fnv_extender::restore(&f.data, world, game(&f).cfg, s).unwrap()
+    };
+    let win = |g: &mut Game, net| {
+        fnv_game::casino::add_earnings(g, casino, net, 1000);
+        g.quest_state(quest).running
+    };
+    // Saved on his way; his line stops the quest; a win at the same level starts nothing.
+    let mut h = load(&old(&g));
+    assert_eq!(h.player.casino_comp_levels[&casino], 2);
+    q(&mut h, "StopQuest TestWinningsQuest");
+    assert!(!win(&mut h, 5), "level 2 is not given twice");
+    assert!(win(&mut h, 200), "level 3 is a level of its own");
+
+    // Saved after his line: the script has run, the quest is stopped.
+    q(&mut g, "StopQuest TestWinningsQuest");
+    g.instances.insert(InstKey::Quest { quest }, Instance { run_last: Some(1.0), ..Instance::default() });
+    let mut h = load(&old(&g));
+    assert!(!win(&mut h, 5), "the same once his line has stopped it");
+
+    // The quest never ran (a build from before #7219): nothing was given yet.
+    g.instances.remove(&InstKey::Quest { quest });
+    let mut h = load(&old(&g));
+    assert_eq!(h.player.casino_comp_levels[&casino], 0);
+    assert!(win(&mut h, 5), "the next win starts it");
+
+    // A level set by a script and saved by this build: still open for the next win.
+    let mut g = game(&f);
+    q(&mut g, "SetCasinoWinnings TestCompsCasino 300");
+    g.instances.insert(InstKey::Quest { quest }, Instance { run_last: Some(1.0), ..Instance::default() });
+    let mut h = load(&g.checked_snapshot().unwrap());
+    assert!(win(&mut h, 5), "level 1 was never started for");
+}
+
+/// Casino winnings are the game's, not the character's (coop-save.md §1): a co-op guest's
+/// own save keeps its own, whatever it won in the host's game.
+#[test]
+fn a_guests_own_save_keeps_its_own_casino_levels() {
+    let f = fixture();
+    let casino = FormId(CSNO_COMPS);
+    let mut g = game(&f);
+    g.new_game();
+    let _ = g.world.get(FormId::PLAYER_REF).unwrap();
+    fnv_game::casino::add_earnings(&mut g, casino, 300, 1000);
+    let own = g.checked_snapshot().unwrap();
+    fnv_game::casino::add_earnings(&mut g, casino, 500, 1000);
+    let now = g.checked_snapshot().unwrap();
+    assert_eq!(now.player.casino_comp_levels[&casino], 3);
+    let saved = own.with_character_of(&now);
+    assert_eq!(saved.player.casino_comp_levels[&casino], 1);
+    assert_eq!(saved.player.casino_levels[&casino], 1);
+    assert_eq!(saved.player.casino_earnings[&casino], 300);
 }
 
 #[test]

@@ -45,6 +45,8 @@ pub mod kind {
     /// Both ways: an impact (a bullet's spark, decal, blood and sound) that took place in the
     /// sender's world ([`super::Impact`]).
     pub const IMPACT: u8 = 0x18;
+    /// NPC barter and repair, independent of shared loot (issue #6396).
+    pub const VENDOR: u8 = 0x19;
 }
 
 /// What an inventory entry carries beyond its base form, as the game's inventory keeps it
@@ -148,7 +150,8 @@ pub mod comp {
     pub const PILE: u8 = 15;
     pub const DESTRUCTION: u8 = 16;
     pub const OWN_LOCK: u8 = 17;
-    pub const COUNT: usize = 18;
+    pub const GONE: u8 = 18;
+    pub const COUNT: usize = 19;
 }
 
 /// Room for the fixed placement and record headers in a 1000-byte reliable item [design].
@@ -252,7 +255,15 @@ pub enum Value {
     /// player (its combat target is the guest's stand-in). Sent for an actor that is hurt,
     /// and once more, with `full` 0, when it no longer is (the guest forgets it).
     Health { cur: f32, full: f32, dt: f32, dr: f32, fighting: bool },
+    /// The body parts an actor has lost in the host's world: each one's body location and
+    /// whether it exploded (else it was severed). [`Effect::Dismember`] tells the moment;
+    /// this tells a guest that was not there, which takes them off without the gore. Sent
+    /// only where optional feature 11126 was agreed.
+    Gone { parts: Vec<(u8, bool)> },
 }
+
+/// The highest body location of a [`Value::Gone`], and one more than it the most parts.
+pub const MAX_PART_LOCATION: u8 = crate::world::HIT_PART_MAX as u8;
 
 /// The highest stage a [`Value::Destruction`] carries (a DSTD index is a byte, counted from 1).
 pub const MAX_DESTRUCTION_STAGE: i16 = 256;
@@ -312,6 +323,7 @@ impl Value {
             Value::Destroyed(_) => comp::DESTROYED,
             Value::Destruction { .. } => comp::DESTRUCTION,
             Value::Health { .. } => comp::HEALTH,
+            Value::Gone { .. } => comp::GONE,
         }
     }
 
@@ -390,6 +402,11 @@ impl Value {
                     b.extend_from_slice(&v.to_le_bytes());
                 }
                 b.push(u8::from(*fighting));
+            }
+            Value::Gone { parts } => {
+                let n = parts.len().min(usize::from(MAX_PART_LOCATION) + 1);
+                b.push(n as u8);
+                b.extend(parts[..n].iter().map(|&(l, exploded)| l | u8::from(exploded) << 7));
             }
             Value::Critical { stage } => b.extend_from_slice(&stage.to_le_bytes()),
             Value::Pile { source } => b.extend_from_slice(&source.to_le_bytes()),
@@ -507,6 +524,11 @@ impl Value {
                     });
                 }
                 Value::Pose { bones }
+            }
+            comp::GONE => {
+                let n = Some(r.u8()?).filter(|n| *n <= MAX_PART_LOCATION + 1)?;
+                let part = |b: u8| Some((b & 0x7F, b & 0x80 != 0)).filter(|p| p.0 <= MAX_PART_LOCATION);
+                Value::Gone { parts: (0..n).map(|_| part(r.u8()?)).collect::<Option<_>>()? }
             }
             comp::HEALTH => Value::Health { cur: r.finite()?, full: r.finite()?, dt: r.finite()?, dr: r.finite()?, fighting: r.u8()? != 0 },
             _ => return None,
@@ -671,7 +693,8 @@ pub enum Loose {
     /// Host to guest: the guest's `Took` of `reference` was first and in reach: the pickup
     /// is the guest's, and only now does the item go into its inventory (the guest holds
     /// the units its game picked up until this or a [`Loose::Refused`] comes).
-    Granted { reference: u32 },
+    /// A vendor may already have sold part of a placed stack.
+    Granted { reference: u32, count: i32 },
 }
 
 pub fn pack_loose(l: &Loose) -> Vec<u8> {
@@ -706,9 +729,10 @@ pub fn pack_loose(l: &Loose) -> Vec<u8> {
             u(count as u32);
             data.write(&mut b);
         }
-        Loose::Granted { reference } => {
+        Loose::Granted { reference, count } => {
             u(4);
             u(reference);
+            u(count as u32);
         }
     }
     b
@@ -731,7 +755,7 @@ pub fn unpack_loose(item: &[u8]) -> Option<Loose> {
         1 => Loose::Made { local: r.u32()?, host: r.u32()? },
         2 => Loose::Took { reference: r.u32()? },
         3 => Loose::Refused { reference: r.u32()?, base: r.u32()?, count: r.i32()?, data: ItemData::read(&mut r)? },
-        4 => Loose::Granted { reference: r.u32()? },
+        4 => Loose::Granted { reference: r.u32()?, count: r.i32().filter(|n| *n > 0)? },
         _ => return None,
     };
     r.0.is_empty().then_some(l)
@@ -1378,6 +1402,8 @@ impl Shadow {
         // The next pose may arrive several ticks after the new life.
         if matches!(value, Value::Life { .. }) {
             self.forget_pose(reference);
+            // The guest makes a revived actor whole, also one the host leaves without a part.
+            self.held.remove(&(reference, comp::GONE));
         }
         self.owed.remove(&key);
         self.held.insert(key, value.clone());
@@ -1655,7 +1681,7 @@ mod tests {
     fn item_kinds_are_unique() {
         // Each reliable item kind byte names one item: two pieces of co-op sharing a byte
         // (the shot and the mines once did) would read each other's items.
-        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let kinds = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::VENDOR];
         for (i, a) in kinds.iter().enumerate() {
             assert!(!kinds[i + 1..].contains(a), "item kind {a:#x} is used twice");
         }
@@ -1680,11 +1706,24 @@ mod tests {
         assert!(s.take(1, &pose));
     }
 
+    /// The lost parts of an actor go again with its next life, unchanged or not (#11126).
+    #[test]
+    fn lost_parts_after_a_life_change_are_told_again() {
+        let mut s = Shadow::default();
+        let gone = Value::Gone { parts: vec![(1, false)] };
+        for dead in [true, false, true] {
+            assert!(s.take(1, &Value::Life { dead }));
+            assert!(s.take(1, &gone));
+            assert!(!s.take(1, &Value::Life { dead }));
+            assert!(!s.take(1, &gone));
+        }
+    }
+
     /// Piece 1's kinds are 0x00-0x0F and the world's 0x10-0x2F; every one is a kind the
     /// guard lets through, and none shares a number.
     #[test]
     fn the_kinds_are_ones_the_guard_lets_through() {
-        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT];
+        let all = [kind::CHANGES, kind::DIGEST, kind::EFFECTS, kind::CARRY, kind::LOOSE, kind::BLAST, kind::TRAP, kind::PERKS, kind::SHOT, kind::IMPACT, kind::VENDOR];
         for k in all {
             assert!(k <= crate::guard::ITEM_KIND_MAX);
         }
@@ -1829,6 +1868,7 @@ mod tests {
             Change { reference: 0xB, value: Value::Health { cur: 37.5, full: 120.0, dt: 15.0, dr: 0.25, fighting: true } },
             Change { reference: 0x0010_4C3A, value: Value::Critical { stage: 4 } },
             Change { reference: 0xFF00_0004, value: Value::Pile { source: 0x0010_4C3A } },
+            Change { reference: 0xC, value: Value::Gone { parts: vec![(1, false), (MAX_PART_LOCATION, true)] } },
             Change { reference: 0xFF00_0003, value: Value::Pose { bones: vec![Some(PoseBone::new([10.0, -20.5, 300.0], [0.0, 0.0, 0.70710677, 0.70710677])), None, Some(PoseBone { at: [1.0, 2.0, 3.0], turn: [-32767, 0, 0, 1] })] } },
         ]
     }
@@ -2022,6 +2062,9 @@ mod tests {
         item[6] = MAX_POSE_BONES as u8 + 1;
         item.push(0);
         assert!(unpack_changes(&item).is_none());
+        let gone = |location| pack_changes(&[Change { reference: 1, value: Value::Gone { parts: vec![(location, true)] } }], 1100).remove(0);
+        assert!(unpack_changes(&gone(MAX_PART_LOCATION)).is_some());
+        assert!(unpack_changes(&gone(MAX_PART_LOCATION + 1)).is_none());
         for bad in [f32::NAN, f32::INFINITY] {
             let item = pack_changes(&[Change { reference: 1, value: Value::Item { base: 1, count: 1, cell: 2, pos: [0.0, bad, 0.0], rot: [0.0; 3], data: ItemData::default() } }], 1100).remove(0);
             assert!(unpack_changes(&item).is_none());
@@ -2121,7 +2164,7 @@ mod tests {
             Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 3, data: ItemData::default() },
             Loose::Dropped { local: 3, base: 0x15169, count: 1, cell: 0x33, pos: [1.0; 3], rot: [0.0; 3], data: DAMAGED },
             Loose::Refused { reference: 0xFF00_0042, base: 0x15169, count: 1, data: DAMAGED },
-            Loose::Granted { reference: 0xFF00_0042 },
+            Loose::Granted { reference: 0xFF00_0042, count: 3 },
             // An empty magazine is a magazine of 0, not no magazine.
             Loose::Dropped { local: 4, base: 0x15169, count: 1, cell: 0, pos: [1.0; 3], rot: [0.0; 3], data: ItemData { magazine: Some(0), ..DAMAGED } },
         ];
@@ -2133,6 +2176,10 @@ mod tests {
             long.push(0);
             assert_eq!(unpack_loose(&long), None, "trailing bytes");
             assert!(unpack_carry(&b).is_none() && unpack_changes(&b).is_none());
+        }
+        for count in [0, -1] {
+            let grant = Loose::Granted { reference: 42, count };
+            assert!(unpack_loose(&pack_loose(&grant)).is_none());
         }
         for bad in [f32::NAN, f32::NEG_INFINITY] {
             let l = Loose::Dropped { local: 1, base: 2, count: 1, cell: 0, pos: [0.0, 0.0, bad], rot: [0.0; 3], data: ItemData::default() };

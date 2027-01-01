@@ -178,7 +178,7 @@ pub fn default_rate(kind: Kind) -> Option<Rate> {
         Kind::Item(repl_kind::DIGEST) => r(16.0, 4.0),
         Kind::Item(repl_kind::EFFECTS) => r(1.0, 0.2),
         Kind::LoadingEnded => r(4.0, 1.0),
-        Kind::Item(repl_kind::LOOT) => r(20.0, 10.0),
+        Kind::Item(repl_kind::LOOT | repl_kind::VENDOR) => r(20.0, 10.0),
         Kind::Item(repl_kind::BLAST) => r(24.0, 12.0),
         // An automatic weapon's shots, a few a second each with its spark, decal and blood
         // [design: a burst of 40, 30 a second, as a hit's].
@@ -250,6 +250,10 @@ pub trait FormCheck: Send + Sync {
     fn item(&self, form: u32) -> bool {
         let _ = form;
         true
+    }
+    /// Barter also lists inventory cards and carryable lights.
+    fn vendor_item(&self, form: u32) -> bool {
+        self.item(form)
     }
     /// An impact record (IPCT). By default every form passes.
     fn impact(&self, form: u32) -> bool {
@@ -348,6 +352,9 @@ pub enum Subject<'a> {
 /// built-in ones, on what they let through.
 pub trait Rule: Send + Sync {
     fn check(&self, ctx: &Ctx, subject: &Subject) -> Verdict;
+
+    /// Retire a departed or restarted guest before admitting its successor.
+    fn end_run(&self, _id: u8) {}
 }
 
 /// What the guard dropped so far.
@@ -441,9 +448,16 @@ impl Guard {
         self.item_buckets.retain(|(g, _), _| *g != id);
     }
 
+    pub(crate) fn end_run(&self, id: u8) {
+        for rule in self.rules.values().flatten() {
+            rule.end_run(id);
+        }
+    }
+
     /// Guest `id` left (or a new guest takes its slot): everything kept of it goes.
     pub fn drop_guest(&mut self, id: u8) {
         self.forget(id);
+        self.end_run(id);
         self.bad.remove(&id);
     }
 

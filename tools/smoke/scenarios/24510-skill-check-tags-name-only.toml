@@ -1,0 +1,17 @@
+[[scenario]]
+name = "skill-check-tags-name-only"
+source = "[design] docs/design/tweaks.md, Skill Check Tags: at Skill only a choice's tag names the skill without the numbers, and the frame of a check the player falls short of is not red"
+note = "Klein is made to say a line of the first talk whose choices start with two checks a new character fails (Science 55, Speech 55); the aid skips his lines (at full length they take over 20 s), then the arrows frame one of the two. He walks up first, so the choices come about 27 s in [observed: a run by hand, 2026-12-31]. skill_check_tags_name_only.png: [Science] and a plain frame"
+areas = ["dialogue", "settings"]
+paths = ["engine/nvf-play/src/dialogue.rs"]
+env = { NVF_PLAY_TEST_TILE_MENUS = "DialogMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PAUSE = "3:5", NVF_PLAY_TEST_SETTINGS = "4:tweak-no-skill-tags=Skill only", NVF_PLAY_TEST_CONSOLE = "7:NVDLC03DoctorKleinREF.StartConversation player NVDLC03DialogueKleinNVDLC03DoctorKleinLVLTopic005;7.3:close", NVF_PLAY_TEST_TALK = "6:*=skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|skip|leave", NVF_PLAY_TEST_TALK_DELAY = "30", NVF_PLAY_TEST_KEYS = "32:down,33:up", NVF_PLAY_TEST_SHOTS = "35:skill_check_tags_name_only.png" }
+args = ["--cell", "NVDLC03ThinkTank", "--play", "--no-voice", "--no-messages", "--size", "1280x720"]
+run_seconds = 50
+order = [[
+  "settings: tweak-no-skill-tags Skill only",
+  { re = 'dialogue: NVDLC03DoctorKleinREF offers .*\(check \[Science \d+/55\]\)', label = "a check the player falls short of is offered (the log names it in full in every state)" },
+  { re = 'tiles: DialogMenu painted: .*, frame [1-9]\d* plain,', label = "the failing check's frame is plain" },
+]]
+expect = [
+  { re = 'tiles: DialogMenu painted: .*, frame \d+ red,', count = 0, label = "no frame is ever red" },
+]

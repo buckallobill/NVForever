@@ -43,7 +43,12 @@ fn weapons(a: &App) -> (i32, usize) {
 
 /// `n` shots of the player's in one frame, as a shotgun's pellets, followed until they land.
 fn volley(a: &mut App, n: usize) {
-    query(a, &format!("Player.AddItem CriticalHitGun 1 1\n{}", "Player.FireWeapon CriticalHitGun\n".repeat(n)));
+    volley_by(a, "Player.AddItem CriticalHitGun 1 1\n", "Player", n);
+}
+
+/// [`volley`], by whom `setup` leaves in `shooter`.
+fn volley_by(a: &mut App, setup: &str, shooter: &str, n: usize) {
+    query(a, &format!("{setup}{}", format!("{shooter}.FireWeapon CriticalHitGun\n").repeat(n)));
     tick(a);
     for _ in 0..30 {
         tick(a);
@@ -95,4 +100,85 @@ fn a_disarmed_actor_drops_one_weapon_however_often_it_is_disarmed_that_frame() {
     assert_eq!(weapons(&a), (0, 1));
     volley(&mut a, 3);
     assert_eq!(weapons(&a), (0, 1), "the weapon volume of the last drawn frame gives it another");
+}
+
+/// #11002: a co-op guest's shots on the weapon an NPC holds go to the host, each with what it
+/// was, and the guest's own game wears and drops nothing.
+#[test]
+fn a_guests_shots_on_a_held_weapon_go_to_the_host() {
+    let mut a = armed(30);
+    a.world_mut().resource_mut::<CombatStats>().relay = Some(Vec::new());
+    volley(&mut a, 8);
+    assert_eq!(weapons(&a), (1, 0), "nothing broke here");
+    let stats = a.world_mut().resource_mut::<CombatStats>().into_inner();
+    assert_eq!((stats.weapon_hits, stats.weapons_broken), (0, 0));
+    let sent = stats.relay.as_ref().unwrap();
+    assert_eq!(sent.len(), 8);
+    assert!(sent.iter().all(|h| h.target == TARGET && h.location == WEAPON_LOCATION && h.dealt > 0.0 && h.weapon.is_some() && h.limb.is_none() && h.more.hit_pos.is_some()), "{sent:?}");
+}
+
+/// The host's game takes such hits, all in one frame.
+fn from_guest(a: &mut App, dealt: f32, n: usize) {
+    a.add_message::<RemoteHit>().add_systems(Update, remote_hits);
+    let more = HitMore { hit_pos: Some(FELL), hit_dir: Some([0.0, 1.0, 0.0]), ..HitMore::default() };
+    let hit = RelayedHit { target: TARGET, dealt, weapon: None, location: WEAPON_LOCATION, critical: false, power: false, limb: None, more };
+    for _ in 0..n {
+        a.world_mut().write_message(RemoteHit { from_guest: true, by: FormId(0xFF00_0900), hit });
+    }
+    tick(a);
+}
+
+const FELL: V3 = [3.0, 45.0, 60.0];
+
+/// #11002: the host's weapon wears by them, breaks and falls once where it was struck; the
+/// actor is not hurt.
+#[test]
+fn a_guests_hits_break_the_hosts_weapon_once() {
+    let mut a = armed(30);
+    from_guest(&mut a, 1.0, 1);
+    assert_eq!(weapons(&a), (1, 0), "worn, not broken");
+    let mut a = armed(30);
+    from_guest(&mut a, 1000.0, 8);
+    assert_eq!(weapons(&a), (0, 1));
+    let sim = a.world().resource::<SimState>();
+    let (_, lying) = sim.world.created().find(|(_, s)| s.base == NEIGHBOR).unwrap();
+    assert_eq!(lying.pos, FELL);
+    let stats = a.world().resource::<CombatStats>();
+    assert_eq!((stats.weapon_hits, stats.weapons_broken, stats.actor_hits), (1, 1, 0));
+    assert!(a.world().resource::<Messages<ActorHit>>().is_empty(), "the actor takes no hit");
+}
+
+/// An NPC the host does not draw, near a guest far away: the weapon its simulation has in use.
+#[test]
+fn a_guests_hit_breaks_the_weapon_of_an_actor_the_host_does_not_draw() {
+    let mut a = armed(30);
+    a.world_mut().resource_mut::<ActorParts>().by_ref.clear();
+    from_guest(&mut a, 1000.0, 2);
+    assert_eq!(weapons(&a), (0, 1));
+}
+
+/// #11002: another co-op player's weapon is that player's own. On the host, shots by the
+/// host's player or by an NPC on the one in a guest's stand-in's hand wear and drop nothing,
+/// and give the stand-in none it does not carry. The same NPC breaks the weapon of an actor
+/// that is no player's.
+#[test]
+fn shots_on_the_weapon_of_another_players_stand_in_do_nothing_here() {
+    const NPC: &str = "ref source\nlet source := StringToRef \"00000A45\"\n";
+    for (setup, shooter) in [("Player.AddItem CriticalHitGun 1 1\n", "Player"), (NPC, "source")] {
+        let mut a = armed(30);
+        volley_by(&mut a, setup, shooter, 8);
+        assert_eq!(weapons(&a), (0, 1), "{shooter}: no player's, so it breaks");
+        for carried in [1, 0] {
+            let mut a = armed(30);
+            a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_actors.insert(TARGET, "Guest".into());
+            if carried == 0 {
+                a.world_mut().resource_mut::<SimState>().world.inventory_mut(TARGET).unwrap().remove(NEIGHBOR, 1);
+            }
+            volley_by(&mut a, setup, shooter, 8);
+            assert_eq!(weapons(&a), (carried, 0), "{shooter}: a player's");
+            let stats = a.world().resource::<CombatStats>();
+            assert_eq!((stats.weapon_hits, stats.weapons_broken), (0, 0), "{shooter}");
+            assert!(a.world().resource::<Messages<WeaponBroken>>().is_empty());
+        }
+    }
 }

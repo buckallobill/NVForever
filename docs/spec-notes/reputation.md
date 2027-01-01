@@ -26,8 +26,8 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - [observed: `fnvtool esm inventory`] The load order holds one of the descriptions as a
   setting, `sRepTitlePosTwoNegThreeDesc` (fame level 2 with infamy level 3), in
   FalloutNV.esm; no title and no other description is a setting, in FalloutNV.esm or the
-  DLC masters. The original's other words are built in, not in the data, and NVForever
-  does not copy them (LEGAL.md, #2982).
+  DLC masters. The original's other words are not in the data. NVForever shows them as they
+  were read off its screen (#10912, screen-strings-observed.md "Reputation titles"; LEGAL.md).
 - **Amounts.** Killing Kilborn beside the gate raised NCR infamy by 30 [observed:
   disguises.md]; a murder at Cottonwood Cove took Legion infamy from 0 to 60 [observed:
   observer check 203, victim NVCCLegionary4REF]. **The original adds the 30 once for each of
@@ -137,19 +137,31 @@ are in scripts.md §7.6 and layer5-captures.md §9.3 a. This note is what play a
 - **The box** [observed: the screenshots]: when a reputation's title changes the game's
   message box opens (it stops the game as message boxes do, queued with the others),
   titled with the reputation's name; the text is the new title, then its description
-  (the setting `sRepTitlePos<n>Neg<m>Desc` where the load order has it, else NVForever's
-  own); a Vault Boy face 100 × 100 at the left (the message menu file's icon place); one
+  (the setting `sRepTitlePos<n>Neg<m>Desc` where the load order has it, else the
+  original's as seen); a Vault Boy face 100 × 100 at the left (the message menu file's icon place); one
   button, the setting `sOk`. The title is the setting `sRepTitlePos<n>Neg<m>` where the
-  load order has it (a localized master holds them), else NVForever's own word in the
-  chosen language (`nvf-play` reputation.rs `TITLES`, `DESCRIPTIONS`) [design, #2982].
+  load order has it (a localized master holds them), else the original's word as seen, in the
+  chosen language (`nvf-play` reputation.rs `TITLES`, `DESCRIPTIONS`; the translations are
+  NVForever's own, the descriptions are in English only) [observed: all sixteen, #10912].
   The levels' words in those names are `None`, `One`, `Two`, `Three` [observed: the
   translation's `FalloutNV.esm.GMST.json` (Sources below) names all sixteen titles and
   sixteen descriptions so: 31 at FormIDs 000C05 to 000C23, and
-  `sRepTitlePosTwoNegThreeDesc` at 16951C, the one FalloutNV.esm itself holds]. The face is
-  `glow_message_vaultboy_very_happy` when fame's level is above infamy's and
-  `glow_message_vaultboy_sad` when below [observed: fame 2 alone, infamy 3 alone];
-  `glow_message_vaultboy_neutral` when equal [hypothesis]. `UIRepGood` plays when fame
-  reached a new level, else `UIRepBad` [hypothesis].
+  `sRepTitlePosTwoNegThreeDesc` at 16951C, the one FalloutNV.esm itself holds]; that one has no
+  fallback of ours, as the game's data always brings it. The face goes by the
+  pair, not by which level is higher [observed: `tools/capture/reputation_titles`, the
+  open box's icon tile, 2026-12-31] (`glow_message_vaultboy_…`):
+
+  | Fame \ infamy | 0 | 1 | 2 | 3 |
+  |---|---|---|---|---|
+  | 0 | neutral | in_pain | sad | sad |
+  | 1 | neutral | neutral | sad | sad |
+  | 2 | very_happy | very_happy | in_pain | in_pain |
+  | 3 | very_happy | very_happy | sad | in_pain |
+
+  A pair looks the same whether fame or infamy rose last, and a loss that ends at 0 and 0
+  opens the "Neutral" box too [observed: the same job]. `UIRepGood` plays when fame
+  reached a new level, else `UIRepBad` [hypothesis: the job could not tell them apart, both
+  read as playing for as long as the boxes held the game].
 - **Pip-Boy, Stats / General, reputation mode** [observed: the screenshots]: the
   reputations the player has fame or infamy with; beside the list the reputation's
   picture, its title and under it its name.

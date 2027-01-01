@@ -921,7 +921,9 @@ pub(crate) fn track(
             // Back on the animation: give back the bones no clip poses.
             for (k, &i) in h.chain.iter().enumerate() {
                 if let (Some(_), Ok(mut t)) = (look.written[k], transforms.get_mut(rig.nodes[i])) {
-                    t.rotation = locals[k];
+                    if t.rotation != locals[k] {
+                        t.rotation = locals[k];
+                    }
                 }
             }
             look.written = [None; MAX_CHAIN];
@@ -932,7 +934,9 @@ pub(crate) fn track(
         turned_locals(&pose, &locals[..n], &h.shares, from, (look.ease.yaw, look.ease.pitch), &mut out[..n]);
         for (k, &i) in h.chain.iter().enumerate() {
             if let Ok(mut t) = transforms.get_mut(rig.nodes[i]) {
-                t.rotation = out[k];
+                if t.rotation != out[k] {
+                    t.rotation = out[k];
+                }
                 look.written[k] = Some((locals[k], out[k]));
             }
         }

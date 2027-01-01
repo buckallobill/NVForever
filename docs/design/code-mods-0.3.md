@@ -149,6 +149,9 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 - **Permission token:** `anim.rig` (requires `api = "0.3"`).
   - Approval label: `"Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends"`.
   - Unlocks `nvforever:api/anim-ik@0.3.0`.
+  - [design] `actor-bone` reads the last game-space pose sampled for this owner.
+    Polling renews the request. The engine resolves spawn IDs before looking up
+    the skeleton and samples up to 16 bones per mod and 128 overall per frame.
 - **Owned handle kind (`OwnedHandleRegistry`, `CleanupDomain::Animation`):**
   - `HandleKind::SkinnedRig` (`<= 16`/mod, `<= 64` global).
   - Engine-side `.glb`/`.gltf` load failures reclaim handles via `Phase3eBridge::report_finished_handle` -> `drain_finished_handles()`.
@@ -186,7 +189,8 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 ### Engine Renderer, Modal Input Capture & Isolated 3D Previews (`codemod_ui_menus.rs`)
 - **Pure Bevy UI Flex/Grid Renderer:** renders responsive `FlexColumn`, `FlexRow`, and `Grid` panels on `GlobalZIndex(260)` with mouse, keyboard (`Tab`/`Arrow`/`Enter`/`Space`/`Escape`), and gamepad (`D-Pad`/`South`/`East`/`LB`/`RB`) navigation and focus outlines.
 - **Safe Modal Cursor & Input Capture:** `CodemodUiMenusState::has_modal_open()` syncs lock-free into `Phase3fBridge::has_modal_open()`, unlocking cursor grab and blocking gameplay movement/look in `player.rs` while a modal panel is visible, and 100% restoring cursor grab and controls on close, hide, destroy, or `OwnerRetired`.
-- **Isolated `preview-3d` Viewports:** each active 3D preview allocates a dedicated unused `RenderLayers` layer (`5`, `6`, `24`, `27`) with off-world turntable stage, bounding-box auto-framing, dedicated preview studio lights, and an `Rgba8UnormSrgb` `ImageRenderTarget` displayed via `ImageNode` (full entity/camera/light/image cleanup on remove/destroy/`OwnerRetired`).
+- **Isolated `preview-3d` Viewports:** each isolated 3D preview allocates a dedicated layer from `PREVIEW_3D_LAYERS` (`35` through `38`) with off-world turntable stage, bounding-box auto-framing, dedicated preview studio lights, and an `Rgba8UnormSrgb` `ImageRenderTarget` displayed via `ImageNode` (full entity/camera/light/image cleanup on remove/destroy/`OwnerRetired`).
+- **Vehicle menus** [design, #8895]. The [authoring guide](../codemods/api-0.3.md) describes both title tags and the preview query. A modal live shot requires `input.bind`, `vehicles.control` and an owned vehicle handle. It follows the chassis and named parts, eases over 0.4 seconds and borrows the player lens with a near plane of at most 0.1 game units. It is centred in the laid-out free area (the split column or the preview box, `LivePreviewArea`). With no `distance` or `focus_node` it fits the bounding box into 90% of that area and keeps every corner at least 35 game units away. A named part without a distance is viewed from 2.6 bounding radii. Non-modal panels keep their isolated viewports.
 - **Showcase:** `examples/codemods/cyberware-loadout-ui/` (`assets/cyberware_core.glb` metallic titanium/cyan/amber neuro-core turntable, `Loadout | Implants | Diagnostics` tabs, live slider, toggle, text input, scrollable implant list, and `4x2` drag-and-drop inventory grid).
 
 ## 8. Pillar 8 (`3H`): Off-Screen World Simulation (`A-Life`) & Spatial Acoustic Reverb (`world-sim`)

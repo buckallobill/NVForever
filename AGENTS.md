@@ -92,9 +92,11 @@ python -m unittest discover -s tools/release/tests
 ```
 
 **Scope the run to the change** (owner decision 2026-12-04): the suites above are what CI
-runs on the pull request; on your machine run only what the branch touched. For each crate
-you changed, its own tests and clippy: `cargo test --release --locked -p <crate>` (while
-iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
+runs on the pull request (with `--profile ci-test` in `ci.yml`, opt-level 1 for workspace
+crates and opt-level 3 for dependencies, while `.github/workflows/release-tests.yml` runs
+the full test suite daily at `--release`); on your machine run only what the branch touched.
+For each crate you changed, its own tests and clippy: `cargo test --release --locked -p <crate>`
+(while iterating, narrower: `--lib <module>`) and `cargo clippy --release --locked -p <crate>
 --all-targets -- -D warnings`. For what depends on it, one compile and no tests:
 `cargo check --workspace --all-targets --release --locked`, and
 `(cd engine && cargo check --release --locked --all-targets)` when `crates/` changed. A
@@ -106,8 +108,8 @@ change in one crate; leave that to CI.
 --locked -p <crate> --lib -- <filter>` reuses `cargo quick`'s incremental build (in `engine/`
 for the engine crates), where a `--release` test run compiles everything again in a profile
 of its own. The workspace's own crates build at opt-level 1 there, so the last run before the
-push is the `--release` command above, as CI runs it: a test that depends on timing can pass
-under one profile and fail under the other.
+push is the `--release` command above: a test that depends on timing or optimization level can
+pass under one profile and fail under the other.
 
 With game data available (owner's install, read-only): build `fnvtool`, set
 `parity-lab/lab.local.json`, run `python -m fnvlab run` and report the summary.
@@ -317,10 +319,35 @@ End commit messages with the session's attribution lines and sign them off
 (`git commit -s`, the Developer Certificate of Origin; CONTRIBUTING.md). Keep commits focused; write
 what changed and what was verified.
 
+## Merging: through the queue
+
+Main has a merge queue since 2026-12-31 (#9647): GitHub tests a pull request together with
+the latest main, and with those queued before it, and merges only what passes.
+
+- **`gh pr merge <n>`, never with `--admin`.** Only when the pull request's own `ci` and
+  `guard` are green and its game runs are done: on one whose checks still run, the same
+  command turns on auto-merge instead, which sessions never do.
+- Every merge through the queue is a merge commit titled by the pull request, so the title
+  says what changed. A squash or a hand-written merge message is not possible there.
+- Pull requests that must land in order are queued one after the other: the next once the
+  one before is on main.
+- One the queue throws out has a real conflict or failure with the latest main: read its
+  `merge_group` run and fix it, don't queue it again unchanged.
+- **Squash merges** (a branch whose early commits must stay out of main's history) go in
+  around the queue with the maintainer's bypass, only for pull requests the owner names, one
+  yes per pull request. The queue is empty and stays so meanwhile; `ci` has passed on the
+  latest main with the pull request's head merged in (push that merge as a temporary
+  `claude/ci-check-<n>` branch, run `ci` on it with `gh workflow run`, delete it
+  afterwards). Then `gh pr merge <n> --squash --admin --match-head-commit <sha>`, and check
+  that main's tree is the tested one. GitHub writes the author's account email into the
+  squash commit unless they keep it private in their settings.
+- Otherwise going around the queue (`--admin`, a direct push) is only for repairing a red
+  main while the queue itself is stuck. Tell the owner when you do.
+
 ## While main is red, only the fix is merged
 
-Main has no merge queue and cannot require up-to-date branches (#7891), so two pull
-requests that each passed can break main together. **Before merging anything:
+The queue keeps most breaks out; a merge around it, or a check that passes only sometimes,
+can still turn main red. **Before merging anything:
 `python tools/release/main_red.py status`** (exit code 1 and the commits since the last
 green run when main's `ci` is red). While it is red, or while an issue titled "CI: main is
 red …" is open (`.github/workflows/main-red.yml` opens and closes it), merge only the pull

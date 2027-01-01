@@ -261,11 +261,17 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // [observed: JIP LN 57.30 `w4c_a02_chargen_all_menus` + `w4d_01_tagskills_chargen`:
         // CharGenMenu/TagSkills (1048), LoveTesterMenu (1074), and TraitMenu (1084) return 1].
         "isincharGen" | "isinchargen" => yes(g.is_in_chargen()),
-        // In water: the physics' swimming state [hypothesis: wading is not told];
-        // immersion 1 when swimming, else 0 [hypothesis].
-        "isinwater" | "getwaterimmersionperc" => {
+        // In water: at least partly, wading included [documented: GECK wiki IsInWater].
+        "isinwater" => {
             let a = subject.unwrap_or(FormId::PLAYER_REF);
-            yes(g.senses.motion.get(&a).is_some_and(|m| m.swimming))
+            yes(g.senses.motion.get(&a).is_some_and(|m| m.swimming || m.immersion > 0.0))
+        }
+        // The share of the body under the surface, 0 to 1, above 0.875 for one that dives
+        // [documented: GECK wiki GetWaterImmersionPerc]; measured as the depth of the feet over
+        // the height [hypothesis] (docs/spec-notes/drowning.md §5).
+        "getwaterimmersionperc" => {
+            let a = subject.unwrap_or(FormId::PLAYER_REF);
+            XVal::Num(g.senses.motion.get(&a).map_or(0.0, |m| f64::from(m.immersion)))
         }
         // In the air: the physics' airborne state (neither grounded nor swimming)
         // [documented: GECK wiki IsInAir; hypothesis: swimming counts as not in air].

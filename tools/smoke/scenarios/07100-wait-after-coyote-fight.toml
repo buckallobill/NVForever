@@ -1,12 +1,12 @@
 [[scenario]]
 name = "wait-after-coyote-fight"
 source = "issue #4944 (docs/spec-notes/wait-menu.md §9): [owner decision 2026-12-07] outdoor Wait opens once outside the nearby-hostile radius (Refusal::HostilesNear) even while a distant hostile remains in Combat"
-note = "Move near the placed coyote and turn it to face the player so it attacks. Kill two coyotes and return outdoors after allied coyote 001728AA enters Combat and loses sight of the player."
+note = "Alarms reach 3,000 units outdoors (#10161), so coyote 001728AA is first put about 2,850 units from VERGSCoyote6REF, on the far side from the player and behind the ridge (#11135). VERGSCoyote6REF then fights the player and alarms it. After two coyotes are killed the player is put before 001728AA for 4.5 s (a busy machine needs over a second to settle after such a move), which enters Combat, and back behind the ridge, where it loses sight of the player; then the player goes away."
 areas = ["wait", "combat"]
 paths = ["engine/nvf-play/src/wait.rs", "engine/nvf-play/src/wait/model.rs", "engine/nvf-play/src/hitvol.rs"]
-env = { NVFOREVER_HOME = "wait-after-coyote-fight-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "3:moveto:player:VERGSCoyote6REF:0:240:25,3.5:call:VERGSCoyote6REF:SetAngle:z:0,17:kill:0x00157B38,18:kill:0x00157B37", NVF_PLAY_TEST_GOTO = "21:-67900:1400:8500", NVF_PLAY_TEST_WAIT = "14:open,15:cancel,26:open,27:cancel" }
+env = { NVFOREVER_HOME = "wait-after-coyote-fight-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "2:moveto:0x001728AA:VERGSCoyote6REF:2770:665:-150,3.5:combat:VERGSCoyote6REF:player,15.2:kill:0x00157B38,15.7:kill:0x00157B37,16:moveto:player:0x001728AA:-300:0:60,20.5:moveto:player:VERGSCoyote6REF:0:0:25", NVF_PLAY_TEST_GOTO = "25:-67900:1400:8500", NVF_PLAY_TEST_WAIT = "14:open,15:cancel,30:open,31:cancel" }
 args = ["--plugins", "FalloutNV.esm", "--play", "--pos=-59300,-753,9100", "--hour", "12", "--no-voice", "--no-music", "--no-messages", "--size", "800x600"]
-run_seconds = 34
+run_seconds = 38
 order = [[
   { re = 'combat group: VERGSCoyote6REF .* alarms VSpawnTier1CoyoteMed 0x001728AA about the player', label = "the nearby coyote alerts coyote 001728AA" },
   { re = 'wait menu: refused \(wait\): VERGSCoyote6REF is hostile and within', label = "Wait refuses during the nearby coyote fight" },

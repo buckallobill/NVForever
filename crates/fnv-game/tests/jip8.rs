@@ -50,6 +50,9 @@ const SOUN: u32 = 0xA20;
 const SOUN2: u32 = 0xA21;
 const CREA_REF: u32 = 0xA22;
 const AMMO: u32 = 0xA25;
+const AMMO2: u32 = 0xA2B;
+const AMMO_LIST: u32 = 0xA2C;
+const LIST_GUN: u32 = 0xA2D;
 const HAIR: u32 = 0xA26;
 const SHARED_NPC: u32 = 0xA27;
 const LEVELED_NPC: u32 = 0xA28;
@@ -116,7 +119,7 @@ fn plugin_bytes() -> Vec<u8> {
     let crea = edid(b"CREA", CREA, "TestCreature", &[sub(b"ACBS", acbs(0, 3, 0, 0)), sub(b"PNAM", u32s(&[BPTD])), sub(b"SPLO", u32s(&[SPEL])), sub(b"SPLO", u32s(&[SPEL2])), sub(b"MODL", z("creatures\\gecko\\skeleton.nif"))]);
     let misc = [edid(b"MISC", MISC, "TestDeathItem", &[]), edid(b"MISC", MISC2, "TestDeathItem2", &[])].concat();
     let fact = [edid(b"FACT", FACT, "TestFaction", &[]), edid(b"FACT", FACT2, "TestFaction2", &[])].concat();
-    let flst = edid(b"FLST", FLST, "TestFactionList", &[sub(b"LNAM", u32s(&[FACT2]))]);
+    let flst = [edid(b"FLST", FLST, "TestFactionList", &[sub(b"LNAM", u32s(&[FACT2]))]), edid(b"FLST", AMMO_LIST, "TestAmmoList", &[sub(b"LNAM", u32s(&[AMMO])), sub(b"LNAM", u32s(&[AMMO2]))])].concat();
     // SPIT: type, cost, level, flags (TestAbility's bit 4, so a set keeps the record's
     // other bits; TestAbility2's 0).
     let spit = |flags: u8| sub(b"SPIT", [u32s(&[4, 0, 0]), vec![flags, 0, 0, 0]].concat());
@@ -138,6 +141,7 @@ fn plugin_bytes() -> Vec<u8> {
     let calc_crdt = [30u16.to_le_bytes().to_vec(), vec![0, 0], f32b(2.0), vec![0; 4], u32s(&[0])].concat();
     let weap = [
         edid(b"WEAP", WEAP, "TestGun", &[sub(b"MODL", z("weapons\\gun.nif")), sub(b"VNAM", u32s(&[1]))]),
+        edid(b"WEAP", LIST_GUN, "ListGun", &[sub(b"NAM0", u32s(&[AMMO_LIST])), sub(b"DATA", calc_data.clone()), sub(b"DNAM", calc_dnam.clone()), sub(b"CRDT", calc_crdt.clone())]),
         edid(b"WEAP", WEAP_CALC, "CalcGun", &[sub(b"NAM0", u32s(&[AMMO])), sub(b"DATA", calc_data), sub(b"DNAM", calc_dnam), sub(b"CRDT", calc_crdt)]),
     ]
     .concat();
@@ -191,6 +195,16 @@ fn plugin_bytes() -> Vec<u8> {
     .concat();
     // Worldspace with DATA flags bit 0 (Small World) and bit 1 (Can't Fast Travel) set (#3757).
     let wrld = edid(b"WRLD", WRLD, "TestWorld", &[sub(b"DATA", vec![0x03])]);
+    // Guns under its Editor ID only; the others at the masters' FormIDs for codes 14, 20, 44
+    // and 75, with Editor IDs that are not the value's name.
+    let avif = [
+        edid(b"AVIF", 0xA24, "AVSmallGuns", &[sub(b"FULL", z("Guns"))]),
+        edid(b"AVIF", 0x44E, "AVTestFourteen", &[sub(b"FULL", z("Test Fourteen"))]),
+        edid(b"AVIF", 0x454, "AVTestTwenty", &[sub(b"FULL", z("Test Twenty"))]),
+        edid(b"AVIF", 0x4BC, "AVTestFortyFour", &[sub(b"FULL", z("Test Forty-Four"))]),
+        edid(b"AVIF", 0x5F9, "AVTestSeventyFive", &[sub(b"FULL", z("Test Seventy-Five"))]),
+    ]
+    .concat();
     [
         tes4(),
         top(b"NPC_", &npcs),
@@ -204,8 +218,8 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MGEF", &mgefs),
         top(b"SCPT", &scpt),
         top(b"ENCH", &ench),
-        top(b"AVIF", &edid(b"AVIF", 0xA24, "AVSmallGuns", &[sub(b"FULL", z("Guns"))])),
-        top(b"AMMO", &edid(b"AMMO", AMMO, "TestAmmo", &[])),
+        top(b"AVIF", &avif),
+        top(b"AMMO", &[edid(b"AMMO", AMMO, "TestAmmo", &[]), edid(b"AMMO", AMMO2, "TestAmmoTwo", &[])].concat()),
         top(b"HAIR", &edid(b"HAIR", HAIR, "TestHair", &[])),
         top(b"WEAP", &weap),
         top(b"IMOD", &imod),
@@ -750,6 +764,20 @@ fn release_key_removes_only_the_requested_script_hold() {
     q(&mut g, "HoldKey 18\nHoldKey 19\nReleaseKey 18");
     assert!(!g.input.script_held.contains(&18));
     assert!(g.input.script_held.contains(&19));
+}
+
+/// The name is the value's own record's, also where the Editor ID is not "AV" + the value's
+/// name [observed: FalloutNV.esm AVIF, actor-values.md §6].
+#[test]
+fn an_actor_value_is_named_by_its_record_whatever_the_editor_id() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (code, name) in [(14, "Test Fourteen"), (20, "Test Twenty"), (44, "Test Forty-Four"), (75, "Test Seventy-Five")] {
+        assert_eq!(s(&mut g, &format!("ActorValueToStringC {code}")), name, "code {code}");
+    }
+    // A value without a record, and a code that is no value.
+    assert_eq!(s(&mut g, "ActorValueToStringC 18"), "");
+    assert_eq!(s(&mut g, "ActorValueToStringC 77"), "");
 }
 
 #[test]
@@ -1331,4 +1359,23 @@ fn script_requests_and_map_strings() {
     assert_eq!(n(&mut g, "GetNPCHeight TestNPC"), 1.25);
     assert_eq!(n(&mut g, "GetIsItem CalcGun"), 1.0);
     assert_eq!(n(&mut g, "IsArmorAddon CalcGun"), 0.0);
+}
+
+/// The ammo functions name the type the player selected, not the first of the weapon's list
+/// that is carried (`Game::player_loaded`, told by the engine's combat).
+#[test]
+fn the_current_ammo_is_the_one_the_player_selected() {
+    let f = fixture();
+    let mut g = game(&f);
+    q(&mut g, "PlayerREF.AddItem ListGun 1 1\nPlayerREF.AddItem TestAmmo 10 1\nPlayerREF.AddItem TestAmmoTwo 5 1\nPlayerREF.EquipItem ListGun 0 1");
+    let read = |g: &mut Game| (n(g, "GetPlayerCurrentAmmo"), n(g, "PlayerREF.GetCurrentAmmo"));
+    let (one, two) = (f64::from(AMMO), f64::from(AMMO2));
+    assert_eq!(read(&mut g), (one, one), "nothing told: the first carried");
+    g.player_loaded = Some((FormId(LIST_GUN), FormId(AMMO2)));
+    assert_eq!(read(&mut g), (two, two), "the one selected");
+    // What is told of another weapon, or of an ammo this one does not fire, is not this one's.
+    for stale in [(FormId(WEAP_CALC), FormId(AMMO2)), (FormId(LIST_GUN), FormId(FLST))] {
+        g.player_loaded = Some(stale);
+        assert_eq!(read(&mut g), (one, one), "{stale:?}");
+    }
 }

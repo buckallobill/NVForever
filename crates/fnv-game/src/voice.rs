@@ -121,7 +121,7 @@ impl Game<'_> {
             return SILENT_PILOT_SECONDS;
         }
         let voice = self.voice.as_ref();
-        let own = match self.voice_override(voice_base) {
+        let own = match self.spoken_voice(placed_base, voice_base) {
             Some(vt) => voice.and_then(|v| v.response_seconds_in_voice(info, response, vt)),
             None => voice.and_then(|v| v.response_seconds(info, response, voice_base)),
         };
@@ -164,10 +164,11 @@ impl Game<'_> {
     /// [hypothesis: #10439; observed: 52 responses of 9 actors in the ten masters have
     /// their file in the record's own voice but not in every voice its template can pick,
     /// all of them bound to the record and of the picks' sex; voice.md §7]. A bark any
-    /// actor can say never gets it, nor an actor showing the other sex (issue #1051).
+    /// actor can say never gets it, nor an actor showing the other sex (issue #1051), nor one
+    /// a script gave a voice: without a file in that one it is silent [observed: #11119].
     pub fn record_voice(&self, placed_base: Option<FormId>, voice_base: Option<FormId>, info: FormId) -> Option<FormId> {
         let (placed, from) = (placed_base?, voice_base?);
-        if placed == from || placed == FormId::PLAYER_BASE {
+        if placed == from || placed == FormId::PLAYER_BASE || self.script_voice(placed).is_some() {
             return None;
         }
         let bound = self.dialogue_view().info(&info).is_some_and(|d| crate::holotapes::names(d, placed));
@@ -194,6 +195,18 @@ impl Game<'_> {
         crate::functions::base_of(self, speaker).map(|b| self.voice_base(b, speaker))
     }
 
+    /// The voice type SetActorVoiceType gave the base form `base` (it changes the base
+    /// [observed: read back on the ref and the base]); none for 0.
+    pub fn script_voice(&self, base: FormId) -> Option<FormId> {
+        if self.field_overrides.is_empty() {
+            return None;
+        }
+        match self.field_overrides.get(&(base, "VTCK/".to_string())) {
+            Some(&fnv_script::vm::XVal::Ref(v)) if v != 0 => Some(FormId(v)),
+            _ => None,
+        }
+    }
+
     /// The placed base and the base whose voice it is ([`Game::response_seconds_voiced`]) of
     /// a line being said: the speaker's, or the actor's Say had it speak as
     /// ([`crate::game::Speech::speaks_as`]).
@@ -205,13 +218,15 @@ impl Game<'_> {
     }
 
     /// The voice type (VTYP) actor `r` speaks with: the player's by sex
-    /// ([`Game::voice_override`]), else that of the record supplying its traits (VTCK);
+    /// ([`Game::voice_override`]), else the one a script gave its own base
+    /// ([`Game::script_voice`]), else that of the record supplying its traits (VTCK);
     /// a talking activator's is its base's VNAM (#3060) [hypothesis: as its voice folder
     /// is]. `GetIsVoiceType` and "Allow Default Dialog" read it.
     pub fn voice_type_of(&self, r: FormId) -> Option<FormId> {
         let player = (r == FormId::PLAYER_REF).then(|| self.player_voice_type()).flatten();
         player
-            .or_else(|| self.traits_def(r).and_then(|d| d.voice))
+            .or_else(|| crate::functions::base_of(self, r).and_then(|b| self.script_voice(b)))
+            .or_else(|| self.class_and_voice_traits(r).and_then(|d| d.voice))
             .or_else(|| crate::functions::base_of(self, r).and_then(|b| self.data.talking_voices.get(&b).copied()))
     }
 
@@ -239,6 +254,15 @@ impl Game<'_> {
     /// ([`Game::player_voice_type`]); `None` for every other speaker.
     pub fn voice_override(&self, voice_base: Option<FormId>) -> Option<FormId> {
         (voice_base == Some(FormId::PLAYER_BASE)).then(|| self.player_voice_type()).flatten()
+    }
+
+    /// The voice type the files of a speaker placed with `placed_base`, whose voice comes
+    /// from `voice_base`, are looked for in when it is not `voice_base`'s record's:
+    /// [`Game::voice_override`], else the one a script gave the actor's own base. One given to
+    /// the record it takes its Traits from is that record's alone [observed: the maintainer's
+    /// recordings of the original, 2026-12-31, #11119].
+    pub fn spoken_voice(&self, placed_base: Option<FormId>, voice_base: Option<FormId>) -> Option<FormId> {
+        self.voice_override(voice_base).or_else(|| self.script_voice(placed_base?))
     }
 
     /// [`Game::response_lengths`] for a speaker given by its base form.

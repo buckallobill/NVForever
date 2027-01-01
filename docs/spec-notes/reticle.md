@@ -95,8 +95,14 @@ pixels (the font's glyphs start a little after their pen position).
 
 - **A door that leads elsewhere** shows "Open" and the place it leads to as the name
   [hypothesis: not on the screenshots].
-- **Locked things** keep NVForever's own words for the action, "Locked (Average)" and
-  "Unlock (key)" [hypothesis]; the original's wording is not on the screenshots.
+- **Locked things** keep the word they have unlocked, "Open" or a terminal's "Activate", and
+  the lock stands on a line of its own under the name, "[Locked - Average]", or
+  "[Requires Key]" for a lock no pick opens [observed: screen-strings-observed.md, "The screens
+  still missing", `screens3`]. "Unlock (key)", for a lock whose key the player carries, is
+  still NVForever's own [hypothesis].
+- **Furniture to sit on** says "Sit" [observed: a stool, same place; hypothesis: every other
+  seat], and a sink "Activate" [observed: same place]; the row under the sink, its health and
+  radiation, is not built. Open water keeps "Drink" [hypothesis].
 - **Weights** are written without trailing zeros ("2", "0.5", "0.25") and a weight of
   nothing as "--" (the bottle cap); a value of nothing as "--" as the barter menu does
   [hypothesis].

@@ -1,0 +1,16 @@
+[[scenario]]
+name = "vats-realtime-held-blade-miss"
+source = "#10818: the Ripper held in real-time V.A.T.S. against two people in reach, every roll a miss: the blows keep the weapon's rate, one a second, and strike nobody. Before, whoever the blade touched without being struck got a blow out of turn on every frame, each with a new roll and its Action Points (docs/spec-notes/combat-rules.md, docs/design/vats-mode.md §22) [design]"
+areas = ["combat", "melee", "vats"]
+paths = ["engine/nvf-play/src/combat.rs", "engine/nvf-play/src/combat/held_blade.rs", "engine/nvf-play/src/vats_mode/realtime.rs", "crates/fnv-combat/src/melee.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_EQUIP = "00004349", NVF_PLAY_TEST_VATS_STYLE = "realtime", NVF_PLAY_TEST_VATS_ROLL = "miss", NVF_PLAY_TEST_SCRIPT = "3:set_av:EasyPeteRef:Health:5000,3:set_av:GoodspringsSettler03Ref:Health:5000,11:moveto:EasyPeteRef:player:0:70:0,11.1:moveto:GoodspringsSettler03Ref:player:45:60:0", NVF_PLAY_TEST_CONSOLE = "4:tai;4.5:close", NVF_PLAY_TEST_CONTROL = "8:weapon,12:aimnpc,12.5:fire,16:fire", NVF_PLAY_TEST_KEYS = "12.2:v" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-69290,2800,8700", "--heading", "0", "--actor-weapons", "none", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 19
+expect = [
+  { re = 'vats realtime: on \(WeapRipper', count = 1, label = "real time on with the Ripper" },
+  { re = 'combat: WeapRipper swing attackspin', count = 1, label = "one swing for the hold" },
+  { re = 'vats realtime: blow at .*% to hit: missed', min = 3, max = 5, label = "a blow a second, not one a frame" },
+]
+forbid = [
+  { re = 'combat: WeapRipper hits ', label = "a missed blow strikes someone" },
+]

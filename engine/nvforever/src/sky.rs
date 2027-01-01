@@ -765,19 +765,16 @@ pub struct SkyDisplay {
     pub light: SkyLight,
     /// The climate's sun texture (drawn on the dome only, so clouds pass in front).
     #[texture(101)]
-    #[sampler(102)]
     pub sun_texture: Option<Handle<Image>>,
-    /// The climate's sun glare texture (dome and clouds). No sampler of its own: sky.wesl reads
-    /// it with the sun texture's (102), so the material keeps within 16 fragment samplers with
-    /// the view's (Metal's and WebGPU's limit) [design]. On the dome that is the same descriptor
-    /// (`TextureCache::get` with clamp: linear, clamp-to-edge). The cloud layers carry no sun
-    /// texture, so theirs is the fallback image's (linear, repeat); `sun_texel` reads at level 0
-    /// inside [0, 1], so only the bilinear taps at the outermost texels differ [observed].
+    /// The climate's sun glare texture (dome and clouds). None of the sky's textures has a sampler
+    /// of its own: sky.wesl reads all three at level 0 with the view's directional shadow linear
+    /// sampler (view binding 7: linear, clamp to edge), so the material keeps within 16 fragment
+    /// samplers (Metal's and WebGPU's limit) with the view's, also when the reflection cube's joins
+    /// (a PBR pack with Reflections on authored materials, #7096) [design].
     #[texture(103)]
     pub glare_texture: Option<Handle<Image>>,
     /// Packed 256×96 Rgba16Float Hillaire 2020 transmittance + multi-scattering LUT (atmo_luts.rs).
     #[texture(105)]
-    #[sampler(106)]
     pub atmo_lut: Option<Handle<Image>>,
     /// Live per-frame sun direction (`xyz`, `w > 0.5` when active; [`SmoothSkySun`]).
     #[storage(107, read_only, visibility(fragment))]
@@ -4288,7 +4285,9 @@ pub fn update_clouds(
     // Photo mode holding the view (co-op): the clouds follow the camera and stand still.
     if photo.is_some_and(|p| p.holds_view()) {
         for (_, _, mut t, _) in &mut clouds {
-            t.translation = cam_t.translation;
+            if t.translation != cam_t.translation {
+                t.translation = cam_t.translation;
+            }
         }
         return;
     }
@@ -4303,7 +4302,9 @@ pub fn update_clouds(
             // Hidden layers refresh when they next appear.
             cl.shows = None;
         }
-        t.translation = cam_t.translation;
+        if t.translation != cam_t.translation {
+            t.translation = cam_t.translation;
+        }
         let (w, alpha) = match (&sky.look.prev, cl.set) {
             _ if sky.interior.is_some() => (None, 0.0),
             (None, 0) => (Some(&sky.weather), 1.0),
@@ -4312,7 +4313,7 @@ pub fn update_clouds(
             (Some(p), _) => (Some(p), 1.0 - sky.look.fade),
         };
         let Some(w) = w else {
-            *vis = Visibility::Hidden;
+            vis.set_if_neq(Visibility::Hidden);
             continue;
         };
         let new_texture = cl.shows != Some(w.form_id);
@@ -4360,7 +4361,7 @@ pub fn update_clouds(
             mat.base.uv_transform = Affine2::from_translation(Vec2::new(offset, 0.0));
             textured = mat.base.base_color_texture.is_some();
         }
-        *vis = if textured && alpha > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+        vis.set_if_neq(if textured && alpha > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
         if cl.set == 0 && cl.layer == 0 && *logged != Some(w.form_id) {
             *logged = Some(w.form_id);
             let rates = [0, 1, 2, 3].map(|i| format!("{:.5}", sky.cloud_scroll(w, i)));
@@ -4394,10 +4395,14 @@ pub fn update_night_sky(
     // they stood; the hour's changes show when the view goes live again.
     if photo.is_some_and(|p| p.holds_view()) {
         for (mut t, _, _) in &mut stars {
-            t.translation = cam_pos;
+            if t.translation != cam_pos {
+                t.translation = cam_pos;
+            }
         }
-        for (mut t, _, _) in &mut moon {
-            t.translation += moved;
+        if moved != Vec3::ZERO {
+            for (mut t, _, _) in &mut moon {
+                t.translation += moved;
+            }
         }
         return;
     }
@@ -4409,8 +4414,10 @@ pub fn update_night_sky(
     let refresh = *last != Some((sky.hour, sky.days_passed));
     *last = Some((sky.hour, sky.days_passed));
     for (mut t, m, mut vis) in &mut stars {
-        t.translation = cam_pos;
-        *vis = if star_vis > 0.0 { Visibility::Inherited } else { Visibility::Hidden };
+        if t.translation != cam_pos {
+            t.translation = cam_pos;
+        }
+        vis.set_if_neq(if star_vis > 0.0 { Visibility::Inherited } else { Visibility::Hidden });
         if refresh {
             let c = sky.color(ColorType::Stars);
             let v = star_vis * STAR_STRENGTH;
@@ -4427,12 +4434,12 @@ pub fn update_night_sky(
     for (mut t, m, mut disc) in &mut moon {
         let moon_dir = -sun_dir;
         if indoors || moon_vis <= 0.0 || moon_dir.y < MOON_HIDDEN_Y {
-            t.scale = Vec3::ZERO;
+            if t.scale != Vec3::ZERO {
+                t.scale = Vec3::ZERO;
+            }
             continue;
         }
-        t.scale = Vec3::ONE;
-        t.translation = cam_pos + moon_dir * SUN_DISTANCE;
-        t.look_at(cam_pos, Vec3::Y);
+        t.set_if_neq(Transform::from_translation(cam_pos + moon_dir * SUN_DISTANCE).looking_at(cam_pos, Vec3::Y));
         let phase = sky.moon_phase();
         if refresh || disc.shown != Some(phase) {
             let color = Color::LinearRgba(LinearRgba::new(1.0, 1.0, 1.0, moon_vis));
@@ -4752,7 +4759,7 @@ pub fn update_sky(
     // live again (`changed` is left set).
     if volume.4.as_deref().is_some_and(|p| p.holds_view()) {
         if let Ok((_, _, mut t)) = dome.single_mut() {
-            if t.scale != Vec3::ZERO {
+            if t.scale != Vec3::ZERO && t.translation != cam_pos {
                 t.translation = cam_pos;
             }
         }
@@ -4783,7 +4790,9 @@ pub fn update_sky(
         }
         let c = |v: [u8; 3]| to_color(v.map(fnv_world::sky::srgb_to_linear));
         if let Ok((_, _, mut t)) = dome.single_mut() {
-            t.scale = Vec3::ZERO;
+            if t.scale != Vec3::ZERO {
+                t.scale = Vec3::ZERO;
+            }
         }
         clear.0 = c(l.fog_color);
         let shown = |v: [u8; 3]| v.map(|b| b as f32 / 255.0);
@@ -4792,7 +4801,7 @@ pub fn update_sky(
         (sky.display_lights.ambient_color, sky.display_lights.ambient_brightness) = (ambient.color, ambient.brightness);
         if let Ok((mut light, mut t)) = sun.single_mut() {
             let from = game_to_bevy().rotation * interior_light_from(l.directional_rotation_xy, l.directional_rotation_z);
-            *t = Transform::IDENTITY.looking_to(-from, Vec3::Y);
+            t.set_if_neq(Transform::IDENTITY.looking_to(-from, Vec3::Y));
             let physical = nvf_assets::authored::physical_pbr();
             let display_color = crate::lights::display_color(shown(l.directional));
             light.color = if physical { to_color(l.directional.map(fnv_world::sky::srgb_to_linear)) } else { display_color };
@@ -4824,11 +4833,16 @@ pub fn update_sky(
     // drawn on it, so after the first interior, e.g. a new game's Doc Mitchell's house,
     // neither showed again).
     if let Ok((_, _, mut t)) = dome.single_mut() {
-        t.translation = cam_pos;
         if t.scale == Vec3::ZERO {
             info!("sky: outdoors again, the sky dome (with the sun disc and glare) shown");
         }
-        t.scale = sky_transform(cam_pos).scale;
+        let want_scale = sky_transform(cam_pos).scale;
+        if t.translation != cam_pos {
+            t.translation = cam_pos;
+        }
+        if t.scale != want_scale {
+            t.scale = want_scale;
+        }
     }
     // The sun light turns with the game clock every frame, not with the sky's half-minute
     // steps (`SkyState::sun_light_hour`); its colour still changes with the sky below.

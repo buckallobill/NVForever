@@ -338,12 +338,11 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
         // #3678 / PR #3679): `furnP=00000000,furnD=001059B0,hdP=0,moon=1,ta=00000000,tresp=0`,
         // and `w4h_07_moon_phase_days_climate` (`tools/capture/nvse/catalogs/wave4h_reconcile.json`,
         // #3803): `PROBE|w4h_07_moon_phase_days_climate|moon=1|days=5.5011|clim=0000015F|date=2281-9-18|hour=12.026`;
-        // no DLL or source consulted]. NVForever resolves via `moon_climate` (current exterior
-        // climate, else `ForceClimate`, `SetCurrentClimate`, last exterior worldspace
-        // climate, or `DefaultClimate` `0x0000015F` / `NVDefaultClimate`; phase 0 when no
-        // climate is loaded) [design].
+        // no DLL or source consulted]. NVForever reads the sky's climate
+        // (`crate::nvse_jip12`, `sky_climate`; phase 0 when no climate is loaded), one forced
+        // indoors at once (not measured for the moon) [design].
         "getmoonphase" => {
-            let climate = moon_climate(g).map(|c| g.unclone(c));
+            let climate = g.other.jip12.forced_climate.or_else(|| g.sky_climate()).map(|c| g.unclone(c));
             let len = match climate.and_then(|c| crate::nvse::record_value(g, c, "TNAM", "moons_phase_length")) {
                 Some(XVal::Num(x)) => (x as u64 & 0x3F) as u8,
                 _ => 0,
@@ -528,24 +527,6 @@ fn run_each(g: &mut Game, ctx: &RunCtx, func: &XVal, refs: Vec<FormId>) -> Resul
 /// The whole numbers of an array, in its order.
 fn numbers(g: &Game, id: u32) -> Vec<i64> {
     g.ext.array(id).map(|a| a.entries.iter().filter_map(|(_, v)| if let XVal::Num(x) = v { Some(*x as i64) } else { None }).collect()).unwrap_or_default()
-}
-
-/// Active climate for `GetMoonPhase` indoors and outdoors: current exterior climate, else
-/// `ForceClimate`, `SetCurrentClimate`, the last entered exterior worldspace's effective
-/// climate, or `DefaultClimate` (`0x0000015F` / EDID `"DefaultClimate"`) /
-/// `"NVDefaultClimate"` when loaded [design; observed indoors:
-/// `w4c_b3_03_jg6_actor_world_misc`].
-fn moon_climate(g: &Game) -> Option<FormId> {
-    g.current_climate()
-        .or(g.other.jip12.forced_climate)
-        .or_else(|| g.other.jip12.set_climate.map(|(c, _)| c))
-        .or_else(|| g.other.jg6.last_exterior_world.and_then(|w| g.worldspace_climate(w)))
-        .or_else(|| {
-            [Some(FormId(0x0000_015F)), g.data.by_edid("DefaultClimate"), g.data.by_edid("NVDefaultClimate")]
-                .into_iter()
-                .flatten()
-                .find(|&c| g.data.sig(g.unclone(c)) == Some(*b"CLMT"))
-        })
 }
 
 #[cfg(test)]

@@ -375,3 +375,35 @@ fn temp_cloned_weapons_inherit_snapshot_isolate_and_chain_weapon_sounds() {
     // And orig's slot 2 stays untouched.
     assert_eq!(g.weapon_sound(orig, 2), Some(FormId(SOUN_BASE + 2)));
 }
+
+#[test]
+fn shell_casing_keys_track_removal_and_session_transfer() {
+    let f = fixture();
+    let mut g = game(&f);
+    let id = FormId(WEAP_EMPTY);
+    let set = |g: &mut Game, form, path: &str| {
+        call(g, "setweaponshellcasingmodel", &[XVal::Ref(form), XVal::Str(path.into())]);
+    };
+    assert_eq!(g.weapon_shell_casing_model(id), None);
+    set(&mut g, STAT_OTHER, "unrelated.nif");
+    set(&mut g, WEAP_EMPTY, "  Prism\\Coil.NIF  ");
+    assert_eq!(g.weapon_shell_casing_changes(), [id].into());
+    assert_eq!(g.weapon_shell_casing_model(FormId(STAT_OTHER)), None);
+    let before = g.weapon_shell_casing_revision();
+    let mut loaded = game(&f);
+    loaded.put_session(g.take_session());
+    assert_ne!(loaded.weapon_shell_casing_revision(), before);
+    assert_eq!(loaded.weapon_shell_casing_changes(), [id].into());
+    assert_eq!(loaded.weapon_shell_casing_model(id), Some(Some("Prism\\Coil.NIF")));
+    set(&mut loaded, WEAP_EMPTY, " \t ");
+    assert_eq!(loaded.weapon_shell_casing_model(id), Some(None));
+    let rev = loaded.weapon_shell_casing_revision();
+    let key = (id, "MOD2/".into());
+    loaded.field_overrides.remove(&key);
+    assert_ne!(loaded.weapon_shell_casing_revision(), rev);
+    assert!(loaded.weapon_shell_casing_changes().is_empty());
+    assert_eq!(loaded.weapon_shell_casing_model(id), None);
+    let rev = loaded.weapon_shell_casing_revision();
+    loaded.field_overrides.remove(&key);
+    assert_eq!(loaded.weapon_shell_casing_revision(), rev);
+}

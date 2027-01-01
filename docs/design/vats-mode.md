@@ -1471,19 +1471,39 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
   back while it is on, so B does nothing else (`ControlHold::pad_back`). Putting the weapon
   away, switching weapons, opening a menu or conversation, starting a drink, loading, a
   script's lock on fighting, death, or falling below one round's AP turns it off too. Nothing is queued: it is real time [design: 2026-12-11,
-  "there are NO queued shots at all. B just leaves VATS"]. The mode itself stays off
-  meanwhile: the world runs at its own speed and the player moves and aims as always.
+  "there are NO queued shots at all. B just leaves VATS"]. The world runs at its own
+  speed and the player moves and aims as always. Each successful opening requests one
+  run of the `Begin MenuMode 1056` blocks beside GameMode on the next unpaused game
+  tick. This lets tutorial scripts see the opening without entering target selection
+  or holding a menu open [design: `Game::vats_opened`].
   Thrown weapons are refused ("Real-time V.A.T.S. needs a gun or a melee weapon."), and
   so is entering with less than one round's AP ("Not enough action points.").
-- The actor under the crosshair, else the nearest within `PREVIEW_CONE` (§17.5's preview),
-  has one part lit: the one under the crosshair, else the one nearest the crosshair's line.
+- The actor under the crosshair, else the best one in sight within `realtime::CONE` (25°),
+  has one part lit: the one under the crosshair, else the one in sight nearest the crosshair's
+  line. The actor already lit stays eligible out to `HOLD_CONE` (35°). Measure to the nearer
+  of the middle and highest part, allowing 20 units for body width on either side. Add 1°
+  per 400 units of range, subtract 12° for an enemy and 8° for the actor already lit, then
+  try the lowest score first. Every aim point must be in view and clear from the
+  firing eye. For a direct hit, prefer the part centre, then the ray contact if
+  the centre is hidden or outside the view [design].
+  Skip covered or ineligible candidates, checking eligibility even while reusing a
+  preview. A direct hit on an ineligible living actor stops the search. A companion
+  is lit only under the crosshair. Down the sights, use the last projected view.
+  Without a projection the weapon's
+  sight angle is an approximation [design: the fork owner 2026-12-29, "it should have
+  some more forgiveness"].
   It is lit with the classic style's highlight (nvforever `vats_highlight`) and its name and
-  chance (§17) are drawn on it as the one label. Other co-op players are never lit.
-- Guns: with a part lit and the trigger held, rounds follow the weapon's normal firing
-  cycle [design: 2026-12-11, "hold to fire"]. If the trigger is released during an accepted
-  wind-up, the shot keeps the point and roll from the start of the wind-up. The cycle
-  discards that aim if it cancels the wind-up. A replacement weapon cannot inherit the
-  previous weapon's aim. Rounds fired in one update use the same roll (§17.4). A hit goes straight at the part with
+  chance (§17) are drawn over the target's head, in the HUD's colour, as the one label
+  [design: the fork owner 2026-12-29]. Other co-op players are never lit.
+- A ready gun fires on the press, including on entry and with no part lit [design: the fork owner
+  2026-12-29]. Its clip's Hit delay counts towards recovery so the interval stays the
+  same. A pull that cannot fire now is dropped. Real Time clears any buffered pull
+  on entry and bypasses both the Semi-Auto Shot Queue and the grace period while a
+  round-by-round reload closes. A pull can still stop the reload. Automatics keep
+  their spin-up and fire at their own rate while held. Real Time only aims rounds
+  fired this frame. A jam or break stops the firing cycle at the last shot processed,
+  even with no part lit [design]. A replacement weapon cannot inherit the previous weapon's aim.
+  Rounds fired in one update use the same roll (§17.4). A hit goes straight at the part with
   no spread but crippled arms', a miss wide of it. The wide point is §9.1's `miss_point`,
   drawn again (`MISS_DRAWS`) and then two and three times as far while its line from the eye
   still meets the target. If all those rays meet it, the shot uses the last wide point
@@ -1508,5 +1528,6 @@ marking targets [design: the fork owner 2026-12-10]. `nvf_play::vats_mode::realt
   every player's V.A.T.S. key starts, and greys each player's own row (`vats_classic::in_use`,
   docs/design/coop-social.md) [design: the fork owner 2026-12-11].
 - Log: `vats realtime: on (<weapon>, <n> AP a round|blow (<n> an attack), <n> AP)`,
+  `vats realtime: acquired <actor> off ray at <angle> degrees after body allowance`,
   `vats realtime: shot|blow at <name> <part>: <c>% to hit: hit|missed (rolled <r>)[, <n>
   rounds], <n> AP`, `vats realtime: off (<why>)`.

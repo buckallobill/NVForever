@@ -17,6 +17,7 @@ use serde_json::Value as Json;
 const Q_GATED: u32 = 0x900;
 const Q_PLAIN: u32 = 0x901;
 const VOICE_UNIQUE: u32 = 0x910;
+const VOICE_NEW: u32 = 0x9F1;
 const ROBOT: u32 = 0x920;
 const OTHER: u32 = 0x921;
 const T_GATED: u32 = 0xA00;
@@ -30,6 +31,9 @@ const ROBOT_REF: u32 = 0x320;
 const OTHER_REF: u32 = 0x321;
 const GET_IS_ID: u16 = 72;
 const GET_IS_VOICE_TYPE: u16 = 427;
+/// Takes its Traits, the voice among them, from the robot.
+const COPY: u32 = 0x922;
+const COPY_REF: u32 = 0x322;
 const INTERCOM: u32 = 0x930;
 const INTERCOM_REF: u32 = 0x330;
 const Q_VOICE: u32 = 0x902;
@@ -88,8 +92,10 @@ fn plugin_bytes() -> Vec<u8> {
     ]
     .concat();
     // DNAM 0: Allow Default Dialog is off.
-    let voice = record(b"VTYP", 0, VOICE_UNIQUE, &[sub(b"EDID", z("RobotVoice")), sub(b"DNAM", vec![0])]);
+    let voice = [record(b"VTYP", 0, VOICE_UNIQUE, &[sub(b"EDID", z("RobotVoice")), sub(b"DNAM", vec![0])]), record(b"VTYP", 0, VOICE_NEW, &[sub(b"EDID", z("NewVoice")), sub(b"DNAM", vec![1])])].concat();
     let npc = |id: u32, edid: &str| record(b"NPC_", 0, id, &[sub(b"EDID", z(edid)), sub(b"VTCK", u32b(VOICE_UNIQUE)), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
+    // ACBS: no flags but the template flag for Traits (bit 0).
+    let copy = record(b"NPC_", 0, COPY, &[sub(b"EDID", z("Copy")), sub(b"ACBS", [vec![0u8; 22], vec![1, 0]].concat()), sub(b"TPLT", u32b(ROBOT)), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
     let player = record(b"NPC_", 0, 0x7, &[sub(b"EDID", z("Player")), sub(b"DATA", [100i32.to_le_bytes().to_vec(), vec![5; 7]].concat())]);
     let dial = [
         topic(T_GATED, "RobotGreeting", &line(L_GATED, Q_GATED, vec![])),
@@ -103,11 +109,11 @@ fn plugin_bytes() -> Vec<u8> {
     let tact = record(b"TACT", 0, INTERCOM, &[sub(b"EDID", z("Intercom")), sub(b"VNAM", u32b(VOICE_UNIQUE))]);
     let intercom_ref = record(b"REFR", 0, INTERCOM_REF, &[sub(b"EDID", z("IntercomREF")), sub(b"NAME", u32b(INTERCOM)), sub(b"DATA", vec![0; 24])]);
     let cell = record(b"CELL", 0, CELL, &[sub(b"EDID", z("GateCell"))]);
-    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(ROBOT_REF, "RobotREF", ROBOT), placed(OTHER_REF, "OtherREF", OTHER), intercom_ref].concat()));
+    let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &[placed(ROBOT_REF, "RobotREF", ROBOT), placed(OTHER_REF, "OtherREF", OTHER), placed(COPY_REF, "CopyREF", COPY), intercom_ref].concat()));
     [
         tes4(),
         top(b"VTYP", &voice),
-        top(b"NPC_", &[player, npc(ROBOT, "Robot"), npc(OTHER, "Other")].concat()),
+        top(b"NPC_", &[player, npc(ROBOT, "Robot"), npc(OTHER, "Other"), copy].concat()),
         top(b"TACT", &tact),
         top(b"QUST", &quests),
         top(b"DIAL", &dial),
@@ -185,4 +191,46 @@ fn actor_voice_setter_updates_script_readback_on_the_base() {
         Default::default(),
     ).unwrap();
     assert_eq!(value, fnv_script::vm::XVal::Ref(VOICE_UNIQUE));
+}
+
+/// The voice a script gives somebody (Brave New World's 142 people) is the one their lines are
+/// looked up in and conditions on the voice type see; the others keep their record's.
+#[test]
+fn a_voice_a_script_gives_is_the_one_spoken_with() {
+    let f = fixture();
+    let mut g = game(&f);
+    let (robot, other) = (FormId(ROBOT_REF), FormId(OTHER_REF));
+    assert_eq!(spoken(&g, robot), None);
+    g.run_query("Begin Function {}\nRobotREF.SetActorVoiceType NewVoice\nEnd\n", Default::default()).unwrap();
+    assert_eq!(spoken(&g, robot), Some(FormId(VOICE_NEW)));
+    assert_eq!(g.voice_type_of(robot), Some(FormId(VOICE_NEW)));
+    // The quest of this line asks for the voice it had.
+    assert_eq!(g.select_line(robot, Some(FormId::PLAYER_REF), FormId(T_VOICE)), None);
+    assert_eq!(spoken(&g, other), None);
+    assert_eq!(g.voice_type_of(other), Some(FormId(VOICE_UNIQUE)));
+}
+
+/// The voice other than its record's that `r` speaks with, as its lines look it up.
+fn spoken(g: &Game, r: FormId) -> Option<FormId> {
+    g.spoken_voice(g.world.placed.get(r).map(|p| p.base), g.speaker_voice_base(r))
+}
+
+/// Somebody whose Traits come from a template: a voice given to them is theirs alone, in the
+/// file looked up as in the conditions, and one given to the template is the template's alone
+/// [observed: #11119].
+#[test]
+fn a_script_voice_and_a_traits_template() {
+    let f = fixture();
+    let (robot, copy) = (FormId(ROBOT_REF), FormId(COPY_REF));
+    let (unique, new) = (Some(FormId(VOICE_UNIQUE)), Some(FormId(VOICE_NEW)));
+    let mut g = game(&f);
+    assert_eq!((g.speaker_voice_base(copy), spoken(&g, copy), g.voice_type_of(copy)), (Some(FormId(ROBOT)), None, unique));
+    g.run_query("Begin Function {}\nCopyREF.SetActorVoiceType NewVoice\nEnd\n", Default::default()).unwrap();
+    assert_eq!((spoken(&g, copy), g.voice_type_of(copy)), (new, new));
+    assert_eq!((spoken(&g, robot), g.voice_type_of(robot)), (None, unique));
+
+    let mut g = game(&f);
+    g.run_query("Begin Function {}\nRobotREF.SetActorVoiceType NewVoice\nEnd\n", Default::default()).unwrap();
+    assert_eq!((spoken(&g, robot), g.voice_type_of(robot)), (new, new));
+    assert_eq!((spoken(&g, copy), g.voice_type_of(copy)), (None, unique));
 }

@@ -271,17 +271,100 @@ fn set_worldspace_climate_reaches_current_climate_weathers_night_moon_and_respec
     assert_eq!(g.script_climate(), Some(FormId(CLMT_B)));
     assert_eq!(num(&mut g, "GetCurrentClimate"), f64::from(CLMT_B));
 
-    // Indoors: no current exterior climate and empty weather list, while GetMoonPhase
-    // retains the active moon phase from MainWorld's ClimateBeta (4.0 / 2 % 8 = 2)
-    // [observed: w4c_b3_03_jg6_actor_world_misc, GetMoonPhase returns the active moon
-    // phase indoors rather than 0].
+    // Indoors: no current exterior climate and empty weather list, while the sky keeps
+    // MainWorld's ClimateBeta for GetCurrentClimate, IsNight and GetMoonPhase (4.0 / 2 % 8
+    // = 2) [observed: w4c_b3_03_jg6_actor_world_misc, GetMoonPhase returns the active moon
+    // phase indoors rather than 0; w4h_07_moon_phase_days_climate, GetCurrentClimate gives
+    // a climate there].
     enter(&mut g, ROOM);
     assert_eq!(g.script_climate(), None);
     assert_eq!(g.current_climate(), None);
-    assert_eq!(num(&mut g, "GetCurrentClimate"), 0.0);
+    assert_eq!(num(&mut g, "GetCurrentClimate"), f64::from(CLMT_B));
+    assert_eq!(num(&mut g, "IsNight"), 1.0);
     assert!(g.current_climate_weathers().is_empty());
     assert_eq!(g.current_climate_default_weather(), None);
     assert_eq!(num(&mut g, "GetMoonPhase"), 2.0);
+}
+
+/// A script that lights a room by the hour reads the climate's sunrise and sunset
+/// indoors: with no climate there every hour was past sunset, and the room kept its night
+/// light all day.
+#[test]
+fn the_sky_has_a_climate_indoors_before_the_player_was_ever_outdoors() {
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    enter(&mut g, ROOM);
+    assert_eq!(g.current_climate(), None);
+    assert_eq!(g.sky_climate(), Some(FormId(CLMT_DEFAULT)));
+    assert_eq!(num(&mut g, "GetCurrentClimate"), f64::from(CLMT_DEFAULT));
+    // DefaultClimate here: sunrise 05:00 to 09:00, sunset 16:00 to 20:00.
+    assert_eq!(num(&mut g, "GetClimateTraitNumeric (GetCurrentClimate) 1"), 540.0);
+    assert_eq!(num(&mut g, "GetClimateTraitNumeric (GetCurrentClimate) 2"), 960.0);
+    // Day at 10, night at 2.
+    assert_eq!(num(&mut g, "IsNight"), 0.0);
+    g.world.set_global(FormId(GLOB_HOUR), 2.0).unwrap();
+    assert_eq!(num(&mut g, "IsNight"), 1.0);
+
+    // SetCurrentClimate's stays with the worldspace it was made in: another worldspace's
+    // climate is the sky's in the room entered from there.
+    enter(&mut g, EXT_MAIN);
+    q(&mut g, "SetCurrentClimate ClimateGamma");
+    enter(&mut g, ROOM);
+    assert_eq!(g.sky_climate(), Some(FormId(CLMT_C)));
+    enter(&mut g, EXT_INHERIT);
+    q(&mut g, "SetWorldspaceClimate MainWorld ClimateBeta");
+    enter(&mut g, ROOM);
+    assert_eq!(g.sky_climate(), Some(FormId(CLMT_B)));
+}
+
+/// What the original does with a climate a script asks for indoors [observed: #11117, and the
+/// older probe `w6d2_18_force_set_current_climate_and_isnight`, `aftSet=1`, `frc=0`, `clr=0`].
+/// At 10 it is day in ClimateAlpha and ClimateGamma, night in ClimateBeta.
+#[test]
+fn a_climate_a_script_asks_for_indoors() {
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, ..GameConfig::default() });
+    g.world.set_global(FormId(GLOB_HOUR), 10.0).unwrap();
+    let read = |g: &mut Game<'_>| (num(g, "GetCurrentClimate"), num(g, "IsNight"));
+    let (alpha, beta, gamma) = (f64::from(CLMT_A), f64::from(CLMT_B), f64::from(CLMT_C));
+    enter(&mut g, EXT_MAIN);
+    enter(&mut g, ROOM);
+    assert_eq!(read(&mut g), (alpha, 0.0), "the worldspace the player came from");
+
+    // Set in the room: read back at once, IsNight stays with the one the player came in with.
+    q(&mut g, "SetCurrentClimate ClimateBeta");
+    assert_eq!(read(&mut g), (beta, 0.0), "aftSet");
+    g.frame += 100;
+    assert_eq!(read(&mut g), (beta, 0.0), "later too");
+    enter(&mut g, EXT_MAIN);
+    assert_eq!((g.script_climate(), read(&mut g)), (None, (alpha, 0.0)), "outside the worldspace's again");
+    enter(&mut g, ROOM);
+    assert_eq!(read(&mut g), (alpha, 0.0), "it does not wait in the room");
+
+    // Forced in the room: nothing changes before the next cell change.
+    q(&mut g, "ForceClimate ClimateBeta");
+    assert_eq!(read(&mut g), (alpha, 0.0), "frc");
+    g.frame += 100;
+    assert_eq!(read(&mut g), (alpha, 0.0), "later too");
+    enter(&mut g, EXT_MAIN);
+    assert_eq!(read(&mut g), (beta, 1.0));
+
+    // Forced outdoors it counts in the room at once, and on the way out again.
+    enter(&mut g, ROOM);
+    assert_eq!(read(&mut g), (beta, 1.0));
+    q(&mut g, "ForceClimate");
+    assert_ne!(read(&mut g).0, 0.0, "clr");
+    enter(&mut g, EXT_MAIN);
+    assert_eq!(read(&mut g), (alpha, 0.0));
+
+    // Set outdoors, then another one set in the room.
+    q(&mut g, "SetCurrentClimate ClimateGamma");
+    enter(&mut g, ROOM);
+    assert_eq!(read(&mut g).0, gamma);
+    q(&mut g, "SetCurrentClimate ClimateBeta");
+    assert_eq!(read(&mut g), (beta, 0.0));
 }
 
 #[test]

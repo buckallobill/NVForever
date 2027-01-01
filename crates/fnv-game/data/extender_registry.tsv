@@ -8,9 +8,9 @@
 activateanim	nvse_anim	partial	Starts an inactive animation path with playback settings. A nonempty synchronization sequence is rejected.
 actorhasbaseflag	nvse_plugins	implemented	Tests a base flag by bit index, following the actor's base data template.
 actorhaseffect	nvse_lutana	implemented	Returns 1 when the calling actor has an active effect of the given base effect after its effects are synced, else 0.
-actorvaluetostring	nvse_misc	implemented	Resolves a numeric actor-value code (or script name) to the AVIF record's FULL display name, with Guns/Survival mapped to SmallGuns/Throwing editor IDs, else empty text. Tested via the identical ActorValueToStringC handler.
+actorvaluetostring	nvse_misc	implemented	Resolves a numeric actor-value code (or script name) to the FULL display name of its AVIF record, by the masters' FormID for the code, then by editor ID (Guns/Survival mapped to SmallGuns/Throwing), else empty text. Tested via the identical ActorValueToStringC handler.
 actorvaluetostringc	nvse_misc	implemented	Resolves an actor value code to its localized display name or empty text.
-addammoeffect	nvse_jip7	partial	Script list getters and ApplyAmmoEffects read the change. Engine shots still use ESM ammo effects (ammo_traits not read at shot creation)
+addammoeffect	nvse_jip7	implemented	Adds an RCIL entry once. Script getters, ApplyAmmoEffects and combat shot chains read the list.
 addanimation	nvse_lists	partial	Appends the animation name to the base actor session KFFZ list unless already present ignoring case, storing it for GetNthAnimation. Animation playback still uses the record KFFZ lists.
 addanimtextkey	nvse_knvse	partial	Adds a time-sorted key for every actor when the sequence file exists, returning 1, or 0 for a missing file as observed. The key reads back through GetAnimationAttributes and fires in the engine's own movement and weapon clips, tested in smoke anim-setters-weapon-clip. Special idles, furniture and jump clips are not reached. The success return is a hypothesis.
 addarraytoformlist	script	partial	Inserts array forms into a list. An untouched temporary list clone loses the original members.
@@ -990,9 +990,9 @@ getcrosshairref	nvse_other	implemented	Returns the current crosshair reference o
 getcrosshairrefex	nvse_other	implemented	Returns the reference first met by the crosshair ray at any range as published by the engine, or a null form.
 getcrosshairwater	nvse_gaps	implemented	Checks whether the current crosshair target is water.
 getcurobjid	script	implemented	Returns the active quest's first displayed incomplete objective index, retaining the last one after completion or ClearActiveQuest.
-getcurrentammo	nvse_amata	partial	Picks the first carried compatible ammo or the first listed type. Can miss a manually selected ammo type.
+getcurrentammo	nvse_amata	partial	For the player's weapon in hand the ammo it is loaded with. For other actors the first carried compatible ammo or the first listed type.
 getcurrentammorounds	nvse_gaps	implemented	Reads the player magazine rounds for the player reference only by delegating to the player ammo round commands and other actors and inventory references read 0.
-getcurrentclimate	nvse_gaps	implemented	Returns the active worldspace climate including overrides, or zero indoors.
+getcurrentclimate	nvse_gaps	implemented	Returns the climate the sky is on including overrides, indoors too.
 getcurrentdialogue	nvse_itr2	implemented	Returns the active response text for the speaking actor in the player conversation and empty text otherwise matching what probes saw in the original game.
 getcurrenteventname	script	implemented	Returns the innermost event handler name being run, including bitmask qualifiers (for example OnKeyDown:203).
 getcurrentfurnitureref	nvse_jg6	implemented	Returns the furniture reference in use or 0 when standing. Both states match w4c_b3_03 and are covered by the seated actor test.
@@ -1181,7 +1181,7 @@ gethigherpriorityeventhandlers	nvse_handler_lists	partial	Returns the priority M
 gethit3ddata	script	implemented	Returns the last hit's 3D data array by data type (0 position, 1 direction, 2 both). Invalid types and no hit give ar_Null.
 gethitattacker	script	implemented	Returns the attacker from the actor's hit information or a null form when unavailable.
 gethitbaseweapondamage	script	implemented	Returns the last hit's base weapon damage before multipliers (EXPL base damage for explosions), 0 without a hit.
-gethitextendedflag	script	partial	Reads hit flags. Dismemberment, limb explosion and broken weapon bits are never populated.
+gethitextendedflag	script	partial	Reads hit flags, a limb the hit cripples included. Dismemberment, limb explosion and broken weapon bits are never populated.
 gethitfatiguedamage	script	implemented	Returns the last hit's fatigue damage, 0 without a hit.
 gethithealthdamage	script	implemented	Reads health damage from the recorded hit context.
 gethitlimbdamage	script	review	Reads limb damage from the current or last hit. Live probe w2_01_gethitlimbdamage caught a 7th Rust mismatch: original gave 0.37 for a 22-damage hit on a target with Health set to 10000 (limb-condition points: 22 / (10000 * torso share) * 100, matching docs/handoff/observer-jip-audit-2026-10-25.md §3.6), whereas NVForever (crates/fnv-game/src/combat.rs) returns raw limb_damage (22) before that conversion; the combat.rs test only reads back the number it put in.
@@ -1293,7 +1293,7 @@ getloadedsavesize	nvse_sup4	partial	Type 0 returns the engine-tracked loaded sav
 getloadedtype	nvse_jip3	partial	Fills the form list with every loaded form of the type code (optionally one plugin, interiors only for cells), but reference type codes 58-64 add nothing.
 getloadedtypearray	nvse_gaps	implemented	Returns forms of the requested type, optionally filtered by source index. Reference results depend on loaded cells.
 getloadorderchanged	nvse_jip12	review	Returns the flag set on load when save remapping found moved or missing plugins; save.rs::read_for_load leaves it false for PluginCheck::Appended (identity remap). Whether plugins only added after the save count in the original is a hypothesis.
-getloadscreentexture	script	implemented	Reads the load screen form's ICON texture path (empty string when absent), matching documented and observed loadscreen.texture probe. No NVForever behavior test covers this getter.
+getloadscreentexture	script	implemented	Reads the load screen form's ICON texture path (empty string when absent), matching documented and observed loadscreen.texture probe, or the path SetLoadScreenTexture stored.
 getloadscreentype	nvse_lutana	partial	Returns the WMI1 type and its setter stores the session copy, but the loading screen picker reads plugin records so the shown screen does not change.
 getloadscreentypetextrgb	nvse_lu3	implemented	Returns LSCT font 1 r/g/b as a stringmap from the record including session setter changes (raw f32, NaN preserved). Observed in the original and tested.
 getlocalgravity	script	partial	Selects a default per axis. Ignores the vector saved by SetLocalGravityVector.
@@ -1324,7 +1324,7 @@ getmediasettraitsound	nvse_jg3	implemented	Returns trait 0 HNAM or 1 INAM SOUN f
 getmediasettraitstring	nvse_jg3	implemented	Returns NAM2-NAM7 path for traits 0-5 under Data\Music\ from the record or as set, empty if none. Bad trait on an MSET fails the call, tested.
 getmenuitemfilter	nvse_jip12	partial	Returns the open filter by menu and side, keeping the last closed value, with defaults 1 for inventory and -1 for other menus before first open. Barter keeps its retained value after close instead of the observed -1.
 getmenuitemlistrefs	nvse_jip12	partial	Returns the top item menu rows as inventory references keyed by shown row place. Folder rows are omitted, repair menus give none, and live lists mark every row shown so the all argument changes nothing.
-getmenutargetref	nvse_jip3	partial	Reports dialogue and supported inventory menu targets. Other targets such as VATS and map markers are missing.
+getmenutargetref	nvse_jip3	partial	Reports dialogue, item menu, perk, trait, companion wheel and Caravan targets. Others such as VATS and map markers are missing.
 getmerchantcontainer	nvse_amata	implemented	Returns the merchant container associated with the calling actor.
 getmessagedisabled	nvse_jip6	implemented	Returns 1 when SetMessageDisabled disabled the MESG, else 0, MESG-checked. Tested including form-list disabling.
 getmessagedisplaytime	nvse_lutana	source-text	Source query returns the spelling as text. Direct dispatch can read message time.
@@ -1542,7 +1542,7 @@ getplayercamfov	nvse_jg9	implemented	Reads world FOV for 0, first-person FOV for
 getplayercanpickpocketequippeditems	nvse_showoff4	implemented	Returns the pickpocket-worn-items switch (alias GetPCCanStealEqItems) consulted by Game::pickpocket_worn. Round-trip tested.
 getplayercontrolsdisabledalt	nvse_other	review	Checks disabled control groups for the current plugin, any plugin or vanilla controls by scope. Verify omitted flags, negative scopes and combined vanilla state.
 getplayercontrolsdisabledaltex	nvse_other	implemented	Returns 1 when any requested player-control group is AltEx-disabled for the chosen scope (own plugin, any plugin, or including DisablePlayerControls), otherwise 0.
-getplayercurrentammo	nvse_items	partial	Selects the first compatible ammo carried, falling back to the first listed type. Does not track manual ammo selection.
+getplayercurrentammo	nvse_items	partial	The ammo the weapon in hand is loaded with, the player's selection included. Without the engine the first compatible ammo carried.
 getplayercurrentammorounds	nvse_items	implemented	Reads the published player magazine count, falling back to clip capacity limited by carried ammo.
 getplayerkarmatitle	nvse_jg9	implemented	Returns the player's karma title by level for argument 0 or the alignment tier word for argument 1, as the Pip-Boy stats page shows them.
 getplayerperks	nvse_gaps	implemented	Returns a list array of the player's perk forms (one per perk held), or the null array when the player has none.
@@ -1793,7 +1793,7 @@ getvector3ddistance	nvse_plugins	implemented	Returns the Euclidean distance betw
 getviewmodelclipdistance	nvse_jg7	implemented	Returns the stored viewmodel clip distance. 0 is the default.
 getvisiblecontainerinventorycount	nvse_itr2	partial	Counts distinct item kinds in the subject inventory with no container type check (actors counted too). Leveled contents rest on rolled-at-fill [hypothesis]
 getwaterformeffect	nvse_lutana	review	Reads the water record's actor effect including SetWaterFormEffect session edits. Live probe w2_09_getwaterformeffect confirmed explicit WATR read/edit round-trip, 0 on non-WATR and null 0, and that 0-arg calls fail to compile, while nvse_lutana.rs maps explicit 0 to None and falls back to the player's cell water (untested in a water-effect cell).
-getwaterimmersionperc	nvse_jip2	partial	Returns only the swimming flag (0 or 1), without measuring partial immersion.
+getwaterimmersionperc	nvse_jip2	partial	The share of the actor's height under the surface, from the feet. The original's measure is not observed.
 getwaternoisetexture	nvse_jip4	partial	Returns WATR NNAM session override or authored string, but no WATR check on arg 0.
 getwatersound	nvse_jip4	partial	Returns WATR SNAM session override or authored SOUN form, but no WATR check on arg 0.
 getwatertrait	nvse_jip8	partial	Reads WATR traits 0-50 including session changes, but trait 15 returns the record's 0 instead of the original's runtime value.
@@ -1927,7 +1927,7 @@ grl	script	implemented	Returns the repair list (REPL) form for an item, or 0 whe
 gsiv	script	partial	Session map supports readback only. No aiming code uses these values.
 hasactionref	nvse_unlisted2	partial	Returns 1 for an active action ref, furniture use, a non-player actor with an AI package, or a scripted DOOR base, else 0. Action refs are never cleared, so activated containers stay 1 after the menu closes (the original clears), and the package/scripted-door generalizations are hypothesis.
 hasakimboset	nvse_pp	stub	Always false. Devkit akimbo sets are not loaded.
-hasammoequipped	nvse_items	implemented	Returns 1 when ammo_in_use for the subject, the first carried NAM0 choice else the first choice, equals the ammo argument, matching the settled probes.
+hasammoequipped	nvse_items	implemented	Returns 1 when ammo_in_use for the subject equals the ammo argument, matching the settled probes: the ammo the player's weapon in hand is loaded with, else the first carried NAM0 choice, else the first choice.
 hascof	script	partial	Alias of HasConsoleOutputFileName: reports whether Con_SCOF set a console output file name, but the engine console scof command sets separate state and does not set it.
 hasconsoleoutputfilename	nvse_other	implemented	Returns 1 when Con_SCOF set an output filename (probed).
 haseffectshader	nvse_jip3	partial	Counts script-started shaders only. Active magic effects and perk shaders are excluded.
@@ -2097,7 +2097,7 @@ isindialoguewithplayer	nvse_jg6	implemented	Returns 1 only when the calling refe
 isinkillcam	nvse_jip2	implemented	Reads the player's published kill camera state.
 isinvehicle	script	partial	Returns 1 when the player or following actor subject rides in the named vehicle, from source and CTDA. Native bytecode decoding of the vehicle argument is deferred.
 isinventoryref	nvse_data	implemented	Returns 1 when the calling reference is a live temporary inventory reference for a container item, else 0.
-isinwater	nvse_jip2	partial	Checks swimming only. Standing in shallow water is missed.
+isinwater	nvse_jip2	partial	Swimming, or the feet under the surface. The original's threshold is not observed.
 isitembarterhiddenex	nvse_jg7	stub	Always returns 0 without consulting the item and vendor flags set by HideItemBarterEx. Original probes only covered calls outside the barter menu.
 isitemunique	nvse_plugins	implemented	Returns 1 when ToggleItemUnique marked the base weapon or armor, which repair-part selection then excludes. Tested including form-list toggles and non-equipment forms staying 0.
 isjumping	nvse_showoff3	implemented	Delegates to IsInAir. Kept compiling in NVForever though the original's runtime compiler refused the bare spelling.
@@ -2543,7 +2543,7 @@ removealladdedvariables	nvse_jip10	implemented	Removes every added variable name
 removeallitemsshowoff	nvse_showoff5	implemented	Removes items of the given type code (all types by default) from the calling container to the optional target, honoring flags 1 keep ownership, 2 hide messages, 4 include the player's quest items and 8 include non-playable biped items, skipping exception-list forms and returning 1 on success.
 removeallpackages	nvse_other	implemented	Clears the actor base's session package list (tested). AI package readers use it.
 removeallperks	nvse_jip10	implemented	Removes all of the player's perks firing the perk-off event for each or all teammate perks when asked. On another actor it removes that actor's runtime perks.
-removeammoeffect	nvse_jip7	partial	Script list getters and ApplyAmmoEffects read the change. Engine shots still use ESM ammo effects (ammo_traits not read at shot creation)
+removeammoeffect	nvse_jip7	implemented	Removes an RCIL entry. Script getters, ApplyAmmoEffects and combat shot chains read the list.
 removeanimtextkey	nvse_unlisted2	stub	Returns 0 without applying the requested animation action.
 removebaseeffectlisteffect	nvse_jip8	partial	Removes a SPEL from the base actor effect list for the session getters and the xNVSE spell list view. Spawned actors still take abilities from the record SPLO.
 removedestructionstage	nvse_jip6	implemented	Removes the stage from the session copy, returns its index or -1 when nothing was removed, and renumbers DSTD indices. Tested.
@@ -2554,7 +2554,7 @@ removeformfromleveledlist	nvse_leveled	implemented	ShowOff spelling of the share
 removehighlightedref	nvse_jg10	review	Clears stored highlight only when caller matches the highlighted actor. Semantics are [hypothesis] (wiki page is empty, inferred from name) and body_part_highlight() has no VATS rendering consumer.
 removeinikey	mod_files	review	Removes Section:Key from the Data\Config file in NVForever's layer (documented, tested for a present key). Writing nothing when the key is absent is [hypothesis] and untested.
 removeinisection	mod_files	implemented	Removes the named section and its keys (case-insensitive) from the Data\Config file in NVForever's layer while preserving retained bytes and line endings verbatim, returning 1 whenever the file exists (present or absent section) and 0 only when the file is absent without creating it (live-verified by tools/capture/probes/remove_ini_section/).
-removeitemtarget	nvse_jip	partial	Transfers quantities of one item but does not expand form lists, preserve stack state or honor clearOwnership.
+removeitemtarget	nvse_jip	partial	Moves quantities of one item with condition, mods and, unless clearOwnership is set, owner. Does not expand form lists.
 removelight	nvse_unlisted	implemented	Removes the light recorded for that node from the mirror and the engine scene and answers 0 whether or not one was there. Tested present and absent.
 removemeir	nvse_items	partial	Removes the inventory reference's whole stack of its item from its container into the optional target (or deletes it with no target) and returns 1 on success, but a transfer recreates the items by base form without the stack's condition, mods or owner.
 removemeiralt	nvse_jip3	partial	Removes or transfers a quantity by base item count. Ignores clearOwnership and does not preserve individual stack data.
@@ -2639,7 +2639,7 @@ setactortiltangle	nvse_gaps	partial	Stores per-actor X/Y tilt angle in degrees a
 setactorunarmedeffect	nvse_jip11	review	Overrides the spell template for the session. Original probe w6d2_30 confirms invalid and null effects preserve the prior spell. Verify enchantments, persistence and combat delivery.
 setactorvaluealt	nvse_jg6	implemented	Sets the coded actor value's base via the watched vanilla SetAV handler and records the pre-first-set base for UnsetAV. Out-of-range codes are rejected without change.
 setactorvelocity	nvse_jip13	implemented	Sets a reference's velocity on one axis for a frame through the engine's SetVel path (a short push along the ground, or up/down).
-setactorvoicetype	nvse_jip2	partial	Changes GetActorVoiceType readback, but dialogue still resolves the original actor voice.
+setactorvoicetype	nvse_jip2	partial	Changes GetActorVoiceType readback, the voice files a line is looked up in and what GetIsVoiceType sees. That the files are looked for in that voice alone is a hypothesis.
 setaddictionchance	nvse_jip8	implemented	Sets the ALCH ENIT addiction chance as given, including out-of-range values, used by the ingestion addiction roll through ingestible_def.
 setaddictioneffect	nvse_jip8	implemented	Sets the ALCH withdrawal effect, ignoring explicit null and clearing on a non-SPEL form, used by ingestion through ingestible_def.
 setaimarc	script	partial	Alias of SetWeaponAimArc resolved through the catalogue. Stores DNAM aim_arc for this session so the getter reads it back. NPC firing angles keep using the authored aim arc.
@@ -2651,13 +2651,13 @@ setalphapropertyvalue	nvse_jg_nif	partial	Writes items 0-5 to the mirror and que
 setaltcontrol	nvse_rest	intentional	Rebinds the control's mouse button for the session and tells the engine, as SetControl with mouse. The documented save to the game's INI is deliberately not done because NVForever never writes the game's INI files.
 setalwaysrun	nvse_plugins	implemented	Sets the player's always-run switch and returns 1. With a nonzero second argument the running state also updates immediately.
 setammo	script	partial	Changes the ammo form read by script queries. Live combat uses its own loaded weapon ammo choices.
-setammocasing	nvse_jip7	partial	GetAmmoCasing reads DAT2 consumed_ammo (omit clears, explicit null no-op, any form accepted). Engine spent-casing still uses ESM ammo
-setammoconsumedpercent	call	partial	Stores the consumed percentage only on AMMO records for this session, clamped to the f32 range, and non AMMO forms are ignored. The getter and ammo traits read it back, but the chance of spent casings in combat uses the authored percentage.
+setammocasing	nvse_jip7	implemented	Sets DAT2 consumed_ammo for getters and spent-item rolls. Omission clears it and explicit null leaves it unchanged.
+setammoconsumedpercent	call	implemented	Sets the AMMO recovery percentage for getters and live spent-item rolls in percentage points.
 setammoeffecttraitnumeric	nvse_jip7	partial	GetAmmoEffectTraitNumeric and ApplyAmmoEffects read the DATA traits. Engine shot damage, spread and wear still use ESM AMEF
 setammoeffecttraitnumericalt	nvse_one111	partial	Writes AMEF DATA overrides read by GetAmmoEffectTraitNumeric/ApplyAmmoEffects. Engine combat loaded effects and types6-9 semantics unapplied
 setammoname	nvse_showoff2	partial	Stores the session FULL, ONAM or QNAM name read by GetAmmoName and ammo traits, but a string_var argument stores its value where the original stored the variable's name (the one differing showoff2 row).
 setammoprojectile	nvse_jip7	implemented	DAT2 projectile with omit clearing and null or non-PROJ no-op. Shot launch follows the override
-setammotraitnumeric	nvse_jip7	partial	Script getters read speed, projectiles per shot, consumed percent and clip rounds. Engine shots and reload still use ESM AMMO
+setammotraitnumeric	nvse_jip7	partial	Combat reads projectile count and recovery percentage; clip_rounds updates AmmoStats (no combat consumer yet) and speed remains getter-only for live shots.
 setammouse	script	partial	Alias of SetWeaponAmmoUse resolved through the catalogue. Stores DNAM ammo_use for this session so the getter reads it back. Rounds spent per shot in combat keep using the authored value.
 setangleex	nvse_jip13	partial	Supports methods 0–4, including local and world rotations and facing a point. Only heading reaches the player camera, so pitch changes are lost there.
 setangularvelocity	nvse_jip13	partial	Sets one world axis of the moving body's angular velocity via the engine. With no engine view yet the set is silently dropped.
@@ -2739,7 +2739,7 @@ setcasinomaxwinnings	nvse_lutana	partial	Stores the limit for this session and r
 setcasinonumdecks	nvse_lutana	partial	Stores the deck count for this session and for its getter, but blackjack deals from the casino record count.
 setcasinoreelstops	nvse_lutana	partial	Stores one symbol stop count for this session and for its getter, but slots still spin using the casino record stops.
 setcasinoshufflepercent	nvse_lutana	partial	Stores the shuffle share for this session and for its getter, but blackjack builds its shoe from the casino record share.
-setcasinowinnings	nvse_jg3	implemented	Sets net player earnings (truncated, saturating) and recomputes winnings level and quest via casino::add_earnings, tested.
+setcasinowinnings	nvse_jg3	implemented	Sets net player earnings (truncated, saturating) and recomputes the winnings level via casino::add_earnings; starts no winnings quest (blackjack.md §4), tested.
 setcaughtpcpickpocketting	nvse_sup4	review	Sets and reads saved extra.caught_pickpocket on non-player subject (consumed by pickpocket refusal), tested on placed ref. Original probes returned 0,0,0 unresolved.
 setcellclimate	nvse_jip4	partial	CELL/CLMT-checked XCCM session override read back by GetCellClimate. Exterior climate/sky still uses authored XCCM. Omitted arg clears, explicit null/wrong type is a no-op [observed].
 setcellencounterzone	nvse_jg2	implemented	Sets or clears the cell's zone in the world session map and returns 1 (0 for a non-CELL cell or a non-zone argument). World::zone_of and level_at consume it, and set/read/clear was probed through GetCellEncounterZone.
@@ -2987,7 +2987,7 @@ setlinearvelocity	nvse_jip13	partial	Sets linear velocity in local or global axe
 setlinkedref	script	implemented	Overrides the linked reference or restores the original link when omitted.
 setlinkedreference	nvse_jip2	implemented	Overrides the linked reference or restores the original link when omitted.
 setliveeffectmagnitudemodifier	nvse_unlisted2	stub	Shared fallback returns 0 without reading arguments or changing state.
-setloadscreentexture	nvse_lu3	partial	Stores the ICON override. The loading screen reads the record texture.
+setloadscreentexture	nvse_lu3	partial	Stores the ICON override for the session. Loading screens in play show it; the screen a run starts behind (a save loading) comes up before the scripts and shows the record's, as do the main menu and the credits.
 setloadscreentype	nvse_lutana	partial	Stores the load screen type for this session and for its getter, but the loading screen actually shown still uses the authored record type.
 setloadscreentypetextrgb	nvse_lu3	partial	Stores LSCT font 1 r/g/b raw f32 (no clamp, NaN preserved, observed and tested) so the getter reads it, but the drawn loading tip colour is decoded from the load-order LSCT record and does not change.
 setlocalgravityvector	nvse_jip13	intentional	Sets gravity for moving bodies only, in exteriors or the player's interior until it is left. Characters keep their own fall.
@@ -3003,7 +3003,7 @@ setmatrpropval	script	partial	Alias of SetMaterialPropertyValue (canonical parti
 setmaxrange	script	partial	Alias of SetWeaponMaxRange. Stores the DNAM maximum range read by the getter, but live weapon range uses the authored maximum range in weapon traits.
 setmcmfloat	ui_functions	implemented	Writes a number to an existing MCM start menu trait.
 setmcmfloatmass	ui_functions	partial	Sets a numeric setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
-setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
+setmcmmodlist	ui_functions	partial	Writes the form name and _enable, _modIndex and _modIndex2 on MCM_ModList rows 1 to 23, and the name on the page title of that row. Rows past 23 are left unchanged, where the original wrote SubMenu rows for a 27-mod list.
 setmcmstring	ui_functions	implemented	Writes formatted text to an existing MCM start menu trait.
 setmcmstringmass	ui_functions	partial	Sets a string setting on MCM child rows first to last (counted from 1 in file order, upward) only where the trait already exists. One observed case (depth on rows 36 to 37) is not followed.
 setmedialocationcontrolleroverride	nvse_unlisted2	stub	Always returns 1 without reading arguments or changing state.
@@ -3376,7 +3376,7 @@ setweaponrumblewavelength	call	partial	Stores DNAM rumble_wavelength for this se
 setweaponscopeeffectshader	nvse_one111	implemented	Validates WEAP+EFSH (non-shader refused probed), writes EFSD override read by getter. Original ignores EFSD visually
 setweaponscopeuimodel	nvse_jg10	partial	Stores the given path, or the weapon argument's MOD3 with the path ignored, in script_scope(). The scope view never reads that state, so the drawn scope picture is unchanged. An empty path stores nothing.
 setweaponsemiautofiredelay	nvse_jip8	partial	Sets the WEAP DNAM semi-automatic fire delay min or max as a raw finite float for the session, read by the fire delay getters. Engine fire timing keeps the authored delays.
-setweaponshellcasingmodel	nvse_gaps	partial	Sets the weapon's MOD2 shell-casing path for GetWeaponShellCasingModel to read, but ejected casings still use the authored model.
+setweaponshellcasingmodel	nvse_gaps	implemented	Sets the weapon's MOD2 path for script reads and live casing ejection. An empty path suppresses ejection.
 setweaponsightfov	call	implemented	Overrides a weapon's sight field of view, ignoring non-weapons.
 setweaponsightusage	call	partial	Stores DNAM sight_usage for this session so the getter reads it back. No play code reads sight usage, including the authored value.
 setweaponskill	call	implemented	Overrides the skill code on the specified base record for script queries.

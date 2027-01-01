@@ -195,8 +195,14 @@ below 30).
   two errors below were fixed].
 - **The rig's other clips** [hypothesis]: the clips share priority 20 with the standing
   idle on most bones, so both cannot play; a special idle takes the place of what the
-  body does by itself. Ours keeps the body's own clips under an idle only while the first
-  one fades in.
+  body does by itself. Ours keeps the body's own clips under an idle in first person only
+  while the first one fades in; in third person they play on under it on the nodes the idle
+  has no track for, and give it the others (`stance_under_idle`, `Animator::give_way`);
+  walking and a jump keep those they have a higher priority on (`gives_up`), and an idle
+  started while the player sneaks leaves the hips and legs to the crouch when it keys them
+  below the walk's 30 (`crouch_keeps`: §15's rule for what poses the legs).
+  Before, a script's idle of one arm (B42 Interact, Inject) put the other arm, the legs and
+  the hips' height in the bind pose once it had faded in [observed in ours].
 - **Looking round** [design: the owner's wish, playtest of 2026-10-11]: while an idle
   drives the first-person view, the camera node alone places the view; mouse look, the
   look test aid and the movement keys are ignored (`nvf_play::player::ViewDriven`, set by
@@ -389,8 +395,9 @@ words, with where ours stands:
   time, so an idle on a group ends what played on that group. Whole Body ends all other
   animations; Upper Body ends those of the upper body's groups; most idles use Special
   Idle. Ours: an NPC's idle is laid over its other clips by track priority whatever its
-  group; the player's idle stops the rig's other clips once it covers the rig, also for
-  the Special Idle group (§4). Neither follows the group yet.
+  group; the player's idle takes the nodes it drives once it covers the rig, and in first
+  person stops the rig's other clips, also for the Special Idle group (§4). Neither follows
+  the group yet.
 - **Looping**: Loop Forever, minimum, maximum (§3). **Replay delay**: the time between
   replays; not used by ours.
 - **No Attacking**: no attacking while the idle plays. Built 2026-10-25 for fighters

@@ -36,11 +36,16 @@ pub(crate) trait NvseItemsOwn {
 }
 
 impl NvseItemsOwn for Game<'_> {
-    /// The ammo an actor's weapon uses: the first of its ammo the actor carries, else the
-    /// first (the engine's rule, fnv-combat `CombatForms::ammo_for`).
+    /// The ammo an actor's weapon uses: for the player's weapon in hand the type it is loaded
+    /// with, which the player may have selected (`Game::player_loaded`); else the first of
+    /// its ammo the actor carries, else the first (the engine's rule, fnv-combat
+    /// `CombatForms::ammo_for`).
     fn ammo_in_use(&mut self, actor: FormId) -> Option<FormId> {
         let w = fnv_game::functions::items::equipped_weapon(self, actor)?;
         let choices = self.weapon_ammo(w);
+        if let Some((_, loaded)) = self.player_loaded.filter(|&(held, a)| actor == FormId::PLAYER_REF && held == w && choices.contains(&a)) {
+            return Some(loaded);
+        }
         let carried = |g: &mut Game, a: FormId| g.world.inventory_mut(actor).is_ok_and(|inv| inv.count(a) > 0);
         let mut first = None;
         for a in choices {

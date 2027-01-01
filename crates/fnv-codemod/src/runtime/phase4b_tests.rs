@@ -57,6 +57,269 @@ permissions = ["anim.pose"]
 }
 
 #[test]
+fn luau_take_tune_checks_permission_and_station_ownership() {
+    let dir = tempfile::tempdir().unwrap();
+    let world = super::gameplay_tests::WorldFixture::new();
+    let mut game = world.game();
+    let mut host = super::tests::host();
+    host.disable_audio_epoch_limit();
+    struct Radio {
+        recorder: RecordingPhase4bHost,
+        picked: AtomicBool,
+    }
+    impl Phase4bHost for Radio {
+        fn execute(&self, command: Phase4bCommand) -> Result<(), String> {
+            self.recorder.execute(command)
+        }
+
+        fn take_tune(&self, _: &OwnerScope, _: HandleToken) -> bool {
+            self.picked.swap(false, Ordering::Relaxed)
+        }
+
+        fn restore_tune(&self, _: &OwnerScope, _: HandleToken) {
+            self.picked.store(true, Ordering::Relaxed);
+        }
+    }
+    let radio_host = Arc::new(Radio {
+        recorder: RecordingPhase4bHost::default(),
+        picked: AtomicBool::new(false),
+    });
+    host.set_phase4b_host(radio_host.clone()).unwrap();
+    let mut load = |id: &str, permissions: &str, body: &str| {
+        let root = dir.path().join(id);
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(
+            root.join("codemod.toml"),
+            format!(
+                r#"
+id = "{id}"
+name = "{id}"
+version = "1.0.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Radio selection"
+function-prefix = "{id}_"
+permissions = [{permissions}]
+script-permissions = [{permissions}]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("main.luau"),
+            format!("function on_init()\n{body}\nend\n"),
+        )
+        .unwrap();
+        let package = Package::open(&root).unwrap();
+        host.load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap();
+    };
+    let radio = r#""audio.radio""#;
+    load(
+        "tuner",
+        r#""audio.radio", "events", "save", "script.functions", "audio.control""#,
+        r#"
+        local r = nvf.radio_audio
+        local function station(key)
+            return assert(r.register_radio_station({
+                key = key, name = key,
+                tracks = {{id = "one", asset = "audio/one.wav", title = "One"}}
+            }))
+        end
+        local h = station("first")
+        local pick, err = r.take_tune(h)
+        assert(pick == false and err == nil)
+        assert(r.unregister_radio_station(h))
+        pick, err = r.take_tune(h)
+        assert(pick == nil and err.code == "not-found")
+        local second = station("second")
+        assert(script.register_function("tuner_Read", {}, "int"))
+        function on_call()
+            assert(r.take_tune(second))
+            return "not an integer"
+        end
+        local retry = false
+        function on_sounds_stop(ids)
+            retry = ids[1] == 2
+            if retry then
+                storage.set("before_error", tostring(r.take_tune(second)))
+                error("retry in the tick")
+            end
+            storage.set("stop", tostring(r.take_tune(second)))
+        end
+        function on_audio_tick()
+            if not retry then error("unrelated tick failure") end
+            storage.set("retry", tostring(r.take_tune(second)))
+        end
+        events.subscribe("tick")
+        local first = true
+        function on_event()
+            local picked = r.take_tune(second)
+            if first then
+                first = false
+                error("retry the pick")
+            end
+            storage.set("picked", tostring(picked))
+        end
+    "#,
+    );
+    let handle = radio_host
+        .recorder
+        .commands()
+        .into_iter()
+        .find_map(|cmd| match cmd {
+            Phase4bCommand::RegisterRadioStation { token, spec, .. } if spec.key == "second" => {
+                Some(token.get())
+            }
+            _ => None,
+        })
+        .unwrap();
+    for (id, permissions, code) in [("foreign", radio, "not-found"), ("denied", "", "denied")] {
+        load(
+            id,
+            permissions,
+            &format!(
+                r#"
+            local pick, err = nvf.radio_audio.take_tune({handle})
+            assert(pick == nil and err.code == "{code}")
+        "#
+            ),
+        );
+    }
+    radio_host.picked.store(true, Ordering::Relaxed);
+    host.gameplay_stage(&mut game, Some(0.016));
+    assert!(host.gameplay_active("tuner"));
+    assert!(radio_host.picked.load(Ordering::Relaxed));
+    for expected in ["true", "false"] {
+        host.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(
+            host.snapshot()["tuner"].storage["picked"],
+            expected.as_bytes()
+        );
+    }
+
+    let ctx = Ctx {
+        unit: "radio".into(), opcode: 0, on: None, self_ref: None, action_ref: None,
+        quest: None, inst: None, in_condition: false,
+    };
+    radio_host.picked.store(true, Ordering::Relaxed);
+    let err = host.call_function(&mut game, "tuner_Read", &ctx, Vec::new()).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WrongType);
+    assert!(radio_host.picked.load(Ordering::Relaxed));
+
+    // A successful stop callback followed by a failed tick, then the reverse.
+    for (id, key) in [(1, "stop"), (2, "retry")] {
+        radio_host.picked.store(true, Ordering::Relaxed);
+        let _ = host.run_audio_decide(0.016, Vec::new(), vec![id]);
+        assert_eq!(host.snapshot()["tuner"].storage[key], b"true");
+        assert!(!radio_host.picked.load(Ordering::Relaxed));
+    }
+    assert_eq!(host.snapshot()["tuner"].storage["before_error"], b"true");
+}
+
+#[test]
+fn luau_keeps_the_manifest_version_and_receives_v04_events_on_patch_releases() {
+    for api in ["0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("codemod.toml"),
+            format!(
+                r#"id = "patch-events"
+name = "Patch events"
+version = "1.0.0"
+api = "{api}"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Version compatibility"
+function-prefix = "PatchEvents_"
+permissions = ["events", "save"]
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("main.luau"),
+            r#"
+            function on_init()
+                nvf.events_v04.subscribe("cutscene_finished")
+            end
+            function on_event_v04(event)
+                storage.set(event.kind, event.state)
+            end
+            "#,
+        )
+        .unwrap();
+        let package = Package::open(dir.path()).unwrap();
+        let world = super::gameplay_tests::WorldFixture::new();
+        let mut game = world.game();
+        let mut host = super::tests::host();
+        host.load_package_in_game(&package, dir.path(), None, &mut game)
+            .unwrap();
+        let data = host.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+        assert_eq!(codemod::Host::api_version(data), api);
+        host.dispatch_event_v04(
+            EventV04::CutsceneFinished {
+                owner_mod_id: package.manifest.id.clone(),
+                cutscene: HandleToken::new(1).unwrap(),
+                key: "intro".into(),
+                state: CutsceneState::Completed,
+            },
+            Some(&mut game),
+        );
+        assert_eq!(
+            host.snapshot()["patch-events"].storage["cutscene_finished"],
+            b"completed"
+        );
+    }
+}
+
+#[test]
+fn luau_041_can_poll_a_station_with_a_game_track() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("codemod.toml"),
+        r#"id = "patchradio"
+name = "Patch Radio"
+version = "1.0.0"
+api = "0.4.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Radio selection"
+function-prefix = "Patch_"
+permissions = ["audio.radio"]
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("main.luau"),
+        r#"
+        function on_init()
+            local r = nvf.radio_audio
+            local h = assert(r.register_radio_station({
+                key = "patch", name = "Patch",
+                tracks = {{id = "one", asset = "game:/sound/songs/t.ogg", title = "One"}}
+            }))
+            assert(r.take_tune(h) == false)
+        end
+    "#,
+    )
+    .unwrap();
+    let package = Package::open(dir.path()).unwrap();
+    let world = super::gameplay_tests::WorldFixture::new();
+    let mut game = world.game();
+    let mut host = super::tests::host();
+    host.set_phase4b_host(Arc::new(RecordingPhase4bHost::default())).unwrap();
+    host.load_package_in_game(&package, dir.path(), None, &mut game).unwrap();
+}
+
+#[test]
 fn validate_radio_station_and_stems_bounds() {
     let valid_station = RadioStationSpec {
         key: "mojave_indie".into(),

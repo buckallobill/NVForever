@@ -1,0 +1,13 @@
+[[scenario]]
+name = "held-blade-hits-every-frame"
+source = "#10479: the Ripper held against a person hurts by the time it touches them, not once a second, and pushes them slowly (original: p205, p207, p164c; docs/spec-notes/combat-rules.md)"
+areas = ["combat", "melee"]
+paths = ["crates/fnv-combat/src/melee.rs", "crates/fnv-game/src/combat.rs", "engine/nvf-play/src/combat.rs", "engine/nvf-play/src/combat/held_blade.rs", "engine/nvforever/src/residents/knock_run.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_AIDS_FROM_SCRIPTS = "1", NVF_PLAY_TEST_EQUIP = "00004349", NVF_PLAY_TEST_SCRIPT = "3:set_av:EasyPeteRef:Health:5000,11:moveto:EasyPeteRef:player:0:70:0,14.4:moveto:EasyPeteRef:player:0:70:0", NVF_PLAY_TEST_CONSOLE = "4:tai;4.5:close", NVF_PLAY_TEST_CONTROL = "8:weapon,12:aimnpc,12.5:fire,16:fire" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-69290,2800,8700", "--heading", "0", "--actor-weapons", "none", "--hour", "12", "--no-voice", "--no-messages"]
+run_seconds = 19
+expect = [
+  { re = 'combat: WeapRipper swing attackspin', count = 1, label = "one swing for the hold" },
+  { re = 'combat: WeapRipper hits 0x00104C80 on \w+ for \d\.\d ', min = 1, label = "a blow takes only its frame's share at once" },
+  { re = 'combat: held blade: [2-9]\.\d+ s of contact in \d{2,} steps, \d{2,}\.\d damage', count = 1, label = "the damage comes over many steps, and the push does not end the contact" },
+]

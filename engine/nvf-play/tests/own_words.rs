@@ -38,7 +38,7 @@ fn own_words_show_in_the_language_chosen_and_names_stay() {
     let names = kept();
     let want = [
         "STATS", "Status", "S.P.E.C.I.A.L.", "Skills", "Perks", "General", "ITEMS", "Weapons", "Apparel", "Aid", "Misc", "Ammo", "DATA", "Local Map", "World Map", "Quests", "Misc",
-        "Radio", "Equip", "Travel", "Crippled", "DAM", "Put your marker on the map here?", "Yes", "Keep", "Rate of fire + 20%", "Courier, level 7",
+        "Radio", "Equip", "Travel", "CRIPPLED", "DAM", "Put your marker on the map here?", "Yes", "Keep", "Rate of fire + 20%", "Courier, level 7",
     ];
     assert_eq!(english[..want.len()], want);
     assert_eq!(english[want.len() + 1..], [

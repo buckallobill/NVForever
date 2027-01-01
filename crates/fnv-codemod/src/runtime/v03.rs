@@ -1967,6 +1967,39 @@ impl anim_ik::Host for Data {
         Ok(())
     }
 
+    fn actor_bone(
+        &mut self,
+        actor: u32,
+        name: String,
+    ) -> Result<Option<anim_ik::BonePose>, types::Error> {
+        self.v03_stage("anim-ik", "anim.rig", false)?;
+        if self.motion {
+            return Err(gameplay::error(
+                ErrorCode::WrongStage,
+                "actor-bone requires the gameplay tier",
+            ));
+        }
+        let name = phase3e::validate_name("bone", &name).map_err(invalid_arg)?;
+        let owner = &self.scope.owner;
+        let mut state = self.scope.state();
+        let Some(host) = state.phase3e() else {
+            return Ok(None);
+        };
+        state.record_phase3e_command(
+            owner,
+            Phase3eCommand::SampleBone {
+                actor,
+                name: name.clone(),
+            },
+        );
+        Ok(host
+            .actor_bone(owner, actor, name)
+            .map(|pose| anim_ik::BonePose {
+                pos: to_wit_vec3(pose.pos),
+                rot: to_wit_quat(pose.rot),
+            }))
+    }
+
     fn set_ik_target(
         &mut self,
         layer: String,
@@ -2345,7 +2378,9 @@ impl ui_menus::Host for Data {
         let token = state
             .insert_handle(
                 &owner,
-                OwnedResource::new(owned_handles::HandleKind::UiPanel, 0),
+                // Modality is fixed for the panel's lifetime. Keep it with the handle
+                // so even a same-transaction upsert knows which renderer will run.
+                OwnedResource::new(owned_handles::HandleKind::UiPanel, u64::from(validated.modal)),
                 std::collections::BTreeSet::new(),
             )
             .map_err(scope_error)?;
@@ -2461,10 +2496,26 @@ impl ui_menus::Host for Data {
         let validated = self.gate_assets(|| phase3f::validate_widget_spec(&domain)).map_err(invalid_arg)?;
         let owner = self.scope.owner.clone();
         let mut state = self.scope.state();
-        state
+        let panel = state
             .handles()
             .get(&owner, token, owned_handles::HandleKind::UiPanel)
             .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+        if panel.resource.backend != 0 {
+            if let UiWidgetKind::Preview3d(preview) = &validated.kind {
+                let (_, framing) = phase3f::split_preview_asset_path(&preview.asset_path)
+                    .map_err(invalid_arg)?;
+                if let Some(raw) = framing.vehicle {
+                    self.permit("input.bind")?;
+                    self.permit("vehicles.control")?;
+                    let vehicle = HandleToken::new(raw)
+                        .ok_or_else(|| invalid_arg("invalid vehicle token"))?;
+                    state
+                        .handles()
+                        .get(&owner, vehicle, owned_handles::HandleKind::Vehicle)
+                        .map_err(|e| scope_error(ScopeError::Handle(e)))?;
+                }
+            }
+        }
         state
             .check_ui_widget_quotas(
                 &owner,

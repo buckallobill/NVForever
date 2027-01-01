@@ -186,7 +186,7 @@ pub fn set_camera_fov(g: &mut Game, _ctx: &Ctx, a: &Args) -> Result<Value, Strin
 /// `ToggleMenus` (`tm`): hides or shows the HUD [documented: GECK wiki ToggleMenus,
 /// through the catalogue]; what is hidden is in docs/design/console.md.
 pub fn toggle_menus(g: &mut Game, _ctx: &Ctx, _a: &Args) -> Result<Value, String> {
-    g.ui.camera.menus_hidden = !g.ui.camera.menus_hidden;
+    super::toggles::switch(g, super::toggles::Toggle::Menus);
     tracing::info!("ToggleMenus: the HUD is {}", if g.ui.camera.menus_hidden { "hidden" } else { "shown" });
     none()
 }

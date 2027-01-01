@@ -101,11 +101,21 @@ pub fn parse_site(text: &str) -> Result<Vec<Post>, String> {
     serde_json::from_str::<SiteNews>(text).map(|n| n.posts).map_err(|e| format!("news.json: {e}"))
 }
 
-/// GitHub's release list in `text` as posts, drafts left out.
+/// Whether `tag` is a game version's: `v1.2.3`, with or without a pre-release or build part
+/// (`v1.2.3-rc.1`). The repository also has releases that only hold a file for our own builds,
+/// under tags of another form; neither the news nor the update check take those (#11213).
+pub fn is_version_tag(tag: &str) -> bool {
+    let Some(v) = tag.strip_prefix('v') else { return false };
+    let core = v.split(['-', '+']).next().unwrap_or(v);
+    core.split('.').count() == 3 && core.split('.').all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// GitHub's release list in `text` as posts; drafts and releases that are no game version
+/// ([`is_version_tag`]) left out.
 pub fn parse_releases(text: &str) -> Result<Vec<Post>, String> {
     let v: Vec<Release> = serde_json::from_str(text).map_err(|e| format!("releases: {e}"))?;
     Ok(v.into_iter()
-        .filter(|r| !r.draft)
+        .filter(|r| !r.draft && is_version_tag(&r.tag_name))
         .map(|r| Post {
             title: r.name.filter(|n| !n.trim().is_empty()).unwrap_or_else(|| r.tag_name.clone()),
             date: r.published_at.unwrap_or_default(),
@@ -364,10 +374,11 @@ impl From<ListedRelease> for Latest {
     }
 }
 
-/// The release list's published releases (drafts left out).
+/// The release list's published game versions (drafts and other releases left out,
+/// [`is_version_tag`]).
 pub fn parse_release_list(text: &str) -> Result<Vec<Latest>, String> {
     let v: Vec<ListedRelease> = serde_json::from_str(text).map_err(|e| format!("releases: {e}"))?;
-    Ok(v.into_iter().filter(|r| !r.draft).map(Latest::from).collect())
+    Ok(v.into_iter().filter(|r| !r.draft && is_version_tag(&r.tag_name)).map(Latest::from).collect())
 }
 
 /// The release with the highest version (not the list's first: a fix of an older line
@@ -588,6 +599,21 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!((p[0].title.as_str(), p[0].body.as_str(), p[0].author.as_str()), ("v0.7.0", "a\nb", "L"));
         assert_eq!(p[0].shown_date(), "11 November 2026");
+    }
+
+    /// #11213: a release that only holds a file for our builds was the newest news.
+    #[test]
+    fn only_game_versions_are_news_and_updates() {
+        let text = r#"[{"tag_name":"tool-v9.10.2611","name":"Build file"},{"tag_name":"nightly-20270101.1"},{"tag_name":"v0.8.0-rc.1"},{"tag_name":"v0.7.0"}]"#;
+        let titles: Vec<String> = parse_releases(text).unwrap().into_iter().map(|p| p.title).collect();
+        assert_eq!(titles, ["v0.8.0-rc.1", "v0.7.0"]);
+        let tags: Vec<String> = parse_release_list(text).unwrap().into_iter().map(|l| l.tag).collect();
+        assert_eq!(tags, ["v0.8.0-rc.1", "v0.7.0"]);
+        assert_eq!(newest(parse_release_list(r#"[{"tag_name":"tool-v9.10.2611"}]"#).unwrap()), None);
+        for bad in ["", "v", "0.8.0", "v1.2", "v1.2.3.4", "v1..3", "v1.2.x", "vtool-1.2.3", "v1.2.-3"] {
+            assert!(!is_version_tag(bad), "{bad}");
+        }
+        assert!(is_version_tag("v0.10.2") && is_version_tag("v1.2.3+build.5"));
     }
 
     #[test]

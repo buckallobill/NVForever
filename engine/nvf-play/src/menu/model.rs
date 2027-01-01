@@ -74,11 +74,14 @@ use super::barter::{self, Prices};
 use fnv_sim::forms::{BaseData, FormStore, Item, ItemKind};
 use fnv_sim::refs::PlacedRef;
 use fnv_sim::world::{Encumbrance, SimError};
+use crate::codemod_hooks::{ContainerRulesView, HandleId};
 use fnv_game::xnvse_sell_event::Sale;
 use fnv_sim::{FormId, Pick, RefTable, World};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 mod search;
+pub mod vendor;
 pub use search::{SearchError, MAX_SEARCH_CHARS};
 
 /// Rows the inventory (the Pip-Boy's ITEMS list) shows at once; the list scrolls to keep
@@ -520,16 +523,25 @@ fn sort_rows(rows: &mut [Row]) {
 
 /// The rows of `holder`'s inventory, sorted by name.
 pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimError> {
+    listing_from(world, holder, None)
+}
+
+fn listing_from(world: &mut World<'_>, holder: FormId, remote: Option<&fnv_sim::Inventory>) -> Result<Listing, SimError> {
     let forms = world.forms;
     let renames = world.renames();
     let hardcore = world.config().hardcore;
     // The holder's perks (Pack Rat, Heavyweight) in the total (perk-entry-points.md §7).
     let rules = world.weight_rules(holder);
-    let s = world.get(holder)?;
-    if s.deleted() {
-        return Err(SimError::Deleted(holder));
-    }
-    let inv = s.inventory.as_ref().ok_or(SimError::NoInventory(holder))?;
+    let inv = match remote {
+        Some(inv) => inv,
+        None => {
+            let s = world.get(holder)?;
+            if s.deleted() {
+                return Err(SimError::Deleted(holder));
+            }
+            s.inventory.as_ref().ok_or(SimError::NoInventory(holder))?
+        }
+    };
     let totals = inv.totals_with(forms, hardcore, &rules);
     let mut rows: Vec<Row> = Vec::new();
     let mut hidden = 0;
@@ -540,7 +552,13 @@ pub fn listing(world: &mut World<'_>, holder: FormId) -> Result<Listing, SimErro
             continue;
         }
         let kind = it.as_ref().map(|i| i.kind);
-        let at = matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole());
+        // A host stock row preserves the distinction between a loose weapon (no
+        // condition on the row) and a full-condition unit from an inventory.
+        let at = if remote.is_some() && holder != PLAYER {
+            extra.condition
+        } else {
+            matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)).then(|| extra.condition_or_whole())
+        };
         // Groups of one item come together (`Inventory::groups`); live units are a row of
         // their own.
         if let Some(r) = rows.iter_mut().rev().take_while(|r| r.item == item).find(|r| r.at == at && r.mods == extra.mods && r.live == extra.live) {
@@ -1129,6 +1147,11 @@ pub struct MenuModel {
     /// every command that moves items, whatever the tweaks): what the player gives it stops
     /// at that weight, with its name and the load order's `sTeammateOverencumbered` (#7067).
     pub teammate_capacity: Option<f32>,
+    /// Once ruled, keep checking the same live definition even after a clear.
+    pub(super) ruled_container: Option<(FormId, HandleId)>,
+    /// Refreshed before each transfer, including a quantity confirmation.
+    pub(super) container_rules: Option<Arc<ContainerRulesView>>,
+    pub(super) refusal: Option<String>,
     /// Items went between the two lists since the menu opened (set by `crate::menu`):
     /// closing a container menu on a living actor then has him review his equipment
     /// (`fnv_game::functions::review_after_trade`, #6092).
@@ -1224,6 +1247,8 @@ pub struct MenuModel {
     /// A co-op guest's container menu: quest items are the host's (it carries the
     /// quests) and are not listed (design).
     pub guest: bool,
+    /// NPC barter only. The other side is supplied by the peer (#6396).
+    counter: Option<vendor::Counter>,
     /// Inventory: the folder open, if any ([`Folder`]).
     pub folder: Option<Folder>,
     /// Inventory: active Pip-Boy ySI category & subfolder definitions (empty in vanilla or
@@ -1269,6 +1294,8 @@ pub struct Applied {
     /// Power armour the player has no training for was refused: the runtime shows the
     /// game's message (`fnv_game::functions::refuse_power_armor`).
     pub power_armor_refused: bool,
+    /// A deposit rule kept some or all of the items with the player.
+    pub refused: bool,
     /// Pickpocketing: items the player put into the victim's pocket, with their counts.
     pub given: Vec<(FormId, i32)>,
     /// Pickpocketing: the roll for this item failed, the victim noticed (the menu closes).
@@ -1664,6 +1691,13 @@ impl MenuModel {
     /// Open the barter menu with `merchant`, whose goods and caps `stock` holds. Fails
     /// when either has no inventory.
     pub fn open_barter(world: &mut World<'_>, merchant: FormId, stock: FormId, caps: FormId, skill: f32, discount: i32) -> Result<MenuModel, SimError> {
+        let mut m = Self::barter_screen(world, merchant, stock, caps, skill, discount)?;
+        m.refresh(world)?;
+        Ok(m)
+    }
+
+    /// Choose which side is remote before the first inventory read.
+    pub(super) fn barter_screen(world: &mut World<'_>, merchant: FormId, stock: FormId, caps: FormId, skill: f32, discount: i32) -> Result<MenuModel, SimError> {
         let base = world.get(merchant)?.base;
         let title = world.renamed(merchant).filter(|n| !n.trim().is_empty()).map(str::to_string).unwrap_or_else(|| display_name(world, base));
         let mut m = MenuModel::empty(Mode::Barter(merchant), title);
@@ -1685,7 +1719,6 @@ impl MenuModel {
             value_vectors: BTreeMap::new(),
         });
         m.focus = Side::Player;
-        m.refresh(world)?;
         Ok(m)
     }
 
@@ -1784,6 +1817,9 @@ impl MenuModel {
             sort: SortBy::Name,
             companion_carry: None,
             teammate_capacity: None,
+            ruled_container: None,
+            container_rules: None,
+            refusal: None,
             moved_items: false,
             take_all_stays: false,
             take_all_confirm: None,
@@ -1820,6 +1856,7 @@ impl MenuModel {
             amount: None,
             steal: None,
             guest: false,
+            counter: None,
             folder: None,
             ysi_categories: fnv_game::yui_ini::YsiCategoryIndex::default(),
             ysi_folder_stack: Vec::new(),
@@ -2314,25 +2351,30 @@ impl MenuModel {
     /// The barter lists: each side's own rows less what it put up, and what the other
     /// side put up; prices; the caps on each side and the trade's balance.
     fn refresh_trade<'w>(&mut self, world: &mut World<'w>, mut quote: Option<&mut BarterQuote<'_, 'w>>) -> Result<(), SimError> {
-        let both_sides = self.vendor_lists_both;
+        let rules = self.barter_terms();
+        let both_sides = rules.keeps_to_list;
         let hide_equipped = self.hide_equipped_barter;
         let hotkeyed: Vec<FormId> = if self.hide_hotkeyed_barter { self.hotkeyed.clone() } else { Vec::new() };
-        let free_price = self.free_item_price;
-        let kind_mults = self.barter_kind_mults;
+        let free_price = rules.free_price;
+        let kind_mults = rules.kinds.map(BarterKindMults::from);
         let Some(t) = self.trade.as_mut() else { return Ok(()) };
         let mut own: [Vec<Row>; 2] = [Vec::new(), Vec::new()];
         let mut weights = [0.0; 2];
         for side in [Side::Container, Side::Player] {
             let i = side as usize;
-            let mut l = listing(world, t.holder(side))?;
-            if side == Side::Container {
+            let counter = self.counter.as_ref().filter(|c| c.side == side);
+            let mut l = listing_from(world, t.holder(side), counter.map(|c| &c.items))?;
+            if side == Side::Container && counter.is_none() {
                 for &c in &t.also_from {
                     add_listing(world, c, &mut l)?;
                 }
                 add_owned_loose(world, t.merchant, &mut l);
             }
             weights[i] = l.weight;
-            t.purse[i] = t.caps_held(world, side)?;
+            t.purse[i] = match counter {
+                Some(c) => c.caps,
+                None => t.caps_held(world, side)?,
+            };
             let mult = t.mult(side);
             let prices = t.prices;
             let vectors = &t.value_vectors;
@@ -2352,7 +2394,7 @@ impl MenuModel {
                         && !r.live
                         && r.kind != Some(ItemKind::Key)
                         && world.resolve_item(r.item).is_none_or(|i| i.kind != ItemKind::Key)
-                        && !t.is_hidden(r.item, side)
+                        && ((counter.is_some() && side == Side::Container) || !t.is_hidden(r.item, side))
                         && !(side == Side::Player && hide_equipped && r.equipped)
                         // A merchant with no merchant container trades from its own
                         // inventory: what it wears or holds is not for sale (#6941).
@@ -2361,7 +2403,8 @@ impl MenuModel {
                 })
                 .filter(|r| {
                     // The player's tweak holds the player's side to the merchant's list too [design: docs/design/tweaks.md].
-                    let why = (side == Side::Container || both_sides).then(|| t.sells.as_ref().and_then(|s| (s.0)(r.item))).flatten();
+                    let why = (side == Side::Container && counter.is_none() || side == Side::Player && both_sides)
+                        .then(|| t.sells.as_ref().and_then(|s| (s.0)(r.item))).flatten();
                     if let Some(w) = why.filter(|_| !withheld.iter().any(|(i, _)| *i == r.item)) {
                         withheld.push((r.item, w));
                     }
@@ -2600,7 +2643,13 @@ impl MenuModel {
     }
 
     pub(super) fn apply_with_pickup_guard<'w>(&mut self, world: &mut World<'w>, cmd: Command, allow_take: &mut PickupGuard<'_, 'w>) -> Applied {
+        if !matches!(cmd, Command::Hover(..)) {
+            self.refusal = None;
+        }
         let mut out = Applied::default();
+        if self.vendor_request().is_some() {
+            return out;
+        }
         if self.quantity.is_some() {
             return self.apply_quantity(world, cmd, allow_take);
         }
@@ -2826,6 +2875,82 @@ impl MenuModel {
         ((room / f64::from(unit)).floor().max(0.0) as i64).min(i64::from(want)) as i32
     }
 
+    /// How many units may be deposited now, and what to say about the rest.
+    fn rules_fit(&self, world: &World<'_>, c: FormId, r: &Row, want: i32) -> (i32, Option<String>) {
+        let Some(rules) = self.container_rules.as_deref() else {
+            return (want, None);
+        };
+        let line = |text: Option<&str>| {
+            Some(
+                text.or(rules.text.as_deref())
+                    .unwrap_or("That does not go in here.")
+                    .to_owned(),
+            )
+        };
+        if world.is_quest_item(r.item) && (self.guest || rules.quest_text.is_some()) {
+            return (0, line(rules.quest_text.as_deref()));
+        }
+        // An item hidden on the other side could never be taken back.
+        if !shown(world.forms, r.item, false) {
+            return (0, line(None));
+        }
+        let Ok(inv) = world.inspect_inventory(c) else {
+            return (0, line(None));
+        };
+        let row = if let Some(only) = &rules.only {
+            let Some(row) = only.iter().find(|row| row.item == r.item.0) else {
+                return (0, line(None));
+            };
+            Some(row)
+        } else {
+            None
+        };
+        // The simulation stores totals as i32. Don't remove units the destination
+        // cannot represent, even if the mod supplied a larger unsigned limit.
+        let most = row
+            .and_then(|row| row.most)
+            .and_then(|n| i32::try_from(n).ok())
+            .unwrap_or(i32::MAX);
+        let mut fits = want.min(most.saturating_sub(inv.count(r.item)).max(0));
+        let mut why = if fits < want {
+            line(row.and_then(|row| row.text.as_deref()))
+        } else {
+            None
+        };
+        if let Some(cap) = rules.max_weight {
+            // Match inventory totals, including live weight changes and weapon mods.
+            let weight = world.effective_weight(r.item).unwrap_or_default();
+            let unit = world.resolve_item(r.item).map_or(weight, |item| {
+                let base = item.weight.unwrap_or(weight);
+                let delta = base - item.weight_with_mods(r.mods).unwrap_or(base);
+                world.weight_rules(c).counted_unit(
+                    (weight - delta).max(0.0),
+                    item.kind,
+                    false,
+                    false,
+                    world.config().hardcore,
+                )
+            });
+            if unit > 0.0 {
+                let carried = world.inspect_carried_weight(c).unwrap_or(f64::INFINITY);
+                let room = ((f64::from(cap) - carried) / f64::from(unit))
+                    .floor()
+                    .max(0.0) as i32;
+                if room < fits {
+                    fits = room;
+                    why = line(rules.weight_text.as_deref());
+                }
+            }
+        }
+        (fits, why)
+    }
+
+    fn refuse(&mut self, line: String, out: &mut Applied) -> String {
+        out.refused = true;
+        self.refusal = Some(line.clone());
+        line
+    }
+
     /// The line shown when a teammate cannot take what it is given: its name and the load
     /// order's `sTeammateOverencumbered` (#7067), our own words without it.
     fn teammate_full_line(&self, world: &World<'_>) -> String {
@@ -2853,6 +2978,16 @@ impl MenuModel {
             && matches!((self.mode, self.focus, cmd), (Mode::Container(_), Side::Container, Command::One))
             && Self::row_is_weightless(world, r)
             && r.count > 1;
+        let max = match (self.mode, self.focus) {
+            (Mode::Container(c), Side::Player) if self.container_rules.is_some() => {
+                let (fits, _) = self.rules_fit(world, c, r, max);
+                if fits <= 1 {
+                    return None;
+                }
+                fits
+            }
+            _ => max,
+        };
         let threshold_met = r.count > ASK_QUANTITY_ABOVE || weightless_container_pickup;
         (asks && self.amount.is_none() && threshold_met && r.folder.is_none() && !r.live && r.kind != Some(ItemKind::CaravanCard)).then_some(Quantity {
             cmd,
@@ -2946,6 +3081,13 @@ impl MenuModel {
         let sel = self.selected_row(self.focus).cloned();
         let name = |r: &Row| r.name.clone();
         match (self.mode, cmd) {
+            // Both Quick Loot and the full menu come through here, including
+            // a confirmed quantity. Wait before running any pickup callback.
+            (Mode::Container(c), Command::TakeAll | Command::One | Command::OneSingle | Command::Stack)
+                if (cmd == Command::TakeAll || self.focus == Side::Container) && world.guest_loot_pending(c) =>
+            {
+                Ok("Waiting for the host's loot setting".into())
+            }
             (Mode::Container(_), Command::TakeAll) if self.steal.is_some() => Ok("Take items one at a time to steal them".into()),
             (Mode::Container(c), Command::TakeAll) => {
                 // The listed stacks only: non-playable and nameless items stay hidden in the container.
@@ -2965,6 +3107,7 @@ impl MenuModel {
                         None => world.transfer_at(c, PLAYER, r.item, r.count, r.pick())?,
                     };
                     if n > 0 {
+                        world.guest_menu_take(c, r.item, n);
                         moved.push((r.item, n));
                     }
                 }
@@ -2989,15 +3132,20 @@ impl MenuModel {
                 // order; what is left stays with the player and the line is said once
                 // [hypothesis] (#7067).
                 let mut left = false;
+                let mut refused = None;
                 for r in &rows {
-                    let fits = self.teammate_fits(world, c, r, r.count);
-                    left |= fits < r.count;
+                    let (ruled, line) = self.rules_fit(world, c, r, r.count);
+                    refused = refused.or(line);
+                    let fits = self.teammate_fits(world, c, r, ruled);
+                    left |= fits < ruled;
                     if fits > 0 {
                         n += world.transfer_at(PLAYER, c, r.item, fits, r.pick())? as i64;
                     }
                 }
                 out.changed = n > 0;
-                Ok(if left {
+                Ok(if let Some(line) = refused {
+                    self.refuse(line, out)
+                } else if left {
                     self.teammate_full_line(world)
                 } else if n == 0 {
                     "Nothing to store".into()
@@ -3034,8 +3182,16 @@ impl MenuModel {
                 // One and OneSingle (the prompt's amount too) are refused whole when they do
                 // not fit, the whole stack gives what fits [hypothesis].
                 let mut left = false;
+                let mut refused = None;
                 let want = match self.focus {
                     Side::Player => {
+                        let (want, line) = self.rules_fit(world, c, &r, want);
+                        if let Some(line) = line {
+                            if cmd != Command::Stack || want == 0 {
+                                return Ok(self.refuse(line, out));
+                            }
+                            refused = Some(line);
+                        }
                         let fits = self.teammate_fits(world, c, &r, want);
                         if fits < want && (cmd != Command::Stack || fits == 0) {
                             return Ok(self.teammate_full_line(world));
@@ -3063,10 +3219,14 @@ impl MenuModel {
                 };
                 out.changed = n > 0;
                 if self.focus == Side::Container && n > 0 {
+                    world.guest_menu_take(c, r.item, n);
                     out.taken.push((r.item, n));
                 }
                 if self.focus == Side::Player && n > 0 && self.steal.is_some() {
                     out.given.push((r.item, n));
+                }
+                if let Some(line) = refused {
+                    return Ok(self.refuse(line, out));
                 }
                 if left {
                     return Ok(self.teammate_full_line(world));
@@ -3081,6 +3241,7 @@ impl MenuModel {
                     return Ok(live_refusal(&r.name));
                 }
                 let want = self.want(matches!(cmd, Command::One | Command::OneSingle), &r);
+                let no_selling = self.barter_terms().no_selling;
                 let Some(t) = self.trade.as_mut() else { return Ok(String::new()) };
                 out.changed = true;
                 if r.bartered {
@@ -3095,7 +3256,7 @@ impl MenuModel {
                     return Ok(format!("Took back {} x{want}", name(&r)));
                 }
                 // The player's tweak: nothing of the player's is sold [design: docs/design/tweaks.md].
-                if self.focus == Side::Player && self.no_selling {
+                if self.focus == Side::Player && no_selling {
                     return Ok("You cannot sell here.".into());
                 }
                 *t.offered[self.focus as usize].entry(r.units()).or_insert(0) += want;
@@ -3208,6 +3369,9 @@ impl MenuModel {
         let (player, merchant) = (Side::Player as usize, Side::Container as usize);
         if t.balance < 0 && !t.affordable() {
             return Ok("You don't have enough caps.".into());
+        }
+        if let Some(counter) = self.counter.as_mut() {
+            return Ok(counter.ask(t, world.inventory_mut(PLAYER)?));
         }
         for (u, &n) in &t.offered[player] {
             world.transfer_at(PLAYER, t.stock, u.0, n, units_pick(u))?;
@@ -3341,6 +3505,18 @@ pub struct BarterKindMults {
     pub buy: [f32; 6],
     /// Purified water keeps its price (multiplier 1).
     pub water_unscaled: bool,
+}
+
+impl From<nvf_coop::vendor::KindMults> for BarterKindMults {
+    fn from(k: nvf_coop::vendor::KindMults) -> Self {
+        Self { sell: k.sell, buy: k.buy, water_unscaled: k.water_unscaled }
+    }
+}
+
+impl From<BarterKindMults> for nvf_coop::vendor::KindMults {
+    fn from(k: BarterKindMults) -> Self {
+        Self { sell: k.sell, buy: k.buy, water_unscaled: k.water_unscaled }
+    }
 }
 
 impl BarterKindMults {

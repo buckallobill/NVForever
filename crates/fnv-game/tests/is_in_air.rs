@@ -112,7 +112,7 @@ fn is_in_air_is_jumping_and_fast_travel_track_live_motion_state() {
     // Unrelated Motion flags (moving, running, sneaking, turning, swimming) do not trigger IsInAir.
     g.set_motion(
         FormId::PLAYER_REF,
-        Motion { moving: true, running: true, sneaking: true, turning: 2, run_mode: true, swimming: true, in_air: false },
+        Motion { moving: true, running: true, sneaking: true, turning: 2, run_mode: true, swimming: true, in_air: false, immersion: 1.0 },
     );
     assert_eq!(eval(&mut g, "SetFunctionValue (player.IsInAir)"), XVal::Num(0.0));
     assert_eq!(eval(&mut g, "SetFunctionValue (player.IsJumping)"), XVal::Num(0.0));

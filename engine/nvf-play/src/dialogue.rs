@@ -44,7 +44,8 @@
 //!   pick one by its place, Up / Down (W / S, the mouse wheel) move the selection, Enter,
 //!   Space or Activate pick the selected one, a click picks the one under the cursor. A
 //!   choice the actor has answered before is dimmed (`Choice::darkened`); a skill or perk
-//!   line carries its tag, and the frame of one the player falls short of is red. The
+//!   line carries its tag, and the frame of one the player falls short of is red (the Skill
+//!   Check Tags tweak shows less, [`choice_check`]). The
 //!   entries scripts add while the list is built (ITR's AddDialogueTopicEntry) follow the
 //!   choices; chosen, one fires ITR:OnDialogueTopicSelected with its id (#9197).
 //! - **Leaving.** Tab says goodbye: it picks the offered Goodbye choice that does nothing
@@ -126,6 +127,7 @@ use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 use crate::ui_pointer::PointerState;
 use fnv_game::dialogue::{Challenge, Choice};
+use fnv_game::tweaks::SkillTags;
 use fnv_game::trace::{Event, EventKind};
 use fnv_game::{Game, GameData};
 use fnv_sim::FormId;
@@ -364,17 +366,21 @@ fn tag_of(g: &Game, c: &Challenge) -> String {
 }
 
 fn tag_of_data(data: &GameData, c: &Challenge) -> String {
-    if let Some(chance) = c.chance {
-        let name = if data.actor_value_infos.contains_key(&c.form) || data.is_perk(c.form) {
-            challenge_name(data, c.form)
-        } else {
-            // Synthetic load orders without an AVSpeech AVIF record fall back to "Speech"
-            // instead of displaying a raw FormID [design].
-            "Speech".to_string()
-        };
-        return speech_challenge_tag(&name, chance);
+    let name = check_name(data, c);
+    match c.chance {
+        Some(chance) => speech_challenge_tag(&name, chance),
+        None => challenge_tag(&name, c.needed, c.have),
     }
-    challenge_tag(&challenge_name(data, c.form), c.needed, c.have)
+}
+
+/// The skill or perk a check's tag names.
+fn check_name(data: &GameData, c: &Challenge) -> String {
+    if c.chance.is_some() && !data.actor_value_infos.contains_key(&c.form) && !data.is_perk(c.form) {
+        // Synthetic load orders without an AVSpeech AVIF record fall back to "Speech"
+        // instead of displaying a raw FormID [design].
+        return "Speech".to_string();
+    }
+    challenge_name(data, c.form)
 }
 
 /// The name a check's tag shows: an actor value's AVIF FULL ("Speech"), a perk's FULL;
@@ -390,10 +396,17 @@ pub(crate) fn challenge_name(data: &GameData, form: FormId) -> String {
     }
 }
 
-/// A choice's check tag as the menu shows it ("[Speech 50]"), if it has one and the
-/// player's tweak does not leave tags off [design: docs/design/tweaks.md].
-pub(crate) fn choice_tag(g: &Game, ch: &Choice) -> Option<String> {
-    ch.challenge.as_ref().filter(|_| !g.tweaks.no_skill_tags).map(|t| tag_of(g, t))
+/// What the menu shows of a choice's check: its tag ("[Speech 50]"), and whether the player
+/// falls short of it (the red frame). The Skill Check Tags tweak cuts the tag to the skill
+/// ("[Speech]") or leaves it off; with either, no red frame, which would give the result
+/// away [design: docs/design/tweaks.md].
+pub(crate) fn choice_check(g: &Game, ch: &Choice) -> (Option<String>, bool) {
+    let Some(t) = &ch.challenge else { return (None, false) };
+    match g.tweaks.skill_tags {
+        SkillTags::Full => (Some(tag_of(g, t)), matches!((t.needed, t.have), (Some(n), Some(h)) if h < n)),
+        SkillTags::NameOnly => (Some(challenge_tag(&check_name(g.data, t), None, None)), false),
+        SkillTags::Hidden => (None, false),
+    }
 }
 
 /// The rows the menu offers: the conversation's choices, then the entries scripts added
@@ -440,8 +453,7 @@ pub(crate) fn view_named(g: &Game, speaker: String) -> Option<MenuView> {
         .enumerate()
         .map(|(i, ch)| {
             let fallback = g.data.name(ch.topic);
-            let tag = choice_tag(g, ch);
-            let short = ch.challenge.as_ref().is_some_and(|t| matches!((t.needed, t.have), (Some(n), Some(h)) if h < n));
+            let (tag, short) = choice_check(g, ch);
             ChoiceRow { label: row_label(&g.shown_choice_text(ch), &fallback, tag), darkened: ch.darkened, short, votes: Vec::new(), alpha: entry_alpha(i) }
         })
         // Scripts' own entries (ITR's AddDialogueTopicEntry) after the list's choices, as rows
@@ -1600,7 +1612,7 @@ mod tests {
     }
 
     #[test]
-    fn speech_challenge_choice_tag_uses_percentage_and_respects_no_skill_tags() {
+    fn speech_challenge_choice_tag_uses_percentage_and_respects_skill_check_tags() {
         let lo = fnv_esm::LoadOrder::new(&[]).unwrap();
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../schemas");
         let schema = fnv_esm::Schema::load_dir(root.join("fnv")).unwrap();
@@ -1620,8 +1632,8 @@ mod tests {
         assert_eq!(tag_of_data(&data, &fo3_missing_avif), "[Speech 14%]");
         assert_eq!(tag_of_data(&data, &nv_check), "[Speech 35/50]");
 
-        // Full view_named path: percentage tag shown with short = false, hidden under no_skill_tags,
-        // while a New Vegas check under threshold stays short = true.
+        // Full view_named path: percentage tag shown with short = false,
+        // while a New Vegas check under threshold is short = true.
         let world = fnv_sim::World::new(&forms, &refs, fnv_sim::SimConfig::default());
         let mut g = fnv_extender::new_game(&data, world, fnv_game::game::GameConfig::default());
         g.dialogue = Some(fnv_game::dialogue::Conversation {
@@ -1644,10 +1656,28 @@ mod tests {
         assert!(shown.choices[1].label.starts_with("[Speech 35/50]  "), "{}", shown.choices[1].label);
         assert!(shown.choices[1].short);
 
-        g.tweaks.no_skill_tags = true;
+        // Skill only: that it is a check shows, how it will go does not (no numbers, no
+        // red frame).
+        g.tweaks.skill_tags = SkillTags::NameOnly;
+        let named = view_named(&g, "Moriarty".into()).unwrap();
+        for c in &named.choices {
+            assert!(c.label.starts_with("[Speech]  "), "{}", c.label);
+            assert!(!c.short, "{}", c.label);
+        }
+        // A co-op listener gets the choice as the speaker's game shows it.
+        let sent = |g: &Game| {
+            let c = crate::coop_listen::remote_choice(g, &g.dialogue.as_ref().unwrap().choices[1]);
+            (c.tag, c.flags & crate::coop_listen::flag::SHORT != 0)
+        };
+        assert_eq!(sent(&g), ("[Speech]".to_string(), false));
+        g.tweaks.skill_tags = SkillTags::Full;
+        assert_eq!(sent(&g), ("[Speech 35/50]".to_string(), true));
+
+        g.tweaks.skill_tags = SkillTags::Hidden;
         let hidden = view_named(&g, "Moriarty".into()).unwrap();
         assert!(!hidden.choices[0].label.contains("[Speech"));
         assert!(!hidden.choices[1].label.contains("[Speech"));
+        assert!(!hidden.choices[1].short, "the red frame gives no failing check away");
     }
 
     /// #9479: an unbuilt function a dialogue condition asks for is named in the log; a

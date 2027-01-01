@@ -196,6 +196,7 @@ struct ModTextMeasurement {
     string: String,
     font: f64,
     wrap: f64,
+    scale: f64,
     width_write: Option<fnv_ui::TraitWriteSerial>,
     height_write: Option<fnv_ui::TraitWriteSerial>,
     height_dirty: bool,
@@ -474,6 +475,7 @@ impl FontKit<'_> {
             let Some(string) = t.get("string").map(Value::text) else { continue };
             let font = t.get("font").map_or(0.0, Value::num);
             let wrap = t.get("wrapwidth").map_or(0.0, Value::num);
+            let scale = ui.text_zoom_scale(tile);
             // A clipped template row or direct child of a clipped mod container (such as
             // a quick-loot weight line read by its parent's layout) reads its label's
             // height. A wrapped heading under a clipped ancestor (parent_clips == false,
@@ -502,7 +504,7 @@ impl FontKit<'_> {
                 .filter(|serial| ui.trait_write_serial(tile, "width") == Some(*serial));
             let mut height_write = previous.and_then(|m| m.height_write)
                 .filter(|serial| ui.trait_write_serial(tile, "height") == Some(*serial));
-            let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap);
+            let inputs_changed = previous.is_none_or(|m| m.string != string || m.font != font || m.wrap != wrap || m.scale != scale);
             let write_width = t.get("width").is_none() || (width_write.is_some() && inputs_changed);
             let height_dirty = previous.is_some_and(|m| m.height_dirty) || inputs_changed;
             let write_height = measures_height && (t.get("height").is_none() || (height_write.is_some() && height_dirty));
@@ -521,7 +523,8 @@ impl FontKit<'_> {
             } else {
                 self.load(font);
                 let Some(face) = self.face(font).filter(|f| f.image.is_some()) else { continue };
-                measure(&face.font, self.font_number(font), &string, Some(wrap).filter(|w| *w > 0.0))
+                let (w, h) = measure(&face.font, self.font_number(font), &string, Some(wrap / scale).filter(|w| *w > 0.0));
+                (w * scale, h * scale)
             };
             let width_write = if write_width {
                 ui.set_trait(tile, "width", Value::Num(width));
@@ -543,6 +546,7 @@ impl FontKit<'_> {
                 string,
                 font,
                 wrap,
+                scale,
                 width_write,
                 height_write,
                 height_dirty: !write_height && height_write.is_some() && height_dirty,
@@ -1315,7 +1319,9 @@ struct Slot {
     wrapper: Option<Entity>,
     outer: Option<Entity>,
     hud_size: Option<crate::hud_readability::Part>,
+    prompt_tile: bool,
     hud_size_shape: (u64, u64),
+    hud_prompt: bool,
 }
 
 /// A piece by its tile and its count among that tile's pieces, as slots are kept.
@@ -1397,6 +1403,7 @@ pub(crate) struct Drawn {
     /// ITR texture transforms, and scale are all unchanged (compass strip heading updates
     /// separately via `scroll()`) [design].
     hidden_parts: [bool; 6],
+    prompt_hidden: bool,
     hud_cache: Option<HudCacheKey>,
     /// True when the last `paint()` deferred a `texmod::shift_in_place` bake to the next
     /// frame, preventing `hud()` from skipping the retry [design].
@@ -1748,6 +1755,7 @@ fn origins(ui: &Ui, menu: TileId) -> (usize, usize) {
 #[derive(SystemParam)]
 pub(crate) struct View<'w, 's> {
     render_fx: Option<Res<'w, crate::codemod_hooks::CodemodFxHooks>>,
+    consumed: Option<Res<'w, crate::codemod_hooks::ControlConsumeState>>,
     menus: Option<Res<'w, TileMenus>>,
     readability: Option<Res<'w, crate::menu_readability::MenuReadability>>,
     hud: Option<Res<'w, HudView>>,
@@ -2425,6 +2433,16 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     let files = script.rt.as_ref().and_then(|rt| rt.game.ui_files.as_deref());
     let ui = script.rt.as_ref().filter(|rt| rt.game.ui_files.is_some()).map(|rt| &rt.game.ui_tree);
     let menu = ui.and_then(|ui| ui.menu(HUD_MENU).map(|m| (ui, m)));
+    // A menu can freeze the HUD's layout, but prompt requests still change
+    // every draw. Keep its slots so a release can show them while frozen.
+    let hide_prompt = whole && view.consumed.as_deref().is_some_and(|c| c.holds_prompt_off());
+    if drawn.prompt_hidden != hide_prompt {
+        let visibility = if hide_prompt { Visibility::Hidden } else { Visibility::Inherited };
+        for slot in drawn.slots.values().filter(|slot| slot.hud_prompt) {
+            commands.entity(slot.node).insert((visibility, super::vanilla::PromptHeld(hide_prompt)));
+        }
+        drawn.prompt_hidden = hide_prompt;
+    }
     // `screen()` is a menu's now and the HUD is on screen still: its last pieces stay.
     if script.rt.as_ref().is_some_and(|rt| super::hud_held(view.menus.as_deref().copied().unwrap_or_default(), &rt.game)) {
         return;
@@ -2513,11 +2531,35 @@ fn hud(commands: &mut Commands, script: &ScriptState, view: &View, kit: &mut Fon
     }
     if let Some(ui) = ui {
         let shape_key = (ui.instance_id(), ui.shape());
+        let mut prompt_roots = None;
         for ((tile, _), slot) in &mut drawn.slots {
             if slot.hud_size_shape == shape_key {
                 continue;
             }
             slot.hud_size_shape = shape_key;
+            // Classify each slot once per tree shape. Keep injected mod content under Info
+            // or ReticleCenter independent of the native prompt, as Select::Whole does.
+            let (info, reticle) = *prompt_roots.get_or_insert_with(|| {
+                let info = ui.find_tile("HUDMainMenu/Info").or_else(|| ui.find_tile("HUDMainMenu/InfoWrap/Info"));
+                (info, ui.find_tile("HUDMainMenu/ReticleCenter"))
+            });
+            let native = !ui.mod_tile_drawn(*tile, None);
+            // A mod's hold hides Info alone. A replacement also takes ReticleCenter.
+            let is_prompt = native && info.is_some_and(|id| under(ui, *tile, &[id]));
+            let prompt_tile = is_prompt || (native && reticle.is_some_and(|id| under(ui, *tile, &[id])));
+            if hide_prompt && is_prompt != slot.hud_prompt {
+                let visibility = if is_prompt { Visibility::Hidden } else { Visibility::Inherited };
+                commands.entity(slot.node).insert((visibility, super::vanilla::PromptHeld(is_prompt)));
+            }
+            slot.hud_prompt = is_prompt;
+            if slot.prompt_tile != prompt_tile {
+                slot.prompt_tile = prompt_tile;
+                if prompt_tile {
+                    commands.entity(slot.node).insert(super::vanilla::PromptPart::Tile);
+                } else {
+                    commands.entity(slot.node).remove::<super::vanilla::PromptPart>().insert(Visibility::Inherited);
+                }
+            }
             let wanted = crate::hud_readability::tile_part(&ui.path_of(*tile));
             if wanted != slot.hud_size {
                 if let Some(part) = wanted {
@@ -2870,7 +2912,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                         commands.entity(root).with_children(|r| {
                             let mut nodes = (None, None);
                             let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill_vector(s, piece, &v, &mut kit.images)).id();
-                            slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
+                            slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, prompt_tile: false, hud_size_shape: (0, 0), hud_prompt: false });
                         });
                         drawn.slots.extend(slot.map(|s| (key, s)));
                     }
@@ -2889,7 +2931,7 @@ pub(crate) fn paint(commands: &mut Commands, drawn: &mut Drawn, mut pieces: Vec<
                     commands.entity(root).with_children(|r| {
                         let mut nodes = (None, None);
                         let node = r.spawn((full, ZIndex(i as i32), Pickable::IGNORE)).with_children(|s| nodes = fill(s, piece, &ctx, picture, baked, strip, model)).id();
-                        slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, hud_size_shape: (0, 0) });
+                        slot = Some(Slot { node, order: i, wrapper: nodes.0, outer: nodes.1, hud_size: None, prompt_tile: false, hud_size_shape: (0, 0), hud_prompt: false });
                     });
                     drawn.slots.extend(slot.map(|s| (key, s)));
                 }
@@ -3520,6 +3562,127 @@ mod tests {
 
     fn names(ui: &Ui, drawn: &[Piece]) -> Vec<String> {
         drawn.iter().map(|p| ui.path_of(p.tile)).collect()
+    }
+
+    #[test]
+    fn prompt_visibility_changes_even_when_a_menu_holds_the_tile_hud() {
+        use crate::codemod_hooks::ControlConsumeState;
+
+        let mut app = tutorial_drawing(false);
+        let menus = TileMenus::parse("HUDMainMenu,QuantityMenu").0;
+        // The later pass over the prompt's parts must leave the held slot hidden.
+        app.insert_resource(menus)
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<crate::reticle::ShownModPrompt>()
+            .add_systems(PostUpdate, super::super::vanilla::hide_hand_built);
+        with_game(&mut app, |game| {
+            let src = MemSource::default().with("hud.xml", r#"<menu name="HUDMainMenu"><visible>1</visible>
+                <rect name="InfoWrap"><rect name="Info">
+                <hotrect name="Label"><red>255</red><alpha>255</alpha><width>12</width><height>8</height></hotrect>
+                </rect></rect></menu>"#);
+            game.ui_tree.load_menu(&src, "hud.xml").unwrap();
+            game.ui_tree.update();
+        });
+        app.update();
+        let world = app.world_mut();
+        let slot = world.query_filtered::<&ChildOf, With<Ink>>().single(world).unwrap().parent();
+        assert_eq!(world.get::<Visibility>(slot), Some(&Visibility::Inherited));
+
+        // An injected child has its own slot and must stay visible.
+        with_game(&mut app, |game| {
+            assert!(game.ui_tree.inject_text(&MemSource::default(), "HUDMainMenu/InfoWrap/Info",
+                r#"<hotrect name="Mod"><red>1</red><alpha>255</alpha><width>4</width><height>4</height></hotrect>"#));
+            game.ui_tree.update();
+        });
+        app.update();
+        let world = app.world_mut();
+        let extra = world.query_filtered::<&ChildOf, With<Ink>>().iter(world)
+            .map(ChildOf::parent).find(|&node| node != slot).unwrap();
+
+        for frozen in [true, false] {
+            with_game(&mut app, |game| {
+                game.ui_prompt = frozen.then_some(fnv_game::game::menus::QUANTITY);
+                super::super::write_view(game, menus, (1280.0, 720.0), false, 1.0, 0.7);
+                super::super::hud_follows(game);
+                assert_eq!(super::super::hud_held(menus, game), frozen);
+            });
+            for hidden in [true, false] {
+                let mut controls = app.world_mut().resource_mut::<ControlConsumeState>();
+                controls.clear_frame();
+                if hidden {
+                    assert!(controls.consume_control("sample", "prompt"));
+                }
+                app.update();
+                let expected = if hidden { Visibility::Hidden } else { Visibility::Inherited };
+                assert_eq!(app.world().get::<Visibility>(slot), Some(&expected));
+                assert_eq!(app.world().get::<Visibility>(extra), Some(&Visibility::Inherited));
+            }
+        }
+    }
+
+    #[test]
+    fn tile_hud_yields_only_native_prompt_slots_even_while_held() {
+        use super::super::vanilla::{hide_hand_built, PromptPart};
+        use crate::reticle::ShownModPrompt;
+        let mut app = tutorial_drawing(false);
+        let menus = TileMenus { hud: true, quantity: true, ..default() };
+        app.insert_resource(menus)
+            .init_resource::<ShownModPrompt>()
+            .add_systems(PostUpdate, hide_hand_built);
+        let prompt = app.world_mut().spawn((PromptPart::Texts, Visibility::Inherited)).id();
+        let filled = app.world_mut().spawn((PromptPart::Filled, Visibility::Inherited)).id();
+        let src = MemSource::default().with("hud.xml", r#"<menu name="HUDMainMenu"><visible>1</visible>
+            <rect name="InfoWrap"><rect name="Info"><text name="Name"><string>World</string></text></rect></rect>
+            <rect name="ReticleCenter"><text name="Aim"><string>Aim</string></text></rect>
+            <text name="Other"><string>Other</string></text></menu>"#);
+        with_game(&mut app, |game| {
+            game.ui_tree.load_menu(&src, "hud.xml").unwrap();
+            assert!(game.ui_tree.inject_text(&src, "HUDMainMenu/InfoWrap/Info",
+                r#"<text name="Mod"><string>Mod</string></text>"#));
+            game.ui_tree.update();
+        });
+        for (active, held) in [(false, false), (true, false), (false, false), (true, true), (false, true)] {
+            if held {
+                with_game(&mut app, |game| {
+                    game.ui_prompt = Some(fnv_game::game::menus::QUANTITY);
+                    super::super::write_view(game, menus, (1280.0, 720.0), false, 1.0, 0.7);
+                    assert!(super::super::hud_held(menus, game));
+                });
+            }
+            app.world_mut().resource_mut::<ShownModPrompt>().0 = active;
+            // The reticle sets the cross each frame. The text container has no such writer.
+            app.world_mut().entity_mut(filled).insert(Visibility::Inherited);
+            app.update();
+            let world = app.world_mut();
+            let hand = if active { Visibility::Inherited } else { Visibility::Hidden };
+            assert_eq!(*world.get::<Visibility>(prompt).unwrap(), hand);
+            assert_eq!(*world.get::<Visibility>(filled).unwrap(), hand);
+            let mut tiles = world.query_filtered::<&Children, With<HudTiles>>();
+            let children = tiles.single(world).unwrap();
+            assert_eq!(children.len(), 4);
+            let mut native = 0;
+            for &child in children {
+                let covered = matches!(world.get::<PromptPart>(child), Some(PromptPart::Tile));
+                native += usize::from(covered);
+                let want = if active && covered { Visibility::Hidden } else { Visibility::Inherited };
+                assert_eq!(*world.get::<Visibility>(child).unwrap(), want);
+            }
+            assert_eq!(native, 2);
+        }
+        // A movement lock can suppress the filled cross independently of the text.
+        app.world_mut().resource_mut::<ShownModPrompt>().0 = true;
+        app.world_mut().entity_mut(filled).insert(Visibility::Hidden);
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(filled).unwrap(), Visibility::Hidden);
+        with_game(&mut app, |game| {
+            game.ui_tree.set_float("HUDMainMenu/visible", 0.0);
+            game.ui_tree.update();
+        });
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(prompt).unwrap(), Visibility::Hidden);
+        app.world_mut().resource_mut::<TileMenus>().hud = false;
+        app.update();
+        assert_eq!(*app.world().get::<Visibility>(prompt).unwrap(), Visibility::Inherited);
     }
 
     #[test]

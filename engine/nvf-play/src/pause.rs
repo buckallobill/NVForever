@@ -2543,6 +2543,21 @@ impl Plugin for PausePlugin {
                 slider: None,
             },
         );
+        app.init_resource::<mods_native::NativeMcmSetting>();
+        add_setting(
+            app,
+            Setting {
+                key: mods_native::SETTING_KEY,
+                group: GROUP_MENUS,
+                label: "Native MCM",
+                note: "On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.",
+                switches: "",
+                get: |w| w.resource::<mods_native::NativeMcmSetting>().0,
+                set: |w, on| w.resource_mut::<mods_native::NativeMcmSetting>().0 = on,
+                slider: None,
+            },
+        );
+        crate::settings::set_applies_at_start(app, mods_native::SETTING_KEY);
     }
 }
 
@@ -2860,19 +2875,22 @@ fn spawn_page(commands: &mut Commands, d: &Drawn, look: &PauseLook, settings: &[
 }
 
 /// Colour `c` of the amber pause screen in the HUD's colour (#7674): the screen's picture is
-/// amber, so each channel is scaled, in linear light, by the HUD colour's over amber's (at
-/// most [`SCREEN_TINT_MAX`]); amber, the default, leaves it as it is.
+/// amber over grey ([`SCREEN_AMBER`]), so each channel is scaled, in linear light, by that mix
+/// with the HUD's colour over the mix with amber; amber, the default, leaves it as it is
+/// [design]. Taken as pure amber, which has next to no blue, a pale HUD colour turned the
+/// picture purple.
 fn screen_tint(c: Color) -> Color {
     let hud = crate::interface::hud_rgb();
     let amber = crate::interface::AMBER_RGB;
     let (h, a) = (Color::srgb_u8(hud[0], hud[1], hud[2]).to_linear(), Color::srgb_u8(amber[0], amber[1], amber[2]).to_linear());
-    let k = |h: f32, a: f32| if a > 0.0 { (h / a).min(SCREEN_TINT_MAX) } else { 1.0 };
+    let k = |h: f32, a: f32| (1.0 - SCREEN_AMBER + SCREEN_AMBER * h) / (1.0 - SCREEN_AMBER + SCREEN_AMBER * a);
     let c = c.to_linear();
     Color::LinearRgba(LinearRgba::new(c.red * k(h.red, a.red), c.green * k(h.green, a.green), c.blue * k(h.blue, a.blue), c.alpha))
 }
 
-/// How far [`screen_tint`] brightens a channel the amber picture holds little of.
-const SCREEN_TINT_MAX: f32 = 8.0;
+/// How much of the pause screen's picture is the interface's amber, the rest grey [observed:
+/// the mean colour of [`SCREEN`] in linear light, docs/design/settings-page.md §5].
+const SCREEN_AMBER: f32 = 0.72;
 
 /// The settings list's place on page `d` and its columns (#7674).
 fn list_box(d: &Drawn, f: &Faces) -> (ListBox, usize) {
@@ -4225,6 +4243,8 @@ type PauseOpenBlocks<'w> = (
     Option<Res<'w, crate::camera_hooks::PhotoModeState>>,
     Option<Res<'w, crate::live_tool::LiveTool>>,
     Option<Res<'w, crate::codemod_hooks::CodemodModalHooks>>,
+    Option<ResMut<'w, crate::codemod_hooks::ControlConsumeState>>,
+    Option<Res<'w, Time<Real>>>,
 );
 
 /// The play state and the menu a pause menu opens over ([`OverMenu`]).
@@ -4243,7 +4263,7 @@ fn open(
     wheel: Option<Res<crate::weapon_wheel::WeaponWheel>>,
     (script, mut seen, mut request): (Option<Res<crate::script::ScriptState>>, Local<u64>, ResMut<PageRequest>),
     form: Option<Res<FormOver>>,
-    (photo, live_tool, modals): PauseOpenBlocks<'_>,
+    (photo, live_tool, modals, consumed, real): PauseOpenBlocks<'_>,
     (state, under, over): PauseOpenUnder<'_>,
 ) {
     let keys = keys.snapshot();
@@ -4282,6 +4302,18 @@ fn open(
         || modals.is_some_and(|b| b.any_open()))
         && !by_aid
         && by_script.is_none()
+    {
+        return;
+    }
+    // Only count a press the game would take, outside its own menus.
+    if !by_aid
+        && by_script.is_none()
+        && state
+            .as_ref()
+            .is_some_and(|s| *s.get() == PlayState::Playing)
+        && under.over(false) == OverMenu::No
+        && consumed
+            .is_some_and(|mut c| c.takes_pause_press(real.map_or(0.0, |t| t.elapsed_secs_f64())))
     {
         return;
     }
@@ -8097,6 +8129,21 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_menu_can_take_two_escapes_but_the_third_opens_pause() {
+        let mut app = pause_open_app();
+        let mut held = crate::codemod_hooks::ControlConsumeState::default();
+        held.consume_control("menu", "pause");
+        held.clear_frame();
+        app.insert_resource(held);
+        app.insert_resource(State::new(PlayState::Playing));
+        for expected in [false, false, true] {
+            esc(&mut app);
+            app.update();
+            assert_eq!(app.world().resource::<Paused>().0, expected);
+        }
+    }
+
+    #[test]
     fn esc_dismissing_a_form_does_not_pause_the_game() {
         let mut app = pause_open_app();
         app.insert_resource(FormOver(true));
@@ -8477,9 +8524,16 @@ mod tests {
             let c = screen_tint(Color::WHITE).to_linear();
             assert!(close(c.red, 1.0) && close(c.green, 1.0) && close(c.blue, 1.0), "{c:?}");
         }
-        let _c = crate::interface::colours_at([26, 255, 128], crate::interface::AMBER_RGB);
-        let c = screen_tint(Color::WHITE).to_linear();
-        assert!(c.red < 0.05 && c.green > 1.0 && c.blue > 1.0 && c.blue <= SCREEN_TINT_MAX, "{c:?}");
+        {
+            let _c = crate::interface::colours_at([26, 255, 128], crate::interface::AMBER_RGB);
+            let c = screen_tint(Color::WHITE).to_linear();
+            assert!(c.red < 0.4 && c.green > 1.0 && c.blue > 1.0, "{c:?}");
+        }
+        // A pale orange: a brown of the picture's stays one, its blue the least, and does
+        // not turn purple.
+        let _c = crate::interface::colours_at([255, 200, 140], crate::interface::AMBER_RGB);
+        let c = screen_tint(Color::linear_rgb(0.2, 0.12, 0.06)).to_linear();
+        assert!(c.red > c.green && c.green > c.blue * 1.3, "{c:?}");
     }
 
     #[test]
