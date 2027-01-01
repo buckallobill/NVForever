@@ -62,8 +62,9 @@ pub(crate) fn path_key(path: &str) -> String {
 }
 
 /// The KF files a path under meshes names: itself when it is a file, the `.kf` files
-/// directly in it when it is a folder [documented: SetActorAnimationPath, "Path may also
-/// be a folder containing KF files"], none otherwise. Each path is looked up once for as
+/// directly in it, loose or in an archive, when it is a folder [documented:
+/// SetActorAnimationPath, "Path may also be a folder containing KF files"; hypothesis: an
+/// archive's too], none otherwise. Each path is looked up once for as
 /// long as the files stay as they are (`mod_files::files_revision`): the overrides in force
 /// are asked for every frame, and a folder named by a script was listed each time.
 pub fn kf_files(path: &str) -> Vec<String> {
@@ -94,7 +95,7 @@ fn find_kf_files(path: &str) -> Vec<String> {
     if file_exists(&path) {
         return vec![path];
     }
-    let mut files: Vec<String> = fnv_game::mod_files::files_in(&format!("meshes\\{path}"))
+    let mut files: Vec<String> = fnv_game::mod_files::files_in_with_archives(&format!("meshes\\{path}"), &["kf"])
         .into_iter()
         .filter(|f| f.to_ascii_lowercase().ends_with(".kf"))
         .map(|f| format!("{path}\\{}", f.rsplit('\\').next().unwrap_or(&f)))

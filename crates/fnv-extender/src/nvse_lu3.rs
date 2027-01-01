@@ -200,8 +200,8 @@ pub(crate) fn call(g: &mut Game, ctx: &RunCtx, name: &str, subject: Option<FormI
             zero
         }
         // The loading screen's texture (LSCR ICON) [documented: SetLoadScreenTexture,
-        // under textures]. The loading screens drawn read the record [not built: engine
-        // follow-up].
+        // under textures]. nvf-play's loading screen reads it as it comes up
+        // (ext-lutana.md §10).
         "setloadscreentexture" => {
             if let Some(s) = form(args, 0).filter(|&s| of_sig(g, s, &[b"LSCR"])) {
                 g.field_overrides.insert((s, "ICON/".into()), XVal::Str(text(args, 1)));

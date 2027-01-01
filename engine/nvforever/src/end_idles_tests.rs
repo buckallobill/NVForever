@@ -11,6 +11,7 @@ use crate::ragdoll::{Corpse, Ragdolls};
 use bevy::prelude::*;
 use fnv_actor::locomotion::{ClipInfo, Move};
 use fnv_esm::raw::{write_subrecords, Subrecord};
+use fnv_game::idles::IdleSource;
 use fnv_game::package::flags;
 use fnv_game::Game;
 use fnv_sim::FormId;
@@ -443,6 +444,29 @@ fn disabled_he_is_let_go_early_in_the_clip_too() {
     assert!(s.plays().is_some());
     s.game().world.set_enabled(FormId(DAD), false).unwrap();
     s.gets_up("Disable");
+}
+
+/// #10995: limp in a code mod's rig he plays no idle and starts none, until it lets him up;
+/// one a script asks for is played.
+#[test]
+fn limp_in_a_rig_he_starts_no_idle() {
+    let mut s = Scene::lying();
+    s.app.world_mut().resource_mut::<IdleHolds>().limp.insert(DAD);
+    s.run(0.5, false);
+    assert_eq!(s.plays(), None, "what he played stops");
+    s.game().ask_idle(FormId(DAD), FormId(DANCE), IdleSource::Listener);
+    s.run(0.5, false);
+    assert_eq!(s.plays(), None, "and none starts");
+    s.game().ask_idle(FormId(DAD), FormId(DANCE), IdleSource::Script);
+    s.run(0.5, false);
+    assert_eq!(s.plays().map(|p| p.0), Some(DANCE), "but a script's");
+    let mut s = Scene::lying();
+    s.app.world_mut().resource_mut::<IdleHolds>().limp.insert(DAD);
+    s.run(0.5, false);
+    s.app.world_mut().resource_mut::<IdleHolds>().limp.clear();
+    s.game().ask_idle(FormId(DAD), FormId(DANCE), IdleSource::Listener);
+    s.run(0.5, false);
+    assert_eq!(s.plays().map(|p| p.0), Some(DANCE), "up again");
 }
 
 fn hit(form_id: u32, died: bool) -> ActorHit {

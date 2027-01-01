@@ -1,0 +1,16 @@
+[[scenario]]
+name = "npc-key-unlocks-door"
+source = "#11173 (player report: a locked door to Gomorrah's restricted area stood open and still showed the red Locked prompt), docs/spec-notes/doors.md §3.1: in the original (jobs p393, p396 and p397) an NPC with the key who opens a locked in-place door takes its lock off for good"
+note = "Gomorrah's upper floor: Boone gets the key (0x0011BC7F) of the inner door 0x0010DAFA and follows the player through it. The door stands open and unlocked behind him"
+areas = ["ai", "doors"]
+paths = ["crates/fnv-ai/src/carry.rs", "crates/fnv-sim/src/world.rs", "engine/nvf-play/src/activate.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_CONSOLE = "4:0010DAFA.lock 50;0010DAFA.getlocked;00096BCE.moveto player 0 -420 0;00096BCE.additem 0011BC7F 1;00096BCE.addscriptpackage 000B1609;4.5:close;24:0010DAFA.getlocked;0010DAFA.getopenstate;24.5:close" }
+args = ["--cell", "Gomorrah01", "--play", "--pos=5632,1100,6405", "--hour", "12", "--no-voice", "--no-messages", "--npc-packages", "all,CraigBooneREF"]
+run_seconds = 30
+order = [[
+  { re = 'console: GetLocked on vGOMZoaraUpstairsDoor >> 1', label = "locked before he comes" },
+  { re = 'CraigBooneREF: opens door 0010DAFA', label = "he opens it with the key he carries" },
+  { re = 'console: GetLocked on vGOMZoaraUpstairsDoor >> 0', label = "the door is unlocked behind him" },
+  { re = 'console: GetOpenState on vGOMZoaraUpstairsDoor >> 1', label = "and stands open" },
+]]
+forbid = [{ text = "panicked", label = "a panic" }]

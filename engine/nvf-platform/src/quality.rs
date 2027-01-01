@@ -267,7 +267,7 @@ const fn effect(enhanced: [Cap; 5]) -> Entry {
 ///
 /// A row whose cost was measured cites it beside its line; the others say "unmeasured". The
 /// costs are each row against a fresh install's value, the rest of the picture unchanged.
-pub const TABLE: [(&str, Entry); 56] = [
+pub const TABLE: [(&str, Entry); 57] = [
     // Shadows.
     ("sun-shadows", Entry::Files),
     ("shadow-filter", Entry::Files),
@@ -296,6 +296,8 @@ pub const TABLE: [(&str, Entry); 56] = [
     // How high the archetype clouds stand (greyed unless Volumetric clouds and Physical lighting
     // draw them): no cost of its own beyond the moved plane, unmeasured; no tier changes it.
     ("cloud-height", Entry::AtMost(FREE)),
+    // High by default, the game's picture; the gain of the others is unmeasured (#9463).
+    ("near-dust", Entry::AtMost(FREE)),
     // On in Enhanced, unmeasured: kept.
     ("light-shafts", effect(FREE)),
     // Off in both looks; heat haze, desert haze and aerial perspective together +3.5 ms

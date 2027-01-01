@@ -99,7 +99,7 @@ fn assert_subtitle(model: &MenuModel, container: u32, expected: Option<&str>) {
         r#"<menu name="ContainerMenu"><rect name="NOGLOW_BRANCH"><text name="CM_Subtitle"/></rect></menu>"#);
     let mut ui = fnv_ui::Ui::new();
     ui.load_menu(&layout, "container.xml").unwrap();
-    let snapshot = crate::tiles::container_menu::Snapshot::of(model, None, note(model), String::new());
+    let snapshot = crate::tiles::container_menu::Snapshot::of(model, None, note(model), Default::default());
     crate::tiles::container_menu::write(&mut ui, &snapshot, &mut Default::default());
     let tile = ui.find_tile(SUBTITLE).unwrap();
     assert_eq!(ui.tile(tile).get("string").map(fnv_ui::Value::text).as_deref(), Some(expected.unwrap_or(" ")));

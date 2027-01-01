@@ -1708,9 +1708,10 @@ impl Game<'_> {
     /// ([`Game::coop_perk_trigger`]), and one that only sets the world up, a random
     /// encounter's among them, for all ([`Game::coop_shared_trigger`]) unless its volume is
     /// its model's (`from_model`: a trap, which that player's own game springs). Every other
-    /// trigger waits for the host's own player.
+    /// trigger waits for the host's own player, but the fighter's in an arena
+    /// ([`Game::bout_admits`]).
     pub fn trigger_admits(&self, t: FormId, actor: FormId, from_model: bool) -> bool {
-        !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && self.coop_shared_trigger(t))
+        !self.is_coop_actor(actor) || self.coop_perk_trigger(t) || (!from_model && (self.coop_shared_trigger(t) || self.bout_admits(t, actor)))
     }
 
     /// Whether a player other than `player` is among the (trigger, actor) pairs `inside`

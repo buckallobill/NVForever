@@ -1,7 +1,8 @@
 //! What a story quest puts in a co-op guest's hands (`fnv_game::coop_quest_tools`) and the
 //! panels and terminals that move a quest (`fnv_game::coop_party_menu`), #10012. A synthetic
 //! plugin compiled from source at build time, with made-up names and numbers: a quest that
-//! supplies a weapon's charges, the weapon, the procedure it starts, a panel and a terminal.
+//! supplies a weapon's charges, the weapon, the procedure it starts, a panel and a terminal,
+//! and quests that make an item work while the player has it.
 //! No game data.
 
 use crate::common;
@@ -14,6 +15,7 @@ use fnv_game::coop::HostStory;
 use fnv_game::coop_party::{Refusal, Request};
 use fnv_game::coop_party_menu::{MenuReply, MenuThen};
 use fnv_game::game::{ActMode, Game, GameConfig, InstKey};
+use fnv_game::trace::EventKind;
 use fnv_game::{terminal, GameData};
 use fnv_script::compile::{compile, Env, FormInfo};
 use fnv_script::unit::{RefSlot, VarType};
@@ -44,6 +46,25 @@ const S_GUN: u32 = 0xA02;
 const S_MARK: u32 = 0xA03;
 const S_PANEL: u32 = 0xA04;
 const S_LEVER: u32 = 0xA05;
+/// Two items with a quest each that makes them work, and two quests that count the same item
+/// and are part of the story.
+const FLASK: u32 = 0x91A;
+const BAND: u32 = 0x91B;
+const DRINK: u32 = 0x91C;
+const EASE: u32 = 0x91D;
+const WET: u32 = 0x91E;
+const EASING: u32 = 0x91F;
+const SIP: u32 = 0x920;
+const FLASK_QUEST: u32 = 0x902;
+const BAND_QUEST: u32 = 0x903;
+const TALLY_QUEST: u32 = 0x904;
+const STAGE_QUEST: u32 = 0x905;
+const S_FLASK: u32 = 0xA06;
+const S_BAND: u32 = 0xA07;
+const S_TALLY: u32 = 0xA08;
+const S_STAGE: u32 = 0xA09;
+/// The flask quest's delay in frames of [`game`] (2 s).
+const FLASK_FRAMES: usize = 4;
 
 const FORMS: &[(&str, u32, &[u8; 4])] = &[
     ("player", 0x14, b"REFR"),
@@ -54,6 +75,12 @@ const FORMS: &[(&str, u32, &[u8; 4])] = &[
     ("TMark", MARK, b"ACTI"),
     ("TBlast", BLAST, b"EXPL"),
     ("TNope", NOPE, b"MESG"),
+    ("TFlask", FLASK, b"MISC"),
+    ("TBand", BAND, b"MISC"),
+    ("TDrink", DRINK, b"SPEL"),
+    ("TEase", EASE, b"SPEL"),
+    ("TEasing", EASING, b"MGEF"),
+    ("TSip", SIP, b"MESG"),
 ];
 const QUEST_VARS: &[&str] = &["Ready", "Setting", "LastDay"];
 
@@ -68,6 +95,14 @@ const MARK_SRC: &str = "scn TMarkScript\nshort bDone\nbegin OnLoad\nif bDone == 
 const PANEL_SRC: &str = "scn TPanelScript\nbegin OnActivate\nif GetObjectiveDisplayed TQ 7\nset TQ.Ready to 1\nSetObjectiveCompleted TQ 7 1\nelse\nShowMessage TNope\nendif\nend\n";
 /// It moves the quest, but uses itself too: the user's own game's.
 const LEVER_SRC: &str = "scn TLeverScript\nbegin OnActivate\nset TQ.Ready to 1\nActivate\nend\n";
+/// Works as long as it is held.
+const FLASK_SRC: &str = "scn TFlaskScript\nbegin GameMode\nif player.GetItemCount TFlask >= 1\nplayer.CastImmediateOnSelf TDrink\nShowMessage TSip\nendif\nend\n";
+/// Used up, one at a time.
+const BAND_SRC: &str = "scn TBandScript\nbegin GameMode\nif player.HasMagicEffect TEasing == 0\nif player.GetItemCount TBand >= 1\nplayer.CastImmediateOnSelf TEase\nplayer.RemoveItem TBand 1\nendif\nendif\nend\n";
+/// Keeps a variable.
+const TALLY_SRC: &str = "scn TTallyScript\nshort Tally\nbegin GameMode\nif player.GetItemCount TFlask >= 1\nset Tally to Tally + 1\nplayer.CastImmediateOnSelf TEase\nendif\nend\n";
+/// Moves a quest.
+const STAGE_SRC: &str = "scn TStageScript\nbegin GameMode\nif player.GetItemCount TFlask >= 1\nSetStage TQ 10\nplayer.CastImmediateOnSelf TEase\nendif\nend\n";
 const PICK_SRC: &str = "set TQ.Setting to 3\nSetObjectiveDisplayed TQ 7 1\nForceTerminalBack\n";
 
 struct Names;
@@ -119,6 +154,15 @@ fn placed(fid: u32, name: &str, base: u32) -> Vec<u8> {
 
 fn plugin_bytes(table: &FunctionTable) -> Vec<u8> {
     let quest = |fid, name, script, on: u8| named(b"QUST", fid, name, vec![scri(script), sub(b"DATA", [vec![on, 0, 0, 0], 0.5f32.to_le_bytes().to_vec()].concat()), sub(b"QOBJ", 7i32.to_le_bytes().to_vec()), sub(b"NNAM", z("Work the panel."))]);
+    let item_quest = |fid, name, script, delay: f32| named(b"QUST", fid, name, vec![scri(script), sub(b"DATA", [vec![1, 0, 0, 0], delay.to_le_bytes().to_vec()].concat())]);
+    // A Script effect without a script, and a spell with it that lasts ten minutes.
+    let effect = |fid, name| {
+        let mut data = vec![0; 72];
+        data[64..68].copy_from_slice(&(fnv_game::data::ARCHETYPE_SCRIPT as u32).to_le_bytes());
+        named(b"MGEF", fid, name, vec![sub(b"DATA", data)])
+    };
+    let spell = |fid, name, effect| named(b"SPEL", fid, name, vec![sub(b"SPIT", u32s(&[0; 4])), sub(b"EFID", u32s(&[effect])), sub(b"EFIT", u32s(&[0, 0, 600, 0, u32::MAX]))]);
+    let misc = |fid, name| named(b"MISC", fid, name, vec![sub(b"DATA", vec![0; 8])]);
     // GetQuestVariable (79) TQ.Setting == 0: listed until it is set.
     let unset = [&[0u8; 4][..], &0f32.to_le_bytes(), &79u32.to_le_bytes(), &QUEST.to_le_bytes(), &2u32.to_le_bytes(), &[0; 8]].concat();
     let term = [
@@ -140,7 +184,13 @@ fn plugin_bytes(table: &FunctionTable) -> Vec<u8> {
     let cells = [named(b"CELL", CELL, "TCell", vec![]), group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &refs))].concat();
     [
         tes4(),
-        top(b"MESG", &named(b"MESG", NOPE, "TNope", vec![sub(b"DESC", z("Not yet.")), sub(b"DNAM", u32s(&[0]))])),
+        top(
+            b"MESG",
+            &[named(b"MESG", NOPE, "TNope", vec![sub(b"DESC", z("Not yet.")), sub(b"DNAM", u32s(&[0]))]), named(b"MESG", SIP, "TSip", vec![sub(b"DESC", z("Gulp.")), sub(b"DNAM", u32s(&[0]))])].concat(),
+        ),
+        top(b"MGEF", &[effect(WET, "TWet"), effect(EASING, "TEasing")].concat()),
+        top(b"SPEL", &[spell(DRINK, "TDrink", WET), spell(EASE, "TEase", EASING)].concat()),
+        top(b"MISC", &[misc(FLASK, "TFlask"), misc(BAND, "TBand")].concat()),
         top(b"EXPL", &[named(b"EXPL", BLAST, "TBlast", vec![]), named(b"EXPL", OTHER_BLAST, "TOtherBlast", vec![])].concat()),
         top(b"AMMO", &named(b"AMMO", CHARGE, "TCharge", vec![])),
         top(b"WEAP", &named(b"WEAP", GUN, "TGun", vec![scri(S_GUN)])),
@@ -148,10 +198,33 @@ fn plugin_bytes(table: &FunctionTable) -> Vec<u8> {
         top(b"NPC_", &named(b"NPC_", 0x7, "Player", vec![])),
         top(
             b"SCPT",
-            &[scpt(table, S_QUEST, 1, QUEST_SRC), scpt(table, S_PROC, 1, PROC_SRC), scpt(table, S_GUN, 0, GUN_SRC), scpt(table, S_MARK, 0, MARK_SRC), scpt(table, S_PANEL, 0, PANEL_SRC), scpt(table, S_LEVER, 0, LEVER_SRC)].concat(),
+            &[
+                scpt(table, S_QUEST, 1, QUEST_SRC),
+                scpt(table, S_PROC, 1, PROC_SRC),
+                scpt(table, S_GUN, 0, GUN_SRC),
+                scpt(table, S_MARK, 0, MARK_SRC),
+                scpt(table, S_PANEL, 0, PANEL_SRC),
+                scpt(table, S_LEVER, 0, LEVER_SRC),
+                scpt(table, S_FLASK, 1, FLASK_SRC),
+                scpt(table, S_BAND, 1, BAND_SRC),
+                scpt(table, S_TALLY, 1, TALLY_SRC),
+                scpt(table, S_STAGE, 1, STAGE_SRC),
+            ]
+            .concat(),
         ),
         top(b"TERM", &term),
-        top(b"QUST", &[quest(QUEST, "TQ", S_QUEST, 1), quest(PROC, "TProc", S_PROC, 0)].concat()),
+        top(
+            b"QUST",
+            &[
+                quest(QUEST, "TQ", S_QUEST, 1),
+                quest(PROC, "TProc", S_PROC, 0),
+                item_quest(FLASK_QUEST, "TFlaskQuest", S_FLASK, 2.0),
+                item_quest(BAND_QUEST, "TBandQuest", S_BAND, 0.5),
+                item_quest(TALLY_QUEST, "TTallyQuest", S_TALLY, 0.5),
+                item_quest(STAGE_QUEST, "TStageQuest", S_STAGE, 0.5),
+            ]
+            .concat(),
+        ),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &cells))),
     ]
     .concat()
@@ -226,6 +299,16 @@ fn ticks(g: &mut Game, n: usize) {
     (0..n).for_each(|_| g.tick());
 }
 
+/// How often the flask's message was shown.
+fn sips(g: &Game) -> usize {
+    g.events.iter().filter(|e| matches!(e.kind, EventKind::MessageShown { message: FormId(SIP), .. })).count()
+}
+
+/// Whether an effect of spell `spell` is on the player.
+fn has_effect_of(g: &Game, spell: u32) -> bool {
+    g.effects.iter().any(|e| e.target == FormId::PLAYER_REF && e.source == FormId(spell))
+}
+
 /// The host's story with the weapon set up.
 fn set_up(f: &Fixture) -> HostStory {
     let mut h = host(f);
@@ -242,6 +325,53 @@ fn the_patterns_are_found_in_the_scripts() {
     assert_eq!(t.scripts.iter().copied().collect::<Vec<_>>(), [FormId(S_PROC), FormId(S_GUN), FormId(S_MARK)]);
     assert_eq!(t.blasts.iter().copied().collect::<Vec<_>>(), [FormId(BLAST)]);
     assert_eq!(t.supplies.iter().map(|s| (s.quest, s.items.iter().copied().collect::<Vec<_>>())).collect::<Vec<_>>(), [(Q, vec![FormId(CHARGE)])]);
+    // Not the one that keeps a variable, nor the one that moves a quest.
+    assert_eq!(t.item_quests.iter().copied().collect::<Vec<_>>(), [FormId(FLASK_QUEST), FormId(BAND_QUEST)]);
+}
+
+#[test]
+fn an_item_a_quest_makes_work_does_so_for_the_guest_who_holds_it() {
+    let f = fixture();
+    let mut h = host(&f);
+    give(&mut h, FLASK, 1);
+    let mut g = guest(&f, h.story_view());
+    ticks(&mut g, 3 * FLASK_FRAMES);
+    assert_eq!(sips(&g), 0, "the host holds one, this player none");
+    give(&mut g, FLASK, 1);
+    ticks(&mut g, 3 * FLASK_FRAMES);
+    assert_eq!(sips(&g), 3, "once per delay of its quest");
+    assert!(has_effect_of(&g, DRINK));
+    assert_eq!(count(&mut g, FLASK), 1);
+    // The quests that are part of the story stay the host's.
+    assert!(!has_effect_of(&g, EASE));
+    assert_eq!(g.var(InstKey::Quest { quest: FormId(TALLY_QUEST) }, 1).num(), 0.0);
+    assert!(g.quest_state(Q).stages_done.is_empty());
+}
+
+#[test]
+fn a_held_item_works_once_per_hour_the_guest_waits() {
+    let f = fixture();
+    let mut g = guest(&f, host(&f).story_view());
+    g.begin_rest(false, 2);
+    g.run_quests_for_waited_hour(120.0);
+    assert_eq!(sips(&g), 0, "it has none");
+    give(&mut g, FLASK, 1);
+    g.run_quests_for_waited_hour(120.0);
+    assert_eq!(sips(&g), 1);
+    g.run_quests_for_waited_hour(120.0);
+    assert_eq!(sips(&g), 2);
+    assert!(!has_effect_of(&g, EASE), "the story's quests stay the host's");
+}
+
+#[test]
+fn an_item_such_a_quest_uses_up_is_the_guests_own_loss() {
+    let f = fixture();
+    let mut g = guest(&f, host(&f).story_view());
+    give(&mut g, BAND, 2);
+    ticks(&mut g, 30);
+    assert!(has_effect_of(&g, EASE));
+    assert_eq!(count(&mut g, BAND), 1, "one, while its effect lasts");
+    assert!(g.coop_story.items.is_empty(), "not the host's story, which gives it back: {:?}", g.coop_story.items);
 }
 
 #[test]

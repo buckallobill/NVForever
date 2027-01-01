@@ -663,7 +663,16 @@ impl Host {
         let linker_v02 = v02_linker(engine)?;
         let linker_v03 = v03_linker(engine)?;
         let script_engine = script_host_engine()?;
-        let script_linker_v04 = v04_linker(script_engine)?;
+        let mut script_linker_v04 = v04_linker(script_engine)?;
+        // Private to the bundled interpreter. A warned callback still returns normally.
+        script_linker_v04.root().func_wrap(
+            "callback-failed",
+            |store: wasmtime::StoreContextMut<'_, Data>, ()| {
+                let scope = &store.data().scope;
+                scope.state().callback_failed(&scope.owner);
+                Ok(())
+            },
+        )?;
         let linker_v031 = v031_linker(engine)?;
         let linker_v04 = v04_linker(engine)?;
         let cache = cache_trust.and_then(|trust| match Cache::open(trust) {
@@ -3052,6 +3061,7 @@ impl Host {
                 Some(game),
                 GuestCall::Function {
                     id,
+                    returns: signature.returns,
                     args: &args,
                     context: &context,
                 },
@@ -3060,14 +3070,7 @@ impl Host {
         let bridge::GuestOutput::Function(value) = returned else {
             unreachable!("function result");
         };
-        let value = bridge::from_wit(value.map_err(GuestError::from)?);
-        if !signature.returns.accepts(&value) {
-            return Err(GuestError::new(
-                types::ErrorCode::WrongType,
-                "code-mod return value does not match its signature",
-            ));
-        }
-        Ok(value)
+        value
     }
 
     fn purge_faulted_boxes(&mut self, game: Option<&mut Game<'_>>) {
@@ -3529,6 +3532,7 @@ impl Host {
                     }
                     if !stopped.is_empty() {
                         if let Some(func) = tier.on_sounds_stop {
+                            tier.store.data().scope.next_callback();
                             Bridge::without_game(
                                 func.call_async(&mut tier.store, (stopped.to_vec(),)),
                             )?;
@@ -3536,6 +3540,7 @@ impl Host {
                     }
                     if dt > 0.0 && dt.is_finite() {
                         if let Some(func) = tier.on_audio_tick {
+                            tier.store.data().scope.next_callback();
                             Bridge::without_game(func.call_async(&mut tier.store, (dt,)))?;
                         }
                     }

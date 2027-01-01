@@ -307,7 +307,10 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     preserving user rebind overrides across reload, and emitting synthetic `Released` edges on
     pause/menu/focus loss or owner retirement.
   - Per-frame vanilla control intercept (`consume-control`) cleared after `PlaySet::Activation`
-    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`.
+    before `PlaySet::Scripts` and on `OnExit(PlayState::Playing)`. The special names
+    `prompt` and `pause` hide the current activation prompt and take the next gameplay
+    pause input respectively. Both expire unless renewed. API 0.3.1 separately supports
+    persistent blocks on INI controls through `game-controls.set-blocked` (`input.bind`).
   - Scoped layered camera modifiers (`set-camera-layer`, `clear-camera-layer`) covering orbit
     distance, pitch clamps, collision-aware local/world offsets, full pose takeover
     (`override-pos`, `look-at`, `lock-player-movement`), cosmetic roll (`±45°`), decaying
@@ -336,6 +339,9 @@ across the Rust SDK (`nvforever_codemod::v02`) and Luau (`physics`, `input`, `ca
     is not read again until the mod reloads (a new owner); retiring the owner drops its
     cached meshes.
 - **`spatial-query` (`game.read`):**
+  - `find-refs` (`world.find_refs` in Luau) returns up to 256 loaded placements
+    matching 1–64 base IDs around a point, sorted by distance and reference ID.
+    It skips disabled and runtime-created references.
   - Deterministic batch queries (`actors-in-radius`, `refs-in-radius` up to `256` results
     sorted by `(distance, FormId)`), `find-navmesh-path` (`NavGraph::find_path`),
     `sample-terrain-height` (`Surface::height_at`), `get-biome` (`region_at` + `RegionDef`),

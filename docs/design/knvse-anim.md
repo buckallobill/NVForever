@@ -105,8 +105,9 @@ often at frequency 4 and not at all at 0 [observed: NVForever, 2026-12-26].
   when `pollConditionFunction` is 1 and its condition turns false]. `Game::anim_overrides`
   (shared borrow, NPCs) leaves conditional paths out.
 - **Folders** [documented: "Path may also be a folder containing KF files"]: a path
-  that is not a file gives the `.kf` files directly in the folder (`nvse_anim::kf_files`,
-  loose files only); SetActorAnimationPath returns 0 when a path gives none.
+  that is not a file gives the `.kf` files directly in the folder (`nvse_anim::kf_files`),
+  loose or in an archive [hypothesis: the archived ones]; SetActorAnimationPath returns 0
+  when a path gives none.
 - **Stacking** [documented: "the previous override will be restored once the other mod
   disables"]: enabling a path again puts it on top; a later file of a clip's name wins.
 - **The player** (`nvforever` player_body.rs, `apply_anim_overrides`): each frame the

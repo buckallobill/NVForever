@@ -44,10 +44,14 @@ pub enum Toggle {
     /// `temo`: faces show emotions (a line's emotion, the expressions and moods other
     /// systems and MFG ask for).
     Emotions,
+    /// `tm`: the HUD shown ([`crate::functions::camera`]'s `menus_hidden`).
+    Menus,
 }
 
 /// The console toggles' state on the game's side, and those asked of the engine.
-/// Not saved: a load starts with every toggle as it is at a game's start [design].
+/// Not saved. They last as long as the program, through a load too [observed:
+/// docs/spec-notes/console-toggles.md]; a load that starts the program again switches them
+/// again ([`switch`]).
 #[derive(Debug, Clone, Default)]
 pub struct Toggles {
     /// ToggleActorsAI: no actor's AI runs, on top of each actor's SetActorsAI
@@ -72,8 +76,21 @@ impl Game<'_> {
     }
 }
 
-fn ask(g: &mut Game, t: Toggle) -> Result<Value, String> {
+/// Switch `t`: the game's own state here, the rest asked of the engine, which reports it.
+pub fn switch(g: &mut Game, t: Toggle) {
+    match t {
+        Toggle::ActorsAI => g.toggles.actors_ai_off = !g.toggles.actors_ai_off,
+        Toggle::Detection => g.toggles.detection_off = !g.toggles.detection_off,
+        Toggle::GodMode => g.toggles.god_mode = !g.toggles.god_mode,
+        Toggle::Scripts => g.toggles.scripts_off = !g.toggles.scripts_off,
+        Toggle::Menus => g.ui.camera.menus_hidden = !g.ui.camera.menus_hidden,
+        _ => {}
+    }
     g.toggles.asked.push(t);
+}
+
+fn ask(g: &mut Game, t: Toggle) -> Result<Value, String> {
+    switch(g, t);
     Ok(Value::ZERO)
 }
 
@@ -84,7 +101,6 @@ pub fn toggle_collision(g: &mut Game, _: &Ctx, _: &Args) -> Result<Value, String
 /// [hypothesis: every actor's AI, whichever reference is selected, as the console's
 /// `tai` behaves when played; the catalogue's summary speaks of the calling actor.]
 pub fn toggle_actors_ai(g: &mut Game, _: &Ctx, _: &Args) -> Result<Value, String> {
-    g.toggles.actors_ai_off = !g.toggles.actors_ai_off;
     ask(g, Toggle::ActorsAI)
 }
 
@@ -95,17 +111,14 @@ pub fn is_actors_ai_off(g: &mut Game, ctx: &Ctx, _: &Args) -> Result<Value, Stri
 }
 
 pub fn toggle_detection(g: &mut Game, _: &Ctx, _: &Args) -> Result<Value, String> {
-    g.toggles.detection_off = !g.toggles.detection_off;
     ask(g, Toggle::Detection)
 }
 
 pub fn toggle_god_mode(g: &mut Game, _: &Ctx, _: &Args) -> Result<Value, String> {
-    g.toggles.god_mode = !g.toggles.god_mode;
     ask(g, Toggle::GodMode)
 }
 
 pub fn toggle_scripts(g: &mut Game, _: &Ctx, _: &Args) -> Result<Value, String> {
-    g.toggles.scripts_off = !g.toggles.scripts_off;
     ask(g, Toggle::Scripts)
 }
 

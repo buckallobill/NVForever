@@ -3014,8 +3014,8 @@ impl GameData {
         self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
     }
 
-    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
-    /// found once, the first time it is asked.
+    /// The quest weapons' procedures, the quests' supplies and held items' quests
+    /// (`crate::coop_quest_tools`): found once, the first time it is asked.
     pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
         self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }

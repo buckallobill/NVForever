@@ -1083,6 +1083,17 @@ pub fn remove_from_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     none()
 }
 
+/// Put `r`'s run-time rank in `f` back to `rank`; `None`: no script had changed it, so the
+/// records' counts again.
+pub(crate) fn restore_faction(g: &mut Game, r: FormId, f: FormId, rank: Option<i8>) {
+    let Some(e) = g.extra.get_mut(&r) else { return };
+    match rank {
+        Some(rank) => e.factions.insert(f, rank),
+        None => e.factions.remove(&f),
+    };
+    forget_factions(g, r);
+}
+
 /// A script changed `r`'s factions: the kept lists of them go ([`FactionKeep`]).
 fn forget_factions(g: &Game, r: FormId) {
     for keep in keeps(g) {
