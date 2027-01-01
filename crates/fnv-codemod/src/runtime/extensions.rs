@@ -27,6 +27,7 @@ pub(super) struct State {
     /// `coop-revive-v04.subscribe` (`crate::phase2c::CoopReviveEvent::bit`).
     pub(super) coop_revive_mask: u32,
     pub(super) pre_damage_subscribed: bool,
+    pub(super) damage_origins: Option<super::v02::combat_pipeline::DamageOrigins>,
     pub(super) hooks: u8,
     schema: ConfigSchema,
     values: BTreeMap<String, ConfigValue>,

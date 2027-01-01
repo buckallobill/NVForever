@@ -280,7 +280,8 @@ numeric encoding.
 - Bet steps: 1 under 10, 5 under 50, 25 above [design].
 - The first time the menu opens the help message `HelpBlackjack` (0x00172094, "Message
   Box, Auto Display") comes up over it, as lockpicking's [observed: the flags; hypothesis:
-  shown once per game].
+  shown once per game]. Its box is made lower to end above the information box, as the
+  slots' (slots.md §5); the buttons are not drawn while it is up [design].
 - Esc leaves while betting [design]; in a round it does nothing.
 
 ## 6. The table on the screen

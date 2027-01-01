@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 //! Luau API 0.4 bindings (Cut 4A + Cut 4B + Cut 4C non-motion interfaces),
-//! installed strictly when `codemod.api-version() == "0.4"`.
+//! installed for manifest API 0.4 and newer.
 
 use crate::api;
 use crate::api_v02::{multi_err, multi_ok_unit};
@@ -190,12 +190,88 @@ fn parse_str_list(t: &Table, key: &str) -> Result<Vec<String>> {
     Ok(out)
 }
 
+fn parse_prompt(value: Value) -> Result<nvforever_codemod::v04::crosshair::PromptSpec> {
+    use nvforever_codemod::v04::crosshair::{PromptLine, PromptSpec};
+    let Value::Table(t) = value else {
+        return Err(Error::runtime("expected a prompt table"));
+    };
+    let action = |row: &Table| {
+        opt_str(row, "action")?.ok_or_else(|| Error::runtime("missing prompt action"))
+    };
+    let form = match t.get::<Value>("form")? {
+        Value::Nil => None,
+        Value::Integer(i) if i > 0 => Some(i as u32),
+        Value::Number(n) if n.fract() == 0.0 && n > 0.0 => Some(checked_u32(n, "form")?),
+        _ => return Err(Error::runtime("expected a nonzero item form id")),
+    };
+    let mut lines = Vec::new();
+    match t.get::<Value>("lines")? {
+        Value::Nil => {}
+        Value::Table(rows) => {
+            // Reject holes and non-array keys as well as a fifth row.
+            let mut count = 0;
+            for pair in rows.pairs::<Value, Value>() {
+                let (k, _) = pair?;
+                if !matches!(k, Value::Integer(1..=4))
+                    && !matches!(k, Value::Number(n) if n.fract() == 0.0 && (1.0..=4.0).contains(&n))
+                {
+                    return Err(Error::runtime("expected up to four prompt lines"));
+                }
+                count += 1;
+            }
+            for i in 1..=count {
+                let row = rows.raw_get::<Table>(i)?;
+                lines.push(PromptLine {
+                    key: opt_str(&row, "key")?,
+                    hold: opt_bool(&row, "hold")?.unwrap_or(false),
+                    action: action(&row)?,
+                });
+            }
+        }
+        _ => return Err(Error::runtime("expected a prompt lines array")),
+    }
+    Ok(PromptSpec {
+        action: action(&t)?,
+        name: opt_str(&t, "name")?,
+        key: opt_str(&t, "key")?,
+        form,
+        weight: opt_f32(&t, "weight")?,
+        value: opt_f32(&t, "value")?,
+        note: opt_str(&t, "note")?,
+        grey: opt_bool(&t, "grey")?.unwrap_or(false),
+        lines,
+    })
+}
+
 pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    crate::api_v031::install_spatial_v04(lua)?;
     install_forms_and_ui(lua)?;
     install_forms_v04(lua, &nvf)?;
+    let hud: Table = nvf.get("hud_overlay")?;
+    hud.set(
+        "prompt",
+        lua.create_function(|lua, value: Value| {
+            let spec = match parse_prompt(value) {
+                Ok(spec) => spec,
+                Err(e) => {
+                    return multi_err(
+                        lua,
+                        HostError {
+                            code: nvforever_codemod::types::ErrorCode::InvalidArg,
+                            message: e.to_string(),
+                        },
+                    )
+                }
+            };
+            match nvforever_codemod::v04::crosshair::prompt(&spec) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     install_radio_audio(lua, &nvf)?;
     install_combat_vats(lua, &nvf)?;
     install_camera_cinematic(lua, &nvf)?;
@@ -215,6 +291,74 @@ pub fn install(lua: &Lua) -> Result<()> {
 
 fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
     let m = lua.create_table()?;
+    fn line_table(lua: &Lua, line: radio_audio::SourceLine) -> Result<Table> {
+        let t = lua.create_table()?;
+        t.set("file", line.file)?;
+        t.set("flat_file", line.flat_file)?;
+        t.set("song", line.song)?;
+        t.set("into", line.into)?;
+        Ok(t)
+    }
+    m.set(
+        "stations",
+        lua.create_function(|lua, ()| match radio_audio::game_stations() {
+            Ok(list) => {
+                let out = lua.create_table()?;
+                for (i, s) in list.into_iter().enumerate() {
+                    let t = lua.create_table()?;
+                    t.set("form", s.form)?;
+                    t.set("name", s.name)?;
+                    t.set("receivable", s.receivable)?;
+                    out.set(i + 1, t)?;
+                }
+                Ok(MultiValue::from_iter([Value::Table(out)]))
+            }
+            Err(e) => multi_err(lua, e),
+        })?,
+    )?;
+    m.set(
+        "set_source",
+        lua.create_function(|lua, (key, spec): (LuaString, Option<Table>)| {
+            let spec = match spec {
+                Some(t) => Some(radio_audio::RadioSource {
+                    station: match t.get::<f64>("station")? {
+                        n if n.fract() == 0.0 => checked_u32(n, "station")?,
+                        _ => return Err(Error::runtime("expected an integer station form")),
+                    },
+                    pos: parse_vec3(&t.get::<Table>("pos")?)?,
+                    range: t.get("range")?,
+                    volume: t.get("volume")?,
+                    listener_inside: opt_bool(&t, "listener_inside")?.unwrap_or(false),
+                    line: match t.get::<Option<Table>>("line")? {
+                        Some(l) => Some(radio_audio::SourceLine {
+                            file: l.get("file")?,
+                            flat_file: l.get("flat_file")?,
+                            song: opt_bool(&l, "song")?.unwrap_or(false),
+                            into: l.get("into")?,
+                        }),
+                        None => None,
+                    },
+                }),
+                None => None,
+            };
+            match radio_audio::set_source(&key.to_str()?, spec.as_ref()) {
+                Ok(()) => multi_ok_unit(),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    m.set(
+        "source_line",
+        lua.create_function(|lua, key: LuaString| {
+            match radio_audio::source_line_now(&key.to_str()?) {
+                Ok(Some(line)) => Ok(MultiValue::from_iter([Value::Table(line_table(
+                    lua, line,
+                )?)])),
+                Ok(None) => Ok(MultiValue::from_iter([Value::Nil])),
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
     m.set(
         "register_radio_station",
         lua.create_function(|lua, spec: Table| {
@@ -256,6 +400,12 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
         "unregister_radio_station",
         lua.create_function(|lua, h: f64| {
             map_bool(lua, radio_audio::unregister_radio_station(parse_u64_arg(h, "handle")?))
+        })?,
+    )?;
+    m.set(
+        "take_tune",
+        lua.create_function(|lua, h: f64| {
+            map_bool(lua, radio_audio::take_tune(parse_u64_arg(h, "handle")?))
         })?,
     )?;
     m.set(
@@ -324,6 +474,7 @@ fn install_radio_audio(lua: &Lua, nvf: &Table) -> Result<()> {
             )
         })?,
     )?;
+    lua.globals().set("radio_audio", m.clone())?;
     nvf.set("radio_audio", m)?;
     Ok(())
 }

@@ -392,6 +392,44 @@ fn explosions_placed_every_frame_go_with_their_blasts() {
 }
 
 #[test]
+fn placed_blast_reports_the_caller_only_in_the_authoritative_world() {
+    use crate::codemod_hooks::{Phase2bEvent, Phase2bEventQueue, Phase2bHook};
+
+    let mut a = lifecycle_app(0, 1, 5000.0);
+    let mut queue = Phase2bEventQueue::default();
+    queue.subscribe("listener", Phase2bHook::Explosion);
+    a.insert_resource(queue);
+    // Ordinary placement, the no-caller fallback, then a joining and a relaying guest.
+    for (caller, joining, relaying, expected) in [
+        (true, false, false, Some(FormId::PLAYER_REF.0)),
+        (false, false, false, Some(0)),
+        (false, true, false, None),
+        (false, false, true, None),
+    ] {
+        a.world_mut().resource_mut::<CombatStats>().relay = relaying.then(Vec::new);
+        query(&mut a, "Player.PlaceAtMe OwnedExplosion 1");
+        let rt = a.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap();
+        rt.game.coop_guest = joining;
+        if !caller {
+            let Some(CombatRequest::Explode { source, placed, .. }) = rt.game.combat_requests.last_mut() else {
+                panic!("expected a placed explosion");
+            };
+            *source = Some(*placed);
+        }
+        let before = a.world().resource::<CombatStats>().explosions;
+        step(&mut a, 1.0 / 60.0);
+        assert_eq!(a.world().resource::<CombatStats>().explosions, before + 1);
+        a.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.coop_guest = false;
+        let events = a.world_mut().resource_mut::<Phase2bEventQueue>().drain();
+        if let Some(shooter) = expected {
+            assert!(matches!(events.as_slice(), [Phase2bEvent::Explosion(b)] if b.explosion == BLAST.0 && b.shooter == shooter));
+        } else {
+            assert!(events.is_empty());
+        }
+    }
+}
+
+#[test]
 fn a_returned_quest_blast_waiting_for_fly_stays_in_the_space_left() {
     let mut a = lifecycle_app(0, 1, 5000.0);
     let returned = CombatRequest::ShowBlast { explosion: BLAST, at: [10.0, 20.0, 30.0] };
@@ -496,4 +534,39 @@ fn an_explosion_without_data_leaves_no_reference() {
     assert_eq!(live_blasts(&a), 1);
     step(&mut a, 1.0 / 60.0);
     assert_eq!(live_blasts(&a), 0);
+}
+
+/// B42 Quickthrow's throw (#9801, #5655): the shooter fires and is gone from the place in
+/// the same script run. The shot leaves from where it was fired, its reference is in that
+/// cell, where the mod's walk over the cell's projectiles finds it, and the source the
+/// script then sets is the one blamed for the hit.
+#[test]
+fn a_shot_leaves_the_place_its_shooter_has_already_left() {
+    let mut a = lifecycle_app(0, 1, 5000.0);
+    query(&mut a, "Player.FireWeapon OwnedGun\nPlayer.SetPos X 900\nPlayer.SetPos Z -300");
+    a.world_mut().resource_scope(|world, mut script: Mut<ScriptState>| {
+        let mut sim = world.resource_mut::<SimState>();
+        with_world(script.rt.as_mut().unwrap(), &mut sim, |rt| rt.game.world.get(FormId::PLAYER_REF).unwrap().cell = None);
+    });
+    step(&mut a, 1.0 / 60.0);
+    step(&mut a, 1.0 / 60.0);
+    let c = a.world().resource::<Combat>();
+    assert_eq!(c.flying.len(), 1);
+    assert_eq!(c.flying[0].origin, [10.0, 20.0, 94.0]);
+    let r = c.flying[0].rref.expect("a reference for scripts");
+    assert_eq!(a.world().resource::<SimState>().world.peek(r).unwrap().cell, Some(CELL));
+    on(&mut a, r, &format!("subject.SetProjectileRefSource (StringToRef \"{:08X}\")", GUN.0));
+    step(&mut a, 1.0 / 60.0);
+    assert_eq!(a.world().resource::<Combat>().flying[0].by.actor, GUN);
+}
+
+/// A creature without bounds in its record: half its drawn body's height up, and at its
+/// feet when nothing of it is drawn.
+#[test]
+fn a_creatures_shot_leaves_from_the_middle_of_its_body() {
+    let stand = Stand { pos: [1.0, 2.0, 3.0], rot: [0.0; 3], cell: None, middle: None };
+    let from = |stand, drawn| script_shot(stand, drawn, FormId(0x77), GUN, None, None).fire.origin;
+    assert_eq!(from(stand, None), [1.0, 2.0, 3.0]);
+    assert_eq!(from(stand, Some(80.0)), [1.0, 2.0, 43.0]);
+    assert_eq!(from(Stand { middle: Some(-40.0), ..stand }, Some(80.0)), [1.0, 2.0, -37.0]);
 }

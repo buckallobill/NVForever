@@ -290,7 +290,8 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
   arrival square in its worldspace) and screens for anywhere are both allowed; when the
   destination has its own, one of them is taken every other time. Both rules are
   hypotheses (spec note §3).
-- The picture: the record's ICON, read through the texture cache like any other
+- The picture: the record's ICON, or the path a script gave it (SetLoadScreenTexture, spec
+  note §3.1), read through the texture cache like any other
   texture. Stretched to the window, as the original's (spec note §4). A record without a
   picture, or one whose texture is missing, gives a black screen with the rest. The whole
   screen is over black from its first frame.
@@ -333,7 +334,8 @@ cancellation and a cold New Game gift at 16:9 and 4:3 after this review revision
 
 - `fnv-world`: `loadscreen::tests` (locations, choice), `tests/load_screen_type.rs` (LSCT
   on a plugin written for the test).
-- `nvf-play`: `loading::tests` (cover, destination, a tip only with text, and the sequence:
+- `nvf-play`: `loading::tests` (cover, destination, a tip only with text, a picture a script
+  set, and the sequence:
   screen up and clock paused before the travel goes out, held while the renderer is busy,
   down and playing again after; held while actors are read; the start's screen and its
   clock; a travel under the start's screen; the start held while residents in view are to

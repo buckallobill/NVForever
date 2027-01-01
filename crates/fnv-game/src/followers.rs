@@ -200,7 +200,14 @@ impl Game<'_> {
     ///   Wait; design: a paused follower is not brought along] (#7370).
     pub fn told_to_wait(&mut self, actor: FormId) -> bool {
         // Chosen first, so `waits` compares the wait with the package now current.
-        let guard = self.current_package(actor).and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
+        let _ = self.current_package(actor);
+        self.waiting_now(actor)
+    }
+
+    /// Read the existing decision without choosing a package or running its begin script.
+    pub(crate) fn waiting_now(&self, actor: FormId) -> bool {
+        let guard = self.extra.get(&actor).and_then(|e| e.current_package)
+            .and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Guard);
         guard || self.waits(actor) || self.ref_var_named(actor, crate::companion_wheel::var::WAITING).is_some_and(|v| v != 0.0)
     }
 

@@ -61,6 +61,7 @@ mod voice_cmd;
 mod world_alt_textures;
 mod world_audio;
 mod world_posed_clutter;
+mod world_posed_corpses;
 mod world_radio;
 mod world_sound_files;
 mod world_terminals;
@@ -843,6 +844,18 @@ pub enum WorldCmd {
     /// Every placed reference whose model is ragdoll-like or which carries XRGD, with the
     /// branch NVForever takes (fnv.world.posed_clutter/1; dead-on-spawn.md §5.2).
     PosedClutter {
+        #[command(flatten)]
+        w: WorldArgs,
+        /// NIF schema directory (default: `<schema>/../nif`).
+        #[arg(long)]
+        nif_schema: Option<PathBuf>,
+        /// Leave out the per-reference rows (summary counts only).
+        #[arg(long)]
+        summary: bool,
+    },
+    /// Every placed actor with a stored pose (XRGD) and how well its reading fits the
+    /// skeleton's joints (fnv.world.posed_corpses/1; dead-on-spawn.md §5).
+    PosedCorpses {
         #[command(flatten)]
         w: WorldArgs,
         /// NIF schema directory (default: `<schema>/../nif`).

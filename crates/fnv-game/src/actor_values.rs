@@ -326,6 +326,17 @@ impl<'a> Game<'a> {
         self.def_following(r, |d| d.template_traits)
     }
 
+    /// A face donor supplies race and sex. Class and voice still come from the
+    /// clone's Traits, which may be authored directly on the runtime overlay.
+    pub(crate) fn class_and_voice_traits(&self, r: FormId) -> Option<std::borrow::Cow<'a, ActorDef>> {
+        let base = base_of(self, r)?;
+        if self.data.has_runtime_face_request(base) {
+            self.template_source_resolved(base, r, |d| d.template_traits).map(|(_, def)| def)
+        } else {
+            self.template_source(base, r, |d| d.template_traits).map(|(_, def)| std::borrow::Cow::Borrowed(def))
+        }
+    }
+
     /// GetClass's class of `f` (docs/spec-notes/actors.md §2.2): a reference's Traits
     /// source, the actor its leveled list gave it included [observed: tmpl3 (#1057)]; an
     /// actor base's along its Traits templates through NPC records, the record's own
@@ -336,7 +347,7 @@ impl<'a> Game<'a> {
             return Some(*c);
         }
         match base_of(self, f) {
-            Some(_) => self.traits_def(f).and_then(|d| d.class),
+            Some(_) => self.class_and_voice_traits(f).and_then(|d| d.class),
             None => self.data.actors.get(&self.data.base_template_source(f, |d| d.template_traits)).and_then(|d| d.class),
         }
     }

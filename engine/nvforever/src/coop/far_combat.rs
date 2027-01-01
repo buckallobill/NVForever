@@ -147,13 +147,13 @@ pub(super) fn far_fights(
     time: Res<Time>,
     mut coop: ResMut<Coop>,
     streamer: Res<Streamer>,
-    (mut script, residents, world, sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<Res<Residents>>, Option<Res<WorldData>>, Option<Res<nvf_play::sim::SimState>>),
+    (mut script, residents, world, sim): (Option<ResMut<nvf_play::script::ScriptState>>, Option<Res<Residents>>, Option<Res<WorldData>>, Option<ResMut<nvf_play::sim::SimState>>),
     (combat, mut stats): (Option<Res<Combat>>, ResMut<CombatStats>),
 ) {
     let coop = &mut *coop;
     let hosting = coop.link.as_ref().is_some_and(|l| l.is_host());
-    let game = script.as_deref_mut().and_then(|s| s.rt.as_mut()).map(|rt| &mut rt.game);
-    let (Some(game), Some(residents), Some(world), Some(sim), Some(combat), true) = (game, residents, world, sim, combat, hosting) else {
+    let rt = script.as_deref_mut().and_then(|s| s.rt.as_mut());
+    let (Some(rt), Some(residents), Some(world), Some(mut sim), Some(combat), true) = (rt, residents, world, sim, combat, hosting) else {
         if !coop.far.fighters.is_empty() {
             coop.far = FarFights::default();
         }
@@ -168,13 +168,23 @@ pub(super) fn far_fights(
     if coop.far.rng == 0 {
         coop.far.rng = 0x9E37_79B9_7F4A_7C15;
     }
+    // In the played world: the game's own is a stand-in between script runs, in which an actor
+    // a script made does not exist and one a script enabled is still disabled, so neither would
+    // start a fight, and what a pre-start handler changes would be lost.
+    nvf_play::script::with_world(rt, &mut sim, |rt| far_step(&mut rt.game, coop, now, &residents, &world, &streamer, &combat, &mut stats));
+    coop.areas.far_secs += began.elapsed().as_secs_f64();
+}
+
+/// One step of [`far_fights`], `game` holding the played world.
+#[allow(clippy::too_many_arguments)]
+fn far_step(game: &mut fnv_game::Game, coop: &mut Coop, now: f32, residents: &Residents, world: &WorldData, streamer: &Streamer, combat: &Combat, stats: &mut CombatStats) {
     // The guests' actors here, where they are.
     let guests: Vec<(u8, FormId, Space, [f32; 3])> = coop
         .peers
         .iter()
         .filter_map(|(&id, p)| far_guest(p).map(|(actor, space, feet)| (id, actor, space, feet)))
         .collect();
-    let undrawn = if guests.is_empty() { Vec::new() } else { residents.simulated_undrawn(&world, &streamer) };
+    let undrawn = if guests.is_empty() { Vec::new() } else { residents.simulated_undrawn(world, streamer) };
     let far = &mut coop.far;
     let mut still = HashSet::new();
     for (r, _, space, feet, _, _) in undrawn {
@@ -222,8 +232,8 @@ pub(super) fn far_fights(
         }
         still.insert(r);
         let f = far.fighters.entry(r).or_insert_with(|| {
-            let weapon = sim.world.equipment(me).unwrap_or_default().into_iter().find(|w| combat.forms.weapons.contains_key(w));
-            let gun = weapon.is_some_and(|w| combat.forms.weapons.get(&w).is_some_and(|ws| crate::npc_combat::is_gun(&combat, ws, w)));
+            let weapon = game.world.equipment(me).unwrap_or_default().into_iter().find(|w| combat.forms.weapons.contains_key(w));
+            let gun = weapon.is_some_and(|w| combat.forms.weapons.get(&w).is_some_and(|ws| crate::npc_combat::is_gun(combat, ws, w)));
             let own = if weapon.is_none() { game.creature_attack(me).map_or("fists".to_string(), |c| format!("its own attack ({} damage)", c.0)) } else { String::new() };
             info!("co-op far fights: {me} fights player {} away from the host, with {}", pid + 1, weapon.map_or(own, |w| w.to_string()));
             FarFighter { weapon, gun, next: now, target_player: pid, distance: 0.0, blocked_logged: false }
@@ -256,7 +266,7 @@ pub(super) fn far_fights(
         f.next = now + ws.map_or(BLOW_SECONDS, |w| attack_every(f.gun, w.automatic, w.fire_rate, w.attack_shots_per_sec, w.attack_mult));
         // Not through the land: the attack is held, as a drawn one's sight line would be.
         if let Space::World(ws) = space {
-            if land_between(feet, tfeet, |x, y| crate::actor_feet::land_height_in(&residents.land, &world, ws, x, y)) {
+            if land_between(feet, tfeet, |x, y| crate::actor_feet::land_height_in(&residents.land, world, ws, x, y)) {
                 far.blocked += 1;
                 if !f.blocked_logged {
                     f.blocked_logged = true;
@@ -292,7 +302,6 @@ pub(super) fn far_fights(
         each.sort();
         info!("co-op far fights: {} actors fighting guests away from the host; {} hits, {} misses, {} held by the land so far; {}", far.fighters.len(), far.hits, far.misses, far.blocked, each.join(", "));
     }
-    coop.areas.far_secs += began.elapsed().as_secs_f64();
 }
 
 #[cfg(test)]

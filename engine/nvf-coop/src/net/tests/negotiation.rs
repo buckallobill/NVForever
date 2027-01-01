@@ -1489,6 +1489,28 @@ fn a_build_without_the_casino_tables_is_refused_cleanly() {
     }
 }
 
+#[test]
+fn older_casino_revisions_cannot_join_revision_three_in_either_direction() {
+    const CASINO: u32 = 5213;
+    for (revision, old_host) in [(1, false), (1, true), (2, false), (2, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        let old = if old_host { &mut host.offer } else { &mut guest.offer };
+        old.without(CASINO);
+        old.require(CASINO);
+        if revision == 2 {
+            old.bump_revision(CASINO);
+        }
+        let now = Instant::now();
+        guest.tick(now);
+        host.tick(now);
+        guest.tick(now);
+        assert_eq!(guest.take_events(), [Event::Incompatible(Mismatch::Required(CASINO))]);
+        assert!(guest.id().is_none() && host.peers.is_empty());
+    }
+}
+
 fn sneak_views(events: &[Event]) -> Vec<crate::sneak::SneakView> {
     events
         .iter()
@@ -1779,6 +1801,59 @@ fn a_reward_names_its_award_only_to_a_guest_that_agreed() {
         assert_eq!(g.id(), Some(to));
         let got: Vec<_> = g.take_events().into_iter().filter_map(|e| if let Event::Reliable { item, .. } = e { Some(item) } else { None }).collect();
         assert_eq!(got, vec![reward(award).encode(), caught_up(to, award).encode()], "guest {to}");
+    }
+}
+
+/// #11273: an award a guest never acknowledged is told to the host's game, ahead of the event
+/// that says so: when the guest is lost, when it says Hello again, and when it leaves. One
+/// sent without its number is not, as that guest could be paid twice.
+#[test]
+fn an_award_not_acknowledged_is_told_when_the_guest_is_lost_returns_or_leaves() {
+    use crate::progress::Progress;
+    let reward = |award| Progress::Reward { quest: 0x0010_4C1D, award, xp: 100, caps: 0 }.encode();
+    let caught_up = Progress::For { to: 1, what: Box::new(Progress::Reward { quest: 0, award: 9, xp: 5, caps: 0 }) }.encode();
+    for numbered in [true, false] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut g = guest(&hub, 2);
+        if !numbered {
+            g.offer.without_reward_early();
+        }
+        let mut clock = Instant::now();
+        let step = Duration::from_millis(10);
+        run(&mut [&mut host, &mut g], &mut clock, step, |seen| welcomed(&seen[1]));
+        assert!(host.send_reliable(None, reward(7)));
+        run(&mut [&mut host, &mut g], &mut clock, step, |seen| seen[1].iter().any(|e| matches!(e, Event::Reliable { .. })));
+        while host.peers[0].rel.pending() > 0 {
+            clock += step;
+            g.tick(clock);
+            host.tick(clock);
+        }
+        host.take_events();
+        // The guest hears no more. Only the awards are told, and not the acknowledged one.
+        assert!(host.send_reliable(None, reward(8)));
+        assert!(host.send_reliable(None, Progress::Reload { stamp: 1 }.encode()));
+        assert!(host.send_reliable(Some(1), caught_up.clone()));
+        let told = Event::Unacked { id: 1, items: vec![reward(8), caught_up.clone()] };
+        let check = |events: Vec<Event>, then: Event| {
+            assert!(events.contains(&then), "{events:?}");
+            assert_eq!(events.iter().filter(|e| matches!(e, Event::Unacked { .. })).count(), usize::from(numbered), "{events:?}");
+            assert_eq!(events[0] == told, numbered, "{events:?}");
+        };
+        clock += LOST_AFTER + step;
+        host.tick(clock);
+        check(host.take_events(), Event::Lost(1));
+        host.tick(clock);
+        assert!(!host.take_events().iter().any(|e| matches!(e, Event::Unacked { .. })), "once for a loss");
+        let hello = Msg::Hello { token: 2, lobby: 0, proof: secret().hello(), name: "Guest".into(), offer: g.offer.clone() };
+        host.host_handle(hello, addr(2), clock);
+        check(host.take_events(), Event::Back(1));
+        assert_eq!(host.peers[0].rel.pending(), 0);
+        // Sent again on the new stream, and the guest leaves.
+        assert!(host.send_reliable(None, reward(8)));
+        assert!(host.send_reliable(Some(1), caught_up.clone()));
+        host.host_handle(Msg::Bye { id: 1 }, addr(2), clock);
+        check(host.take_events(), Event::Left(1));
     }
 }
 

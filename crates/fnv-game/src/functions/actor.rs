@@ -936,8 +936,16 @@ pub fn get_dead_count(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String
 
 /// The factions and ranks the records give an actor: its base's `SNAM` list, or its
 /// template's with the template flag "Factions" (docs/spec-notes/factions.md §2).
-pub fn base_factions<'d>(g: &'d Game, r: FormId) -> &'d [(FormId, i8)] {
-    base_of(g, r).and_then(|b| g.template_source(b, r, |d| d.template_factions)).map_or(&[], |(_, d)| &d.factions)
+pub fn base_factions<'d>(g: &'d Game, r: FormId) -> std::borrow::Cow<'d, [(FormId, i8)]> {
+    use std::borrow::Cow;
+    let Some(base) = base_of(g, r) else { return Cow::Borrowed(&[]) };
+    if let Some(factions) = g.data.runtime_face_factions(base) {
+        return Cow::Owned(factions);
+    }
+    match g.template_source(base, r, |d| d.template_factions) {
+        Some((_, d)) => Cow::Borrowed(&d.factions),
+        None => Cow::Borrowed(&[]),
+    }
 }
 
 /// Faction rank of an actor: a run-time change, else the records' ([`base_factions`]);
@@ -1081,6 +1089,17 @@ pub fn remove_from_faction(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, S
     g.extra.entry(r).or_default().factions.insert(a.form(0)?, -1);
     forget_factions(g, r);
     none()
+}
+
+/// Put `r`'s run-time rank in `f` back to `rank`; `None`: no script had changed it, so the
+/// records' counts again.
+pub(crate) fn restore_faction(g: &mut Game, r: FormId, f: FormId, rank: Option<i8>) {
+    let Some(e) = g.extra.get_mut(&r) else { return };
+    match rank {
+        Some(rank) => e.factions.insert(f, rank),
+        None => e.factions.remove(&f),
+    };
+    forget_factions(g, r);
 }
 
 /// A script changed `r`'s factions: the kept lists of them go ([`FactionKeep`]).

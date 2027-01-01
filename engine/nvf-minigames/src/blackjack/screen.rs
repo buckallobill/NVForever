@@ -245,7 +245,9 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, view: Option<&Blackj
             }
         });
         if let Some(h) = &s.help {
-            nvf_play::lockpick::help::spawn(r, c, h, view_w);
+            // No buttons are drawn under the help, so only the information box needs room.
+            let clear = crate::casino_hud::help_clear(960.0 - EDGE - INFO_IN - INFO.y, f32::INFINITY);
+            nvf_play::lockpick::help::spawn_clear(r, c, h, view_w, clear);
         }
     }));
 }
