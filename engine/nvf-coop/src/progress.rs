@@ -755,6 +755,13 @@ impl Rule for ProgressRule {
         let (Some(id), Subject::Item(item)) = (ctx.from_id, subject) else { return Verdict::Drop(Reason::HostOnly) };
         self.checks.judge(id, self.kind, item, ctx.now)
     }
+
+    fn end_run(&self, id: u8) {
+        // All progress kinds share these checks. Clear them once per run.
+        if self.kind == kind::JOINT_CHOICE {
+            self.checks.left(id);
+        }
+    }
 }
 
 /// The host's side of a guest's save: whether it brings the host's own autosave forward

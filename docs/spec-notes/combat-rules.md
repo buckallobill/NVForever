@@ -27,7 +27,6 @@ them.
 | `recoil_base_deg`, `recoil_per_damage_deg`, `recoil_auto_mult` | 0.6°, 0.04°/damage, × 0.5 for automatics | view kick up per shot, with Camera Recoil on (off by default) |
 | `recoil_jitter`, `recoil_side_share`, `recoil_lean_flip` | ±25 %, up to 0.4 × the kick up, 30 % per shot | the climb's random pattern |
 | `melee_window`, `melee_rays`, `melee_arc_deg` | 0.1 s, 5, 35° | melee swing |
-| `explosion_edge` | 0.25 | blast damage at the edge of the radius |
 | `default_bounce` | 0.3 | lobbers whose PROJ has no bounce value |
 | `auto_reload`, `fallback_reload` | true, 2 s | empty-trigger reload; reload without a clip length |
 | `stagger_cooldown` | 3 s | after a hit reaction ends, how long hits on a crippled part start no other (§12) |
@@ -131,7 +130,7 @@ Also in `damage.rs`:
 - Knockdown chance for explosions [documented: Explosion Knockdown Formula, with both
   health thresholds].
 - Melee knockback force [documented: Melee Knockback Formula].
-- Blast damage falloff [design].
+- Blast damage falloff [observed, §11].
 
 Perks: the `PerkHooks` trait has one method per combat entry point (weapon damage,
 critical chance and damage, enemy critical chance, DT attacker/defender, gun spread),
@@ -608,8 +607,8 @@ between them in the original [observed: owner playtest, #2739].
   world blocks that ray (walls, ground, doors); another body, living or dead, does not,
   or the front of a pack shielded all behind it (`CombatWorld::cover_ray`) [design;
   owner's playtest 2026-10-23, a grenade into a mantis swarm killed half]. The damage
-  falls off [design]; the push is away from the centre with the EXPL force. In play the
-  player counts, at the middle of its capsule (design/combat.md §5.8).
+  falls off with the square of the distance (§11) [observed]; the push is away from the
+  centre with the EXPL force. In play the player counts (design/combat.md §5.8).
 
 ## 6. CLI contract
 
@@ -1675,6 +1674,50 @@ poison; a moving player; third person; co-op.
     (C4Explosion). Both explosions went off away from actors: the grenade bounced far
     before its fuse ran out. Throw arcs and bounce are part of the planned projectile
     captures.
+
+### 11.1 How a blast falls off [observed, #11176]
+
+**damage × (1 − (distance / radius)²)**, and nothing at the radius or beyond. The distance is
+from the explosion to the point the target stands on (its reference's position), in all three
+axes; its size and the part nearest to the blast do not count.
+
+Measured in the original (Fallout: New Vegas 1.4.0.525, xNVSE, JIP LN; jobs p391 and p392,
+December 31, 2026): explosions placed at the runway of the Searchlight Airport, no armor, DT
+and DR 0, Normal; Health lost and `GetHitBaseWeaponDamage` agree. A restrained NCR trooper, a
+deathclaw and the player gave the same numbers to 0.01, on two sides, and with the blast at the
+feet, level with the body and straight overhead.
+
+| GrenadeFragExplosion (125, radius 900): distance | Lost | MineFragExplosion (100, radius 192): distance | Lost |
+|---|---|---|---|
+| 64 | 124.37 | 5 | 99.93 |
+| 234 | 116.56 | 64 | 88.89 |
+| 454 | 93.12 | 96 | 74.83 |
+| 603 | 68.81 | 128 | 55.56 |
+| 753 | 37.56 | 150 | 38.90 |
+| 852 | 12.87 | 180 | 12.33 |
+| 892 | 2.13 | 190 | 2.07 |
+| 922 and more | 0 | 197 and more | 0 |
+
+- One older reading does not fit: 82.03 from the mine at a noted distance of 160.7
+  (jip-hit-info.md §1, probe `w4d_13_explosion_falloff_outdoor`), which is this rule's value at
+  81 units. That run placed the marker and set off the blast a frame or two apart and read the
+  distance only to the marker; why it differs is not known.
+- Before, ours fell in a straight line to a quarter at the radius, over the distance to the
+  nearest body part. The new rule is stronger up to three quarters of the radius and weaker
+  beyond.
+- Measured a second time, independently, by BruTalc, with the same rule as the result: the
+  player, a trooper and a giant radscorpion [observed:
+  https://github.com/Forever-Engine/NVForever/issues/11176#issuecomment-8270471908].
+- Every EXPL uses this rule [hypothesis: two were measured].
+- Destructible objects, references without a body and corpses use the same rule here, but that
+  was not measured for them [design]. Their distance is a different one, too: for an object the
+  one to its collision, for a corpse the one to its nearest part [design].
+- A co-op player's stand-in is met where its hit volume is, not where its drawn body is
+  [design].
+- The Explosion Radius Buff tweak keeps its own line (docs/design/tweaks.md) and is nowhere
+  weaker than this.
+- Code: `fnv_combat::damage::explosion_damage`, `projectile::blast`,
+  `CombatWorld::stands_at`.
 
 ## 11a. Mines
 

@@ -69,6 +69,12 @@ pub trait CombatWorld {
     fn blast_targets_near(&self, point: V3, radius: f32) -> Vec<(ActorId, V3)> {
         self.actors_near(point, radius)
     }
+    /// Where a living actor stands (its reference's position, the feet): a blast's distance to
+    /// it is measured there [observed, #11176]. None by default, and for a corpse: its nearest
+    /// part then.
+    fn stands_at(&self, _actor: ActorId) -> Option<V3> {
+        None
+    }
     /// Points on an actor's body to aim a blow at, the likeliest first (the centres of
     /// its body part capsules, widest first). None by default: the centre is aimed at.
     fn aim_points(&self, _actor: ActorId) -> Vec<V3> {
@@ -714,16 +720,18 @@ const BLAST_LIFT: f32 = 16.0;
 
 /// `contact_normal`, when finite and nonzero, clears the visibility origins 0.5 units
 /// outward from an impact; `None` preserves explosions without a known contact [design].
-/// The actors an explosion at `center` reaches: every one whose body lies within its
-/// radius, and in line of sight of the centre unless the EXPL ignores it [documented:
-/// GECK wiki Explosion]; damage falls off with distance [design]. Only the world shields:
+/// The actors an explosion at `center` reaches: every one within its radius, and in line of
+/// sight of the centre unless the EXPL ignores it [documented: GECK wiki Explosion]; damage
+/// falls off with distance ([`explosion_damage`]). A living actor's distance is to where it
+/// stands, whatever its size: one that stands past the radius takes nothing though its body
+/// reaches in [observed, #11176: a trooper, a deathclaw and the player alike, blasts at their
+/// feet, beside and above them]. Only the world shields:
 /// another body in the way does not, or one creature at the front of a pack took the
 /// blast for all those behind it (the owner's playtest, a grenade into a mantis swarm)
 /// [design]. A body is seen when any of its parts is, from the centre or from just
-/// above it, and is as far as its nearest part; one whose body reaches into the radius
-/// with every part beyond it takes the edge's damage. Grenades beside a giant radscorpion
-/// did it no harm: the centre of its bounds lay past the radius, or out of sight under
-/// the ground the line from the blast ran along (the owner, 2026-10-27) [design].
+/// above it. Grenades beside a giant radscorpion did it no harm: the centre of its bounds
+/// lay past the radius, or out of sight under the ground the line from the blast ran along
+/// (the owner, 2026-10-27) [design]. A corpse is as far as its nearest part [design].
 pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, center: V3, contact_normal: Option<V3>) -> Vec<BlastHit> {
     // A blast at no place reaches nobody (#10431).
     if !vec::finite(center) {
@@ -749,7 +757,10 @@ pub fn blast(world: &dyn CombatWorld, t: &CombatTuning, e: &ExplosionStats, cent
         if los && !points.iter().any(|&p| origins.iter().any(|&o| seen(o, p))) {
             continue;
         }
-        let d = points.iter().map(|&p| vec::len(vec::sub(p, center))).fold(f32::INFINITY, f32::min).min(e.radius);
+        let d = match world.stands_at(a) {
+            Some(feet) => vec::len(vec::sub(feet, center)),
+            None => points.iter().map(|&p| vec::len(vec::sub(p, center))).fold(f32::INFINITY, f32::min).min(e.radius),
+        };
         let damage = explosion_damage(t, e.damage, e.radius, d);
         if damage <= 0.0 {
             continue;

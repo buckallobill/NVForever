@@ -261,6 +261,29 @@ class Repository(unittest.TestCase):
         self.assertEqual(new, [], f"source files added since {where} ({base[:10]}) that no scenario's "
                          "paths match: name them in the paths of the scenarios that test them")
 
+    def test_party_use_source_and_integration_test_select_the_coop_scenario(self):
+        from smoke.runner import judge
+
+        scenario = next(s for s in self.scen if s.name == "coop-party-device")
+        self.assertTrue(scenario.messages)
+
+        lines = [
+            "party mode: on for this game",
+            "party mode: Device is the host's to run: asked",
+            "party mode: the host opens a talk with Device for this player",
+            'message box shown: Trade ["OK", "Cancel"] [message 01001234, buttons [0, 1]]',
+            "script: menu 1001 (message Trade) answered (button 0)",
+            "party mode: received an exchange for menu request 3",
+            "run finished",
+        ]
+        self.assertEqual(judge(scenario, lines, 0).status, "PASS")
+        for i in range(len(lines) - 1):
+            self.assertEqual(judge(scenario, lines[:i] + lines[i + 1:], 0).status, "FAIL", lines[i])
+        self.assertEqual(judge(scenario, lines + [lines[-2]], 0).status, "FAIL")
+        for folder in ("src", "tests"):
+            path = f"crates/fnv-game/{folder}/coop_party_use.rs"
+            self.assertTrue(fallback.matches(path, scenario.paths), path)
+
     def test_fallback_stays_small(self):
         for f in self.cov.sources:
             n = len(fallback.reasons(self.fb, self.scen, f, False))

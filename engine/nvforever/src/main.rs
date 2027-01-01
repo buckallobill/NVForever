@@ -307,6 +307,7 @@ mod shot_fx;
 mod ragdoll;
 mod swing_traps;
 mod wrecks;
+mod loose_skeletons;
 mod talk_clips;
 mod readahead;
 mod reflection;
@@ -2457,7 +2458,7 @@ fn run_with_args(line: Vec<String>) -> AppExit {
             app.add_plugins(creator_view::CreatorViewPlugin { light_scale: args.light_scale });
             // The Vigor Tester's machine: its camera and lights, the room behind it.
             app.add_plugins(vigor_view::VigorViewPlugin);
-            app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, wrecks::WrecksPlugin, shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
+            app.add_plugins((player_body::PlayerBodyPlugin { first_person_body: args.first_person_body, weapon_sway: !args.no_weapon_sway, head_bob: args.head_bob, weapon_lower: !args.no_weapon_lower, true_iron_sights: !args.no_true_iron_sights, third_motion: args.third_person_motion }, stealth_field::StealthFieldPlugin, pipboy_arm::PipBoyArmPlugin, deaths::DeathsPlugin, limbs::LimbsPlugin, ragdoll::RagdollPlugin, swing_traps::SwingTrapsPlugin, (wrecks::WrecksPlugin, loose_skeletons::LooseSkeletonsPlugin), shot_fx::ShotFxPlugin, particles::ParticlesPlugin, dismember::DismemberPlugin, grass_fire_fx::GrassFireFxPlugin, pipboy_check::PipBoyCheckPlugin));
             // Advanced Movement's parts are off unless switched on, Advanced Recoil on
             // [design: the owner, 2026-11-16, "make sure all advanced
             // movement features are off by default except the improved/advanced recoil"];
@@ -2866,6 +2867,10 @@ fn run_with_args(line: Vec<String>) -> AppExit {
         // A load's new run starts at the step adaptive quality held before it (#8572).
         if let Some(step) = args.adaptive_quality_step {
             app.insert_resource(quality_governor::Governor::carried(step));
+        }
+        // And with the console toggles that were in force.
+        if let Some(t) = &args.console_toggles {
+            app.insert_resource(nvf_play::console_carry::Carried::parse(t));
         }
         dlss_download::add(&mut app);
         quality_probe::register(&mut app, quality_probe::Metrics {
@@ -4068,7 +4073,7 @@ End)"#, Default::default()).unwrap();
 
     #[test]
     fn a_restart_for_a_load_drops_what_the_save_decides() {
-        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1"].map(String::from).to_vec();
+        let a: Vec<String> = ["--data", "D", "--cell", "Goodsprings", "--play", "--menu", "--pos=-1,2,3", "--new-game", "--hour", "9", "--preview-weather=Rain", "--no-music", "--load", "old", "--load-refused=old: why", "--size", "1600x900", "--window-at=-8,0", "--window-maximized", "--handoff", "f", "--handoff-window=borderless,-1920,0,1920x1080", "--adaptive-quality-step=2", "--adaptive-quality-step", "1", "--console-toggles=tgm"].map(String::from).to_vec();
         assert_eq!(restart_args(&a), ["--data", "D", "--play", "--no-music"]);
     }
 
@@ -4084,6 +4089,16 @@ End)"#, Default::default()).unwrap();
         assert_eq!(parse(&["--play"]).adaptive_quality_step, None);
         assert!(Args::try_parse_from(["nvforever", "--play", "--adaptive-quality-step=3"]).is_err(), "two steps at most");
         assert!(Args::try_parse_from(["nvforever", "--adaptive-quality-step=1"]).is_err(), "a played run only");
+    }
+
+    #[test]
+    fn a_loads_new_run_reads_the_console_toggles() {
+        let mut s = nvf_play::console_carry::Switched::default();
+        s.flip(fnv_game::functions::toggles::Toggle::GodMode);
+        let mut line = vec!["--play".to_string(), "--load".into(), "autosave".into()];
+        line.extend(s.args(None));
+        let args = Args::try_parse_from(std::iter::once("nvforever".to_string()).chain(line)).unwrap();
+        assert_eq!(args.console_toggles.as_deref(), Some("tgm"));
     }
 
     #[test]

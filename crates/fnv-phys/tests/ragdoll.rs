@@ -661,6 +661,86 @@ fn a_torn_pose_shows_in_its_widest_joint_gap() {
     assert!(fnv_phys::ragdoll::widest_joint_gap(&rag, 2.0, &[], &big).unwrap().1 < 2.0);
 }
 
+#[test]
+fn ordinary_blasts_wake_and_interrupt_settling_even_at_zero_impulse() {
+    let rag = Arc::new(Ragdoll { bodies: vec![body("test", Shape::Sphere { radius: 5.0 }, 1.0, [0.0; 3])], joints: vec![], problems: vec![] });
+    let poses = [at([70.0, 0.0, 0.0])];
+    for (radius, speed) in [(140.0, 0.0), (70.0, 100.0)] {
+        let mut w = ground();
+        w.add_ragdoll(&RagdollStart { asleep: true, ..start(7, &rag, &poses) });
+        assert_eq!(w.push_dynamic_but([0.0; 3], radius, speed, &|_| false), 1);
+        assert!(!w.is_ragdoll_at_rest(7));
+        assert!(w.settle_ragdoll(7, 0.5));
+        assert_eq!(w.push_dynamic([0.0; 3], radius, speed), 1);
+        assert!(!w.ragdoll_settling(7));
+        assert_eq!(w.ragdoll_speed(7).unwrap().0, 0.0);
+    }
+}
+
+#[test]
+fn a_blast_without_an_impulse_neither_wakes_nor_reports_a_body() {
+    let mut w = ground();
+    let rag = Arc::new(Ragdoll { bodies: vec![body("test", Shape::Sphere { radius: 5.0 }, 1.0, [0.0; 3])], joints: vec![], problems: vec![] });
+    let poses = [at([70.0, 0.0, 0.0])];
+    w.add_ragdoll(&RagdollStart { asleep: true, ..start(7, &rag, &poses) });
+    let mut moved = Vec::new();
+    for (radius, speed) in [(140.0, f32::NAN), (f32::INFINITY, 100.0), (140.0, 0.0), (0.0, 100.0), (-140.0, 100.0), (70.0, 100.0)] {
+        assert_eq!(w.push_dynamic_reporting([0.0; 3], radius, speed, &|_| false, &mut |id| moved.push(id)), 0);
+        assert!(w.is_ragdoll_at_rest(7));
+        assert!(moved.is_empty());
+    }
+    assert_eq!(w.push_dynamic_reporting([0.0; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 1);
+    assert_eq!(moved, [7]);
+    let speed = w.ragdoll_speed(7).unwrap().0;
+    assert!(speed.is_finite() && speed > 0.0);
+    assert_eq!(w.push_dynamic_reporting([f32::NAN; 3], 140.0, 100.0, &|_| false, &mut |id| moved.push(id)), 0);
+    assert_eq!(moved, [7]);
+    assert_eq!(w.ragdoll_speed(7).unwrap().0, speed);
+    // A mod can use a negative force to pull an object back.
+    assert_eq!(w.push_dynamic([0.0; 3], 140.0, -100.0), 1);
+    assert!(w.ragdoll_speed(7).unwrap().0 < 0.01);
+}
+
+/// A blast on one named corpse (a co-op guest's, on the host) throws it exactly as an
+/// ordinary blast there does, and leaves the corpse beside it alone. Pushing its nearest
+/// part alone gave the body a small share of that.
+#[test]
+fn a_blast_on_one_corpse_throws_it_as_an_ordinary_blast_does() {
+    let resting = || {
+        let mut w = ground();
+        for (id, x) in [(0x10, 100.0), (0x11, 300.0)] {
+            drop_figure(&mut w, id, [x, 100.0, 6.0], 20.0);
+            assert!(w.set_ragdoll_at_rest(id));
+        }
+        w
+    };
+    let (mut own, mut named, mut one_part) = (resting(), resting(), resting());
+    let lay = own.ragdoll_center(0x10).unwrap();
+    let (centre, radius, force) = ([lay[0] - 60.0, lay[1], lay[2] - 10.0], 700.0, 250.0);
+    assert!(own.push_dynamic(centre, radius, force) >= 14);
+    let debris = named.spawn_debris_box([lay[0] - 80.0, lay[1], 200.0], [3.0; 3], [0.0; 3]).unwrap();
+    assert!(named.blast_ragdoll(0x10, centre, radius, force));
+    assert!(!named.blast_ragdoll(0x12, centre, radius, force), "no such corpse");
+    assert!(named.is_ragdoll_at_rest(0x11), "the other one is left");
+    assert!(one_part.push_ragdoll(0x10, lay, [force * (1.0 - 60.0 / radius), 0.0, 0.0]));
+    // The speed at the trunk, 60 to 70 units from the centre.
+    let expected = force * (1.0 - 65.0 / radius);
+    let got = named.ragdoll_center_speed(0x10).unwrap();
+    assert!((got - expected).abs() < 0.06 * expected, "{got}, not {expected}");
+    // Every part gets it, not the trunk alone.
+    let mean = |w: &PhysWorld, before: &[Iso]| nodes(w, 0x10).iter().zip(before).map(|(a, b)| a.translation[0] - b.translation[0]).sum::<f32>() / before.len() as f32;
+    let before = nodes(&named, 0x10);
+    for w in [&mut own, &mut named, &mut one_part] {
+        for _ in 0..90 {
+            w.step();
+        }
+    }
+    assert!((named.debris_pose(debris).unwrap().0[0] - (lay[0] - 80.0)).abs() < 1.0, "a loose piece beside it is left");
+    let (own, named, one_part) = (mean(&own, &before), mean(&named, &before), mean(&one_part, &before));
+    assert!(own > 30.0 && (own - named).abs() < 0.1 * own, "an ordinary blast {own}, this one {named}");
+    assert!(one_part < 0.6 * named, "one part pushed: {one_part}, all of them: {named}");
+}
+
 /// Which bodies still belong to the trunk (part 0) after dismemberment, and which lie apart:
 /// an uncut ragdoll is one part, and so is a body its stored joints never held (#9270).
 #[test]
@@ -926,6 +1006,33 @@ fn gore_pieces_float() {
     }
     let z = w.gore_state(1).unwrap().translation[2];
     assert!((z - 400.0).abs() < 5.0, "the piece floats: z {z}");
+}
+
+#[test]
+fn vehicle_pass_through_covers_object_ragdoll_anchors() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let anchor = body("gate", Shape::Box { half_extents: [80.0, 40.0, 5.0] }, 0.0, [0.0; 3]);
+    let rag = Arc::new(Ragdoll { bodies: vec![anchor], joints: vec![], problems: vec![] });
+    assert_eq!(w.add_object_ragdoll(&start(42, &rag, &[Iso::IDENTITY])).bodies, 1);
+    let car = VEHICLE_PHYS_ID_BASE;
+    for (id, x) in [(car, -30.0), (car + 1, 30.0)] {
+        w.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [10.0; 3],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            tuning: VehicleTuning::default(),
+            position: [x, 0.0, 14.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+    }
+    assert!(w.set_vehicle_pass_through(car, [42]));
+    w.step();
+    assert_eq!(w.ragdoll_contacts(42, None).refs, [car + 1]);
+    assert!(w.set_vehicle_pass_through(car, []));
+    w.step();
+    assert!(w.ragdoll_contacts(42, None).refs.contains(&car));
 }
 
 /// A placed object's jointed bodies (a swinging trap, `add_object_ragdoll`): its
@@ -2441,4 +2548,99 @@ fn stats_count_solver_contacts_of_awake_bodies_only() {
     assert!(w.ragdoll_asleep(0x10), "the figure comes to rest");
     let s = w.stats();
     assert_eq!((s.contact_pairs, s.manifolds, s.solver_contacts), (0, 0, 0), "an asleep pair holds no solver load");
+}
+
+/// Two pairs of jointed bones that overlap the ground a little where they were placed, as
+/// a clutter skeleton's do (#9288).
+fn two_bones() -> (Arc<Ragdoll>, Vec<Iso>) {
+    let bone = |name: &str, x: f32| {
+        let mut b = body(name, Shape::Capsule { a: [0.0; 3], b: [20.0, 0.0, 0.0], radius: 3.0 }, 40.0, [x, 100.0, 2.0]);
+        b.object.motion = Motion::Dynamic;
+        b.object.layer = 4;
+        b
+    };
+    let bodies = vec![bone("thigh", 100.0), bone("calf", 120.0), bone("arm", 300.0), bone("hand", 320.0)];
+    let pair = |a, b| joint(a, b, [20.0, 0.0, 0.0], [0.0; 3], JointKind::Ball);
+    let rest = bodies.iter().map(|b| b.rest()).collect();
+    (Arc::new(Ragdoll { bodies, joints: vec![pair(0, 1), pair(2, 3)], problems: vec![] }), rest)
+}
+
+fn moved(w: &PhysWorld, id: u32, from: &[Iso]) -> Vec<f32> {
+    nodes(w, id).iter().zip(from).map(|(a, b)| (0..3).map(|i| (a.translation[i] - b.translation[i]).powi(2)).sum::<f32>().sqrt()).collect()
+}
+
+/// #9288: a clutter skeleton laid down asleep stays exactly as placed; a shot and a blast
+/// move the parts they reach and the parts joined to those, which stay joined; then it lies
+/// still again.
+#[test]
+fn a_laid_object_rests_until_struck_and_moves_by_its_joined_parts() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let seconds = |w: &mut PhysWorld, s: f32| (0..(s * 60.0) as usize).for_each(|_| w.step());
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    seconds(&mut w, 3.0);
+    assert!(w.ragdoll_asleep(BONES));
+    assert!(moved(&w, BONES, &rest).iter().all(|&d| d < 1e-3), "untouched: {:?}", moved(&w, BONES, &rest));
+    // A shot on the calf.
+    assert!(w.push_ref(BONES, [130.0, 100.0, 5.0], [0.0, 40.0 * 120.0, 0.0], 300.0).is_some());
+    seconds(&mut w, 3.0);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[1] > 2.0 && m[2] < 1e-3 && m[3] < 1e-3, "the group that was hit alone: {m:?}");
+    // A blast by the other pair.
+    assert!(w.push_dynamic([310.0, 60.0, 0.0], 120.0, 400.0) >= 2);
+    seconds(&mut w, 0.5);
+    assert!(moved(&w, BONES, &rest)[2] > 5.0);
+    seconds(&mut w, 6.0);
+    w.rest_object_ragdoll(BONES);
+    seconds(&mut w, 0.2);
+    assert!(w.ragdoll_asleep(BONES));
+    let now: Vec<Option<Iso>> = nodes(&w, BONES).into_iter().map(Some).collect();
+    let gap = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &now).unwrap().1;
+    assert!(gap < 1.0, "joined still: {gap}");
+    // A trap's or a wreck's parts, not laid down, take no shot, as before.
+    w.add_object_ragdoll(&start(BONES + 1, &rag, &rest));
+    assert!(w.push_ref(BONES + 1, [130.0, 100.0, 5.0], [0.0, 4800.0, 0.0], 300.0).is_none());
+}
+
+/// #9288: a shot at a placed object's jointed bodies finds the model's surface material,
+/// as one at its held bodies does; without one it would look and sound like dirt.
+#[test]
+fn an_objects_jointed_bodies_keep_their_surface_material() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut rag = (*rag).clone();
+    rag.bodies[1].object.material = Some(6);
+    rag.bodies[2].object.shape = box_shell(5.0).into();
+    let rag = Arc::new(rag);
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    w.update_queries();
+    let mut under = |x: f32| {
+        let hit = w.queries().ray([x, 100.0, 50.0], [0.0, 0.0, -1.0], 100.0, &Filter::default()).expect("a bone");
+        assert!(matches!(hit.owner, Owner::Ref { form_id: BONES, .. }), "{:?}", hit.owner);
+        hit.material
+    };
+    assert_eq!(under(130.0), Some(6), "a convex shape: the object's");
+    assert_eq!(under(301.0), Some(0), "a mesh: its triangle's");
+    assert_eq!(under(110.0), None, "the model names none");
+}
+
+/// #9288: a laid skeleton does not stop a character, who shoves the bones in the way aside
+/// and leaves the others.
+#[test]
+fn a_character_walks_through_a_laid_object_and_shoves_it() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    let mut c = w.add_character(1, CharacterParams::default(), [115.0, 30.0, 3.5]);
+    for _ in 0..120 {
+        w.move_character(&mut c, CharacterInput { velocity: [0.0, 200.0], ..Default::default() });
+        w.step();
+    }
+    assert!(c.feet[1] > 300.0, "stopped at {:?}", c.feet);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[0].max(m[1]) > 1.0, "shoved: {m:?}");
+    assert!(m[2] < 1e-3 && m[3] < 1e-3, "the others lie still: {m:?}");
 }

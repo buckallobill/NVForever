@@ -97,12 +97,14 @@ pub mod bindings {
 
 pub use anim_events::AnimKey;
 pub use bindings::nvforever::api0_4_0::{
-    anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats, content_v04,
-    coop_revive_v04, dialogue_v04,
-    events_v04, external_bridge, forms_v04, motion_debug, motion_kernels, motion_types, movement_control,
-    physical_rig, pose_control, procedural_gfx, radio_audio, vfx_render_v04, world_builder_v04,
-    world_destruct, second_action_v04, world_read_v04, lang_v04, split_premades_v04, actor_control_v04, screen_v04,
+    actor_control_v04, anim_assets, anim_events, anim_ik_v04, camera_cinematic, combat_vats,
+    container_rules, content_v04, coop_players, coop_revive_v04, crosshair, dialogue_v04,
+    events_v04, external_bridge, forms_v04, lang_v04, motion_debug, motion_kernels, motion_types,
+    movement_control, physical_rig, pose_control, procedural_gfx, radio_audio, screen_v04,
+    second_action_v04, split_premades_v04, vehicle_motion, vehicle_shot_boxes, vfx_render_v04,
+    water, world_builder_v04, world_destruct, world_read_v04,
 };
+pub use vehicle_shot_boxes::ShotBox;
 pub use split_premades_v04::PremadeDef;
 pub use anim_ik_v04::{ProxyShape, RigProxySpec};
 pub use camera_cinematic::{ActorCue, CameraKeyframe, CutsceneSpec, CutsceneState, SubtitleCue};
@@ -127,7 +129,8 @@ pub use procedural_gfx::{
     TextureBindTarget, Vec2,
 };
 pub use radio_audio::{
-    MusicStem, MusicStemsSpec, RadioStationSpec, RadioTrack, RadioTransmitter,
+    GameStation, MusicStem, MusicStemsSpec, RadioSource, RadioStationSpec, RadioTrack,
+    RadioTransmitter, SourceLine,
 };
 pub use vfx_render_v04::{BatchInstance, ReflectionProbeSpec, StaticBatchSpec, TextureCaps};
 pub use world_builder_v04::{
@@ -200,6 +203,8 @@ pub trait CodeModV04 {
     fn on_event(_event: Event) {}
 
     fn on_event_v02(_event: EventV02) {}
+    fn on_explosion(_blast: crate::v02::ExplosionInfo) {}
+    fn on_vehicle_hit(_hit: crate::v02::VehicleHitInfo) {}
 
     fn on_event_v03(_event: EventV03) {}
 
@@ -296,8 +301,14 @@ macro_rules! export_codemod_v04 {
             fn on_event(event: $crate::Event) {
                 <$guest as $crate::v04::CodeModV04>::on_event(event);
             }
+            fn on_explosion(blast: $crate::v02::ExplosionInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_explosion(blast);
+            }
             fn on_event_v02(event: $crate::v02::EventV02) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v02(event);
+            }
+            fn on_vehicle_hit(hit: $crate::v02::VehicleHitInfo) {
+                <$guest as $crate::v04::CodeModV04>::on_vehicle_hit(hit);
             }
             fn on_event_v03(event: $crate::v03::EventV03) {
                 <$guest as $crate::v04::CodeModV04>::on_event_v03(event);

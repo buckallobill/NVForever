@@ -381,6 +381,7 @@ pub(crate) enum ButtonKind {
     Tune,
     /// The Social tab's chat line (the Chat control's key): opens it.
     Chat,
+    Whisper,
 }
 
 impl ButtonKind {
@@ -421,6 +422,10 @@ type TargetDoors = (Option<FormId>, Option<FormId>);
 pub struct DataState {
     /// Each tab's selected row and first row shown, and how many rows fit when last drawn.
     sel: [usize; 6],
+    /// The selected player ID, which survives rows shifting in the Social roster.
+    social_peer: Option<(u8, String)>,
+    /// Address of the last displayed selection, including same-name slot changes.
+    social_address: Option<u64>,
     first: [usize; 6],
     /// Direct scrollbar view movement, independent of the selected gameplay row.
     manual_list: Option<(usize, usize)>,
@@ -908,6 +913,7 @@ pub struct Game<'w> {
     /// The other co-op players (nvforever `coop.rs`): their heads on the maps, travelled to.
     mates: Option<Res<'w, crate::coop_mates::SocialMates>>,
     p2c1: Option<Res<'w, crate::codemod_hooks::CodemodWorldHooks>>,
+    p4b: Option<Res<'w, crate::codemod_hooks::CodemodCombatHooks>>,
     p2c: Option<Res<'w, crate::codemod_hooks::CodemodDialogueHooks>>,
 }
 
@@ -1169,6 +1175,16 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         st.follow_local_space(loc);
     }
     let lists = lists(st, game);
+    if tab == SOCIAL {
+        if let Some(selected) = &st.social_peer {
+            if let Some(row) = lists.players.iter().position(|peer| peer == selected) {
+                st.sel[SOCIAL] = row;
+            } else {
+                st.sel[SOCIAL] = 0;
+                st.boxed = false;
+            }
+        }
+    }
     // The custom marker is the game's (scripts set it too, and the save keeps it); the
     // page keeps its own only while no game runs.
     if let Some(rt) = game.script.as_ref().and_then(|s| s.rt.as_ref()) {
@@ -1187,6 +1203,10 @@ fn step(st: &mut DataState, open: Option<usize>, screen: Option<&PipBoyScreen>, 
         hold_input(st, tab, &lists, input);
     } else {
         take_input(st, tab, &lists, game, input, pointer, e.tiles_list);
+    }
+    if tab == SOCIAL {
+        st.social_peer = lists.players.get(st.sel[SOCIAL]).cloned();
+        st.social_address = st.social_peer.as_ref().and_then(|(id, _)| game.tables.as_deref()?.whisper_keys.get(id).map(|p| p.0));
     }
     if tab == NOTES && lists.challenges.is_none() {
         mark_read(st, &lists, game);
@@ -1964,7 +1984,7 @@ struct Lists {
     /// The Notes tab lists these instead of the notes.
     challenges: Option<Vec<crate::challenges::Row>>,
     /// Other players by name, and the Social pane's chat.
-    players: Vec<String>,
+    players: Vec<(u8, String)>,
     chat: Vec<String>,
     line: Option<String>,
     chat_key: Option<KeyCode>,
@@ -1976,14 +1996,17 @@ fn lists(st: &mut DataState, game: &Game) -> Lists {
     if let Some(t) = game.tables.as_deref().filter(|t| st.last_tab == Some(SOCIAL) && t.on && t.chat) {
         let mut peers: Vec<u8> = t.names.keys().copied().filter(|&id| Some(id) != t.me).collect();
         peers.sort_unstable();
-        out.players = peers.into_iter().map(|id| t.name(id)).collect();
+        out.players = peers.into_iter().map(|id| (id, t.name(id))).collect();
         let name = |id| t.name(id);
         if let Some(c) = game.chat.as_deref() {
             // Each message occupies at least one row, even before wrapping.
-            out.chat = c.history().iter().rev().take(TEXT_H.ceil() as usize).rev().map(|m| crate::coop_chat::shown_text(m, &name)).collect();
+            out.chat = c.recent_lines(TEXT_H.ceil() as usize);
         }
         if let Some(l) = game.line.as_deref() {
-            out.line = (l.open && l.in_pipboy).then(|| format!("{} {}_", fnv_util::words::tr("Say:"), l.text));
+            out.line = (l.open && l.in_pipboy).then(|| {
+                let prompt = l.to.map_or_else(|| fnv_util::words::tr("Say:").to_string(), |to| fnv_util::words::trf("Whisper to {name}:", &[("name", &name(to))]));
+                format!("{prompt} {}_", l.text)
+            });
             out.chat_key = l.key;
             out.chat_mouse = l.mouse;
         }
@@ -2217,6 +2240,7 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             QUESTS if !l.quests.is_empty() && show_location => st.acts.push(Act::Button(ButtonKind::ShowLocation)),
             NOTES if l.challenges.is_none() => st.acts.push(Act::Button(ButtonKind::NotesFilter)),
             NOTES => st.acts.push(Act::Button(ButtonKind::NextChallenge)),
+            SOCIAL if !l.players.is_empty() => st.acts.push(Act::Button(ButtonKind::Whisper)),
             _ => {}
         }
     }
@@ -2309,6 +2333,15 @@ fn take_input(st: &mut DataState, tab: usize, l: &Lists, game: &mut Game, input:
             // The A button's hints do what Enter does on the tab.
             Act::Button(k) if k.is_a() => use_it = true,
             Act::Button(ButtonKind::PlaceMarker) => place_marker(st, tab, game, input.keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight])),
+            Act::Button(ButtonKind::Whisper) if tab == SOCIAL => {
+                let selection_survived = st.social_peer.as_ref().is_none_or(|peer| {
+                    l.players.contains(peer) && st.social_address == game.tables.as_deref().and_then(|t| t.whisper_keys.get(&peer.0).map(|p| p.0))
+                });
+                let eligible = l.players.get(st.sel[SOCIAL]).is_some_and(|(id, _)| game.tables.as_deref().is_some_and(|t| t.can_whisper(*id)));
+                if let Some(line) = game.line.as_deref_mut().filter(|l| !l.open && selection_survived && eligible) {
+                    line.ask_whisper = l.players.get(st.sel[SOCIAL]).cloned();
+                }
+            }
             Act::Button(ButtonKind::Chat) if tab == SOCIAL => {
                 if let Some(line) = game.line.as_deref_mut().filter(|l| !l.open) {
                     line.ask_open = true;
@@ -2541,11 +2574,11 @@ fn use_row(st: &mut DataState, tab: usize, i: usize, l: &Lists, game: &mut Game)
             let Some((base, name)) = l.stations.get(i) else { return };
             if let Some(radio) = game.radio.as_deref_mut() {
                 if let Some(cm_handle) = radio.find_codemod_station_by_id(*base) {
-                    if l.playing == Some(*base) {
-                        radio.tune_codemod_station(None);
+                    let playing = l.playing == Some(*base);
+                    radio.toggle_codemod_row(cm_handle, playing, game.p4b.as_deref());
+                    if playing {
                         info!("pipboy data: codemod radio off");
                     } else {
-                        radio.tune_codemod_station(Some(cm_handle));
                         if let Some(rt) = game.script.as_mut().and_then(|s| s.rt.as_mut()) {
                             rt.game.radio.pipboy.on = false;
                         }
@@ -2871,7 +2904,7 @@ fn button(st: &mut DataState, k: ButtonKind) {
         // With the game, in the acts' loop ([`place_marker`]).
         ButtonKind::PlaceMarker => {}
         ButtonKind::NextChallenge => info!("pipboy data: {k:?} is not built"),
-        ButtonKind::Chat => {}
+        ButtonKind::Chat | ButtonKind::Whisper => {}
         // Taken as Enter in `take_input`.
         ButtonKind::Travel | ButtonKind::MakeActive | ButtonKind::PlayAudio | ButtonKind::Tune => {}
     }
@@ -2992,7 +3025,7 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
         }
         SOCIAL => {
             // [design] Travel to a player comes with #5393/#7774.
-            let rows = l.players.iter().map(|name| Row { text: name.clone(), mark: Mark::None, done: false }).collect();
+            let rows = l.players.iter().map(|(_, name)| Row { text: name.clone(), mark: Mark::None, done: false }).collect();
             Body::List { rows, first: st.first[SOCIAL], boxed: st.boxed.then_some(st.sel[SOCIAL]), right: Right::Chat { lines: l.chat.clone(), line: l.line.clone() } }
         }
         _ => {
@@ -3017,8 +3050,9 @@ fn build(st: &mut DataState, tab: usize, l: &Lists, game: &Game, pointer: Option
         audio,
         challenges: l.challenges.is_some(),
         stations: !l.stations.is_empty(),
-        chat_key: l.chat_key,
-        chat_mouse: l.chat_mouse,
+        players: l.players.get(st.sel[SOCIAL]).is_some_and(|(id, _)| game.tables.as_deref().is_some_and(|t| t.can_whisper(*id))),
+        chat_key: l.chat_key.filter(|&k| k != KeyCode::KeyX),
+        chat_mouse: l.chat_mouse.filter(|&m| m != MouseButton::Left),
         typing: l.line.is_some(),
     };
     let buttons = tab_buttons(tab, &facts);
@@ -3049,6 +3083,7 @@ const UNSET_ACTIVE: &str = "Unset Active";
 /// What a tab's hints depend on ([`tab_buttons`]).
 #[derive(Debug, Default, Clone, Copy)]
 struct HintFacts {
+    players: bool,
     /// The Social tab: the Chat control's key; the line is open.
     chat_key: Option<KeyCode>,
     chat_mouse: Option<MouseButton>,
@@ -3130,6 +3165,7 @@ fn tab_buttons(tab: usize, f: &HintFacts) -> Vec<Button> {
         // target, "Place Marker" at the top right with no key; capture 2026-11-10].
         LOCAL | WORLD => Some(b(built_in_label("sPlaceMarker"), if f.pad { x_key() } else { String::new() }, false, ButtonKind::PlaceMarker)),
         QUESTS if f.quests && !f.no_show_location => Some(b(built_in_label("sShowLocation"), x_key(), false, ButtonKind::ShowLocation)),
+        SOCIAL if f.players && !f.typing => Some(b(fnv_util::words::tr("Whisper"), x_key(), false, ButtonKind::Whisper)),
         NOTES if f.notes && f.challenges => Some(b(built_in_label("sNextChallenge"), x_key(), true, ButtonKind::NextChallenge)),
         NOTES if f.notes => {
             let filter = built_in_label(if f.notes_of_active { "sShowAllNotes" } else { "sShowActiveNotes" });
@@ -6490,12 +6526,14 @@ mod tests {
         crate::pad::set_labels(crate::pad::Labels::Keys);
         let f = HintFacts { chat_key: Some(KeyCode::KeyY), ..HintFacts::default() };
         assert_eq!(shown(SOCIAL, &f), [hint("Chat Y)", false)]);
+        let f = HintFacts { players: true, ..f };
+        assert_eq!(shown(SOCIAL, &f), [hint("Whisper X)", false), hint("Chat Y)", false)]);
         assert!(shown(SOCIAL, &HintFacts { typing: true, ..f }).is_empty());
         let by_mouse = HintFacts { chat_mouse: Some(MouseButton::Back), ..HintFacts::default() };
         assert_eq!(shown(SOCIAL, &by_mouse), [hint("Chat Mouse 4)", false)], "no key bound: the mouse button is named");
         crate::pad::set_labels(crate::pad::Labels::Xbox);
         let pad = shown(SOCIAL, &HintFacts { pad: true, ..f });
-        assert_eq!(pad.len(), 1, "{pad:?}");
+        assert_eq!(pad.len(), 2, "{pad:?}");
     }
 
     /// With a controller the original's column (#1897, the issue's screenshots): Local

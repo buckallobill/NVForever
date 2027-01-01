@@ -160,6 +160,7 @@ fn wit_v04_mirror_is_byte_identical() {
         "deps/api-0.1.0/world.wit",
         "deps/api-0.2.0/world.wit",
         "deps/api-0.3.0/world.wit",
+        "deps/api-0.3.1/world.wit",
     ] {
         let schema = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(file)).unwrap();
         let sdk = std::fs::read(root.join("../nvforever-codemod/wit-v04").join(file)).unwrap();
@@ -168,7 +169,7 @@ fn wit_v04_mirror_is_byte_identical() {
             "wit-v04/{file} SDK mirror must be byte-identical"
         );
     }
-    // The frozen packages under deps/ are the released ones.
+    // Each dependency must match its canonical API package.
     for (dep, released) in [
         (
             "deps/api-0.1.0/world.wit",
@@ -182,11 +183,72 @@ fn wit_v04_mirror_is_byte_identical() {
             "deps/api-0.3.0/world.wit",
             "../../schemas/codemod/wit-v03/world.wit",
         ),
+        (
+            "deps/api-0.3.1/world.wit",
+            "../../schemas/codemod/wit-v031/world.wit",
+        ),
     ] {
         let copy = std::fs::read(root.join("../../schemas/codemod/wit-v04").join(dep)).unwrap();
         let original = std::fs::read(root.join(released)).unwrap();
         assert_eq!(copy, original, "{dep} must match {released}");
     }
+}
+
+#[test]
+fn luau_maps_every_import_of_the_v04_guest_world() {
+    let wit = include_str!("../../../../schemas/codemod/wit-v04/world.wit");
+    let bindings = include_str!("../../luau-host/src/lib.rs");
+    let (_, guest) = wit.split_once("world code-mod-v04 {").unwrap();
+    for line in guest.lines().take_while(|line| *line != "}") {
+        if let Some(name) = line
+            .trim()
+            .strip_prefix("import ")
+            .and_then(|s| s.strip_suffix(';'))
+        {
+            let mapping = format!(
+                "\"nvforever:api/{name}@0.4.0\": nvforever_codemod::v04::{}",
+                name.replace('-', "_")
+            );
+            assert!(
+                bindings.contains(&mapping),
+                "missing Luau mapping for {name}"
+            );
+        }
+    }
+}
+
+#[test]
+fn rebuilt_motion_fixture_needs_no_prompt_permission() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-no-prompt", "0.4", ALL_PERMS);
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let motion = Arc::new(RecordingPhase4aHost::default());
+    host.set_phase4a_host(motion.clone()).unwrap();
+    let other = Arc::new(crate::phase2b::RecordingPhase2bHost::default());
+    host.set_phase2b_host(other.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(motion.commands().len(), 3);
+    assert!(other.commands().is_empty());
+}
+
+#[test]
+fn existing_motion_component_needs_no_radio_source_permission() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_m1_package(tmp.path(), "m1-legacy", "0.4", ALL_PERMS);
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+    let motion = Arc::new(RecordingPhase4aHost::default());
+    host.set_phase4a_host(motion.clone()).unwrap();
+    let other = Arc::new(crate::phase4b::RecordingPhase4bHost::default());
+    host.set_phase4b_host(other.clone()).unwrap();
+    host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    assert_eq!(motion.commands().len(), 3);
+    assert!(other.commands().is_empty());
 }
 
 #[test]

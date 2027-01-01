@@ -951,6 +951,9 @@ impl<'a> Game<'a> {
         // A talking activator speaks for its talking actor, else for itself
         // (`crate::talking_activators`): the activator must be there, the actor alive.
         let (actor, through) = self.talker(actor);
+        if self.party_device_busy(actor) {
+            return Err(format!("a conversation with {} is running", data.name(actor)));
+        }
         let place = through.unwrap_or(actor);
         if !self.present(place) || self.extra.get(&actor).is_some_and(|e| e.dead) {
             return Err(format!("{} is not there to talk to", data.name(actor)));
@@ -1035,6 +1038,9 @@ impl<'a> Game<'a> {
         // still gets nothing, as before.
         if info.is_none() && (forced || through.is_some_and(|t| self.extra.get(&t).is_some_and(|e| e.dead_voice))) {
             if let Some((dead, t)) = through.and_then(|t| self.dead_talking_actor(t).map(|d| (d, t))) {
+                if self.party_device_busy(dead) {
+                    return Err(format!("a conversation with {} is running", data.name(dead)));
+                }
                 self.talking_through = Some((dead, t));
                 info = self.select_line(dead, listener, topic);
                 self.talking_through = None;
@@ -1647,6 +1653,11 @@ impl<'a> Game<'a> {
     /// (headless runs without the AI, a speaker already near).
     pub fn walk_up_greet(&mut self, speaker: FormId, topic: Option<FormId>) -> bool {
         if self.cfg.package_interval.is_none() || self.dialogue.is_some() {
+            return false;
+        }
+        // [design, #9950] The guest used this activator within reach. It cannot walk
+        // to the host, and the talk must open inside the guest's turn.
+        if self.party.acting.is_some_and(|guest| self.party_shows(guest, speaker)) {
             return false;
         }
         let far = self.walk_up_far(speaker);

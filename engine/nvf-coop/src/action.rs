@@ -27,8 +27,17 @@ use crate::guard::{Ctx, Kind, Rate, Reason, Rule, Subject, Verdict};
 /// The reliable item kind of an action [design: the first of the social layer's range,
 /// 0x40-0x5F; 0x41-0x57 are kept for its later parts, 0x58-0x5F for the conversation's].
 pub const ACTION: u8 = 0x40;
+/// Reliable chat actions require agreement on feature 8124.
+pub const CHAT: u8 = 70;
 /// Reliable radio actions require agreement on feature 5462.
 pub const AUDIO: u8 = 13;
+/// The Party action and its optional terminal choice tag (feature 9684).
+pub const PARTY: u8 = 41;
+pub const TERMINAL_CHOICE: u8 = 14;
+
+pub(crate) fn is_terminal_choice(item: &[u8]) -> bool {
+    item.starts_with(&[ACTION, PARTY]) && item.get(HEAD) == Some(&TERMINAL_CHOICE)
+}
 
 pub(crate) fn is_audio(item: &[u8]) -> bool {
     item.starts_with(&[ACTION, AUDIO])
@@ -37,6 +46,11 @@ pub(crate) fn is_audio(item: &[u8]) -> bool {
 /// Companion inventory moves (game 61, InvMoves tag 9).
 pub fn is_pack_page(item: &[u8]) -> bool {
     item.starts_with(&[ACTION, 61]) && item.get(HEAD) == Some(&9)
+}
+
+/// Optional chat envelopes use tags 253 through 255, outside the original kinds.
+pub(crate) fn extended_chat(item: &[u8]) -> bool {
+    item.starts_with(&[ACTION, CHAT]) && item.get(HEAD).is_some_and(|&tag| tag >= 253)
 }
 
 /// The most an action's blob takes [design: one stock page of a trade, with room].

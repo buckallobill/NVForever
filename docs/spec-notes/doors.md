@@ -115,12 +115,41 @@ Design: docs/design/navmesh.md §6.1 (doors and actors following paths). Code:
 
 ## 3. Open questions (not answered by the data)
 
-1. Do doors close by themselves (behind an actor, after a time)?
+1. Do doors close by themselves (behind an actor, after a time)? One an NPC opened does not:
+   §3.1.
 2. How close must an NPC be to open a door: does it have to touch it, or does it open it
    from a distance as it approaches?
 3. What "Sliding Door" changes, given that hinged-looking doors carry it.
 4. Whether NPCs wait for the open animation to finish in the original game (NVForever's
    followers do, by owner decision 2026-10-09).
+
+### 3.1 A locked door that opens in place [observed, #11173]
+
+Measured in the original (Fallout: New Vegas 1.4.0.525, xNVSE, JIP LN; jobs p393, p396 and
+p397, December 31, 2026) at the inner door of Gomorrah's upper floor (0x0010DAFA, level 50 or
+75, key 0x0011BC7F, owned), with NPCs made on one side and sent to the player on the other:
+
+| The NPC | What happened |
+|---|---|
+| carries the key (twice) | the door starts to open and its lock is off in the same reading; open about 1 s later |
+| no key, belongs to the owning faction | the same |
+| neither | did not open it: went another way round |
+| any, door not locked | opens it |
+
+- **Opening it unlocks it for good**, as the player's key does (lockpicking.md §4). Nobody
+  shuts or locks it again: open and unlocked for the 55 s watched, with the NPC 100 units and
+  more past it, and as they came back through.
+- **`Lock` on a door standing open shuts it**: open state 1 before, 3 (closed) and locked 2.5 s
+  after. So neither leaves a door that is open and locked at once.
+- NVForever: `fnv_ai::Ai::ask_door` takes the lock off for the key's bearer and the owner,
+  `fnv_game::functions::refs::lock` shuts the door. Before, an NPC with the key left the door
+  open with its lock on, and the player's prompt went on saying Locked (#11173).
+- Still as before [design, not measured]: an actor nobody sees passes a locked door with the
+  lock left on, and so does one the door's script lets through by name.
+- A script's `SetOpenState 1` on the locked door crashed the original both times it was tried
+  (jobs p394 and p401), so what an open door with its lock on does there is not known. In
+  NVForever an older save or a script can leave one: its prompt says Close, and closing it
+  takes the lock off, so nobody is shut in [design].
 
 ## 4. Later: solid again only once the space is clear (not built; to test)
 

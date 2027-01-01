@@ -143,9 +143,70 @@ pub fn admitted_virtual_controls(input: &ControlInput) -> std::collections::BTre
     GAME_CONTROLS[..GAME_INI_CONTROLS].iter().enumerate().filter_map(|(i,(c,_,_))|
         (matches!(c,Control::Forward|Control::Back|Control::SlideLeft|Control::SlideRight) && input.touch_movement_pressed(*c)).then_some(i as u8)).collect()
 }
-fn publish_virtual_controls(input: ControlInput, mut script: Option<ResMut<crate::script::ScriptState>>) {
-    if let Some(rt)=script.as_deref_mut().and_then(|s|s.rt.as_mut()) {
-        rt.game.input.virtual_controls=admitted_virtual_controls(&input);
+fn publish_virtual_controls(
+    input: ControlInput,
+    play: Option<Res<State<crate::PlayState>>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    console: Option<Res<crate::console::Console>>,
+    switching: Option<Res<crate::pad::SwitchingInput>>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+) {
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.input.virtual_controls = admitted_virtual_controls(&input);
+        if play.is_some_and(|s| *s.get() != crate::PlayState::Playing) {
+            // The pause screen and console can leave Game::menu empty. The first
+            // mod enabled here can already poll input in its init callback.
+            rt.game.senses.any_prompt_shown = Some(false);
+            rt.game.input.played_controls = Some(Default::default());
+            return;
+        }
+        // A continuing script hold is already in the event mask. Read the hardware
+        // buttons directly so a mod can still see a control it consumed.
+        rt.game.input.played_controls = rt.codemods.as_ref().and_then(|mods| {
+            if !mods.is_host_active() {
+                return None;
+            }
+            if input.suppressed() || windows.single().is_ok_and(|w| !w.focused) {
+                return Some(Default::default());
+            }
+            let snapshot = &rt.game.input;
+            let mut mask = fnv_game::script_input::PlayedControls {
+                pad: snapshot.pad_controls,
+                ..Default::default()
+            };
+            if let Some(blocked) = input.blocked.as_deref().filter(|b| !b.pad_latched.is_empty()) {
+                for (i, (control, ..)) in GAME_CONTROLS[..GAME_INI_CONTROLS].iter().enumerate() {
+                    if blocked.pad_latched.contains(control) {
+                        mask.pad &= !(1 << i);
+                    }
+                }
+            }
+            if input.bindings.device == crate::bindings::InputDevice::Controller
+                && !crate::bindings::keys_with_pad()
+            {
+                return Some(mask);
+            }
+            // Standalone apps without the selector have only the pre-tap snapshot.
+            let admitted = |code: u16| {
+                !snapshot.key_disabled(code)
+                    && (switching.is_some()
+                        || (snapshot.held.contains(&code) && !snapshot.script_held.contains(&code)))
+            };
+            for (i, &(key, mouse)) in snapshot.bindings.iter().enumerate() {
+                let down = key.filter(|&k| admitted(k)).and_then(|k| dik_key(k as u8));
+                let button = mouse.filter(|&m| admitted(m)).and_then(mouse_of);
+                if down.is_some_and(|k| {
+                    input.keys.physical_pressed(k)
+                        && !console.as_ref().is_some_and(|c| c.captures_key(k))
+                }) {
+                    mask.keys |= 1 << i;
+                }
+                if button.is_some_and(|m| input.mouse.physical_pressed(m)) {
+                    mask.mouse |= 1 << i;
+                }
+            }
+            Some(mask)
+        });
     }
 }
 
@@ -771,7 +832,7 @@ fn sync_pad_state(game: &mut fnv_game::game::Game, pads: &crate::pad::ActionPads
 /// whether the sights are up (`Combat::player_sights_up`: not while blocking with a melee
 /// weapon or while a reload holds them down), for SUP's HUD bars' aiming condition.
 #[allow(clippy::too_many_arguments)]
-fn tell_player_state(
+pub(crate) fn tell_player_state(
     control: Option<Res<crate::control::PlayerControl>>,
     combat: Option<Res<crate::combat::Combat>>,
     anim: Option<Res<crate::combat::WeaponAnim>>,
@@ -849,6 +910,10 @@ fn init_mod_file_roots_with_home(d: &nvf_assets::GameData, home: Option<&fnv_ins
     // the HUD and Pip-Boy were coloured 0 0 0, black]. (Walking the 1,665 mod folders on disk
     // instead was tried: every lookup then walked them, and the start never finished.)
     let list_vfs = d.vfs.clone();
+    // The archives' paths, for the listings that take them in (kNVSE's animation folders,
+    // `mod_files::files_under_with_archives`).
+    let paths_vfs = d.vfs.clone();
+    fnv_game::mod_files::set_archive_paths(Some(std::sync::Arc::new(move |keep: &dyn Fn(&str) -> bool| paths_vfs.paths(keep))));
     let legacy = home.map(fnv_install::EngineHome::mods);
     fnv_game::mod_files::update_roots(move |r| {
         r.legacy = legacy;
@@ -1208,20 +1273,17 @@ mod kill_cam_state_tests {
     }
 }
 
-#[cfg(test)]
-mod pad_trigger_event_tests {
+#[cfg(any(test, feature = "test-support"))]
+mod input_fixture {
     use super::*;
-    use crate::bindings::{Bindings, InputDevice};
     use crate::script::ScriptState;
-    use crate::tiles::mods::{self, ModsPage};
-    use fnv_game::game::{menus, RunCtx};
-    use fnv_script::vm::XVal;
+    use fnv_game::game::RunCtx;
 
     fn tick_game(mut state: ResMut<ScriptState>) {
         state.rt.as_mut().unwrap().game.tick();
     }
 
-    fn setup_app(with_switching: bool) -> App {
+    pub(super) fn setup_app(with_switching: bool) -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
@@ -1267,6 +1329,35 @@ mod pad_trigger_event_tests {
         }
         app
     }
+}
+
+/// Drive the gameplay input snapshot with the same script tick as the trigger tests.
+#[cfg(feature = "test-support")]
+pub fn codemod_input_app(read_hardware: bool) -> App {
+    let mut app = input_fixture::setup_app(false);
+    if read_hardware {
+        use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
+        use bevy::input::mouse::MouseButtonInput;
+
+        app.init_resource::<crate::pad::SwitchingInput>()
+            .add_message::<KeyboardInput>()
+            .add_message::<KeyboardFocusLost>()
+            .add_message::<MouseButtonInput>()
+            .add_systems(PreUpdate, crate::pad::device::read_keyboard.before(script_input));
+    }
+    app.add_systems(PreUpdate, publish_virtual_controls.after(script_input));
+    app
+}
+
+#[cfg(test)]
+mod pad_trigger_event_tests {
+    use super::*;
+    use super::input_fixture::setup_app;
+    use crate::bindings::{Bindings, InputDevice};
+    use crate::script::ScriptState;
+    use crate::tiles::mods::{self, ModsPage};
+    use fnv_game::game::{menus, RunCtx};
+    use fnv_script::vm::XVal;
 
     fn count(app: &App, name: &str) -> f64 {
         app.world()

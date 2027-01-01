@@ -792,8 +792,8 @@ impl AudioOut {
 
 /// The output without a device or watcher (the tests' [`AudioOutPlugin`]): the
 /// `AudioPlayer<T>` sounds play into the mixer (their `Assets<T>` already there), and
-/// [`AudioOut::drain`] takes them on.
-#[cfg(test)]
+/// tests can drain the mixer without opening a device.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn test_output<T: Decodable + Asset>(app: &mut App) {
     let volumes = SoundVolumes::default();
     let (out, rx) = AudioOut::new(&volumes);

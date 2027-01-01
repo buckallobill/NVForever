@@ -24,6 +24,19 @@ fn guest(next: Option<&str>) -> Vec<u8> {
     } else {
         "i32.const 1032 i32.const 1 i32.store8 i32.const 1040 i32.const 8 i32.store".into()
     };
+    function_guest(
+        r#"
+        (import "nvforever:api/script@0.1.0" (instance $script
+          (export "call" (func (param "name" string) (param "on" (option u32))
+            (param "args" (list $value)) (result (result $value (error $error)))))))
+        (alias export $script "call" (func $host-call))"#,
+        "i32 i32 i32 i32 i32 i32 i32",
+        name,
+        &body,
+    )
+}
+
+fn function_guest(import: &str, params: &str, data: &str, body: &str) -> Vec<u8> {
     wat::parse_str(format!(r#"
       (component
         (import "nvforever:api/types@0.1.0" (instance $types
@@ -35,10 +48,7 @@ fn guest(next: Option<&str>) -> Vec<u8> {
           (export "error" (type (eq $err)))))
         (alias export $types "value" (type $value))
         (alias export $types "error" (type $error))
-        (import "nvforever:api/script@0.1.0" (instance $script
-          (export "call" (func (param "name" string) (param "on" (option u32))
-            (param "args" (list $value)) (result (result $value (error $error)))))))
-        (alias export $script "call" (func $script-call))
+        {import}
         (core module $abi
           (memory (export "mem") 1)
           (global $next (mut i32) (i32.const 4096))
@@ -47,11 +57,11 @@ fn guest(next: Option<&str>) -> Vec<u8> {
         (core instance $abi-inst (instantiate $abi))
         (alias core export $abi-inst "mem" (core memory $memory))
         (alias core export $abi-inst "realloc" (core func $realloc))
-        (core func $call (canon lower (func $script-call) (memory $memory) (realloc $realloc)))
+        (core func $call (canon lower (func $host-call) (memory $memory) (realloc $realloc)))
         (core module $guest
           (import "abi" "mem" (memory 1))
-          (import "abi" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
-          (data (i32.const 64) "{name}")
+          (import "abi" "call" (func $call (param {params})))
+          (data (i32.const 64) "{data}")
           (func (export "init") (result i32) i32.const 0)
           (func (export "config") (param i32 i32))
           (func (export "visual") (param f32))
@@ -74,6 +84,99 @@ fn guest(next: Option<&str>) -> Vec<u8> {
           (result (result $value (error string)))
           (canon lift (core func $guest-inst "dispatch") (memory $memory) (realloc $realloc))))
     "#)).unwrap()
+}
+
+#[test]
+fn failed_wasm_functions_discard_only_their_own_prompt() {
+    use crate::phase2b::{Phase2bCommand, RecordingPhase2bHost};
+
+    // Call the real import directly, without the Luau error handler.
+    let component = function_guest(
+        r#"
+        (import "nvforever:api/crosshair@0.4.0" (instance $crosshair
+          (type $line (record (field "key" (option string)) (field "hold" bool) (field "action" string)))
+          (export "prompt-line" (type $named-line (eq $line)))
+          (type $spec (record
+            (field "action" string) (field "name" (option string)) (field "key" (option string))
+            (field "form" (option u32)) (field "weight" (option f32)) (field "value" (option f32))
+            (field "note" (option string)) (field "grey" bool) (field "lines" (list $named-line))))
+          (export "prompt-spec" (type $named-spec (eq $spec)))
+          (export "prompt" (func (param "spec" $named-spec) (result (result (error $error)))))))
+        (alias export $crosshair "prompt" (func $host-call))"#,
+        "i32 i32",
+        "KeepDrop",
+        r#"
+            ;; Indirect prompt-spec at 128. Only the action is set.
+            i32.const 128 i32.const 64 i32.const 68 local.get 0 i32.eqz select i32.store
+            i32.const 132 i32.const 4 i32.store
+            i32.const 128 i32.const 2048 call $call
+            i32.const 2048 i32.load8_u if unreachable end
+
+            ;; Function 1 returns err("Drop"). Functions 0 and 2 return ok(int(8)).
+            local.get 0 i32.const 1 i32.eq
+            if
+                i32.const 1024 i32.const 1 i32.store8
+                i32.const 1032 i32.const 68 i32.store
+                i32.const 1036 i32.const 4 i32.store
+            else
+                i32.const 1024 i32.const 0 i32.store8
+                i32.const 1032 i32.const 1 i32.store8
+                i32.const 1040 i32.const 8 i32.store
+            end"#,
+    );
+    let fixture = WorldFixture::new();
+    let mut game = fixture.game();
+    let mut host = host();
+    let hud = Arc::new(RecordingPhase2bHost::default());
+    host.set_phase2b_host(hud.clone()).unwrap();
+    let manifest = MANIFEST.replace("api = \"0.1\"", "api = \"0.4\"");
+    let manifest = Manifest::parse(&format!(
+        "{manifest}\npermissions = [\"ui.overlay\", \"script.functions\"]"
+    ))
+    .unwrap();
+    host.load_in_game(&manifest, &component, &mut game).unwrap();
+    for (name, returns) in [
+        ("Hello_Keep", ParamKind::Int),
+        ("Hello_Error", ParamKind::Int),
+        ("Hello_Mismatch", ParamKind::Text),
+    ] {
+        host.registry
+            .register(
+                &game.data.table,
+                0,
+                "Hello_",
+                name,
+                Signature {
+                    params: vec![],
+                    returns,
+                },
+            )
+            .unwrap();
+    }
+    let ctx = Ctx {
+        unit: "prompt test".into(),
+        opcode: 0,
+        on: None,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let mut call = |name: &str| host.call_function(&mut game, name, &ctx, vec![]);
+    assert_eq!(call("Hello_Keep").unwrap(), XVal::Num(8.0));
+    let error = call("Hello_Error").unwrap_err();
+    assert!(matches!(error.code, ErrorCode::Failed));
+    assert_eq!(error.message, "Drop");
+    assert!(matches!(
+        call("Hello_Mismatch").unwrap_err().code,
+        ErrorCode::WrongType
+    ));
+    assert!(host.gameplay_active("hello"));
+    assert!(matches!(
+        hud.commands().as_slice(),
+        [Phase2bCommand::Prompt { spec, .. }] if spec.action == "Keep"
+    ));
 }
 
 fn run_chain(names: &[&str], next: impl Fn(usize) -> Option<String>) -> XVal {

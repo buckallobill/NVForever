@@ -62,16 +62,15 @@ use crate::player_body::PlayerBody;
 use crate::world::bevy_to_game;
 use bevy::prelude::*;
 use fnv_actor::anim_sounds::{
-    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, land_texture_material, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
+    Gait, Side, armour_foley, armour_step, clip_gait, footstep_candidates, footstep_family, foley_for, normalize_sound_path, parse, parse_script_line, passed, worn_foley, ArmourStep, FoleySound, KeySound,
 };
 use fnv_combat::rng::SplitMix;
 use fnv_phys::{layers, Filter, Key, Owner};
 use fnv_sim::FormId;
-use fnv_world::grass::Coverage;
-use fnv_world::land::{load_land, LandParts};
 use nvf_assets::anim_blend::Mode;
 use nvf_assets::anim_play::{BlendPlayer, Clip};
 use nvf_play::doors::DoorSound;
+use nvf_play::land_material::LandMaterials;
 use nvf_play::phys::PhysState;
 use nvf_play::player::{Player, BodySet};
 use nvf_play::combat::{is_dead, is_out_cold, ActorHit};
@@ -196,9 +195,8 @@ pub struct AnimSounds {
     script_last: HashMap<Playing, f32>,
     /// Bounded set of failed `ScriptLine:` commands already logged this session.
     script_failed: HashSet<String>,
-    /// Landscape: per exterior cell, its texture coverage; per LTEX its material.
-    land: HashMap<(u32, i32, i32), Option<Arc<Coverage>>>,
-    ltex: HashMap<u32, Option<u32>>,
+    /// What the landscape is made of.
+    land: LandMaterials,
     unknown: HashSet<String>,
     rng: SplitMix,
     counts: Counts,
@@ -229,8 +227,7 @@ impl Default for AnimSounds {
             told: Vec::new(),
             script_last: HashMap::new(),
             script_failed: HashSet::new(),
-            land: HashMap::new(),
-            ltex: HashMap::new(),
+            land: LandMaterials::default(),
             unknown: HashSet::new(),
             rng: SplitMix(0x0a11_5ed5),
             counts: Counts::default(),
@@ -332,22 +329,7 @@ fn ground(s: &mut AnimSounds, phys: &mut PhysState, d: &PlayWorld, world: u32, f
 /// The Havok material of the landscape texture showing most at `p` in exterior cell
 /// (`x`, `y`); `None` for the default texture.
 pub(crate) fn terrain_material(s: &mut AnimSounds, d: &PlayWorld, world: u32, x: i32, y: i32, p: [f32; 3]) -> Option<u32> {
-    let cover = s
-        .land
-        .entry((world, x, y))
-        .or_insert_with(|| {
-            let cell = d.index.worldspaces.get(&world)?.grid.get(&(x, y))?;
-            let land = d.index.cells.get(cell)?.land?;
-            let parts = LandParts { heights: false, normals: false, colors: false, layers: true };
-            load_land(d.lo, d.schema, land, parts).map(|l| Arc::new(Coverage::new(&l)))
-        })
-        .clone()?;
-    let size = fnv_world::CELL_SIZE;
-    let (lx, ly) = (p[0] - x as f32 * size, p[1] - y as f32 * size);
-    let (best, share) = cover.textures().into_iter().map(|t| (t, cover.at(t, lx, ly))).fold((None, 0.0f32), |b, (t, a)| if a > b.1 { (Some(t), a) } else { b });
-    // The default texture shows where the named ones leave more than any one of them.
-    let best = best.filter(|_| share >= 1.0 - share)?;
-    *s.ltex.entry(best).or_insert_with(|| land_texture_material(d.lo, d.schema, best))
+    s.land.at(d, world, (x, y), p)
 }
 
 /// What a worn list sounds like: its armour's rustles, and the footfall its armour adds

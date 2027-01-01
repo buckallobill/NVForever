@@ -70,14 +70,14 @@ source references. This selected 36 commands plus nine aliases and covered
 | Command | What to check in a mod |
 | --- | --- |
 | AddItemAlt | The [handler](../../crates/fnv-extender/src/nvse_jip.rs) adds the requested quantity with percentage condition and can equip the item. It skips the fifth argument, so toggling `noMessage` has no effect. |
-| RemoveItemTarget | The same handler removes and adds by count. It accepts a single item, skips `clearOwnership` and recreates the stack without its instance data. Check transfers involving lists, condition or ownership. |
+| RemoveItemTarget | The same handler moves the items with their condition and mods, and with their owner unless `clearOwnership` is set. It accepts a single item. Check transfers involving lists. |
 | ClearFileCacheShowOff / CloseFileSO | The [cache handler](../../crates/fnv-game/src/mod_files.rs) removes matching paths from both INI and JSON caches. Scripts relying on `toClearType` to preserve one cache can lose entries. |
 
 ### Behavior checks
 
 | Commands | Evidence |
 | --- | --- |
-| AddItemAlt, EquipItemAlt, RemoveItemTarget, GetWeight, SetWeight | [Armor tests](../../crates/fnv-game/tests/armo_overrides.rs) check adding, equipping, partial and full transfers, weight consumers and clone isolation. The transfer assertions cover counts only. |
+| AddItemAlt, EquipItemAlt, RemoveItemTarget, GetWeight, SetWeight | [Armor tests](../../crates/fnv-game/tests/armo_overrides.rs) check adding, equipping, partial and full transfers, weight consumers and clone isolation. Their transfer assertions cover counts only; `remove_item_target_moves_items_with_their_state` covers condition and owner. |
 | ClearFileCacheShowOff | [Small library tests](../../crates/fnv-game/tests/small_libs.rs) check a different path, eviction by alias and a second attempt on the same path. |
 | GetWeaponType, IsSpellTargetAlt | [Record queries](../../crates/fnv-game/tests/jip8.rs) check both spellings against a nonzero field. [Ability tests](../../crates/fnv-game/tests/add_spell_base.rs) check the result before and after adding an ability to a shared base. |
 | BuildRef, GetFormFromMod, GetSourceModIndex | `buildref_resolves_dynamic_0xff_world_refs`, `getformfrommod_accepts_0x_hex_prefix_without_widening_stringtoref` and [source index checks](../../crates/fnv-game/tests/form_override_queries.rs) cover runtime, plugin and overridden forms. |

@@ -684,6 +684,8 @@ pub enum Loose {
     /// has come to rest there. The host makes it in its world.
     Dropped { local: u32, base: u32, count: i32, cell: u32, pos: [f32; 3], rot: [f32; 3], data: ItemData },
     /// Host to the dropping guest: its `local` reference is `host` in the host's world.
+    /// Sent again after a stream restart only to a guest with the optional feature 10368:
+    /// an older one answers a second one with [`Loose::Took`].
     Made { local: u32, host: u32 },
     /// Guest to host: the guest took the host's `reference`.
     Took { reference: u32 },
@@ -1410,6 +1412,11 @@ impl Shadow {
         true
     }
 
+    /// A refused change must still be sent when this component is next sampled.
+    pub fn forget_component(&mut self, reference: u32, component: u8) {
+        self.held.remove(&(reference, component));
+    }
+
     /// The guest no longer has `reference` as sent (a digest said otherwise): every
     /// component goes again.
     pub fn forget(&mut self, reference: u32) {
@@ -1911,6 +1918,9 @@ mod tests {
         assert!(!s.take(1, &v));
         assert!(s.take(1, &Value::Open(false)));
         assert!(s.take(1, &Value::Enabled { enabled: true, deleted: false }));
+        s.forget_component(1, comp::OPEN);
+        assert!(s.take(1, &Value::Open(false)));
+        assert!(!s.take(1, &Value::Enabled { enabled: true, deleted: false }));
         s.forget(1);
         assert!(!s.has(1, comp::OPEN));
         assert!(s.take(1, &Value::Open(false)));

@@ -290,6 +290,79 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    text with them. Another guest gets the box as revision 1 sends it and shows the text's raw
    `%` codes, e.g. in a trap's refusal, whose text takes the skill needed as a number, as before
    #8621 [design].
+   A script that reads its button in a MenuMode block instead has that block run first for the
+   guest's pick, with the message menu's code (`Game::party_button_in_menu`, #9950), then its
+   GameMode block unless a next box is up or the host has taken over that object's GameMode.
+   The guest's button used to do nothing [observed: two-player run, 2026-12-24].
+   The Sink and the Toaster read GetButtonPressed only in MenuMode 1001 and direct
+   item calls there to the player [observed: `fnvtool script decompile`, OldWorldBlues.esm
+   SCPT `0x0100F05D`, `0x0100F077`]. The inventory swap therefore gives the guest the trade.
+   [design] Skip the guest MenuMode step for load doors and scripts whose message
+   or uncoded MenuMode blocks directly reset health,
+   cast on self, switch controls or write the player's position, angles, actor values
+   or life state. At dispatch, suppress the same operations on the host even when
+   the receiver was a variable. This does not roll back other script effects.
+   MenuMode queries see the guest's message menu during the block. Queued host
+   answers stay local. Host code mods receive no player item events for the
+   temporary inventory. The guest emits its own events as it applies the deltas.
+   **A talk or a box the use opens later** (#9950, `fnv_game::coop_party_use`): some scripts
+   only set a flag in OnActivate, and their GameMode block then activates the object, which is
+   its talk, or shows a box. A line of the talk may set the flag of a box too
+   [observed: `fnvtool script decompile`, the same two scripts and OldWorldBlues.esm
+   INFO `0x0100F07C`]. That block ran in the host's own next frame, so the talk opened on the host's
+   screen [observed: a two-player run, 2026-12-24]. The extra run is for talking activators
+   whose script has OnActivate, reads a button and does not open a separate screen menu
+   (`Game::party_menu_object`). For a guest that negotiated the optional
+   feature 9950 (`engine/nvf-coop/features/party-use-screen.wire`) the block runs once more in
+   the guest's swap: right after OnActivate, after a pick, and when a talk through the object
+   ends. A talk that ends immediately also gets this last run. It can start one further
+   talk per request, so a script cannot keep opening talks in a loop. The guest finishes
+   the previous lines before opening the next talk.
+   The host announces it with party message 11 (`Msg::Show`: the sequence, the speaker, the
+   activator; speaker 0 for a box) and the ordinary `Reply` or `MenuReply` of the same
+   sequence follows. Sequences the host makes have the high bit set, so none is a guest's
+   request. All that comes after is the messages of any talk or box.
+   [design] With 9950, a guest that missed an ordinary box or list of choices
+   returns a numbered `Leave` too. Its top two bits are 11 and its low 30 bits
+   come from the request. Host announcements use 10 with a nonzero counter.
+   Only the matching screen is released. A retry that offers the same box
+   again owns the new number. Late item changes still apply once.
+   A guest waiting for a newer use declines an older talk even if its header
+   arrived before that use. Switching Party mode off closes Party conversations
+   and cancels pending opens. Late replies still deliver committed item changes.
+   The guest checks that the speaker is a placed actor or a talking activator it knows and that
+   it is in no talk or menu; else it answers `Leave` with that sequence, and the host lets that
+   talk go. A successful replacement invalidates the old sequence. A box waits until the
+   guest is free. An unknown message gets a Leave for just that box. If the host is loading
+   or lacks the guest's snapshot, it offers the held box again without trading. While
+   the guest's talk or box is up, another guest cannot use the same talking
+   device or answer an older box on it [design]. Its GameMode does not run in the host's frames, as it
+   does not under a menu in a game of one player. If the guest leaves, starts its game again, is
+   down or out of reach, or Party mode or the session ends, the block runs once with its talk or
+   box dropped, so the host's screen never gets it (after a loading screen, when one is up); a
+   guest still there is sent `Show` with an empty `MenuReply`, which closes its box. A guest that
+   loads a save sends `Leave` with the sequence `0x80000000`: nothing of the host's is open there
+   any more. Until a reply to a new request arrives on the ordered stream, old answers
+   cannot open screens. Standalone grants still arrive, but a trade that takes anything
+   and changes to the old character's traits are dropped. A full stream leaves unsent Party actions
+   in order for that peer to retry, up to `MAX_UNACKED` more actions. Replacing a guest
+   clears its unsent answers. [design] A replacement reliable stream with the same
+   guest also closes both copies of Party screens on a 9950 link. It keeps the
+   character. Answers still in the game's queue keep their item changes, with
+   no replay of requests or greetings. An answer already lost in transport
+   cannot be recovered this way.
+   A busy speaker or blocking host menu prevents a new talking device use.
+   A blocking menu also causes the host to offer its held device box again.
+   If the host runs the same object's OnActivate block meanwhile, its GameMode runs
+   in the host's frames again until the guest is done. A guest without the feature still
+   gets the button change but no unasked screens [design]. DOWN also cancels
+   that guest's talking device or MenuMode trade on the host. A button still in flight when the
+   guest is revived cannot complete the old trade.
+   Limits: what the swap does not carry (notes, health, actor values) is read from the host's
+   player; a talk a script begins some frames later than the use is still the host's; when the host
+   and a guest use one object at once its script has one set of variables, so the first answer to
+   its box counts and the other does nothing, and a box a guest's line asks for then may open for
+   the host.
 
    **Which menus reach the host** [observed: `Game::run_activation`, `party_routes_activation`,
    `party_menu_object`, `guest_panel_activated` and `run_frame_blocks`, #9023]. The menu relay applies
@@ -346,7 +419,7 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    within reach of the guest that speaks for it (`Game::party_talked_to`), and the guest's game keeps the
    one its player used for the camera and the voice [design, #9917]. The host replays the lines
    at the resolved activator. Other guests listening in still use the speaker's position
-   for playback, since the speech message has no activator. No message changed: a host
+   for playback, since the speech message has no activator. The ordinary open request is unchanged: a host
    without this still refuses such a talk as too far, and a guest without it gets the talk
    with its view on the speaking actor.
 2. **Items are the guest's.** For one request the host's game seats the guest's items in the
@@ -368,7 +441,12 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
    the Pip-Boy is closed for the host with its close event, so the arm lowers and the new menu
    takes input; a message box, tutorial or book waits over it as it does outside Party mode
    [design, #9274: closing is simpler than holding the guest's menu until the host leaves the
-   Pip-Boy, and the host can always leave the new menu]. Any other host menu (a container, barter, wait, message
+   Pip-Boy, and the host can always leave the new menu]. A message box that a line of the guest's
+   talk shows by script does not end that talk: the run sets it aside, says the rest (the line's end
+   script, its follow-up or its choices) and puts it back for the host to close
+   (`Game::party_run`) [design: a player alone closes the box and the talk goes on; known limit: the
+   box is on the host's screen, not the guest's, and the guest's next pick waits until it is
+   closed]. Any other host menu (a container, barter, wait, message
    box) or a loading screen holds the request: the host answers `HostBusy` (refusal code 8,
    declared as the required wire feature 8167 in `engine/nvf-coop/features/party-host-busy.wire`),
    which the guest shows as "The host is busy. Try again in a moment." and may ask again; a pick
@@ -394,14 +472,15 @@ Off, the guest's conversation limits remain. Shared mechanisms below work in eit
   `T_TERMINAL = 9`), which checks the reach, that the terminal has that menu and that it lists the
   item; the guest's screen shows the item's text, note and sub menu.
 
-Off, both are as they were: a guest's use changes only its own game.
+Off, an object is as it was: a guest's use changes only its own game. A terminal's item, and with
+Party mode on every item the host does not run in the guest's place, is §9's.
 
 Before, the panel ran in the guest's game on the guest's quests: it said that the console is
 unresponsive while the host's satellites were configured [observed: two games on one build].
 
-**Quest weapons and what a quest supplies** [design, #10012] (`fnv_game::coop_quest_tools`), Party
-mode or not, found in the scripts and never by name; in FalloutNV.esm Euclid's C-Finder is the only
-one of each [observed]:
+**Quest weapons, what a quest supplies and held items' quests** [design, #10012]
+(`fnv_game::coop_quest_tools`), Party mode or not, found in the scripts and never by name; in
+FalloutNV.esm Euclid's C-Finder is the only one of the first two [observed]:
 
 - A weapon whose OnFire block starts a quest: that quest and the objects its scripts place run in the
   game of the player who fired, reading the other story quests as the host has them. The explosion
@@ -413,6 +492,23 @@ one of each [observed]:
   its own items and the host's quest variables, and the host's supply is no longer handed out to
   everyone. **One charge a day, and none while one is held, is the original's own rule** [observed:
   SCPT `0x000E282C`, single player too]: the day of a strike is each player's own.
+- A quest whose script is what makes an item work while the player has it: each player's game runs it
+  for its own player, at the quest's own delay and once per hour that player waits, and an item it
+  uses up is that player's own loss. The rule: GameMode blocks alone, without a variable; conditions
+  that ask only about the player, one of them how many of an item they have; and under that one only
+  calls that change the player (a cast on them, at least one; an item taken from them; a message; a
+  sound; a misc stat). Of the 490 quest scripts of the ten masters two fit: the Vault 13 canteen's
+  (ClassicPack.esm QUST `0x00174095`) and that of the auto-inject stimpaks and the Snakebit
+  Tourniquet (LonesomeRoad.esm QUST `0x0100CDCE`) [observed: FNV 1.4.0.525, every quest script read
+  with `fnvtool script decode --all`, 2027-01-01]. Tale of Two Wastelands 3.4 changes both scripts, and
+  they still fit [observed: the same way, same day].
+
+Not covered by the last: the auto-inject stimpaks still do nothing for a guest, because their part of
+the script also asks whether the player is in combat. `Game::player_in_combat` asks this game's own
+actors, and those in a guest's game notice nobody [hypothesis: read in the code, not run]. Hours only
+the host waits raise a guest's needs without a run of these quests [hypothesis: read at the engine's
+`guest_hours_passed`, not run]. Quests that keep variables (Old World Blues' stealth suit, the
+add-ons' perk quests) stay the host's.
 
 Known limits of the strike [observed: two games on one build]: it has no attacker, as any explosion a
 script places, so it hurts the host's player whatever Friendly fire is set to; and it does not hurt the
@@ -496,3 +592,105 @@ Skill, S.P.E.C.I.A.L., karma, perk and fame and infamy conditions in a guest's t
 So is the guest's body (#10055): Health and its share of the base, the limbs' conditions, the radiation level and whether it has an addiction (`coop_party::body_codes`). Only conditions read it (`GetHealthPercentage`, `GetActorValue`, and `GetQuestVariable` on a variable a doctor quest's cure stage clears): a doctor offers the guest a heal, a limb repair, rad removal or a cure by the guest's own state, and the heal at the price for the guest's own health [observed: FalloutNV.esm, the doctors' lines ask these of their target, the addiction of the quest Generic's variable]. A result script's own call still reads the host's body, which is the one it would change. A guest of an older game says nothing of its body, and the host's is read as before; an older host leaves the new numbers out. Test: `coop_guest_services.rs`.
 
 The guest's perks stand for the player's only as conditions read them: while a guest's line runs (`party_swap`, and a companion leader's turn, `coop_with_leader`) the player's perk abilities and perk weights are not brought up to date (`Game::guest_acting`), so the host's own trait abilities stay on and no guest trait's ability is cast on the host's player (#8166). [documented: #6142] Old World Blues' Skilled's ability runs `player.ModActorValue` +5 on every skill in its ScriptEffectStart and never takes it back, so before this each guest open or pick that swapped left the host another +5 on every skill [observed: report R-ZTLSEJES, `perks: 0x00000014: NVDLC03TraitSkilled's ability NVDLC03TraitSkilledAE on` around a guest's `party mode: … asks to talk`]. Tests: `coop_party_perk_tests.rs`.
+
+## 9. A guest's choice in a terminal
+
+A terminal's menu item runs a result script, and most of these change the world: they unlock a
+linked door or safe, switch turrets off, enable or disable references, move a quest [observed:
+FalloutNV.esm and the add-on masters, TERM result scripts, read with `fnvtool script decode`:
+384 items in 236 terminals; 64 call Unlock, e.g. DefaultUnlockTerm's TERM 0x00064B85, 44 SetUnconscious, 28
+SetStage]. A guest's game ran the script in its own copy of the world only, so the host's door
+stayed locked and the host's state then locked the guest's again.
+
+[design] With or without Party mode, for each item the guest's own game runs. One that the host runs
+in the guest's place (§8, "Quest panels and terminals": Party mode on, a script that changes a story
+quest) is not told a second time:
+
+1. **The guest runs the item as before** (its items, notes, messages, the menu) and tells the host
+   its choice (`Msg::TerminalChoice`, `T_TERMINAL_CHOICE = 14`, action game 41): the terminal, the menu (its own
+   form or a sub menu), the original TERM slot and whether it holds the terminal's password note.
+   The host looks up that slot in its current menu and refuses a removed slot.
+   The guest sends its character and items as they were before the script ran first
+   (`Msg::Stats`, `Msg::Items`). A slot outside the byte range or more than 800 item kinds
+   leaves the choice local. The choice carries no XP amount and has no separate reply.
+2. **The host runs that item's script in its own world** (`Game::coop_terminal_choose`,
+   `crates/fnv-game/src/coop_terminal.rs`) when the reference is a terminal that is there and within
+   400 units of the guest, is open (unlocked, hacked, or the guest says it holds its password note and
+   the terminal has one), leads to that menu, and lists that item now with the guest in the player's
+   place. A condition on the player's notes (GetHasNote) is the guest's word: the host does not know
+   its notes. The message names an item, never a script, so a guest runs only what the terminal offers.
+3. **What the script does to its user is the guest's alone**: the script's own calls for a note,
+   experience, a perk, reputation, a map marker, a message, a sound, a menu or the player's controls do
+   nothing on the host (`Game::terminal_users_own`), and item changes are made on the guest's items and
+   dropped. A script it sets off (a stage's, an activated object's) runs whole. A stage it sets runs
+   with the host's own perks, karma and reputation (`Game::terminal_stage`; VES34Vault's stage 30 changes a
+   reputation [observed: FalloutNV.esm, QUST stage scripts, read with `fnvtool script decode`]); the items such a
+   stage gives go to the guests as hand-outs, and the host's own items never change.
+4. **Once** [design]. Check the sequence per guest, require a fresh character report and consume
+   only the matching item list. Run ready choices in Party stream order. While loading or
+   waiting for the reward seed, keep at most four per guest and drain them before new requests.
+   Drop them on departure, restart or loss of a usable pose. Check reach again at execution. A hidden
+   link does not grant entry just because it has a script. A script that spends the key can
+   still open its child for the same guest at that terminal. A refused pick or another action
+   there without a new link keeps the entry. Leaving reach, a reset or a lost link clears it.
+5. **Stage rewards, sync on or off** [design]. On a shared choice only the host
+   awards positive script XP from nested runs. The guest still runs the item,
+   including its own XP, challenge rewards and any losses. The host's actual
+   gains go into the usual loose or completion award for everyone eligible.
+   Even if two guests choose the same one-time stage, only one host gain pays.
+   A refusal, a dropped request or an already finished stage earns no new
+   shared XP. Silence cannot distinguish refusal from a late award.
+   Only the host pays caps granted directly to the player by a stage on a shared
+   choice. The guest takes them with the early or full award, even if it picks
+   the item after payment. Caps without a host completion stay unpaid. The
+   item's own calls, transfers and quest notices keep their existing rules.
+   [design] A container return cannot offset a stage's cap grant. For an ordinary
+   item from a stage first run through a shared choice, match actual units in
+   either order. A failed local condition pays zero. Claiming the stage keeps
+   the local grant in the save. For repeatable stages, pair successive runs
+   with successive gift batches for that stage. Earlier saves keep their
+   protection against hand-outs for stages already done.
+   Replay skips karma the stage gave locally. The host's code mods see no
+   player item events from the temporary inventory. A drop before dispatch
+   preserves addressed offers, gifts and endings in the bounded catch-up.
+   During catch-up a joining slot's gifts and endings wait for its character
+   ID so a return can receive the stage first. A full reliable stream leaves
+   the unsent part of a deferred or returning character's queue in order for retry.
+   So does a slot that may hold another run: that queue goes back to its character.
+
+[design] Optional feature 9684 revision 4 uses the original slot in the existing
+item byte. Missing or unmatched revisions leave choices local in either direction.
+Queue the snapshot and choice together only on the established stream that
+agreed to them. A replacement stream cannot inherit them. With 8652, live
+and catch-up copies have the same award number and amount. The saved receipt
+deducts only what arrived early. Without 8652 the usual unnumbered reward
+rules apply, including no replay protection for loose XP.
+An award counts as delivered only when the guest acknowledged it (#11273). When the
+host notices a lost guest, and when that guest's reliable stream ends (it says Hello
+again, or leaves), what it did not acknowledge goes first into its character's catch-up
+(`net::Event::Unacked`, `CoopProgress::keep_unacked`). If only the acknowledgement was
+lost, the guest refuses the second copy by its number. Without 8652 an unacknowledged
+award is not sent again, as the guest could not tell the two apart. Gifts, stage
+offers and quest endings lost the same way are not kept yet. A guest who leaves
+before delivery needs the same host run and its retained catch-up. Loading
+the host starts a fresh ledger.
+
+**Known gaps** [design, a first step]: an actor a terminal tells to attack the player attacks the
+host's player; an item listed by the guest's own quest variables but not by the host's is refused
+(logged as `co-op terminal: ...`); an item a stage gives reaches the guests but not the host's player
+(no stage a terminal sets in the masters gives one [observed: the same read]).
+
+Tests: `crates/fnv-game/tests/coop_terminal.rs`, `engine/nvf-play/src/coop_party.rs`,
+`engine/nvforever/src/coop/social.rs`, `engine/nvf-coop/src/net/tests/negotiation.rs`.
+
+[observed: three two-player runs, 2026-12-30, two copies of the game on one PC, a build of this
+change joined with others, quest sync off]
+
+- With the host about 810 units from the guest, the guest's choice at a wall terminal (0x000E85F7)
+  unlocked its door (0x000E5F55) in both games, and the host opened it.
+- The guest's choice at the Vault 34 terminal (0x0013E318) completed VES34Vault in both games, and
+  each player got its XP once. A second pick of the same item was refused by the host.
+- A door the guest unlocked stayed unlocked for the host after the guest had left.
+
+Not tried in a game yet: a hacked or password terminal, sub menus, caps and items from a stage,
+quest sync or Shared faction standing on, and a second guest.
