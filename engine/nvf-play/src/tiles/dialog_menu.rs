@@ -252,8 +252,9 @@ fn check_measured(ui: &Ui, view: &MenuView) -> Result<(), String> {
 /// [design] What the view is not whole without, once laid out: what the renderer would paint
 /// and what the pointer could reach, each read from the renderer's and the input's own
 /// selection, so a tile of a kind or with content they do not take counts as missing. The name,
-/// and the band and the line while there is a line; the band, brackets, frame, a text and a
-/// reachable region for each row shown, and the scroll bar's pieces when it is called for.
+/// and the line while there is one, on the band unless its own `visible` is off then; the band,
+/// brackets, frame, a text and a reachable region for each row shown, and the scroll bar's
+/// pieces when it is called for.
 fn check_drawn(ui: &Ui, view: &MenuView, menu: TileId) -> Result<(), String> {
     use super::draw::{pieces, Select};
     let drawn = pieces(ui, menu, &|_: f64, _: &str, _: Option<f64>| (0.0, 0.0), Select::Whole { kept: &[], strip: None }, true).0;
@@ -287,7 +288,12 @@ fn check_drawn(ui: &Ui, view: &MenuView, menu: TileId) -> Result<(), String> {
     }
     if view.choices.is_empty() {
         if !view.line.as_deref().map_or("", str::trim).is_empty() {
-            need(BAND)?;
+            // A file may keep the band for the choices and show a line on none [observed: read in
+            // Vanilla UI Plus 9.48's dialog_menu.xml, whose band takes the topic list's `visible`,
+            // off while a line is up].
+            if ui.find_tile(BAND).is_none_or(|t| ui.tile(t).get("visible").is_none_or(Value::truthy)) {
+                need(BAND)?;
+            }
             need(LINE)?;
         }
         if !ui.find_tile(CLICK_AREA).is_some_and(reached) {
@@ -2220,6 +2226,35 @@ mod tests {
             assert_eq!(state.by_tiles(), fade);
             assert_eq!(written.warned.contains(&format!("{BAND} draws nothing")), !fade);
         }
+    }
+
+    /// A file whose band stands behind the choices alone: the lines before the first choices are
+    /// drawn from it too, though the menu was never drawn with its band before.
+    #[test]
+    fn a_band_kept_for_the_choices_leaves_the_first_line_to_the_tiles() {
+        let line = MenuView { speaker: "Nora".into(), line: Some("Well.".into()), choices: Vec::new(), goodbye: false };
+        let mut ui = tree(&[BAND], ROW_XML);
+        set_at(&mut ui, DIALOG_MENU, "_ShowingText", Value::Num(1.0));
+        ui.inject_text(&MemSource::default(), ROOT, r#"<image name="DM_TextBackground">
+            <filename>p.dds</filename><width>800</width>
+            <visible><not src="io()" trait="_ShowingText"/></visible></image>"#);
+        assert!(own_tiles(&mut ui));
+        let mut written = fresh();
+        let mut state = DialogTiles::default();
+        for (view, lines, bands) in [(line.clone(), 1, 0), (choosing(vec![row("A.")]), 2, 1), (line.clone(), 3, 0)] {
+            let now = shown(&ui, view, lines, 0);
+            state = stage_frame(&mut ui, &now, &mut written, &mut state, &mut round);
+            ui.update();
+            finish_frame(&mut ui, &mut state, &mut written);
+            assert!(state.by_tiles() && state.drawn(), "{lines}: {:?}", written.warned);
+            assert_eq!(pictures_drawn(&ui, "p.dds"), bands, "{lines}");
+        }
+        assert!(written.warned.is_empty());
+        // A band that is not hidden and has lost its picture is still a broken file.
+        let mut ui = menu();
+        ui.set_trait(ui.find_tile(BAND).unwrap(), "filename", Value::Str(String::new()));
+        let now = shown(&ui, line, 1, 0);
+        assert_eq!(write(&mut ui, &now, &mut fresh(), &mut round), Err(format!("{BAND} draws nothing")));
     }
 
     #[test]

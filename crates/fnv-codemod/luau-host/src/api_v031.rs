@@ -1243,6 +1243,21 @@ fn install_audio_v031(lua: &Lua, globals: &Table) -> Result<()> {
     Ok(())
 }
 
+pub fn install_spatial_v04(lua: &Lua) -> Result<()> {
+    let lib: Table = lua.globals().get("spatial")?;
+    lib.set(
+        "water_height",
+        lua.create_function(|lua, pos: Value| {
+            match nvforever_codemod::v04::water::surface_at(parse_vec3_value(&pos, "pos")?) {
+                Ok(height) => Ok(MultiValue::from_iter([
+                    height.map_or(Value::Nil, |h| Value::Number(h.into()))
+                ])),
+                Err(error) => multi_err(lua, error),
+            }
+        })?,
+    )
+}
+
 /// `input.control_state(name)` (`game-controls.state`, #8650) and
 /// `combat.melee_strike{damage, reach?}` (`player-melee.strike`, #8651).
 fn install_controls_and_melee_v031(lua: &Lua, globals: &Table) -> Result<()> {

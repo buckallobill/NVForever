@@ -1321,6 +1321,34 @@ pub(crate) fn setup(app: &mut App) {
 mod tests {
     use super::*;
 
+    /// A file can make the prompt's meter a `<hotrect>` (Vanilla UI Extension and Vanilla UI
+    /// Plus do), which draws nothing itself: a press on its picture still chooses the amount.
+    #[test]
+    fn a_press_on_the_meter_chooses_the_amount_whatever_kind_of_tile_it_is() {
+        use super::super::menus::{meter_box, quantity_tile, QuantityTile};
+        for kind in ["rect", "image", "hotrect"] {
+            // A small layout written for this test; only the tiles' names are the files'.
+            let xml = format!(
+                r#"<menu name="QuantityMenu"><rect name="NOGLOW_BRANCH"><image name="QM_Background"/>
+  <rect name="QM_MainRect"><x>40</x><y>30</y>
+    <{kind} name="QM_AmountMeter"><target>1</target><x>100</x><y>80</y><width>300</width><height>20</height>
+      <image name="Ground"><target>1</target><depth>1</depth><width>300</width><height>20</height></image>
+    </{kind}>
+  </rect></rect></menu>"#
+            );
+            let mut ui = fnv_ui::Ui::new();
+            let menu = ui.load_menu(&fnv_ui::MemSource::default().with("quantity.xml", &xml), "quantity.xml").unwrap();
+            ui.update();
+            let b = meter_box(&ui).unwrap_or_else(|| panic!("{kind}: the meter has no box"));
+            assert_eq!((b.left, b.top, b.width, b.height), (140.0, 110.0, 300.0, 20.0), "{kind}");
+            // A quarter along the meter.
+            let at = (215.0, 120.0);
+            let hit = fnv_ui::input::hit(&ui, &[menu], at, &no_measure).unwrap();
+            assert_eq!(quantity_tile(&ui, hit.tile), Some(QuantityTile::Meter), "{kind}");
+            assert_eq!(amount_under(&ui, Some(at), 20), Some(5), "{kind}");
+        }
+    }
+
     #[test]
     fn aid_items() {
         assert_eq!(aid_pointer("120:340"), Ok(AidPointer::At { x: 120.0, y: 340.0, click: false }));

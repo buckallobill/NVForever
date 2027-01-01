@@ -149,6 +149,9 @@ Code Mods `0.3` (`api = "0.3"`) extends NVForever's sandboxed WebAssembly Compon
 - **Permission token:** `anim.rig` (requires `api = "0.3"`).
   - Approval label: `"Load skinned glTF rigs, procedural IK targets, and active physics ragdoll blends"`.
   - Unlocks `nvforever:api/anim-ik@0.3.0`.
+  - [design] `actor-bone` reads the last game-space pose sampled for this owner.
+    Polling renews the request. The engine resolves spawn IDs before looking up
+    the skeleton and samples up to 16 bones per mod and 128 overall per frame.
 - **Owned handle kind (`OwnedHandleRegistry`, `CleanupDomain::Animation`):**
   - `HandleKind::SkinnedRig` (`<= 16`/mod, `<= 64` global).
   - Engine-side `.glb`/`.gltf` load failures reclaim handles via `Phase3eBridge::report_finished_handle` -> `drain_finished_handles()`.

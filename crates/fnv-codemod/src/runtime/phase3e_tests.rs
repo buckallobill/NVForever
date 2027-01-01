@@ -18,6 +18,7 @@ use tempfile::tempdir;
 #[derive(Default)]
 struct RecordingPhase3eHost {
     actions: Mutex<Vec<Phase3eAction>>,
+    bone_reads: Mutex<Vec<(u32, String)>>,
     ik_layers: Mutex<BTreeSet<(String, String)>>,
     ragdoll_layers: Mutex<BTreeSet<(String, String)>>,
     finished: Mutex<Vec<(OwnerScope, HandleToken)>>,
@@ -50,6 +51,11 @@ impl RecordingPhase3eHost {
 }
 
 impl Phase3eHost for RecordingPhase3eHost {
+    fn actor_bone(&self, _: &OwnerScope, actor: u32, name: String) -> Option<crate::phase3e::BonePose> {
+        self.bone_reads.lock().unwrap().push((actor, name));
+        None
+    }
+
     fn apply_actions(&self, actions: &[Phase3eAction]) {
         self.actions.lock().unwrap().extend_from_slice(actions);
         for action in actions {
@@ -434,6 +440,139 @@ end
 }
 
 #[test]
+fn warned_bone_reads_cancel_only_pending_samples_and_allow_the_next_tick() {
+    for attached in [false, true] {
+        let tmp = tempdir().unwrap();
+        let pkg = write_p5_package(
+            tmp.path(),
+            "bone-retry",
+            "0.3",
+            r#""anim.rig", "events", "save""#,
+            GuestKind::Luau,
+            Some(
+                r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    local pose, err = anim_ik.actor_bone(20, "Hand")
+    assert(pose == nil and err == nil)
+    if first then
+        first = false
+        error("skip this sample")
+    end
+    storage.set("seen", "again")
+end
+"#,
+            ),
+        );
+        let fixture = WorldFixture::combat();
+        let mut game = fixture.game();
+        let rec = RecordingPhase3eHost::new();
+        let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
+        if attached {
+            host.set_phase3e_host(rec.clone()).unwrap();
+        }
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        host.gameplay_stage(&mut game, Some(0.016));
+        assert!(rec.commands().is_empty());
+        assert!(host.gameplay_active("bone-retry"));
+        host.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(host.snapshot()["bone-retry"].storage["seen"], b"again");
+        let expected = if attached {
+            vec![Phase3eCommand::SampleBone { actor: 20, name: "Hand".into() }]
+        } else {
+            Vec::new()
+        };
+        assert_eq!(rec.commands(), expected);
+    }
+}
+
+#[test]
+fn wrong_script_return_type_discards_the_bone_request_before_commit() {
+    let tmp = tempdir().unwrap();
+    let pkg = write_p5_package(
+        tmp.path(),
+        "bone-return",
+        "0.3",
+        r#""anim.rig", "script.functions""#,
+        GuestKind::Luau,
+        Some(
+            r#"
+local first = true
+function on_init()
+    script.register_function("P5_Sample", {}, "int")
+end
+function on_call()
+    local pose, err = anim_ik.actor_bone(20, "Hand")
+    assert(pose == nil and err == nil)
+    if first then
+        first = false
+        return "wrong type"
+    end
+    return 1
+end
+"#,
+        ),
+    );
+    let (mut host, rec, fixture) = run_pkg(tmp.path(), pkg);
+    let mut game = fixture.game();
+    let ctx = Ctx {
+        unit: "bone-return".into(),
+        opcode: 0,
+        on: None,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let err = host.call_function(&mut game, "P5_Sample", &ctx, vec![]).unwrap_err();
+    assert_eq!(err.code, ErrorCode::WrongType);
+    assert_eq!(rec.bone_reads.lock().unwrap().len(), 1);
+    assert!(rec.commands().is_empty());
+    assert_eq!(
+        host.call_function(&mut game, "P5_Sample", &ctx, vec![]).unwrap(),
+        XVal::Num(1.0)
+    );
+    assert_eq!(rec.commands(), [Phase3eCommand::SampleBone { actor: 20, name: "Hand".into() }]);
+}
+
+#[test]
+fn audio_warning_discards_only_the_failing_callbacks_bone_requests() {
+    for fail_stop in [true, false] {
+        let tmp = tempdir().unwrap();
+        let src = format!(r#"
+function on_sounds_stop(ids)
+    anim_ik.actor_bone(20, "Hand")
+    if {fail_stop} then
+        anim_ik.actor_bone(20, "Head")
+        error("stop failed")
+    end
+end
+function on_audio_tick(dt)
+    anim_ik.actor_bone(20, "Head")
+    if not {fail_stop} then
+        anim_ik.actor_bone(20, "Hand")
+        error("tick failed")
+    end
+end
+"#);
+        let pkg = write_p5_package(
+            tmp.path(), "audio-bones", "0.4", r#""anim.rig", "audio.control""#,
+            GuestKind::Luau, Some(&src),
+        );
+        let (mut host, rec, _fixture) = run_pkg(tmp.path(), pkg);
+        host.disable_audio_epoch_limit();
+        host.run_audio_decide(0.016, Vec::new(), vec![1]);
+        assert!(host.has_audio_control_mods());
+        assert_eq!(rec.bone_reads.lock().unwrap().len(), 3);
+        let name = if fail_stop { "Head" } else { "Hand" };
+        assert_eq!(rec.commands(), [Phase3eCommand::SampleBone { actor: 20, name: name.into() }]);
+    }
+}
+
+#[test]
 fn trap_rolls_back_staged_phase3e_commands() {
     let tmp = tempdir().unwrap();
     let pkg = write_p5_package(
@@ -449,6 +588,8 @@ function on_init()
         asset_path = "assets/a.glb",
         pos = { x = 1, y = 2, z = 3 },
     }))
+    local pose, err = anim_ik.actor_bone(20, "Hand")
+    assert(pose == nil and err == nil)
     error("boom after spawn")
 end
 "#,
@@ -460,7 +601,9 @@ end
     let mut host = Host::new(None, 7, Duration::ZERO).unwrap();
     host.set_phase3e_host(Arc::clone(&rec) as Arc<dyn Phase3eHost>)
         .unwrap();
-    let _ = host.load_package_in_game(&pkg, tmp.path(), None, &mut game);
+    let err = host.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap_err();
+    assert!(format!("{err:#}").contains("boom after spawn"), "{err:#}");
+    assert_eq!(*rec.bone_reads.lock().unwrap(), [(20, String::from("Hand"))]);
     assert!(
         rec.commands().is_empty(),
         "trapped on_init must roll back staged Phase3e commands"

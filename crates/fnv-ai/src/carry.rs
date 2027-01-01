@@ -4432,15 +4432,21 @@ impl Ai {
         // A block that let it through by name opens the lock for it (`path_params`,
         // `Game::door_script_admits`, #8055).
         let admitted = answer == fnv_game::npc_doors::DoorAnswer::Let && game.door_script_admits(actor, FormId(door));
-        let locked_out = in_place && !open_in_place && !admitted && game.world.own_lock(FormId(door)).is_some_and(|lock| {
-            lock.locked
-                && !unseen
-                && !p.open_locked
-                && !p.owned_doors.contains(&door)
-                && !game.ownership(FormId(door)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))
-                && !lock.key.is_some_and(|key| p.keys.contains(&key.0) || game.world.item_count(actor, key).is_ok_and(|n| n > 0))
+        let lock = game.world.own_lock(FormId(door)).filter(|l| l.locked && in_place && !open_in_place);
+        // It is the door's owner, or carries its key.
+        let its_own = lock.is_some_and(|lock| {
+            p.owned_doors.contains(&door)
+                || game.ownership(FormId(door)).is_some_and(|o| !o.from_cell && game.counts_as_owner(actor, &o))
+                || lock.key.is_some_and(|key| p.keys.contains(&key.0) || game.world.item_count(actor, key).is_ok_and(|n| n > 0))
         });
+        let locked_out = lock.is_some() && !admitted && !unseen && !p.open_locked && !its_own;
         if open_in_place || (answer != fnv_game::npc_doors::DoorAnswer::Refused && !locked_out) {
+            // Opening it unlocks it, for good, as the player's key does [observed, #11173,
+            // job p396: doors.md §3.1]. One let through by its script's or our own leave
+            // keeps the lock [design: not measured].
+            if its_own {
+                let _ = game.world.unlock(FormId(door));
+            }
             return true;
         }
         // A door planned through on a trigger's promise that no trigger opened: closed to

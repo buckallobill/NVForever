@@ -109,7 +109,7 @@ pub struct Snapshot {
 impl Snapshot {
     /// [design] Read model figures, never `look::half_figure`'s transcribed caps heading.
     pub fn of(m: &MenuModel, info: Option<&Info>, items: String, caps: String, hints: [String; 2]) -> Self {
-        let mut common = item_menu::Snapshot::of(m, info, None, String::new());
+        let mut common = item_menu::Snapshot::of(m, info, None, Default::default());
         common.titles = SIDES.map(|side| {
             if side == Side::Container && m.category[side as usize] == Category::All {
                 m.title.clone()
@@ -316,6 +316,7 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut BarterTiles) {
     set(ui, EXIT, "visible", on(true));
     set(ui, ACCEPT, "target", on(s.chosen));
     for (button, hint) in [ACCEPT, EXIT].into_iter().zip(&s.hints) {
+        super::key_hints::show_key_at(ui, button);
         set(ui, button, "_PCButtonText", Value::Str(hint.clone()));
     }
     // [hypothesis] As with the container, the text inherits no parent alpha/brightness.
@@ -361,7 +362,7 @@ pub(super) fn write_system(
         let pad = crate::pad::at_menu(crate::script::MENU_BARTER);
         (word("sInventoryItems"), word("sInventoryCaps"), [
             crate::pad::accept_hint(&word("sPCMenuHintA"), pad, game.tweaks.wasd_as_arrow_keys),
-            crate::pad::game_hint(&word("sPCMenuHintX"), &[KeyCode::KeyX], pad),
+            crate::pad::game_hint(&word("sPCMenuHintX"), &[KeyCode::KeyX, KeyCode::Escape], pad),
         ])
     });
     let new = words.map(|(items, caps, hints)| {
@@ -502,7 +503,7 @@ pub(crate) mod tests {
                 titles: ["Merchant".into(), "Personal items".into()], weight: String::new(), focus: Side::Player,
                 pointer_pick: false, asking: false, navigated: 0,
                 card: Some(Info { weight: Some("2.50".into()), value: Some("8".into()), ..Default::default() }),
-                icon: None, take_all: false, take_all_hint: String::new(), note: None, ysi_icons: true,
+                icon: None, take_all: false, take_all_hint: String::new(), exit_hint: String::new(), note: None, ysi_icons: true,
             },
             rows: [vec![("0.9".into(), true)], vec![("--".into(), false), ("18".into(), false), ("2".into(), false), ("3".into(), false)]],
             purses: ["Coins   200".into(), "Coins   40".into()], caps: "Coins".into(), hints: ["[A]".into(), "[X]".into()],
@@ -1155,5 +1156,18 @@ pub(crate) mod tests {
         let empty_exit = step(game, (650.0, 455.0), true);
         assert_eq!(empty_exit.clicks.len(), 1);
         assert_eq!(empty_exit.clicks[0].tile, exit_tile);
+    }
+
+    /// #11231.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let (mut ui, mut st) = (fixture(|x| super::super::key_hints::with_keys(&x)), BarterTiles::default());
+        for (i, button) in [ACCEPT, EXIT].into_iter().enumerate() {
+            super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(button).unwrap(), ["[A]", "[Y]"], |ui, device| {
+                let mut s = snapshot();
+                s.hints[i] = ["[A]", "[Y]"][device].into();
+                frame(ui, &s, &mut st);
+            });
+        }
     }
 }

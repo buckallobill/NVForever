@@ -3237,6 +3237,7 @@ fn keys(
     mut to_main: MessageWriter<crate::pause::MainMenuRequest>,
     mut exit: MessageWriter<AppExit>,
     (pip, mut inventory): (Option<ResMut<crate::pipboy::PipBoy>>, MessageWriter<crate::menu::OpenInventory>),
+    mut commands: Commands,
 ) {
     use crate::bindings::Control;
     use crate::pipboy::Page;
@@ -3272,12 +3273,15 @@ fn keys(
     if input.just_pressed(Control::ToggleSneakLabel) {
         tweaks.no_sneak_label = !tweaks.no_sneak_label;
         info!("tweaks: sneak label {}", if tweaks.no_sneak_label { "hidden" } else { "shown" });
+        // For this run: the page's No Sneak Label row keeps what the INI has.
+        let was = !tweaks.no_sneak_label;
+        commands.queue(move |world: &mut World| crate::settings::keep_saved(world, "tweak-no-sneak-label", was));
     }
     if input.just_pressed(Control::ToggleMenus) {
         if let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) {
-            let c = &mut rt.game.ui.camera;
-            c.menus_hidden = !c.menus_hidden;
-            info!("tweaks: menus {}", if c.menus_hidden { "hidden" } else { "shown" });
+            use fnv_game::functions::toggles::{switch, Toggle};
+            switch(&mut rt.game, Toggle::Menus);
+            info!("tweaks: menus {}", if rt.game.ui.camera.menus_hidden { "hidden" } else { "shown" });
         }
     }
     if let Some(mut n) = noclip {
@@ -3286,6 +3290,12 @@ fn keys(
             info!("tweaks: no collision (key held)");
         } else if input.just_released(Control::NoCollision) {
             n.0 = false;
+            // `tcl` typed before the hold is over too.
+            commands.queue(|world: &mut World| {
+                if let Some(mut s) = world.get_resource_mut::<crate::console_carry::Switched>() {
+                    s.drop_toggle(fnv_game::functions::toggles::Toggle::Collision);
+                }
+            });
             info!("tweaks: collision again");
         }
     }
@@ -4454,6 +4464,44 @@ mod tests {
             .insert_resource(sim)
             .add_message::<crate::RefChanged>();
         (app, W1, W2)
+    }
+
+    /// The Show/Hide Sneak Label key switches the No Sneak Label row's state for the run: a
+    /// change of another row does not write it.
+    #[test]
+    fn the_sneak_label_key_is_not_saved_with_another_row() {
+        use crate::bindings::{Binding, Bindings, Control};
+        use crate::settings::{add_setting, flip, Setting, Settings, SettingsFile, SECTION};
+        #[derive(Resource, Default)]
+        struct Other(bool);
+        let dir = std::env::temp_dir().join(format!("nvf-sneak-label-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut bindings = Bindings::default();
+        bindings.set(Control::ToggleSneakLabel, Binding { key: Some(KeyCode::KeyX), mouse: None });
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, bevy::state::app::StatesPlugin))
+            .insert_state(crate::PlayState::Playing)
+            .insert_resource(bindings)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<super::TweakSettings>()
+            .init_resource::<Other>()
+            .insert_resource(SettingsFile(Some(path.clone())))
+            .add_message::<crate::pause::MainMenuRequest>()
+            .add_message::<crate::menu::OpenInventory>()
+            .add_systems(Update, super::keys);
+        let row = |key, get, set| Setting { key, group: "Test", label: "Row", note: "On: a row.", switches: "", get, set, slider: None };
+        add_setting(&mut app, row("tweak-no-sneak-label", |w| w.resource::<super::TweakSettings>().no_sneak_label, |w, on| w.resource_mut::<super::TweakSettings>().no_sneak_label = on));
+        add_setting(&mut app, row("other", |w| w.resource::<Other>().0, |w, on| w.resource_mut::<Other>().0 = on));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        app.update();
+        assert!(app.world().resource::<super::TweakSettings>().no_sneak_label, "the key works in this run");
+        let other = app.world().resource::<Settings>().index("other").unwrap();
+        flip(app.world_mut(), other);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&text, SECTION, "tweak-no-sneak-label").as_deref(), Some("0"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Last Weapon does nothing while drinking and swaps back to the prior weapon once the

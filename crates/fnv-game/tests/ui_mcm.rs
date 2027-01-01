@@ -213,6 +213,13 @@ fn mcms_list_functions_set_its_rows_as_the_original_did() {
     assert_eq!([get(&g, "MCM_ModList/Mod22/_enable"), get(&g, "MCM_ModList/Mod22/_modIndex"), get(&g, "MCM_ModList/Mod22/_modIndex2"), get(&g, "MCM_ModList/Mod22/_subID")], [Some(1.0), Some(6.0), Some(5.0), Some(0.0)]);
     call(&mut g, "SetMCMModList", &[n(22.0), n(2.0), n(7.0), n(9.0), XVal::Ref(0)]);
     assert_eq!([get(&g, "MCM_ModList/Mod22/_enable"), get(&g, "MCM_ModList/Mod22/_modIndex2")], [Some(2.0), Some(9.0)]);
+    // The page's title for the row takes the form's name with it, no other title does.
+    let titles = r#"<rect name="MCM_ModTitle"> <text name="Title0"> <string>Settings</string> </text> <text name="Title21"> <string> </string> </text> <text name="Title22"> <string> </string> </text> </rect>"#;
+    assert!(g.ui_tree.inject_text(&MemSource::default(), "StartMenu/MCM", titles));
+    g.set_name_override(FormId(QUEST), "Test Mod".into());
+    call(&mut g, "SetMCMModList", &[n(22.0), n(1.0), n(6.0), n(5.0), XVal::Ref(QUEST)]);
+    assert_eq!(["MCM_ModList/Mod22/text/string", "MCM_ModTitle/Title22/string", "MCM_ModTitle/Title0/string"].map(|p| text(&g, p)), ["Test Mod", "Test Mod", "Settings"]);
+    assert_eq!(text(&g, "MCM_ModTitle/Title21/string").trim(), "");
     // Past Mod23 nothing changes: SubMenu1, the next child, keeps its own (MCM's loop calls
     // it for every mod; Begin Again's 27 wrote mod names into SubMenu1-4).
     let sub = get(&g, "MCM_ModList/SubMenu1/_enable");

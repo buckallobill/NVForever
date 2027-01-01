@@ -1,0 +1,18 @@
+[[scenario]]
+name = "console-toggles-load"
+source = "docs/spec-notes/console-toggles.md: in the original a console toggle goes on through a load; ours starts the program again, so the new run gets the toggles in force (engine/nvf-play/src/console_carry.rs)"
+note = "The sky is switched twice, so it is not carried. The new run drops the console aid: its lines come from the carried toggles alone."
+areas = ["console", "save"]
+paths = ["engine/nvf-play/src/console_carry.rs", "engine/nvf-play/src/console.rs", "engine/nvf-play/src/save.rs", "engine/nvf-platform/src/handoff.rs", "engine/nvf-platform/src/seams.rs", "crates/fnv-game/src/functions/toggles.rs"]
+env = { NVFOREVER_HOME = "console-carry-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "18:tgm;18.3:tai;18.6:tg;18.9:ts;19.2:ts;20:save carry-test;22:load carry-test", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
+run_seconds = 90
+ends = "test aid NVF_PLAY_TEST_HANDOFF_EXIT: the new run took over and its world is in"
+expect = [
+  { re = "load: the new run's command line: .*--console-toggles=tgm,tai,tg( |$)", count = 1, label = "the toggles in force go to the new run" },
+  { re = 'load: restored .*carry-test\.nvfsave: \d+ changed references', label = "the new run restores the save" },
+  { text = "console: 3 toggle(s) go on from the run before", count = 1, label = "the restored game takes them" },
+  { text = "console: God mode on", count = 2, label = "god mode on in both runs" },
+  { text = "console: Actors' AI off", count = 2, label = "the actors' AI off in both runs" },
+  { text = "console: Grass off", count = 2, label = "the grass off in both runs" },
+]

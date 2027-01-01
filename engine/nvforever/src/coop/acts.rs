@@ -12,9 +12,10 @@
 //! - Whether an NPC swims or is in the air (#6407) is a state, told when it changes and again
 //!   while it lasts ([`StateSent`]); a guest's copy takes it when it is drawn at that moment
 //!   ([`CopyMoves`]), as its pose is drawn a little behind.
-//! - Whether an actor limps (#6408) is told the same way: the host's NPCs' by the host, a
-//!   player's by its own game. A hit reaction is told once, by the host, for its NPCs and for
-//!   the players' stand-ins ([`reactions_out`], [`reactions_in`]).
+//! - Whether an actor limps (#6408) is told the same way: the host's NPCs' by the host, drawn
+//!   there or not ([`tell_limps`]), a player's by its own game. A hit reaction is told
+//!   once, by the host, for its NPCs and for the players' stand-ins
+//!   ([`reactions_out`], [`reactions_in`]).
 //! - A knockdown's velocity ([`NpcActs::thrown`]) throws the copy's body once it lies by its
 //!   own state, whichever comes first ([`throw_fallen`], [`throw_lying`]).
 
@@ -89,6 +90,17 @@ impl NpcActs {
         let moves = (self.moved != 0 || swimming || in_air).then(|| act(self.moved, What::Moves { swimming, in_air }));
         let limps = (self.limped != 0 || self.limps).then(|| act(self.limped, What::Limps { on: self.limps }));
         moves.into_iter().chain(limps)
+    }
+}
+
+/// Whether each of `refs` limps now, by the game's own rule whether the host draws it or not
+/// ([`crate::limping::limps`]) [design: what a drawn body plays says nothing of one not drawn].
+pub(super) fn tell_limps(acts: &mut HashMap<u32, NpcActs>, game: &mut fnv_game::Game, refs: impl Iterator<Item = u32>) {
+    for r in refs {
+        let on = crate::limping::limps(game, FormId(r));
+        if on || acts.contains_key(&r) {
+            acts.entry(r).or_default().limps(on);
+        }
     }
 }
 

@@ -55,6 +55,7 @@ pub mod caravan {
 }
 mod vehicle_prompt;
 pub mod console;
+pub mod console_carry;
 pub mod soft_keyboard;
 pub mod editor;
 pub mod container_anim;

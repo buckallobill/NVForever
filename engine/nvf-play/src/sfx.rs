@@ -19,7 +19,7 @@
 //!   game event's one-shot whose file comes in more than [`MAX_ONE_SHOT_WAIT`] after it
 //!   was asked for is dropped instead. A
 //!   folder's files come from an index of the folders the SOUN records name, listed on
-//!   a worker at the start; a request for a folder before it is in waits for it. Before, the first playing of a file read and decoded it in
+//!   a worker at the start, and of those scripts name later; a request for a folder before it is in waits for it. Before, the first playing of a file read and decoded it in
 //!   the frame (9-15 ms in the slow frames of the profiling campaign's exterior runs).
 //!   What the original game does with a sound whose file is not in memory yet is not
 //!   known. The exit report counts the requests that began at once and those that waited.
@@ -1403,12 +1403,13 @@ pub struct Sfx {
     /// Sound files by archive path ([`FileState`]), and the paths still being decoded.
     files: HashMap<String, FileState>,
     decoding: Vec<String>,
-    /// The `.wav` and `.ogg` files of a folder. Once the folder index is in (`indexed`;
-    /// `index` while a worker lists it), a folder not in it has none; before, a folder is
-    /// listed on its first use.
+    /// The `.wav` and `.ogg` files of a folder, none for one known to have none. Workers
+    /// list the folders the records name at the start and those scripts name later
+    /// ([`Sfx::list_folders`]): `index` while they do, `folders_asked` what they were given.
+    /// Any other folder is listed on its first use.
     folders: HashMap<String, Vec<String>>,
-    index: Option<Task<HashMap<String, Vec<String>>>>,
-    indexed: bool,
+    index: Vec<Task<HashMap<String, Vec<String>>>>,
+    folders_asked: HashSet<String>,
     /// Requests waiting for their file, oldest first.
     waiting: Vec<Waiting>,
     /// [`play`]'s runs: the frame a request is asked in.
@@ -1526,8 +1527,8 @@ impl Sfx {
             files: HashMap::new(),
             decoding: Vec::new(),
             folders: HashMap::new(),
-            index: None,
-            indexed: false,
+            index: Vec::new(),
+            folders_asked: HashSet::new(),
             waiting: Vec::new(),
             frame: 0,
             waits: Waits::default(),
@@ -1586,6 +1587,30 @@ impl Sfx {
         let s = Sound { edid: Some(name), flags, min_distance: 100.0, max_distance: 2000.0, ..Default::default() };
         self.forms.sounds.insert(id, s);
         self.path_files.insert(id, path.to_string());
+    }
+
+    /// List the folders among `files` (paths as a SOUN's `FNAM` has them) on a worker, in
+    /// one pass over the archives' paths; a folder known or asked for already is left out.
+    /// A request for a sound of theirs waits meanwhile ([`folder_unlisted`]).
+    pub(crate) fn list_folders<'a>(&mut self, vfs: &Arc<fnv_vfs::Vfs>, files: impl IntoIterator<Item = &'a str>) {
+        let wanted: HashSet<String> = files
+            .into_iter()
+            .filter_map(|f| folder_of(&sound_path(f)))
+            .filter(|d| !self.folders.contains_key(d) && !self.folders_asked.contains(d))
+            .collect();
+        if wanted.is_empty() {
+            return;
+        }
+        self.folders_asked.extend(wanted.iter().cloned());
+        let vfs = vfs.clone();
+        self.index.push(IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
+            let _span = info_span!("sfx::folders").entered();
+            let mut index = folder_index(vfs.paths(|p| is_sound_file(p) && p.rfind('\\').is_some_and(|i| wanted.contains(&p[..=i]))));
+            for folder in wanted {
+                index.entry(folder).or_default();
+            }
+            index
+        }));
     }
 
     /// Ensure an engine-only synthetic SOUN exists for a kNVSE `SoundPath:` path relative
@@ -1905,12 +1930,8 @@ fn init(mut commands: Commands, d: Res<PlayWorld>, data: Option<Res<nvf_assets::
     if let Some(data) = data {
         // The folders the records name, listed on a worker (a folder's first use would
         // otherwise go through every path of the archives in the frame).
-        let wanted: HashSet<String> = sfx.forms.sounds.values().filter_map(|s| s.file.as_deref()).filter_map(|f| folder_of(&sound_path(f))).collect();
-        let vfs = data.vfs.clone();
-        sfx.index = Some(IoTaskPool::get_or_init(TaskPool::default).spawn(async move {
-            let _span = info_span!("sfx::folders").entered();
-            folder_index(vfs.paths(|p| is_sound_file(p) && p.rfind('\\').is_some_and(|i| wanted.contains(&p[..=i]))))
-        }));
+        let files: Vec<String> = sfx.forms.sounds.values().filter_map(|s| s.file.clone()).collect();
+        sfx.list_folders(&data.vfs, files.iter().map(String::as_str));
     }
     commands.insert_resource(sfx);
 }
@@ -1953,11 +1974,11 @@ fn folder_index(paths: Vec<String>) -> HashMap<String, Vec<String>> {
     by
 }
 
-/// Whether `sound` names a folder whose files are not known yet: the folder index is
-/// still being listed on a worker. A request for it waits for the index (the main
-/// thread never scans the archives' paths for it); the ambient skips it this frame.
+/// Whether `sound` names a folder whose files are not known yet while workers are still
+/// listing folders ([`Sfx::list_folders`]). A request for it waits for the index (the main
+/// thread does not scan the archives' paths for it); the ambient skips it this frame.
 pub(crate) fn folder_unlisted(sfx: &Sfx, sound: FormId) -> bool {
-    sfx.index.is_some()
+    !sfx.index.is_empty()
         && sfx.forms.sounds.get(&sound).and_then(|s| s.file.as_deref()).and_then(|f| folder_of(&sound_path(f))).is_some_and(|d| !sfx.folders.contains_key(&d))
 }
 
@@ -1975,10 +1996,10 @@ fn pick_file(sfx: &mut Sfx, vfs: &fnv_vfs::Vfs, file: &str) -> Option<String> {
     }
     let folder = folder_of(&path)?;
     if !sfx.folders.contains_key(&folder) {
-        // Without a folder index (no game data at the start) the folder is listed here;
-        // while one is being listed, requests wait for it ([`folder_unlisted`]).
-        let files = if sfx.indexed { Vec::new() } else { list_folder(vfs, &folder) };
-        sfx.folders.insert(folder.clone(), files);
+        // A folder no worker was asked for ([`Sfx::list_folders`]; no game data at the
+        // start) is listed here, once: that the index lacks it does not say it is empty.
+        // While folders are being listed, requests wait for them ([`folder_unlisted`]).
+        sfx.folders.insert(folder.clone(), list_folder(vfs, &folder));
     }
     let files = &sfx.folders[&folder];
     if files.is_empty() {
@@ -2130,15 +2151,16 @@ fn release_files(real: Res<Time<Real>>, limits: Option<Res<nvf_assets::KeepLimit
 }
 
 /// Take in the decodes the worker threads have finished: a sound ready to play, or a
-/// file that cannot be played (warned of once); and the folder index once it is listed.
+/// file that cannot be played (warned of once); and the folders they have listed.
 fn collect_files(sfx: &mut Sfx, assets: &mut Assets<PcmSound>) {
-    if let Some(index) = sfx.index.as_mut().and_then(check_ready) {
-        sfx.index = None;
-        sfx.indexed = true;
-        for (folder, files) in index {
-            sfx.folders.entry(folder).or_insert(files);
+    let Sfx { index, folders, .. } = &mut *sfx;
+    index.retain_mut(|task| {
+        let Some(listed) = check_ready(task) else { return true };
+        for (folder, files) in listed {
+            folders.entry(folder).or_insert(files);
         }
-    }
+        false
+    });
     if sfx.decoding.is_empty() {
         return;
     }
@@ -2579,14 +2601,12 @@ fn start_decided(out: &mut Out, sfx: &mut Sfx, vfs: &Arc<fnv_vfs::Vfs>, heard: &
         return;
     }
     let frame = sfx.frame;
-    let decided = {
-        let Sfx { waiting, files, index, .. } = &mut *sfx;
-        let listing = index.is_some();
-        take_decided(waiting, |w| match &w.path {
-            None => listing,
-            Some(p) => matches!(files.get(p), Some(FileState::Decoding(..))),
-        })
-    };
+    let mut waiting = std::mem::take(&mut sfx.waiting);
+    let decided = take_decided(&mut waiting, |w| match &w.path {
+        None => folder_unlisted(sfx, w.sound),
+        Some(p) => matches!(sfx.files.get(p), Some(FileState::Decoding(..))),
+    });
+    sfx.waiting = waiting;
     for mut w in decided {
         let waited = frame - w.frame;
         if wait_limited(w.wanted) && w.asked.elapsed() > sfx.one_shot_wait {
@@ -4486,7 +4506,7 @@ mod tests {
             .await;
             folder_index(vfs.paths(is_sound_file))
         });
-        app.world_mut().resource_mut::<Sfx>().index = Some(task);
+        app.world_mut().resource_mut::<Sfx>().index.push(task);
         gate
     }
 
@@ -4521,8 +4541,41 @@ mod tests {
         let h = heard(&mut app);
         assert!((h[0].1.unwrap() - 0.5).abs() < 1e-3, "{h:?}");
         let sfx = app.world().resource::<Sfx>();
-        assert!(sfx.indexed && sfx.index.is_none());
+        assert!(sfx.index.is_empty());
         assert_eq!(sfx.waits.late, 1);
+    }
+
+    /// The index of the start has the folders the records name. A script that points a
+    /// sound at another folder later (SetSoundSourceFile) has it listed then, once, and the
+    /// sound waits for it.
+    #[test]
+    fn a_folder_a_script_names_after_the_index_is_listed_and_heard() {
+        let (mut app, _files) = sound_app();
+        let vfs = app.world().resource::<nvf_assets::GameData>().vfs.clone();
+        app.world_mut().resource_mut::<Sfx>().list_folders(&vfs, ["fx\\none", "fx\\beep.wav"]);
+        run_until(&mut app, |w| w.resource::<Sfx>().index.is_empty());
+        let takes = FormId(0x20);
+        {
+            let mut sfx = app.world_mut().resource_mut::<Sfx>();
+            // A folder without files is known to have none; a file is no folder.
+            assert_eq!(sfx.folders, HashMap::from([("sound\\fx\\none\\".to_string(), Vec::<String>::new())]));
+            sfx.forms.sounds.insert(takes, record("TestTakes", Some("fx\\takes"), &[]));
+            for _ in 0..2 {
+                sfx.list_folders(&vfs, ["fx\\none", "FX/Takes/"]);
+            }
+            assert_eq!(sfx.index.len(), 1, "one worker, for the new folder");
+            assert!(folder_unlisted(&sfx, takes));
+        }
+        // Another list still being made does not hold it back.
+        let _gate = gated_index(&mut app);
+        script_plays(&mut app, &[(1, takes)]);
+        run_until(&mut app, |w| !w.resource::<ScriptSounds>().heard.is_empty());
+        let h = heard(&mut app);
+        assert!((h[0].1.unwrap() - 0.5).abs() < 1e-3, "{h:?}");
+        let sfx = app.world().resource::<Sfx>();
+        assert_eq!(sfx.index.len(), 1);
+        assert_eq!(sfx.folders["sound\\fx\\takes\\"].len(), 2);
+        assert_eq!(sfx.failed, 0);
     }
 
     /// A background bed of a folder of loops, for the ambient's bed test.
@@ -4578,7 +4631,7 @@ mod tests {
             app.update();
         }
         assert_eq!(app.world().resource::<crate::ambient::Ambient>().beds_started, 1);
-        assert!(app.world().resource::<Sfx>().indexed);
+        assert!(app.world().resource::<Sfx>().index.is_empty());
     }
 
     #[test]
@@ -5077,20 +5130,23 @@ mod tests {
         assert_eq!(folder_of(&sound_path("fx\\beep.wav")), None);
         // A folder's take is picked from the index once it is in, the same files.
         let mut sfx = app.world_mut().resource_mut::<Sfx>();
-        sfx.indexed = true;
         sfx.folders = index;
         let picked = pick_file(&mut sfx, &vfs, "fx\\takes").unwrap();
         assert!(picked.starts_with("sound\\fx\\takes\\"), "{picked}");
         assert_eq!(pick_file(&mut sfx, &vfs, "fx\\nothing"), None);
+        // A folder the index lacks is looked at before it is called empty.
+        sfx.folders.remove("sound\\fx\\takes\\");
+        let picked = pick_file(&mut sfx, &vfs, "fx\\takes").unwrap();
+        assert!(picked.starts_with("sound\\fx\\takes\\"), "{picked}");
     }
 
     #[test]
     fn sound_path_plays_files_folders_and_handles_missing_cleanly() {
         let (mut app, files) = sound_app();
         app.insert_resource(Player { heading: 0.0, pitch: 0.0, eye_height: 100.0, feet: [0.0; 3], body_eye: None, body_view: None, placed: None });
-        // Mark the startup folder index as already finished to verify SoundPath folders
+        // The startup folder index is in and has another folder only: SoundPath folders
         // still list and play even when no ESM SOUN referenced that folder at startup.
-        app.world_mut().resource_mut::<Sfx>().indexed = true;
+        app.world_mut().resource_mut::<Sfx>().folders.insert("sound\\other\\".into(), Vec::new());
 
         // 1. Direct .wav in 2D (player 1st person: at = None) -> SfxSound without SoundAt.
         app.world_mut().write_message(PlaySoundPath { path: "fx\\beep.wav".into(), at: None });
@@ -5106,7 +5162,7 @@ mod tests {
         // Same normalized path reuses the same synthetic FormId.
         assert_eq!(app.world().resource::<Sfx>().anim_path_ids.len(), 1);
 
-        // 3. Folder path (no extension) picks a random .wav from sound\fx\takes\ even after indexed = true.
+        // 3. Folder path (no extension) picks a random .wav from sound\fx\takes\, which the index lacks.
         app.world_mut().write_message(PlaySoundPath { path: "fx\\takes".into(), at: None });
         run_until(&mut app, |w| w.resource::<Sfx>().played >= 3);
         assert_eq!(count::<SfxSound>(&mut app), 3);

@@ -1820,6 +1820,12 @@ struct Core {
     /// How far their attack clips carry actors this frame (`attack_anims::AttackTravel`,
     /// game x, y): their characters move them ([`Core::carry`]).
     travel: HashMap<u32, [f32; 2]>,
+    /// Actors whose walkers a code mod's rig moved since the last update
+    /// ([`Residents::move_walker`]): the game is told where they stand ([`Core::go_on_from_body`]).
+    stood_up: Vec<FormId>,
+    /// The actors a code mod's rig has off their feet (`MotionFrame::stunned`), from the
+    /// frame before: they stand still until it lets them up.
+    limp: HashSet<u32>,
     /// Of those, the ones a code mod's root motion carries (its log's words),
     /// and those of the last update.
     mod_carried: HashSet<u32>,
@@ -2368,6 +2374,14 @@ impl Residents {
         true
     }
 
+    /// [`Residents::put_walker`], the actor facing as it did: a code mod's rig let it stand
+    /// up where its body lay (`codemod_rig.rs`). The game has it there from the next update.
+    pub fn move_walker(&mut self, actor: FormId, feet: [f32; 3]) -> bool {
+        let Some(heading) = self.core.ai.agents.get(&actor).map(|a| a.walker.heading) else { return false };
+        self.core.stood_up.push(actor);
+        self.put_walker(actor, feet, heading)
+    }
+
     /// `actor` got up on another level than the one it was knocked down on (it fell while
     /// it lay, `knockouts`): the game has it where it stands, its walker starts there, and
     /// it takes up its package afresh as after a script's move ([`Ai::relocate`]), so the
@@ -2522,6 +2536,8 @@ impl Residents {
             breaking: HashSet::new(),
             put_elsewhere: HashSet::new(),
             travel: HashMap::new(),
+            stood_up: Vec::new(),
+            limp: HashSet::new(),
             mod_carried: HashSet::new(),
             mod_carried_last: HashSet::new(),
             carried: HashMap::new(),
@@ -4421,6 +4437,38 @@ impl Core {
         }
     }
 
+    /// Whoever is on furniture, or getting off it, does not walk yet; nor do two actors
+    /// talking to each other (`fnv_ai::social`), unless the script that started their
+    /// conversation allowed movement (`Game::conversation_moves`); nor the two of a
+    /// SayTo line between actors (`Game::in_say_to_between_actors`, #8281); nor one
+    /// saying its Goodbye greeting at the player (`Game::greets_player`); nor one a code
+    /// mod's rig has off its feet.
+    fn who_stands(&self, game: &Game) -> HashSet<u32> {
+        let seated_or_busy = self.list.iter().filter(|r| {
+            matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_))
+                || held_by_talk(game, &self.ai, r.actor)
+                || self.staggering.contains(&r.actor.0)
+                || self.drawing.contains(&r.actor.0)
+        });
+        seated_or_busy.map(|r| r.actor.0).chain(self.limp.iter().copied()).collect()
+    }
+
+    /// Those a code mod's rig let stand up away from where they fell go on from there: the
+    /// game has them there too, and on another level they take up their package afresh, as
+    /// after a knockout ([`Residents::got_up_elsewhere`]).
+    fn go_on_from_body(&mut self, game: &mut Game) {
+        for id in std::mem::take(&mut self.stood_up) {
+            let Some(w) = self.ai.agents.get(&id).map(|a| &a.walker) else { continue };
+            let fell = game.world.peek(id).map(|s| s.pos[2]);
+            let cell = fnv_ai::goal::cell_of_place(game.world.placed, &fnv_nav::path::Place { space: w.space, pos: w.feet });
+            let _ = game.set_actor_place(id, cell, w.feet, w.heading);
+            if fell.is_some_and(|z| crate::knockouts::got_up_elsewhere(w.feet[2], z)) {
+                info!("actor {:08X} stood up on another level than it fell on: takes up its package afresh", id.0);
+                self.ai.relocate(game, id);
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn think(&mut self, game: &mut Game, own: bool, restored: bool, nav: &NavState, world: &WorldData, streamer: &Streamer, doors: &mut nvf_play::doors::Doors, mut phys: Option<&mut PhysState>, mut blocks: Option<&mut ActorBlocks>, dt: f32, now: f32, waited: u32, picture: (&Time<Virtual>, nvf_play::pause::MenuPause, nvf_play::dialogue_look::LookSettings)) {
         crate::profile::ai_count(crate::profile::AiCount::Think, 1);
@@ -4430,22 +4478,8 @@ impl Core {
             b.standing.clear();
             b.take_pushes()
         });
-        // Whoever is on furniture, or getting off it, does not walk yet; nor do two actors
-        // talking to each other (`fnv_ai::social`), unless the script that started their
-        // conversation allowed movement (`Game::conversation_moves`); nor the two of a
-        // SayTo line between actors (`Game::in_say_to_between_actors`, #8281); nor one
-        // saying its Goodbye greeting at the player (`Game::greets_player`).
-        let mut held: HashSet<u32> = self
-            .list
-            .iter()
-            .filter(|r| {
-                matches!(r.seat, Seat::Ordered(..) | Seat::GettingUp(_))
-                    || held_by_talk(game, &self.ai, r.actor)
-                    || self.staggering.contains(&r.actor.0)
-                    || self.drawing.contains(&r.actor.0)
-            })
-            .map(|r| r.actor.0)
-            .collect();
+        self.go_on_from_body(game);
+        let mut held = self.who_stands(game);
         // One whose legs an idle poses (idles.md §15) stands while it shows; when its AI
         // has somewhere to go (nothing else holds it and it travels: its package walks on,
         // a patrol wait ended, it follows or flees, a conversation that moves) it breaks
@@ -5694,6 +5728,7 @@ type Moves<'w, 's> = (
     Option<MessageReader<'w, 's, nvf_play::Travel>>,
     Option<ResMut<'w, nvf_play::loading::Loading>>,
     Option<MessageReader<'w, 's, nvf_play::loading::TravelRequest>>,
+    Option<Res<'w, nvf_codemods::codemod_p4a::MotionFrame>>,
 );
 
 /// Who is on furniture, the hours passed in the Wait menu, who plays a hit reaction, and
@@ -5764,7 +5799,7 @@ pub fn drive(
     mut doors: ResMut<nvf_play::doors::Doors>,
     (script, mut sim, mut phys, mut blocks): PlayState,
     (seated, hours, flinches, fighters, idle_holds, mut refusals, stances, knocked_out): Held,
-    (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked): Moves,
+    (mut door_fades, mut door_sounds, mut travel, mod_root, mut knocks, trips, mut screen, asked, motion): Moves,
 ) {
     let _timed = nvf_play::waits::ACTORS.enter();
     // Hours passed in the Wait menu since the last frame (`--play` only: without it
@@ -5849,6 +5884,9 @@ pub fn drive(
         info!("actor {id:08X} drew its stance: free to move");
     }
     res.core.drawing = drawing;
+    // And one a code mod's rig has off its feet, until it lets it up (`codemod_rig.rs`).
+    res.core.limp.clear();
+    res.core.limp.extend(motion.iter().flat_map(|m| m.stunned.iter().copied()).filter(|&id| id != FormId::PLAYER_REF.0));
     // How far attack clips carry actors (`attack_anims.rs`), from the frame before.
     if let Some(t) = travel.as_deref_mut() {
         res.core.travel = t.take();
@@ -5872,6 +5910,7 @@ pub fn drive(
         Some(mut h) => {
             h.breaking = std::mem::take(&mut res.core.breaking);
             h.moved = std::mem::take(&mut res.core.put_elsewhere);
+            h.limp.clone_from(&res.core.limp);
             res.core.posed = h.held.clone();
             res.core.carried_off = h.carried_off.clone();
         }
@@ -6625,6 +6664,11 @@ pub(crate) mod tests {
         let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.core.ai.add(game, actor).unwrap();
         residents
+    }
+
+    /// The share of its speed `actor`'s walker moves at.
+    pub(crate) fn pace(residents: &super::Residents, actor: FormId) -> f32 {
+        residents.core.ai.agents[&actor].walker.pace
     }
 
     pub(crate) fn with_undrawn_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: FormId) -> super::Residents {
