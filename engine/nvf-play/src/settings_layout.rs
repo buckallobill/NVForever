@@ -583,6 +583,7 @@ mod shared_table_tests {
         ("distant-objects", "Graphics"),
         ("smooth-terrain", "Graphics"),
         ("decal-limit", "Graphics"),
+        ("near-dust", "Graphics"),
         ("light-shafts", "Graphics"),
         ("heat-haze", "Graphics"),
         ("desert-haze", "Graphics"),

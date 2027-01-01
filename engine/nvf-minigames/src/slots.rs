@@ -1171,7 +1171,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<SlotsStats>) {
 }
 
 /// [design, #2403] Synthetic logical/ineffective states for detector regressions.
-#[cfg(feature = "report-test-support")]
+#[cfg(any(test, feature = "report-test-support"))]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> SlotsScreen {
     SlotsScreen(Some(Session {

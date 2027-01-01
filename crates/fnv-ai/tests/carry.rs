@@ -56,6 +56,8 @@ mod two_banks;
 mod shut_gate_creature;
 #[path = "carry/random_choice.rs"]
 mod random_choice;
+#[path = "carry/fade_move_end.rs"]
+mod fade_move_end;
 
 // ---- plugin builders ---------------------------------------------------------------
 
@@ -1472,6 +1474,9 @@ fn an_open_planned_door_closed_before_arrival_rechecks_live_permissions() {
             assert!(events.iter().any(|e| matches!(e, AiEvent::Arrived { .. })), "{permission}: {events:?}");
             assert!(!events.iter().any(|e| matches!(e, AiEvent::DoorRefused { .. })), "{permission}: {events:?}");
             assert_eq!(s.ai.agents[&actor].walker.space, B, "{permission}");
+            // Its key or its being the owner unlocks it for good (#11173); our own leave to
+            // pass a lock does not.
+            assert_eq!(s.game.world.lock_of(door).unwrap().locked, permission == "configured-locks", "{permission}");
         }
     }
 }

@@ -195,6 +195,16 @@ fn plugin_bytes() -> Vec<u8> {
     .concat();
     // Worldspace with DATA flags bit 0 (Small World) and bit 1 (Can't Fast Travel) set (#3757).
     let wrld = edid(b"WRLD", WRLD, "TestWorld", &[sub(b"DATA", vec![0x03])]);
+    // Guns under its Editor ID only; the others at the masters' FormIDs for codes 14, 20, 44
+    // and 75, with Editor IDs that are not the value's name.
+    let avif = [
+        edid(b"AVIF", 0xA24, "AVSmallGuns", &[sub(b"FULL", z("Guns"))]),
+        edid(b"AVIF", 0x44E, "AVTestFourteen", &[sub(b"FULL", z("Test Fourteen"))]),
+        edid(b"AVIF", 0x454, "AVTestTwenty", &[sub(b"FULL", z("Test Twenty"))]),
+        edid(b"AVIF", 0x4BC, "AVTestFortyFour", &[sub(b"FULL", z("Test Forty-Four"))]),
+        edid(b"AVIF", 0x5F9, "AVTestSeventyFive", &[sub(b"FULL", z("Test Seventy-Five"))]),
+    ]
+    .concat();
     [
         tes4(),
         top(b"NPC_", &npcs),
@@ -208,7 +218,7 @@ fn plugin_bytes() -> Vec<u8> {
         top(b"MGEF", &mgefs),
         top(b"SCPT", &scpt),
         top(b"ENCH", &ench),
-        top(b"AVIF", &edid(b"AVIF", 0xA24, "AVSmallGuns", &[sub(b"FULL", z("Guns"))])),
+        top(b"AVIF", &avif),
         top(b"AMMO", &[edid(b"AMMO", AMMO, "TestAmmo", &[]), edid(b"AMMO", AMMO2, "TestAmmoTwo", &[])].concat()),
         top(b"HAIR", &edid(b"HAIR", HAIR, "TestHair", &[])),
         top(b"WEAP", &weap),
@@ -754,6 +764,20 @@ fn release_key_removes_only_the_requested_script_hold() {
     q(&mut g, "HoldKey 18\nHoldKey 19\nReleaseKey 18");
     assert!(!g.input.script_held.contains(&18));
     assert!(g.input.script_held.contains(&19));
+}
+
+/// The name is the value's own record's, also where the Editor ID is not "AV" + the value's
+/// name [observed: FalloutNV.esm AVIF, actor-values.md §6].
+#[test]
+fn an_actor_value_is_named_by_its_record_whatever_the_editor_id() {
+    let f = fixture();
+    let mut g = game(&f);
+    for (code, name) in [(14, "Test Fourteen"), (20, "Test Twenty"), (44, "Test Forty-Four"), (75, "Test Seventy-Five")] {
+        assert_eq!(s(&mut g, &format!("ActorValueToStringC {code}")), name, "code {code}");
+    }
+    // A value without a record, and a code that is no value.
+    assert_eq!(s(&mut g, "ActorValueToStringC 18"), "");
+    assert_eq!(s(&mut g, "ActorValueToStringC 77"), "");
 }
 
 #[test]

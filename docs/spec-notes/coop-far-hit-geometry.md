@@ -11,6 +11,13 @@ guest becomes eligible again when it has a stand-in and sends a non-loading
 sample, provided it is connected and up. The host acts on the latest sample it
 has received: a hit sent before the loading sample arrived is not taken back.
 
+[design] The host judges a far fight in the world that is played
+(`SimState::world`, swapped in with `script::with_world`), as script runs do.
+Between script runs the game holds a stand-in world that knows only what the
+plugins place: an actor a script made is missing from it, and one a script
+enabled is still disabled there, so neither would start a fight with a guest.
+What an `ITR:OnPreStartCombat` handler changes in the world is kept.
+
 [design] The receiving game supplies the geometry to the existing hit record and records
 the point for Get3DDistanceFromHitToNiNode before applying a remote player hit.
 A remote player hit without geometry clears the point of the hit before it.
