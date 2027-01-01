@@ -312,6 +312,36 @@ fn gear_in_another_locker_cannot_spend_the_fountains_hand_outs() {
 }
 
 #[test]
+fn a_gift_the_guests_own_choice_covered_at_the_strip_does_not_come_again() {
+    let f = add_on();
+    let (gifts, _) = add_on_stage(&f);
+    for shared in [false, true] {
+        // The host's gift is all covered by the guest's own, or a few more.
+        for more in [0, 3] {
+            let mut g = stripped_unsynced(&f);
+            if shared {
+                g.player.quest_sync.on = Some(true);
+                g.player.claims.stages.entry(ADD_ON_QUEST).or_default().push(ClaimedStage { stage: STAGE, line: None });
+            }
+            // A shared terminal choice of the guest sets the stage here first.
+            g.party.terminals_shared = true;
+            g.coop_rewards.choice.unit = Some("choice".into());
+            assert!(g.set_stage(ADD_ON_QUEST, STAGE));
+            g.coop_rewards.choice.unit = None;
+            assert_eq!(count(&mut g, LENT_CELLS), TEST_STACK);
+            let gift = Gift { count: TEST_STACK + more, ..gifts[2] };
+            assert_eq!(gift.item, LENT_CELLS);
+            assert_eq!(g.take_coop_gift(&gift, &mut None), Ok(more), "shared: {shared}");
+            assert_eq!(g.coop_checkpoint_handed, std::collections::BTreeSet::from([(LENT_CELLS, ADD_ON_QUEST, STAGE)]));
+            // The host loads a save and plays the stage again.
+            let again = Gift { batch: gift.batch + 1, ..gift };
+            assert_eq!(g.take_coop_gift(&again, &mut None), Ok(0), "shared: {shared}");
+            assert_eq!(count(&mut g, LENT_CELLS), TEST_STACK + more);
+        }
+    }
+}
+
+#[test]
 fn a_hand_out_the_same_stage_equips_is_worn_and_locked_on_the_guest_too() {
     let f = fixture();
     let (gifts, gear) = host_stage(&f);

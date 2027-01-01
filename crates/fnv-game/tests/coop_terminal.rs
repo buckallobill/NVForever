@@ -941,6 +941,43 @@ fn a_claimed_terminal_stage_keeps_one_gift_and_one_karma_gain_in_either_order() 
 }
 
 #[test]
+fn a_spent_terminal_gift_matched_to_the_hosts_is_not_owed_again_by_the_replay() {
+    use fnv_game::coop_joint::StageOffer;
+
+    let f = fixture();
+    let mut h = game(&f, 100.0);
+    h.coop_rewards.on = true;
+    h.coop_terminal_choose(1, None, &BTreeMap::new(), pick(SUB, 1)).unwrap();
+    let gift = h.coop_rewards.gifts[0];
+    let offer = StageOffer { quest: FormId(QUEST), stage: 10, line: None, prior: vec![], to: vec![] };
+    for host_first in [false, true] {
+        let mut g = guest(&f);
+        g.player.quest_sync.on = Some(true);
+        let own = g.snapshot();
+        if !host_first {
+            choose_stage(&mut g);
+        }
+        g.take_joint_offer(&own.quests, &offer).unwrap();
+        assert_eq!(g.take_coop_gift(&gift, &mut None).unwrap(), i32::from(host_first));
+        if host_first {
+            choose_stage(&mut g);
+        }
+        assert_eq!(count(&mut g, GIFT), 1);
+        // Used up before the guest leaves.
+        g.world.remove_item(FormId::PLAYER_REF, FormId(GIFT), 1).unwrap();
+        let mut current = g.snapshot();
+        g.coop_story_to_undo().undo_on(&mut current);
+        let saved = own.with_character_of(&current);
+        let world = World::restore(&f.forms, &f.refs, &saved.sim).unwrap();
+        let mut back = Game::restore(&f.data, world, GameConfig::default(), &saved).unwrap();
+        assert!(!back.replay_claims().is_empty());
+        // Its own world comes to the stage.
+        back.set_stage(FormId(QUEST), 10);
+        assert_eq!(count(&mut back, GIFT), 0, "host first: {host_first}");
+    }
+}
+
+#[test]
 fn one_earlier_gift_covers_only_one_of_two_local_grants() {
     use fnv_game::coop_rewards::Gift;
     use fnv_script::vm::{ArgValue, Value};

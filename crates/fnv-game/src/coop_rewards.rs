@@ -1094,6 +1094,11 @@ impl Game<'_> {
                 }
                 count -= matched;
                 if count == 0 {
+                    // All of it was here already: that is this stage's hand-out at the
+                    // checkpoint, as if taken below. A rest still to add writes it there.
+                    if matched > 0 {
+                        self.coop_checkpoint_handed.extend(handed);
+                    }
                     return Ok(0);
                 }
             }
