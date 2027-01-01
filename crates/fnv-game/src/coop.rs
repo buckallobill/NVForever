@@ -2433,9 +2433,12 @@ impl Game<'_> {
         // The add-on's gear the host's story handed this player stays in the add-on: with the
         // host gone, nothing takes it off, so it goes before the items come back
         // (what the way out's NVDLC01MQ03 stage 100 and the story gear do for a guest that
-        // stays) [design].
+        // stays) [design]. Not past Dead Money's finale, below.
         let mut taken_off: Vec<String> = Vec::new();
-        for container in &containers {
+        // Past the way out's stage only the walk to the return trigger is left: the hold ends
+        // as that trigger ends it, and the player keeps the gear it earned [design].
+        let walked_out = self.coop_dead_money_hold().filter(|_| self.coop_way_out_done());
+        for container in containers.iter().filter(|c| Some(**c) != walked_out) {
             self.coop_settle_grants(*container, false);
             for (item, n) in self.coop_checkpoint_gear.remove(container).unwrap_or_default() {
                 self.coop_take_gear_back(item, n.max(1), true);
@@ -2447,7 +2450,15 @@ impl Game<'_> {
         if !taken_off.is_empty() {
             tracing::info!("co-op: the add-on's gear taken off this player as it leaves: {} item(s): {}", taken_off.len(), taken_off.join(", "));
         }
-        containers.into_iter().map(|c| self.coop_check_out(c)).sum()
+        containers.into_iter().map(|c| if Some(c) == walked_out { self.coop_check_out_at_way_out(c) } else { self.coop_check_out(c) }).sum()
+    }
+
+    /// Whether this character claimed the stage of Dead Money's way out (NVDLC01MQ03 stage
+    /// 100), or its own world has it done.
+    fn coop_way_out_done(&self) -> bool {
+        self.data.by_edid("NVDLC01MQ03").is_some_and(|q| {
+            self.player.claims.claimed(q, WAY_OUT_STAGE) || self.quests.get(&q).is_some_and(|st| st.stages_done.contains(&WAY_OUT_STAGE))
+        })
     }
 
     /// Whether a solo load of a guest's save made inside the Sierra Madre keeps Dead Money's

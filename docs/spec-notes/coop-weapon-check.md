@@ -167,6 +167,8 @@ player's items of a form type into a container (`RemoveAllTypedItems`).
 - [design] With the strip kept, the collar stays, replay of the bunker stage brings
   the stripped character to the Villa, and its own way out removes the collar and
   restores its items. Otherwise remove the loaned gear before returning inventory.
+  Once NVDLC01MQ03 stage 100 is claimed or done, a leave or a solo load before the
+  return trigger settles the hold as that trigger does: earned gear stays.
   See `coop_joint.rs`, `functions/items.rs` and `coop/checkpoint.rs`.
 
 ## Hidden Valley's strip
