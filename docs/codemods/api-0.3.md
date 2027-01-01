@@ -394,6 +394,40 @@ if code == -1 then code = script.call("GetControl", nil, {5, 1}) end
 local label = if code == -1 then nil else script.call("GetKeyName", nil, {code})
 ```
 
+## Holding the activation prompt and pause key
+
+[design] Give the Luau mod `input.bind` and `events` in both `permissions` and
+`script-permissions`. Register the action and subscribe once in `on_init`.
+`"Esc"` also works. In gameplay, `Escape` follows the pause key, including
+controller Start. A separate `PadStart` action can see the same press.
+Here `menu_open` is the mod's own flag, set when it opens its menu.
+
+```luau
+function on_init()
+    input.register_action("dismiss", "Escape")
+    events.subscribe("tick")
+end
+
+function on_event(kind, data)
+    if kind ~= "tick" then return end
+    if menu_open and input.just_pressed("dismiss") then menu_open = false end
+    if menu_open then
+        input.consume_control("prompt")
+        input.consume_control("pause")
+    end
+end
+```
+
+`prompt` hides the game's activation prompt for this draw. Activate still works.
+`pause` applies to the next frame's pause key in gameplay, so closing the mod's
+menu does not also pause. Renew each request only while needed. The third pause
+press gets through if each gap is at most three real seconds. Leaving gameplay
+or unloading the owner releases these requests.
+
+`prompt` and `pause` belong to `input.consume_control`. API 0.3.1 also offers
+`input.set_control_blocked` for persistent blocks on INI controls. Blocking
+`"Menu Mode"` affects the Pip-Boy and leaves the pause key alone.
+
 ## Quest notices
 
 With `content.define`, the first active objective of a new quest shows its

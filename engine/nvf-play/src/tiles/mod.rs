@@ -424,6 +424,7 @@ struct HudTiles<'w> {
     scope: Option<Res<'w, crate::aim_zoom::Scope>>,
     combat: Option<Res<'w, crate::combat::Combat>>,
     target: Option<Res<'w, crate::activate::Target>>,
+    consumed: Option<Res<'w, crate::codemod_hooks::ControlConsumeState>>,
     bindings: Option<Res<'w, crate::bindings::Bindings>>,
     enemy: Option<Res<'w, crate::hud_target::HudTarget>>,
     vats: Option<Res<'w, crate::vats_mode::VatsMode>>,
@@ -498,7 +499,17 @@ impl HudTiles<'_> {
         // The glance up while still playing: no crosshair (`reticle::draw`) [observed:
         // buckallobill, in game].
         let pip_up = crate::reticle::pipboy_hides_crosshair(self.glance.as_deref());
-        let info = reticle && !locks.rollover && self.target.as_ref().and_then(|t| t.0.as_ref()).is_some_and(|t| t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id)));
+        let hide_prompt = self
+            .consumed
+            .as_deref()
+            .is_some_and(|c| c.holds_prompt_off());
+        let target = self.target.as_ref().and_then(|t| t.0.as_ref());
+        let info = reticle
+            && !locks.rollover
+            && !hide_prompt
+            && target.is_some_and(|t| {
+                t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id))
+            });
         // corner_messages::draw and quest_messages::draw [design].
         let notices = !driven && *self.state.get() != PlayState::Dialogue && !self.panel.as_ref().is_some_and(|p| p.view.is_some());
         let quest = self.quests.as_ref().and_then(|q| q.showing());

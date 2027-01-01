@@ -578,6 +578,17 @@ impl DynamicInputRegistry {
         axes: AxisSnapshot,
         mut sample_bind: impl FnMut(DynamicBind) -> bool,
     ) {
+        self.snapshot_edges(allowed, axes, |bind| (sample_bind(bind), None));
+    }
+
+    // Only Escape supplies an explicit press edge for taps that end before the snapshot.
+    // Other binds use changes in the sampled level.
+    fn snapshot_edges(
+        &mut self,
+        allowed: bool,
+        axes: AxisSnapshot,
+        mut sample_bind: impl FnMut(DynamicBind) -> (bool, Option<bool>),
+    ) {
         self.events.clear();
         let focused = self.window_focused();
         let active = allowed && focused;
@@ -585,24 +596,34 @@ impl DynamicInputRegistry {
 
         let mut pending_events = Vec::new();
         for (key, action) in &mut self.actions {
-            let now_pressed = active && sample_bind(action.active_bind);
-            action.just_pressed = now_pressed && (!action.pressed || action.active_bind.wheel != 0);
-            action.just_released = !now_pressed && action.pressed;
+            let (now_pressed, edge) = if active {
+                sample_bind(action.active_bind)
+            } else {
+                (false, None)
+            };
+            let repressed = action.pressed && edge == Some(true);
+            action.just_pressed = edge.unwrap_or(now_pressed && (!action.pressed || action.active_bind.wheel != 0));
+            let released = !now_pressed && (action.pressed || action.just_pressed);
+            action.just_released = repressed || released;
             action.pressed = now_pressed;
+
+            let mut emit = |edge| {
+                pending_events.push(DynamicInputEvent {
+                    owner: action.owner.clone(),
+                    name: action.name.clone(),
+                    namespaced_id: key.clone(),
+                    edge,
+                });
+            };
+            // Release the previous press first. A completed tap also needs a final release.
+            if repressed {
+                emit(InputEdge::Released);
+            }
             if action.just_pressed {
-                pending_events.push(DynamicInputEvent {
-                    owner: action.owner.clone(),
-                    name: action.name.clone(),
-                    namespaced_id: key.clone(),
-                    edge: InputEdge::Pressed,
-                });
-            } else if action.just_released {
-                pending_events.push(DynamicInputEvent {
-                    owner: action.owner.clone(),
-                    name: action.name.clone(),
-                    namespaced_id: key.clone(),
-                    edge: InputEdge::Released,
-                });
+                emit(InputEdge::Pressed);
+            }
+            if released {
+                emit(InputEdge::Released);
             }
         }
         for ev in pending_events {
@@ -679,7 +700,16 @@ fn snapshot_dynamic_input(
     };
     let is_pad = bindings.device == InputDevice::Controller;
     let allow_keys = !is_pad || nvf_play::bindings::keys_with_pad();
-    registry.snapshot_with(allowed, axes, |bind| {
+    registry.snapshot_edges(allowed, axes, |bind| {
+        // Start also produces Escape in pad::menu_keys. Use pause::open's
+        // filtered view, including the edge of a tap that has already ended.
+        if bind == DynamicBind::key(KeyCode::Escape) {
+            let keys = &control_input.keys;
+            return (
+                keys.pressed(KeyCode::Escape),
+                Some(keys.just_pressed(KeyCode::Escape)),
+            );
+        }
         let km = allow_keys
             && (bind.key.is_some_and(|k| keys.pressed(k))
                 || bind.mouse.is_some_and(|m| mouse.pressed(m))
@@ -691,7 +721,7 @@ fn snapshot_dynamic_input(
                     .iter()
                     .any(|g| d.amount(g.left_stick()) >= nvf_play::pad::STICK_PRESS),
             });
-        km || pad_hit
+        (km || pad_hit, None)
     });
     let samples = match raw_pad {
         Some(mut r) => raw_sticks.read(r.read()),
@@ -820,6 +850,11 @@ fn restore_consumed(input: Res<DynamicInputRegistry>, mut consumed: ResMut<Contr
     publish_consumed(&input, &mut consumed);
 }
 
+fn clear_controls_on_exit(mut consumed: ResMut<ControlConsumeState>) {
+    // Menus suspend play without retiring the owners of persistent blocks.
+    consumed.clear_frame();
+    consumed.clear_menu_requests();
+}
 
 /// Retire all Phase 2B state (dynamic input, control intercepts, camera layers/trauma,
 /// time-scale layers, hook subscriptions, and physics modifiers/tethers/grabs) owned by `owner`.
@@ -866,7 +901,7 @@ impl Plugin for CodemodPhase2bPlugin {
                 restore_camera_cosmetics.run_if(camera_needs_restore),
             )
             .add_systems(OnEnter(PlayState::Playing), restore_consumed)
-            .add_systems(OnExit(PlayState::Playing), clear_consumed_controls)
+            .add_systems(OnExit(PlayState::Playing), clear_controls_on_exit)
             .add_systems(
                 Update,
                 (
@@ -881,10 +916,12 @@ impl Plugin for CodemodPhase2bPlugin {
             )
             .add_systems(
                 Update,
-                (observe_weapon_fire, clear_consumed_controls)
+                (
+                    observe_weapon_fire.run_if(crate::codemods::host_active_or_standalone),
+                    clear_consumed_controls,
+                )
                     .after(PlaySet::Activation)
-                    .before(PlaySet::Scripts)
-                    .run_if(crate::codemods::host_active_or_standalone),
+                    .before(PlaySet::Scripts),
             )
             .add_systems(
                 Update,
@@ -911,10 +948,12 @@ impl Plugin for CodemodPhase2bPlugin {
 }
 
 fn clear_body_visibility_on_travel(
+    mut consumed: ResMut<ControlConsumeState>,
     travels: Option<MessageReader<nvf_play::Travel>>,
     mut camera: ResMut<CameraLayerState>,
 ) {
     if travels.is_some_and(|mut r| r.read().count() > 0) {
+        consumed.clear_menu_requests();
         camera.clear_body_visibility_overrides();
     }
 }
@@ -1170,6 +1209,7 @@ pub fn parse_dynamic_bind(raw: &str) -> Option<DynamicBind> {
         "9" | "digit9" => Some(KeyCode::Digit9),
         "space" => Some(KeyCode::Space),
         "tab" => Some(KeyCode::Tab),
+        "escape" | "esc" => Some(KeyCode::Escape),
         "enter" | "return" => Some(KeyCode::Enter),
         "shiftleft" | "lshift" | "leftshift" => Some(KeyCode::ShiftLeft),
         "shiftright" | "rshift" | "rightshift" => Some(KeyCode::ShiftRight),
@@ -2064,7 +2104,12 @@ fn sync_phase2b_inputs_and_events(
     mut hooks: ResMut<Phase2bEventQueue>,
     mut phys: Option<ResMut<PhysState>>,
     mut footstep_tracking_enabled: Local<bool>,
+    mut consumed: ResMut<ControlConsumeState>,
 ) {
+    // The tile writer runs before activation and must not inherit the last draw's hold.
+    if consumed.holds_prompt_off() {
+        consumed.clear_prompt();
+    }
     bridge.publish_input_snapshot(input.snapshot_action_states(), input.axes(), input.pad().clone());
     bridge.publish_control_states(input.control_states());
     let mut out_events = Vec::new();
@@ -3216,6 +3261,78 @@ mod tests {
     }
 
     #[test]
+    fn retiring_an_owner_clears_both_kinds_of_control_request() {
+        let mut c = ControlConsumeState::default();
+        c.set_blocked("menu", Control::MenuMode, true);
+        c.set_blocked("other", Control::Use, true);
+        c.consume_control("menu", "pause");
+        c.clear_frame();
+        for name in ["Jump", "prompt", "pause"] {
+            assert!(c.consume_control("menu", name));
+        }
+        assert_eq!(c.retire_owner("menu"), 5);
+        assert!(c.is_empty() && !c.is_blocked(Control::MenuMode));
+        assert!(c.is_blocked(Control::Use));
+    }
+
+    #[test]
+    fn prompt_holds_expire_without_taking_activate() {
+        let mut c = ControlConsumeState::default();
+        assert!(!c.holds_prompt_off() && !c.consume_control("", "prompt"));
+        assert!(c.consume_control("one", " Prompt "));
+        assert!(c.consume_control("one", "prompt"));
+        assert!(c.consume_control("two", "prompt"));
+        assert_eq!(c.retire_owner("one"), 1);
+        assert!(c.holds_prompt_off() && !c.is_consumed(Control::Activate));
+        c.clear_frame();
+        assert!(!c.holds_prompt_off() && c.is_empty());
+        assert!(c.consume_control("two", "prompt"));
+        c.retire_owner("two");
+        assert!(c.is_empty());
+    }
+
+    #[test]
+    fn pause_belongs_to_the_menu_that_asked_before_the_press() {
+        for key in ["Escape", "Esc"] {
+            assert_eq!(
+                parse_dynamic_bind(key).and_then(|b| b.key),
+                Some(KeyCode::Escape)
+            );
+        }
+        let mut c = ControlConsumeState::default();
+        assert!(!c.takes_pause_press(0.0) && !c.consume_control("", "pause"));
+        assert!(c.consume_control("one", " PAUSE "));
+        assert!(!c.takes_pause_press(0.0));
+        c.clear_frame();
+        assert!(c.takes_pause_press(1.0));
+        c.clear_frame();
+        assert!(!c.takes_pause_press(1.1) && c.is_empty());
+
+        c.consume_control("one", "pause");
+        c.consume_control("two", "pause");
+        c.clear_frame();
+        c.consume_control("one", "pause");
+        assert_eq!(c.retire_owner("one"), 2);
+        assert!(c.takes_pause_press(10.0));
+        c.retire_owner("two");
+        assert!(!c.takes_pause_press(10.1) && c.is_empty());
+        assert!(!c.is_consumed(Control::MenuMode));
+    }
+
+    #[test]
+    fn a_stuck_menu_cannot_keep_the_third_pause_press() {
+        let mut c = ControlConsumeState::default();
+        let mut press = |now| {
+            c.consume_control("stuck", "pause");
+            c.clear_frame();
+            c.takes_pause_press(now)
+        };
+        assert!(press(0.0) && press(0.5) && !press(1.0));
+        assert!(press(10.0) && press(12.0) && !press(14.0));
+        assert!(press(20.0) && press(24.0) && press(28.0));
+    }
+
+    #[test]
     fn camera_full_pose_takeover_and_movement_lock_revert_cleanly() {
         let mut cam = CameraLayerState::default();
         assert!(!cam.locks_player_movement());
@@ -3285,6 +3402,169 @@ mod tests {
         assert_eq!(app.world().resource::<Seen>().0, vec![(true, true), (false, true), (false, true)]);
     }
 
+    fn dismissal_app() -> App {
+        let mut app = App::new();
+        app.insert_resource(State::new(PlayState::Playing))
+            .init_resource::<Bindings>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<AccumulatedMouseMotion>()
+            .init_resource::<MoveIntent>()
+            .add_message::<WindowFocused>()
+            .init_resource::<DynamicInputRegistry>()
+            .add_systems(Update, snapshot_dynamic_input);
+        nvf_play::pad::add_menu_keys_for_test(&mut app);
+        app
+    }
+
+    #[test]
+    fn luau_menu_takes_the_dismissal_press_and_releases_the_next_frame() {
+        use bevy::ecs::system::RunSystemOnce;
+        use std::fs;
+
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("codemod.toml"), r#"
+id = "dismiss-test"
+name = "Dismiss test"
+version = "1.0.0"
+api = "0.3.1"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Menu input"
+function-prefix = "Dismiss_"
+permissions = ["events", "input.bind"]
+script-permissions = ["events", "input.bind"]
+"#).unwrap();
+        fs::write(dir.path().join("main.luau"), r#"
+local menu_open = true
+function on_init()
+    assert(input.register_action("dismiss", "Esc"))
+    events.subscribe("tick")
+end
+function on_event(kind, data)
+    if kind ~= "tick" then return end
+    if input.just_pressed("dismiss") then menu_open = false end
+    if menu_open then
+        assert(input.consume_control("prompt"))
+        assert(input.consume_control("pause"))
+    end
+end
+"#).unwrap();
+        let package = fnv_codemod::Package::open(dir.path()).unwrap();
+        let mut script = nvf_play::script::ScriptState::over_no_plugins();
+        let game = &mut script.rt.as_mut().unwrap().game;
+        let mut host = fnv_codemod::Host::new(None, 42, std::time::Duration::ZERO).unwrap();
+        let bridge = Phase2bBridge::default();
+        host.set_phase2b_host(Arc::new(bridge.clone())).unwrap();
+        host.load_package_in_game(&package, dir.path(), None, game).unwrap();
+
+        let mut app = dismissal_app();
+        app.insert_resource(bridge)
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<Phase2bEventQueue>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .add_systems(Update, (
+                sync_phase2b_inputs_and_events.after(snapshot_dynamic_input),
+                clear_consumed_controls,
+            ).chain());
+        app.world_mut().run_system_once(drive_phase2b_play).unwrap();
+        let mut tick = |app: &mut App| {
+            app.update();
+            game.frame += 1;
+            host.gameplay_stage(game, Some(0.016));
+            app.world_mut().run_system_once(drive_phase2b_play).unwrap();
+        };
+        tick(&mut app);
+        assert!(app.world().resource::<ControlConsumeState>().holds_prompt_off());
+        assert!(!app.world_mut().resource_mut::<ControlConsumeState>().takes_pause_press(0.0));
+
+        // Both edges arrived before input. Pause still sees just_pressed.
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.press(KeyCode::Escape);
+            keys.release(KeyCode::Escape);
+        }
+        tick(&mut app);
+        let input = app.world().resource::<DynamicInputRegistry>();
+        assert!(input.just_pressed("dismiss-test", "dismiss"));
+        assert!(input.just_released("dismiss-test", "dismiss"));
+        assert!(!input.is_pressed("dismiss-test", "dismiss"));
+        {
+            let mut held = app.world_mut().resource_mut::<ControlConsumeState>();
+            assert!(!held.holds_prompt_off() && held.takes_pause_press(1.0));
+        }
+
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        tick(&mut app);
+        let mut held = app.world_mut().resource_mut::<ControlConsumeState>();
+        assert!(!held.holds_prompt_off() && !held.takes_pause_press(1.1));
+    }
+
+    #[test]
+    fn start_tap_reaches_escape_but_pad_start_only_tracks_sampled_levels() {
+        let mut app = dismissal_app();
+        let mut bindings = Bindings::game_defaults();
+        bindings.device = InputDevice::Controller;
+        let mut input = app.world_mut().resource_mut::<DynamicInputRegistry>();
+        input.register_action("menu", "dismiss", parse_dynamic_bind("Escape").unwrap(), &bindings).unwrap();
+        input.register_action("legacy", "start", parse_dynamic_bind("PadStart").unwrap(), &bindings).unwrap();
+        app.insert_resource(bindings);
+        let mut pad = Gamepad::default();
+        pad.digital_mut().press(GamepadButton::Start);
+        pad.digital_mut().release(GamepadButton::Start);
+        let first = app.world_mut().spawn(pad).id();
+        app.update();
+        let input = app.world().resource::<DynamicInputRegistry>();
+        assert!(input.just_pressed("menu", "dismiss"));
+        assert!(!input.is_pressed("legacy", "start"));
+        assert!(!input.just_pressed("legacy", "start"));
+        assert!(!input.just_released("legacy", "start"));
+        assert!(!input.peek_events().iter().any(|e| e.owner == "legacy"));
+
+        // The first pad is already held at sampling time, with no fresh edge.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        {
+            let mut pad = app.world_mut().get_mut::<Gamepad>(first).unwrap();
+            pad.digital_mut().press(GamepadButton::Start);
+            pad.digital_mut().clear();
+        }
+        app.update();
+        assert!(app.world().resource::<DynamicInputRegistry>().just_pressed("legacy", "start"));
+        let mut second = Gamepad::default();
+        second.digital_mut().press(GamepadButton::Start);
+        app.world_mut().spawn(second);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().clear();
+        app.update();
+        let input = app.world().resource::<DynamicInputRegistry>();
+        assert!(input.is_pressed("legacy", "start") && !input.just_pressed("legacy", "start"));
+    }
+
+    #[test]
+    fn escape_repressed_between_snapshots_releases_before_the_new_press() {
+        let mut app = dismissal_app();
+        app.world_mut().resource_mut::<DynamicInputRegistry>()
+            .register_action("menu", "dismiss", DynamicBind::key(KeyCode::Escape), &Bindings::game_defaults())
+            .unwrap();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        {
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.clear();
+            keys.release(KeyCode::Escape);
+            keys.press(KeyCode::Escape);
+        }
+        app.update();
+        let input = app.world().resource::<DynamicInputRegistry>();
+        assert!(input.is_pressed("menu", "dismiss"));
+        assert!(input.just_pressed("menu", "dismiss") && input.just_released("menu", "dismiss"));
+        let edges: Vec<_> = input.peek_events().iter().map(|e| e.edge).collect();
+        assert_eq!(edges, [InputEdge::Released, InputEdge::Pressed]);
+    }
+
     #[test]
     fn consume_control_schedule_survives_scripts_to_next_frame_input_and_clears_after() {
         #[derive(Resource, Default)]
@@ -3309,8 +3589,13 @@ mod tests {
             harness.frame += 1;
             // Frame 1: suppress Jump for Frame 2's Input; Frame 2: do NOT re-assert;
             // Frame 4: assert again before leaving PlayState::Playing.
+            if harness.frame == 1 {
+                consumed.set_blocked("other_mod", Control::MenuMode, true);
+            }
             if harness.frame == 1 || harness.frame == 4 {
                 assert!(consumed.consume_control("dodge_mod", "Jump"));
+                assert!(consumed.consume_control("dodge_mod", "prompt"));
+                assert!(consumed.consume_control("dodge_mod", "pause"));
             }
         }
 
@@ -3357,8 +3642,9 @@ mod tests {
         app.update();
         assert!(
             app.world().resource::<ControlConsumeState>().is_empty(),
-            "leaving PlayState::Playing must clear any active control suppressions"
+            "leaving PlayState::Playing must clear one-shot requests"
         );
+        assert!(app.world().resource::<ControlConsumeState>().is_blocked(Control::MenuMode));
         assert_eq!(
             app.world().resource::<TestHarness>().jump_seen_in_input,
             vec![true, false, true, true, true],

@@ -1367,6 +1367,8 @@ function-prefix = "RK_"
         r#"
 function on_init()
     assert(input.set_control_blocked("Menu Mode", true))
+    assert(input.consume_control("prompt"))
+    assert(input.consume_control("pause"))
     local nb, nberr = input.set_control_blocked("Not A Control", true)
     assert(nb == nil and nberr ~= nil, "an unknown control is an error")
     assert(ai.set_approach(0x00FF0001, 140))
@@ -1390,11 +1392,18 @@ end
     let mut h = host();
     let p2b = crate::phase2b::RecordingPhase2bHost::default();
     p2b.set_control("Menu Mode", crate::phase2b::ControlState::default());
-    h.set_phase2b_host(Arc::new(p2b)).unwrap();
+    h.set_phase2b_host(Arc::new(p2b.clone())).unwrap();
     let p2b1 = crate::phase2b1::RecordingPhase2b1Host::default();
     h.set_phase2b1_host(Arc::new(p2b1.clone())).unwrap();
     h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
     assert!(h.gameplay_active("round-kit"));
+    let requests = p2b.commands();
+    for name in ["prompt", "pause"] {
+        assert!(requests.iter().any(|cmd| matches!(
+            cmd,
+            crate::phase2b::Phase2bCommand::ConsumeControl { control_name, .. } if control_name == name
+        )));
+    }
     assert_eq!(h.snapshot()["round-kit"].storage["ok"], b"1");
     use crate::phase2b1::Phase2b1Command as C;
     let cmds = p2b1.commands();
