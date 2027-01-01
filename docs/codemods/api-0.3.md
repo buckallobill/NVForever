@@ -359,6 +359,41 @@ Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
 See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L2364).
 
+## Gameplay functions through `script.call`
+
+These calls use `game.write` even for reads. Pass `nil` or the player
+reference (`0x14`) for local queries. A co-op guest reads their own player.
+Use `pcall` on older hosts, before a game is attached or when a call might
+be refused. Flags return the number 1 or 0, both truthy in Luau.
+
+The host provides `IsToldToWait` and `GetCoopLeader` as fallbacks. If a mod
+registers either name, calls to that name use the mod's function.
+
+| Example | Result |
+| --- | --- |
+| `script.call("GetDebugModeState", nil, {0})` | Local god mode. Only mode 0 is accepted. |
+| `script.call("GetIsRagdolled", actor, {})` | 1 during a knockdown or knockout, through the end of get-up, and for a dead actor. |
+| `script.call("IsToldToWait", actor, {})` | On the host, 1 if the actor has been told to stay behind. Guests get an error. |
+| `script.call("GetCoopLeader", actor, {})` | On the host, the numeric reference of the guest leading this companion. Returns 0 for no current guest leader, including after disconnect. Guests get an error. |
+| `script.call("GetControl", nil, {5, 0})` | Activate's key code. Use 1 for the mouse button, or omit the second argument for the key. An unbound input returns −1. |
+| `script.call("GetKeyName", nil, {code})` | The game's label for a key or mouse code. Skip this call when the binding is −1. |
+| `script.call("IsControlPressed", nil, {9})` | 1 while Run is held on the selected device. Returns 0 in menus, while typing, without focus or when disabled. A mod consuming a control can still read it. |
+| `script.call("GetAttackDamage", nil, {{form = weapon}})` | Base damage for the whole shot, shared across pellets, before skill, condition, ammo or perks. |
+| `script.call("GetWeaponNumProjectiles", nil, {{form = weapon}})` | Base projectile count. Ammo and weapon mods can change the number fired. |
+| `script.call("GetIsActivationPromptShown", nil, {})` | 1 outside menus when the target qualifies for a prompt, including mod interactables and portals. Quick Loot can replace the prompt and HUD settings can hide it while this still returns 1. Game scripts use the native target. |
+| `script.call("IsAiming", nil, {})` | Reads the shared aim/block flag. Held or toggled gun aim returns 1. Holding Block with fists or a melee weapon ready also returns 1, even with no sights up. |
+| `script.call("StopIdle", actor, {})` | Cancels this actor's pending special idles, including earlier script and activation picks. The animation driver stops the current idle on its next pass and can start a later request in that same pass. On a guest this affects only the local copy. |
+
+Control numbers run from 0 to 27. Movement uses 0–3, attack 4, activate 5,
+aim 6, ready item 7, crouch 8, run 9 and jump 12. Check the binding before
+showing a hint, for example when Activate has only a mouse button.
+
+```luau
+local code = script.call("GetControl", nil, {5})
+if code == -1 then code = script.call("GetControl", nil, {5, 1}) end
+local label = if code == -1 then nil else script.call("GetKeyName", nil, {code})
+```
+
 ## Quest notices
 
 With `content.define`, the first active objective of a new quest shows its
