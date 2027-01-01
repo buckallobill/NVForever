@@ -118,7 +118,7 @@ pub(super) const GLOBALS: &[(&str, &str)] = &[
     ("combat", "0.2"), ("content", "0.2"), ("dialogue", "0.2"), ("dialogue_audio", "0.2"),
     ("events_v02", "0.2"), ("hud_overlay", "0.2"), ("input", "0.2"), ("mod_scope", "0.2"),
     ("nvf", "0.2"), ("physics", "0.2"), ("quests_world", "0.2"), ("rpg_economy", "0.2"),
-    ("spatial", "0.2"), ("status_effects", "0.2"), ("vehicles", "0.2"), ("vfx", "0.2"), ("weather", "0.2"),
+    ("spatial", "0.2"), ("status_effects", "0.2"), ("vehicles", "0.2"), ("vfx", "0.2"), ("weather", "0.2"), ("world", "0.2"),
     ("anim_ik", "0.3"), ("coop_net", "0.3"), ("events_v03", "0.3"), ("mod_interop", "0.3"),
     ("render_fx", "0.3"), ("ui_menus", "0.3"), ("world_builder", "0.3"), ("world_sim", "0.3"),
     ("animations", "0.3.1"), ("assets", "0.3.1"), ("audio_live", "0.3.1"), ("events_v031", "0.3.1"),

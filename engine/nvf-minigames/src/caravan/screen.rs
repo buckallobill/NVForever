@@ -14,6 +14,7 @@
 
 use fnv_util::words::{tr, trf};
 use super::{CaravanInput, CaravanScreen, CaravanView, Pick, Session, Stage};
+use crate::casino_hud::HELP_GAP;
 use nvf_play::interface::{amber, at, u};
 use nvf_play::lockpick::screen::{Ctx, FontKind, Kit};
 use nvf_play::pause::AidTime;
@@ -93,8 +94,6 @@ const BET_ROWS: [f32; 3] = [778.0, 824.0, 868.0];
 const BET_X: (f32, f32) = (67.0, 533.0);
 /// The bet box's bracket: left, top, width, height.
 const BET_BRACKET: (f32, f32, f32, f32) = (40.0, 750.0, 545.0, 170.0);
-/// The gap the help box keeps from the bet screen's words and buttons [design].
-const HELP_GAP: f32 = 40.0;
 /// The builder: rows' tops, the middle card's tops, the step between cards.
 const ROW_TOPS: (f32, f32) = (100.0, 600.0);
 const MIDDLE_TOPS: (f32, f32) = (44.0, 560.0);

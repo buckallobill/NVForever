@@ -426,7 +426,29 @@ mod tests {
     }
     #[test]
     fn toggle_aim_uses_the_actual_remapped_control_and_release_does_not_toggle_again() {
+        use crate::script::ScriptState;
+        use fnv_script::vm::XVal;
+
         let (mut app, pad, _) = scene();
+        app.insert_resource(ScriptState::over_no_plugins())
+            .add_systems(PostUpdate, crate::script_input::tell_player_state);
+        app.world_mut().resource_mut::<PlayerControl>().weapon_out = true;
+        let ask = |app: &mut App, on| {
+            let ctx = fnv_game::functions::Ctx {
+                unit: "mod".into(),
+                opcode: 0,
+                on,
+                self_ref: None,
+                action_ref: None,
+                quest: None,
+                inst: None,
+                in_condition: false,
+            };
+            let mut script = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut script.rt.as_mut().unwrap().game;
+            game.invoke_gameplay_extender("IsAiming", &ctx, &[])
+                .unwrap()
+        };
         options(&mut app, true, false);
         app.world_mut()
             .resource_mut::<Bindings>()
@@ -436,8 +458,11 @@ mod tests {
         assert!(aiming(&app));
         button(&mut app, pad, Control::Block, false);
         assert!(aiming(&app));
+        assert_eq!(ask(&mut app, None), Ok(XVal::Num(1.0)));
+        assert!(ask(&mut app, Some(fnv_sim::FormId(42))).is_err());
         button(&mut app, pad, Control::Block, true);
         assert!(!aiming(&app));
+        assert_eq!(ask(&mut app, None), Ok(XVal::Num(0.0)));
     }
     #[test]
     fn overlapping_pads_cannot_toggle_an_already_held_aim_control_twice() {

@@ -16,7 +16,8 @@
 //! - The status text right-aligned at the buttons' x, 10 down [documented: `SMM_StatusText`].
 //! - The three reels side by side in the middle, each a window three symbols high, the
 //!   payline across the middle row; the payout list in their place when asked for.
-//! - The help box over all of it the first time (`nvf_play::lockpick::help`).
+//! - The help box the first time (`nvf_play::lockpick::help`), made smaller to keep clear of
+//!   the information box and the buttons (`casino_hud::help_clear`) [design].
 //! - While the reels turn on the placed machine in the world ([`super::SlotsReels3d`],
 //!   [design]) the flat reels and the black ground are left out: the world shows behind
 //!   the text and the buttons; the payout list still comes up over it.
@@ -146,6 +147,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
         } else if !in_world {
             reels(r, c, s, now, view_w, light);
         }
+        // The widest button's label: the help box ends left of it.
+        let mut labels = 0.0;
         let main = Node { position_type: PositionType::Absolute, left: u(EDGE), right: u(EDGE), top: u(EDGE), bottom: u(EDGE), ..default() };
         r.spawn(main).with_children(|m| {
             let rows = [(tr("Your bet:").to_string(), s.bet.to_string()), (tr("Your chips:").into(), s.chips.to_string()), (trf("Won at {casino}:", &[("casino", &s.casino_name)]), s.earnings.to_string())];
@@ -186,6 +189,7 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
             let column = Node { position_type: PositionType::Absolute, right: u(BUTTONS_RIGHT), top: u(BUTTONS_TOP), width: u(0.0), height: u(6.0 * BUTTON_H), ..default() };
             m.spawn(column).with_children(|b| {
                 let (lw, hw) = buttons.iter().fold((0.0f32, 0.0f32), |(l, h), (label, hint, _, _)| (l.max(c.text_width(FontKind::Menu, label)), h.max(c.text_width(FontKind::Menu, hint))));
+                labels = lw;
                 if !buttons.is_empty() {
                     crate::casino_hud::glass(b, -lw, 4.0, lw + HINT_GAP + hw, buttons.len() as f32 * BUTTON_H - 8.0);
                 }
@@ -209,7 +213,8 @@ fn spawn(commands: &mut Commands, c: &mut Ctx, s: &Session, now: f32, view_w: f3
             }
         });
         if let Some(h) = &s.help {
-            nvf_play::lockpick::help::spawn(r, c, h, view_w);
+            let clear = crate::casino_hud::help_clear(960.0 - EDGE - INFO_IN - INFO.y, view_w - EDGE - BUTTONS_RIGHT - labels);
+            nvf_play::lockpick::help::spawn_clear(r, c, h, view_w, clear);
         }
     }));
 }

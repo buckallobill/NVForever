@@ -676,10 +676,12 @@ pub fn quantity_tile(ui: &Ui, tile: TileId) -> Option<QuantityTile> {
     None
 }
 
-/// The meter's box in interface units, for a press or a drag on it.
+/// The meter's box in interface units, for a press or a drag on it. By `tile_box`, not by
+/// what is drawn: a mod's file can make the meter a `<hotrect>`, which draws nothing itself
+/// (barter-menu.md §7).
 pub fn meter_box(ui: &Ui) -> Option<super::layout::Rect> {
     let meter = ui.find_tile(METER)?;
-    super::layout::layout(ui, meter, &|_, _, _| (0.0, 0.0), true).into_iter().find(|i| i.tile == meter).map(|i| i.rect)
+    super::layout::tile_box(ui, meter, &|_, _, _| (0.0, 0.0), true).map(|b| b.rect)
 }
 
 // ---- the prompt in the sharp design -----------------------------------------------------------

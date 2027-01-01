@@ -343,7 +343,7 @@ impl Shown {
                 card,
                 icon: selected.and_then(|r| r.icon.clone()),
                 take_all: false,
-                take_all_hint: String::new(),
+                take_all_hint: String::new(), exit_hint: String::new(),
                 note: None,
                 ysi_icons: m.ysi_icons,
             },
@@ -438,31 +438,8 @@ const HINT_INSET: &str = "_NVFInventoryHintInset";
 /// The PlayStation shoulder glyphs are wider than the stock Xbox hint space.
 const PLAYSTATION_HINT_INSET: f64 = 28.0;
 
-fn redirect_button_source(ui: &Ui, tile: TileId, ops: &mut [Op], from: (TileId, &str), to: &Arg) -> bool {
-    let mut changed = false;
-    for op in ops {
-        match &mut op.arg {
-            Arg::Ref { src, name } if name.eq_ignore_ascii_case(from.1)
-                && ui.resolve(tile, src) == Some(from.0) => {
-                op.arg = to.clone();
-                changed = true;
-            }
-            Arg::Seq(ops) => changed |= redirect_button_source(ui, tile, ops, from, to),
-            _ => {}
-        }
-    }
-    changed
-}
-
 fn use_button_source(ui: &mut Ui, path: &str, name: &str, from: (TileId, &str), to: &Arg) -> bool {
-    let Some(tile) = resolve_tile(ui, path) else { return false };
-    let Some(index) = ui.tile(tile).trait_index(name) else { return false };
-    let Some(mut ops) = ui.tile(tile).traits[index].expr.clone() else { return false };
-    if !redirect_button_source(ui, tile, &mut ops, from, to) {
-        return false;
-    }
-    ui.set_trait_expr(tile, name, ops);
-    true
+    resolve_tile(ui, path).is_some_and(|tile| super::key_hints::read_instead(ui, tile, name, from, to))
 }
 
 /// Keep the file's layout expressions. Its shortcut-label text can draw NVForever's
@@ -483,7 +460,6 @@ fn prepare_button_layout(ui: &mut Ui) {
     }
     let controller = (ui.globals(), super::HAS_CONTROLLER);
     let equip = resolve_tile(ui, &button_path("IM_EquipButton"));
-    let text_shortcuts = Arg::Const(on(false));
     for (name, button) in BUTTONS {
         let path = button_path(name);
         use_button_source(ui, &path, "_y", controller, &mode);
@@ -494,8 +470,8 @@ fn prepare_button_layout(ui: &mut Ui) {
                 use_button_source(ui, &path, "visible", (equip, "visible"), &mode);
             }
         }
-        if use_button_source(ui, &format!("{path}/PCShortcutLabel"), "visible", controller, &text_shortcuts) {
-            use_button_source(ui, &format!("{path}/xbox_button"), "visible", controller, &text_shortcuts);
+        if let Some(tile) = resolve_tile(ui, &path) {
+            super::key_hints::show_key(ui, tile);
         }
     }
     // The stock Cancel button has no controller position. It replaces Repair in a
@@ -1843,7 +1819,7 @@ mod tests {
                 card: (selected < rows).then(|| Info { value: Some("30".into()), weight: Some("5.00".into()), badge: Some("pics\\badge.dds".into()), skill_req: Some(25), ..Info::default() }),
                 icon: (selected < rows).then(|| "pics\\item.dds".to_string()),
                 take_all: false,
-                take_all_hint: String::new(),
+                take_all_hint: String::new(), exit_hint: String::new(),
                 note: None,
                 ysi_icons: true,
             },

@@ -31,6 +31,8 @@
 //!   a fighter reloads (`npc_combat::Fighters::reloading`) with the settings page's
 //!   `reload-slows` on [design: owner 2026-10-27], the player's rule too. The legs are
 //!   read every [`INTERVAL`], the reload every frame (a reload can be shorter).
+//! - **Not drawn**: an actor a co-op host simulates round a guest and does not draw
+//!   (`coop_party`'s `undrawn`) gets the same pace [design]: the guest sees it walk.
 //! - **Weapon drawn**: no limp; the weapon's own walk and run play, slowed as above
 //!   [design: owner 2026-11-30]. 12 of the 16 `1hp`/`1hm` limping clips hold only the
 //!   root tracks (`Bip01`, `Bip01 NonAccum`) [observed: `fnvtool nif anim`], so with
@@ -61,6 +63,14 @@ pub const LEGS: [u16; 2] = [29, 30];
 /// by this game's own limb conditions.
 #[derive(Resource, Default)]
 pub struct RemoteLimps(pub std::collections::HashMap<u32, bool>);
+
+/// Whether actor `id` limps by this game's own rule: alive, a leg crippled, and not under
+/// Ignore Crippled Limbs (72) [documented: GECK wiki Stats List, "movement animations and
+/// speed are unaffected by having crippled legs"]. Whether its body has the clips for it, and
+/// has no weapon out, is for the one that draws it.
+pub fn limps(game: &mut fnv_game::Game, id: FormId) -> bool {
+    !game.is_dead(id) && !game.ignores_crippled_limbs(id) && LEGS.iter().any(|&c| game.is_crippled(id, c))
+}
 
 /// How often the conditions are read, in seconds [design: a limb is crippled by a hit,
 /// and a quarter second is quick enough to see].
@@ -97,6 +107,21 @@ struct LimpStats {
     reloading: std::collections::BTreeSet<u32>,
 }
 
+impl LimpStats {
+    /// Take the share of its speed `actor`'s legs leave it; given next frame.
+    fn legs_leave(&mut self, actor: u32, pace: f32) {
+        if self.legs.get(&actor).copied().unwrap_or(1.0) == pace {
+            return;
+        }
+        if pace < 1.0 {
+            self.legs.insert(actor, pace);
+            self.slowed += 1;
+        } else {
+            self.legs.remove(&actor);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn limp(
     time: Res<Time>,
@@ -110,19 +135,21 @@ fn limp(
     let (Some(mut script), Some(mut sim)) = (script, sim) else { return };
     let Some(rt) = script.rt.as_mut() else { return };
     // The pace: the legs' share, less while reloading (module notes).
-    for (rig, _) in &actors {
-        let id = FormId(rig.reference);
-        let reloading = fighters.as_deref().is_some_and(|f| f.reloading(rig.reference));
+    let drawn: std::collections::BTreeSet<u32> = actors.iter().map(|(rig, _)| rig.reference).collect();
+    let undrawn: Vec<u32> = rt.game.party.undrawn.keys().map(|r| r.0).filter(|r| !drawn.contains(r)).collect();
+    for reference in drawn.iter().chain(&undrawn).copied() {
+        let id = FormId(reference);
+        let reloading = fighters.as_deref().is_some_and(|f| f.reloading(reference));
         let reload = nvf_play::combat::reload_share(reloading);
         if reload < 1.0 {
-            if stats.reloading.insert(rig.reference) {
+            if stats.reloading.insert(reference) {
                 stats.reloads += 1;
             }
         } else {
-            stats.reloading.remove(&rig.reference);
+            stats.reloading.remove(&reference);
         }
-        let pace = stats.legs.get(&rig.reference).copied().unwrap_or(1.0) * reload;
-        let was = stats.paces.get(&rig.reference).copied().unwrap_or(1.0);
+        let pace = stats.legs.get(&reference).copied().unwrap_or(1.0) * reload;
+        let was = stats.paces.get(&reference).copied().unwrap_or(1.0);
         if was == pace {
             continue;
         }
@@ -130,9 +157,9 @@ fn limp(
             r.set_pace(id, pace);
         }
         if pace < 1.0 {
-            stats.paces.insert(rig.reference, pace);
+            stats.paces.insert(reference, pace);
         } else {
-            stats.paces.remove(&rig.reference);
+            stats.paces.remove(&reference);
         }
         let why = if reload < 1.0 { "reloading" } else { "its legs" };
         info!("limping: {} {id} moves at {:.0}% of its speed ({why})", rt.game.data.name(id), pace * 100.0);
@@ -157,25 +184,20 @@ fn limp(
     stats.since = 0.0;
     with_world(rt, &mut sim, |rt| {
         let game = &mut rt.game;
+        for r in undrawn {
+            if !game.is_dead(FormId(r)) {
+                stats.legs_leave(r, game.leg_speed_mult(FormId(r)) as f32);
+            }
+        }
         for (rig, mut lo) in &mut actors {
             let id = FormId(rig.reference);
             // A corpse does not limp (#6602: dead ghouls drawn again were set limping).
             if game.is_dead(id) {
                 continue;
             }
-            // No limp under Ignore Crippled Limbs (72) [documented: GECK wiki Stats List,
-            // "movement animations and speed are unaffected by having crippled legs"].
-            let want = remote.0.get(&rig.reference).copied().unwrap_or_else(|| !game.ignores_crippled_limbs(id) && LEGS.iter().any(|&c| game.is_crippled(id, c)));
-            // Slower on crippled legs, limping clips or not; given next frame.
-            let pace = game.leg_speed_mult(id) as f32;
-            if stats.legs.get(&rig.reference).copied().unwrap_or(1.0) != pace {
-                if pace < 1.0 {
-                    stats.legs.insert(rig.reference, pace);
-                    stats.slowed += 1;
-                } else {
-                    stats.legs.remove(&rig.reference);
-                }
-            }
+            let want = remote.0.get(&rig.reference).copied().unwrap_or_else(|| limps(game, id));
+            // Slower on crippled legs, limping clips or not.
+            stats.legs_leave(rig.reference, game.leg_speed_mult(id) as f32);
             if want == lo.limping {
                 continue;
             }

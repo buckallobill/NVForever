@@ -1879,8 +1879,8 @@ pub fn split_mesh_by_weights(
 }
 
 /// Side of a human skin joint. Both `Bip01 R UpperArm` and compact names such as
-/// `Bip01 RPauldron` occur in the outfit skeletons.
-fn skin_joint_side(name: &str) -> Option<usize> {
+/// `Bip01 RPauldron` occur in the outfit skeletons: 0 the left, 1 the right.
+pub fn skin_joint_side(name: &str) -> Option<usize> {
     let name = name.trim().to_ascii_lowercase();
     let rest = name.strip_prefix("bip01 ")?.trim_start();
     let (side, part) = if let Some(part) = rest.strip_prefix('l') {

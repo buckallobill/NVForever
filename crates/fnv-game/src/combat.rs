@@ -323,6 +323,39 @@ fn finite_vec3(v: [f32; 3]) -> Option<[f32; 3]> {
     v.iter().all(|c| c.is_finite()).then_some(v)
 }
 
+/// What JIP's GetHit… functions read of the hit `info` that takes `dealt` health; `more`: the
+/// flags only the damage decides (2 fatal, 5 limb crippled).
+fn hit_record(info: &HitInfo, dealt: f64, more: u16) -> crate::jip_events::JipHit {
+    let finite = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
+    let (hit_pos, hit_dir) = if info.explosion {
+        (Some([0.0; 3]), Some([0.0; 3]))
+    } else {
+        (info.hit_pos.and_then(finite_vec3), info.hit_dir.and_then(unit_hit_dir))
+    };
+    crate::jip_events::JipHit {
+        attacker: info.attacker,
+        weapon: info.weapon,
+        projectile: info.projectile,
+        health_damage: dealt,
+        limb_damage: info.limb.map_or(0.0, |l| l.damage),
+        fatigue_damage: finite(info.fatigue_damage),
+        base_weapon_damage: finite(info.base_weapon_damage),
+        location: info.location,
+        flags: more
+            | u16::from(info.blocking)
+            | (u16::from(info.critical) << 1)
+            | (u16::from(info.sneak_attack) << 7)
+            | (u16::from(info.explosion) << 8),
+        hit_pos,
+        hit_dir,
+    }
+}
+
+/// What GetHitLocation and the like read of the hit `info`.
+fn last_hit(info: &HitInfo) -> crate::game::LastHit {
+    crate::game::LastHit { attacker: info.attacker, weapon: info.weapon, location: info.location, critical: info.critical, explosion: info.explosion }
+}
+
 /// Normalize a game-space incoming hit travel direction (`+X` east, `+Y` north, `+Z` up)
 /// to a unit 3D vector `[nx, ny, nz]` (`||v|| == 1.0`) for `GetHit3DData 1` and elements
 /// `3..6` of `GetHit3DData 2` [observed: 2026-11-23, GSDocMitchellHouse (0x00103DF9),
@@ -1136,7 +1169,7 @@ impl Game<'_> {
         if !self.present(target) {
             return;
         }
-        let this_hit = crate::game::LastHit { attacker: info.attacker, weapon: info.weapon, location: info.location, critical: info.critical, explosion: info.explosion };
+        let this_hit = last_hit(info);
         self.extra.entry(target).or_default().last_hit = Some(this_hit);
         self.ref_event(target, event::ON_HIT, info.attacker.map(|a| Value::Ref(a.0)), info.attacker);
         if let Some(w) = info.weapon {
@@ -1181,6 +1214,28 @@ impl Game<'_> {
         let ctx = crate::game::RunCtx { self_ref: Some(target), action_ref: info.attacker, quest: None };
         self.run_event(key, script, event::SCRIPT_EFFECT_START, None, ctx);
         self.instances.remove(&key);
+    }
+
+    /// Run `effects`, the hit's effects on `target`, which start before [`Game::hit`] takes its
+    /// damage: their scripts read this hit (`GetHitAttacker`, `GetHitLocation` and the like),
+    /// not the one before it [hypothesis: it follows from what a script does, nobody has
+    /// measured it. observed: TaleOfTwoWastelands.esm, `fnvtool script decompile`, the knockdown
+    /// effect SCPT 0x0001DEA6 has the hit's attacker push the target as it starts]. The damage
+    /// they read has the target's armour taken off already, but not the difficulty, the damage
+    /// hooks and the limit of the Health that is left, which [`Game::hit`] works out
+    /// [hypothesis]. The hit before is put
+    /// back after them, as `hit` records this one if it lands.
+    pub fn hit_to_come<R>(&mut self, target: FormId, damage: f64, info: &HitInfo, effects: impl FnOnce(&mut Self) -> R) -> R {
+        let rec = hit_record(info, if damage.is_finite() { damage.max(0.0) } else { 0.0 }, 0);
+        let before = self.jip.hits.insert(target, rec);
+        let last = self.extra.entry(target).or_default().last_hit.replace(last_hit(info));
+        let out = effects(self);
+        match before {
+            Some(h) => self.jip.hits.insert(target, h),
+            None => self.jip.hits.remove(&target),
+        };
+        self.extra.entry(target).or_default().last_hit = last;
+        out
     }
 
     /// Takes `dealt` off `target`'s health for a held blade's contact between two of its
@@ -1291,33 +1346,7 @@ impl Game<'_> {
             loss > 0.0 && condition - loss <= 0.0
         });
         self.hits_running.push(target);
-        let flags = u16::from(info.blocking)
-            | (u16::from(info.critical) << 1)
-            | (u16::from(fatal) << 2)
-            | (u16::from(cripples) << 5)
-            | (u16::from(info.sneak_attack) << 7)
-            | (u16::from(info.explosion) << 8);
-        let limb_damage = info.limb.map_or(0.0, |l| l.damage);
-        let fatigue_damage = if info.fatigue_damage.is_finite() { info.fatigue_damage.max(0.0) } else { 0.0 };
-        let base_weapon_damage = if info.base_weapon_damage.is_finite() { info.base_weapon_damage.max(0.0) } else { 0.0 };
-        let (hit_pos, hit_dir) = if info.explosion {
-            (Some([0.0; 3]), Some([0.0; 3]))
-        } else {
-            (info.hit_pos.and_then(finite_vec3), info.hit_dir.and_then(unit_hit_dir))
-        };
-        let rec = crate::jip_events::JipHit {
-            attacker: info.attacker,
-            weapon: info.weapon,
-            projectile: info.projectile,
-            health_damage: dealt,
-            limb_damage,
-            fatigue_damage,
-            base_weapon_damage,
-            location: info.location,
-            flags,
-            hit_pos,
-            hit_dir,
-        };
+        let rec = hit_record(&info, dealt, (u16::from(fatal) << 2) | (u16::from(cripples) << 5));
         self.jip.hits.insert(target, rec);
         self.run_ammo_impact_script(target, &info);
         self.jip_event("hit", Some(target), Vec::new());
@@ -1335,7 +1364,7 @@ impl Game<'_> {
         if let Some(a) = info.attacker {
             self.note_player_hit(target, a, dealt);
         }
-        let this_hit = crate::game::LastHit { attacker: info.attacker, weapon: info.weapon, location: info.location, critical: info.critical, explosion: info.explosion };
+        let this_hit = last_hit(&info);
         {
             let e = self.extra.entry(target).or_default();
             e.last_hit = Some(this_hit);
@@ -2117,6 +2146,8 @@ mod ammo_impact_tests {
     const PROJ_BASE: u32 = 0x821;
     const MGEF_BURN: u32 = 0x830;
     const ENCH_BURN: FormId = FormId(0x831);
+    const MGEF_SCRIPT: u32 = 0x832;
+    const ENCH_SCRIPT: FormId = FormId(0x833);
     const SCRIPT_EFFECT: u32 = 0x901;
     const SCRIPT_OBJECT: u32 = 0x902;
     const GLOB_RUNS: FormId = FormId(0xA00);
@@ -2165,6 +2196,10 @@ mod ammo_impact_tests {
         let mut mdata = vec![0u8; 72];
         mdata[0..4].copy_from_slice(&0x0000_0005u32.to_le_bytes()); // Hostile | Detrimental
         mdata[68..72].copy_from_slice(&16i32.to_le_bytes()); // Health
+        let mut sdata = vec![0u8; 72];
+        sdata[8..12].copy_from_slice(&SCRIPT_EFFECT.to_le_bytes());
+        sdata[64..68].copy_from_slice(&1u32.to_le_bytes()); // Script
+        sdata[68..72].copy_from_slice(&(-1i32).to_le_bytes());
         let enit = [2u32.to_le_bytes().as_slice(), &[0u8; 12]].concat(); // Weapon enchantment
         let efit = [u32s(&[2, 0, 5, 0]), 16i32.to_le_bytes().to_vec()].concat(); // 2/s for 5s
 
@@ -2250,20 +2285,42 @@ End
                 ]
                 .concat(),
             ),
-            top(b"MGEF", &record(b"MGEF", 0, MGEF_BURN, &[sub(b"EDID", z("TestBurnEff")), sub(b"DATA", mdata)])),
+            top(
+                b"MGEF",
+                &[
+                    record(b"MGEF", 0, MGEF_BURN, &[sub(b"EDID", z("TestBurnEff")), sub(b"DATA", mdata)]),
+                    record(b"MGEF", 0, MGEF_SCRIPT, &[sub(b"EDID", z("TestScriptEff")), sub(b"DATA", sdata)]),
+                ]
+                .concat(),
+            ),
             top(
                 b"ENCH",
-                &record(
-                    b"ENCH",
-                    0,
-                    ENCH_BURN.0,
-                    &[
-                        sub(b"EDID", z("TestBurnEnch")),
-                        sub(b"ENIT", enit),
-                        sub(b"EFID", u32s(&[MGEF_BURN])),
-                        sub(b"EFIT", efit),
-                    ],
-                ),
+                &[
+                    record(
+                        b"ENCH",
+                        0,
+                        ENCH_BURN.0,
+                        &[
+                            sub(b"EDID", z("TestBurnEnch")),
+                            sub(b"ENIT", enit.clone()),
+                            sub(b"EFID", u32s(&[MGEF_BURN])),
+                            sub(b"EFIT", efit),
+                        ],
+                    ),
+                    // Its time is 0 s, as the knockdown's in TaleOfTwoWastelands.esm.
+                    record(
+                        b"ENCH",
+                        0,
+                        ENCH_SCRIPT.0,
+                        &[
+                            sub(b"EDID", z("TestScriptEnch")),
+                            sub(b"ENIT", enit),
+                            sub(b"EFID", u32s(&[MGEF_SCRIPT])),
+                            sub(b"EFIT", u32s(&[0, 0, 0, 0, u32::MAX])),
+                        ],
+                    ),
+                ]
+                .concat(),
             ),
             top(
                 b"SCPT",
@@ -2306,6 +2363,29 @@ End
         let mut g = Game::new(&f.data, World::new(&f.forms, &f.refs, SimConfig::default()), GameConfig { strict: true, ..Default::default() });
         g.player_entered(Some(FormId(CELL)));
         g
+    }
+
+    /// A hit's effects start before its damage; their scripts read this hit all the same, the
+    /// first one on the target too, and the one before it is the last again if it never lands.
+    #[test]
+    fn a_hits_effect_script_reads_the_hit_it_came_with() {
+        let f = fixture();
+        let mut g = game(&f);
+        let info = HitInfo { attacker: Some(ATTACKER_REF), weapon: Some(WEAPON), projectile: Some(PROJ_REF), location: 4, ..HitInfo::default() };
+        let attacker = |g: &mut Game| g.hit_value(TARGET_REF, "attacker", 0);
+        assert_eq!(attacker(&mut g), None);
+        let applied = g.hit_to_come(TARGET_REF, 12.0, &info, |g| g.apply_hit_effect(TARGET_REF, ENCH_SCRIPT, info.attacker));
+        assert_eq!(applied.len(), 1, "the script effect started");
+        for (glob, what) in [(GLOB_RUNS, "runs"), (GLOB_ATTACKER_OK, "attacker"), (GLOB_WEAPON_OK, "weapon"), (GLOB_PROJ_OK, "projectile")] {
+            assert_eq!(g.world.global(glob).unwrap(), 1.0, "{what}");
+        }
+        assert_eq!(g.world.global(GLOB_HEALTH_DMG).unwrap(), 12.0);
+        assert_eq!((attacker(&mut g), g.extra[&TARGET_REF].last_hit), (None, None), "it has not landed yet");
+        g.hit(TARGET_REF, 12.0, info);
+        assert_eq!(attacker(&mut g), Some(fnv_script::vm::XVal::Ref(ATTACKER_REF.0)));
+        let other = HitInfo { attacker: Some(FormId::PLAYER_REF), ..HitInfo::default() };
+        g.hit_to_come(TARGET_REF, 1.0, &other, |g| assert_eq!(g.hit_value(TARGET_REF, "attacker", 0), Some(fnv_script::vm::XVal::Ref(FormId::PLAYER_REF.0))));
+        assert_eq!(attacker(&mut g), Some(fnv_script::vm::XVal::Ref(ATTACKER_REF.0)), "the hit that landed is the last one");
     }
 
     /// #10479: a held blade's contact takes health between two blows and credits the player,

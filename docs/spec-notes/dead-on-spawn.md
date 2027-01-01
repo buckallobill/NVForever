@@ -287,6 +287,25 @@ resting pose it feeds. Surveyed with a private script over FalloutNV.esm (not co
   awake in that pose and settles under physics, as one lifted out of the ground already
   did. The three Arefu brahmin then lie on their sides on the ground (trunk 22 to 24 units
   over the lowest bone) [observed: same day].
+- **Creature corpses whose pose fits** (#9511): `fnvtool world posed-corpses` puts the bodies
+  of every placed corpse with an `XRGD` where the reading says and measures whether they
+  still meet at the skeleton's joints and turn within the joints' limits. Over TTW's load
+  order 205 of the 349 creature corpses are on a skeleton whose root body is `Bip01 NonAccum`.
+  On 24 of these the joints meet within 2 units and no joint is more than 0.3 radians past
+  a limit: both failed FEV subjects, robots, a giant ant, a radroach, a mirelurk king, a
+  creeper [observed]. The deathclaws that floated (#5765) do not fit: their arms hang 4 and
+  8 units off. Most brahmin's joints meet as well, though read so they hang upside down: the
+  fit says nothing about how the whole body lies, and on a skeleton with another root body
+  entry 0 is not understood [hypothesis]. **In NVForever** [design]: a creature's stored pose
+  is held at rest, like a human's, when its root body is `Bip01 NonAccum` and the pose fits
+  (`authored_pose::fits_joints`); any other settles as before. The 24 were looked at in
+  the game [observed in NVForever 2027-01-01]: one is alive and disabled at first, and the
+  23 that start dead lie or stand on something, none in the air: the FEV subjects on the
+  gurney and on the floor, ED-E on the workbench, a second eyebot on a wall, a robobrain with
+  its hand on a step, the broken Mister Gutsies and Handies on the floor or on a desk. Two
+  sentry bots lie oddly but are carried: 0x0D0080A7 upside down on its head between barrels,
+  0x040090A9 on its side over a fallen computer and its own gun; neither is compared with
+  the original yet. Nor are the others.
 
 ### 5.1 Clutter skeletons (`REFR` with `XRGD`) [2026-10-16, playtest list 5 item 71]
 
@@ -322,13 +341,37 @@ owner's screenshot of the original shows one lying on the floor.
   keeping the file's. The body's own offset under its node is unchanged. The same rule
   and the same entries as the drawing (`fnv_world::xrgd`), so the two cannot part.
   The posed bodies are held where they lie (keyframed, `hold_jointed`) like any jointed
-  clutter: the game's constraints are not modelled [hypothesis that the original keeps
-  them at rest until touched; not checked: observer check
-  9288-clutter-skeletons-touched]. Such a reference has no drawn-floor
+  clutter, but for the clutter skeletons, which lie loose (below, #9288). Such a reference
+  has no drawn-floor
   surfaces (`DrawnFloors`, read from the file's unposed geometry). Tallied
   `xrgd_posed` in the physics loader, which logs `phys: 0x… <model>: collision posed from
   XRGD (N bodies)` for each. When the entries do not fit (count or a body without
   a node) neither the drawing nor the collision is posed.
+- **In the original the clutter skeletons are loose bodies** (#9288) [observed 2027-01-01 by
+  script, six launches: four skeletons of `SLGoodspringsCaveINT`, two of Fallout 3's
+  `DunwichBuilding01` in Tale of Two Wastelands; the measurement is on the issue]. The
+  player running through one is not stopped and shoves the groups of joined bones in the
+  way, not the others; a shot moves the group it hits; a grenade's blast moves every group;
+  within a group the bones stay joined. After a cell change they lie where they were left,
+  and after saving and loading too, within about 1 unit (the pose is in the save; loading it
+  after the game was closed was not tried) [observed 2027-01-01, one launch, one grenade: #11275].
+  Untouched, two of the four in the cave lay dead still and two settled and crept a little;
+  what starts those is not known. Not measured: grabbing one (observer check
+  9288-clutter-skeletons-touched), a cell reset, and any other held jointed model.
+- **In NVForever** [design] (`engine/nvforever/src/loose_skeletons.rs`): a moveable static
+  under `clutter\skeleton\` of three or more bodies, drawn in its `XRGD` pose with rigid
+  shapes only, is laid down asleep as the model's bodies and constraints in place of the
+  held ones (`PhysWorld::lay_object_ragdoll`), so that none moves until it is touched. Calm
+  again, or after 20 s, it sleeps where it is, still loose. Its pose is kept over a cell
+  change and in saves (the engine's part `loose_skeletons`, save-load.md §3.3); one still on
+  its way down or up as the cell is left or the game saved is kept where it last lay. Many are placed partly in the floor, and
+  one of those can be pushed out under it once stirred [observed in NVForever: the piles of
+  a mirelurk nest]: one with a bone over nothing, or torn apart at a joint, is put back where
+  it last lay and held. It is not held for good: a blast sets it loose again, and after a
+  cell change it is laid down loose; the same check then puts it back if it has to. A shot
+  at one finds the model's surface material. The grab key does not take it. Gory
+  parts, whose skins are baked in the pose, containers and every other jointed model stay
+  held.
 - Not checked: whether the original's bodies are solid in exactly this pose (no capture
   taken); the 1,570 REFR were not sorted by base type, so `XRGD` on other types is not
   posed.

@@ -447,7 +447,7 @@ pub fn get_talked_to_pc(g: &mut Game, ctx: &Ctx, _a: &Args) -> Result<Value, Str
     Ok(Value::bool(g.extra.get(&who).is_some_and(|e| e.talked_to_pc)))
 }
 
-fn is_actor_ref(g: &Game, who: FormId) -> bool {
+pub(super) fn is_actor_ref(g: &Game, who: FormId) -> bool {
     who == FormId::PLAYER_REF
         || super::base_of(g, who)
             .and_then(|base| g.data.sig(g.unclone(base)))
@@ -987,6 +987,11 @@ pub struct FadeMove {
     pub marker: fnv_sim::FormId,
     pub offset: [f64; 3],
     pub at: f64,
+    /// The package that ended during the wait, or whose end script asked for the move: it is
+    /// not begun and ended again before the move (`Game::ended_before_its_move`, #11207).
+    /// Not saved: a load makes the move at once.
+    #[serde(skip)]
+    pub ended: Option<fnv_sim::FormId>,
 }
 
 impl ScriptLooks {

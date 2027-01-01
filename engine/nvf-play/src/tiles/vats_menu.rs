@@ -471,6 +471,9 @@ pub fn write(ui: &mut Ui, shown: &Shown) {
     // [documented: vats_menu.xml, `_xbox_button` A, B, Y, RT, the left and right sticks].
     // File-defined traits overwritten for controller mode (or suppressed for Dead Eye) are
     // saved once and restored when returning to keyboard/mouse classic VATS.
+    for path in [SELECT, ACCEPT, RETURN, SPECIAL, TARGET, BODY_PART] {
+        super::key_hints::show_key_at(ui, path);
+    }
     if pad_buttons {
         use bevy::prelude::GamepadButton as B;
         let name = |b: B| format!("[{}]", crate::pad::pad_shown(crate::pad::PadInput::Button(b)));
@@ -1679,5 +1682,15 @@ mod tests {
     fn the_switch_is_on_unless_turned_off() {
         assert!(switched_off("0") && switched_off(" Off ") && switched_off("false") && switched_off("no"));
         assert!(!switched_off("1") && !switched_off("") && !switched_off("yes"));
+    }
+
+    /// #11231: a controller's names over the file's keys, which stand with the keyboard.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let mut ui = menu_changed(|x| x.replace(r#"<hotrect name="accept_button">"#, &format!(r#"<hotrect name="accept_button"><_PCButtonText>[Key]</_PCButtonText>{}"#, super::super::key_hints::FIXTURE)));
+        let _labels = crate::pad::labels_at(crate::pad::Labels::Xbox);
+        super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(ACCEPT).unwrap(), ["[Key]", "[A]"], |ui, device| {
+            write(ui, &Shown { pad: device == 1, ..shown(&view()) });
+        });
     }
 }

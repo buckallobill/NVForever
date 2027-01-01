@@ -475,6 +475,27 @@ fn install_game(lua: &Lua, env: &Table) -> Result<()> {
             Ok(nvforever_codemod::forms::by_editor_id(&text(&name)?))
         })?,
     )?;
+    if crate::is_v03_or_newer() {
+        forms_tbl.set(
+            "weight",
+            lua.create_function(|_, id: u32| Ok(nvforever_codemod::forms::weight(id)))?,
+        )?;
+        forms_tbl.set(
+            "keywords_or_flags",
+            lua.create_function(|_, id: u32| {
+                use nvforever_codemod::forms;
+                // Only the Luau helper includes item kinds. Keep the 0.1 import unchanged.
+                let mut flags = forms::keywords_or_flags(id);
+                match forms::form_type(id).as_deref() {
+                    Ok("WEAP") => flags.push("Weapon".into()),
+                    Ok("ARMO") => flags.push("Armor".into()),
+                    _ => return Ok(flags),
+                }
+                flags.sort_unstable();
+                Ok(flags)
+            })?,
+        )?;
+    }
     forms_tbl.set(
         "value",
         lua.create_function(|lua, id: u32| payload::lua_value(lua, types::Value::Form(id)))?,

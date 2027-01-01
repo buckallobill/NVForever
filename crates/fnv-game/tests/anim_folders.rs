@@ -78,7 +78,8 @@ fn files() {
 }
 
 fn write_files() {
-    use fnv_game::mod_files::{set_roots, Roots};
+    use fnv_game::mod_files::{set_archive_paths, set_roots, Roots};
+    use std::sync::Arc;
     let dir = std::env::temp_dir().join(format!("nvf-anim-folders-{}", std::process::id()));
     let ago = dir.join("Meshes/AnimGroupOverride");
     for f in [
@@ -109,6 +110,7 @@ fn write_files() {
         "Everyone/_Male/Locomotion/mtidle.kf",
         "Polled/_1stPerson/mtfastforward.kf",
         "Keyworded/_Male/Locomotion/mtforward.kf",
+        "Packed/_1stPerson/2hrAim.kf",
     ] {
         let p = ago.join(f);
         std::fs::create_dir_all(p.parent().unwrap()).unwrap();
@@ -141,7 +143,9 @@ fn write_files() {
             {"mod": "Folders.esm", "form": "805", "folder": "DirectPack"},
             {"mod": "Folders.esm", "form": "805", "folder": "DirectPack\\SubCond", "condition": "TestFlag == 1", "priority": 1},
             {"mod": "Folders.esm", "form": "806", "folder": "ChancesPack"},
-            {"mod": "Folders.esm", "form": "806", "folder": "AuthorNotesPack", "condition": "TestFlag == 1", "priority": 1}
+            {"mod": "Folders.esm", "form": "806", "folder": "AuthorNotesPack", "condition": "TestFlag == 1", "priority": 1},
+            {"mod": "Folders.esm", "form": "810", "folder": "Packed"},
+            {"mod": "Folders.esm", "form": "810", "folder": "OnlyPacked"}
         ]"#,
     )
     .unwrap();
@@ -150,7 +154,53 @@ fn write_files() {
     std::fs::write(ago.join("keyworded.json"), r#"{"folder": "Keyworded", "condition": "HasKeyWord (this.GBO) \"OwnedKnvseTag\"", "pollCondition": true}"#).unwrap();
     std::fs::write(ago.join("Empty.json"), "").unwrap();
     std::fs::write(ago.join("Broken.json"), "[{").unwrap();
-    set_roots(Roots { read: vec![dir], ..Roots::default() });
+    set_roots(Roots {
+        read: vec![dir],
+        lookup: Some(Arc::new(|p: &str| if packed(p).is_some() { 2 } else { 0 })),
+        reader: Some(Arc::new(|p: &str| packed(p).map(|text| text.as_bytes().to_vec()))),
+        ..Roots::default()
+    });
+    set_archive_paths(Some(Arc::new(|keep: &dyn Fn(&str) -> bool| PACKED.iter().map(|(p, _)| *p).filter(|p| keep(p)).map(str::to_string).collect())));
+}
+
+/// What a made-up archive holds: a set beside one loose file of its own, a set with no
+/// loose file, and a script's folder.
+const PACKED: [(&str, &str); 7] = [
+    (r"meshes\animgroupoverride\packed\_1stperson\2hraim.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_1stperson\2hrattack3.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\2hajamf.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\2hajamf_a.kf", "kf"),
+    (r"meshes\animgroupoverride\packed\_male\chances.txt", "2haJamF.kf = 0\n2haJamF_a.kf = 100\n"),
+    (r"meshes\animgroupoverride\onlypacked\_male\mtidle.kf", "kf"),
+    (r"meshes\scripted\packed\mtidle.kf", "kf"),
+];
+
+fn packed(path: &str) -> Option<&'static str> {
+    let path = path.replace('/', "\\").to_ascii_lowercase();
+    PACKED.iter().find(|(p, _)| *p == path).map(|(_, text)| *text)
+}
+
+/// A set whose files are in an archive, its JSON file loose, is read as a loose one: its
+/// animations, its weights, and a loose file before the archived one of the same path.
+#[test]
+fn sets_in_an_archive_are_read_with_the_loose_ones() {
+    files();
+    let f = fixture();
+    let world = World::new(&f.forms, &f.refs, SimConfig::default());
+    let mut g = fnv_extender::new_game(&f.data, world, GameConfig::default());
+    g.player_entered(Some(FormId(ROOM)));
+    g.tick();
+    let set = |folder: &str| g.anim_folders.entries.iter().find(|e| e.folder == folder).unwrap_or_else(|| panic!("{folder} is not read"));
+    let e = set("Packed");
+    // `2hrAim.kf` once, as the loose file spells it.
+    assert_eq!(e.first, ["AnimGroupOverride\\Packed\\_1stPerson\\2hrAim.kf", "AnimGroupOverride\\Packed\\_1stperson\\2hrattack3.kf"]);
+    assert!(e.third.is_empty(), "{:?}", e.third);
+    assert_eq!(e.third_weighted.len(), 1);
+    assert_eq!(e.third_weighted[0].candidates, [("AnimGroupOverride\\Packed\\_male\\2hajamf_a.kf".to_string(), 100.0)]);
+    // A set with no loose file at all.
+    assert_eq!(set("OnlyPacked").third, ["AnimGroupOverride\\OnlyPacked\\_male\\mtidle.kf"]);
+    // A script's folder, in either spelling.
+    assert_eq!(fnv_extender::nvse_anim::kf_files("Scripted/Packed/"), ["Scripted\\Packed\\mtidle.kf"]);
 }
 
 fn q(g: &mut Game, body: &str) {
@@ -167,7 +217,8 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
     g.tick();
     // Valid entries kept in file-name order without regard to case: everyone's, the
     // polled entries, the gun's and its conditioned sub-set, the plugin's forms' entry
-    // (a plugin and no form, #8613), plus the mod-only, direct-KF and chances packs.
+    // (a plugin and no form, #8613), plus the mod-only, direct-KF and chances packs and
+    // the two in an archive.
     let folders: Vec<&str> = g.anim_folders.entries.iter().map(|e| e.folder.as_str()).collect();
     assert_eq!(
         folders,
@@ -183,6 +234,8 @@ fn folder_overrides_follow_the_weapon_and_the_condition() {
             "DirectPack\\SubCond",
             "ChancesPack",
             "AuthorNotesPack",
+            "Packed",
+            "OnlyPacked",
         ]
     );
     // The Mod* files, hidden `.mohidden` folder and text file are not in the base list.

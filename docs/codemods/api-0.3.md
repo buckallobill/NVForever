@@ -359,6 +359,75 @@ Perform the action in `on_dialogue_choice` and return `{ close = true }`.
 If the response includes a timed line, the dialogue closes after the line.
 See [the choice handler](../../engine/nvf-codemods/src/codemod_p2c.rs#L2312-L2364).
 
+## Holding the activation prompt and pause key
+
+[design] Give the Luau mod `input.bind` and `events` in both `permissions` and
+`script-permissions`. Register the action and subscribe once in `on_init`.
+`"Esc"` also works. In gameplay, `Escape` follows the pause key, including
+controller Start. A separate `PadStart` action can see the same press.
+Here `menu_open` is the mod's own flag, set when it opens its menu.
+
+```luau
+function on_init()
+    input.register_action("dismiss", "Escape")
+    events.subscribe("tick")
+end
+
+function on_event(kind, data)
+    if kind ~= "tick" then return end
+    if menu_open and input.just_pressed("dismiss") then menu_open = false end
+    if menu_open then
+        input.consume_control("prompt")
+        input.consume_control("pause")
+    end
+end
+```
+
+`prompt` hides the game's activation prompt for this draw. Activate still works.
+`pause` applies to the next frame's pause key in gameplay, so closing the mod's
+menu does not also pause. Renew each request only while needed. The third pause
+press gets through if each gap is at most three real seconds. Leaving gameplay
+or unloading the owner releases these requests.
+
+`prompt` and `pause` belong to `input.consume_control`. API 0.3.1 also offers
+`input.set_control_blocked` for persistent blocks on INI controls. Blocking
+`"Menu Mode"` affects the Pip-Boy and leaves the pause key alone.
+
+## Gameplay functions through `script.call`
+
+These calls use `game.write` even for reads. Pass `nil` or the player
+reference (`0x14`) for local queries. A co-op guest reads their own player.
+Use `pcall` on older hosts, before a game is attached or when a call might
+be refused. Flags return the number 1 or 0, both truthy in Luau.
+
+The host provides `IsToldToWait` and `GetCoopLeader` as fallbacks. If a mod
+registers either name, calls to that name use the mod's function.
+
+| Example | Result |
+| --- | --- |
+| `script.call("GetDebugModeState", nil, {0})` | Local god mode. Only mode 0 is accepted. |
+| `script.call("GetIsRagdolled", actor, {})` | 1 during a knockdown or knockout, through the end of get-up, and for a dead actor. |
+| `script.call("IsToldToWait", actor, {})` | On the host, 1 if the actor has been told to stay behind. Guests get an error. |
+| `script.call("GetCoopLeader", actor, {})` | On the host, the numeric reference of the guest leading this companion. Returns 0 for no current guest leader, including after disconnect. Guests get an error. |
+| `script.call("GetControl", nil, {5, 0})` | Activate's key code. Use 1 for the mouse button, or omit the second argument for the key. An unbound input returns −1. |
+| `script.call("GetKeyName", nil, {code})` | The game's label for a key or mouse code. Skip this call when the binding is −1. |
+| `script.call("IsControlPressed", nil, {9})` | 1 while Run is held on the selected device. Returns 0 in menus, while typing, without focus or when disabled. A mod consuming a control can still read it. |
+| `script.call("GetAttackDamage", nil, {{form = weapon}})` | Base damage for the whole shot, shared across pellets, before skill, condition, ammo or perks. |
+| `script.call("GetWeaponNumProjectiles", nil, {{form = weapon}})` | Base projectile count. Ammo and weapon mods can change the number fired. |
+| `script.call("GetIsActivationPromptShown", nil, {})` | 1 outside menus when the target qualifies for a prompt, including mod interactables and portals. Quick Loot can replace the prompt and HUD settings can hide it while this still returns 1. Game scripts use the native target. |
+| `script.call("IsAiming", nil, {})` | Reads the shared aim/block flag. Held or toggled gun aim returns 1. Holding Block with fists or a melee weapon ready also returns 1, even with no sights up. |
+| `script.call("StopIdle", actor, {})` | Cancels this actor's pending special idles, including earlier script and activation picks. The animation driver stops the current idle on its next pass and can start a later request in that same pass. On a guest this affects only the local copy. |
+
+Control numbers run from 0 to 27. Movement uses 0–3, attack 4, activate 5,
+aim 6, ready item 7, crouch 8, run 9 and jump 12. Check the binding before
+showing a hint, for example when Activate has only a mouse button.
+
+```luau
+local code = script.call("GetControl", nil, {5})
+if code == -1 then code = script.call("GetControl", nil, {5, 1}) end
+local label = if code == -1 then nil else script.call("GetKeyName", nil, {code})
+```
+
 ## Quest notices
 
 With `content.define`, the first active objective of a new quest shows its
@@ -454,3 +523,24 @@ repeat notices. The game's quest message setting applies.
   package LIP and channels to a map of channel names to targets. Set jaw to a
   target for an amplitude-only fallback without a LIP. Optional fade_ms blends
   facial weights at the ends (0–5000 ms). Explicit weights take priority.
+
+### Loaded references and actor bones
+
+With `game.read` (0.2+), call
+`local rows, err = world.find_refs{base_ids = {base}, center = point, radius = 512, max = 16}`.
+Supply 1–64 nonzero base IDs. The live search scans up to 65,536 entries before
+filtering, first NPCs by reference ID and then loaded cells in cell order.
+Repeated entries count toward the limit. Results skip disabled and runtime-created
+references and list each match once, with `ref`, `base` and `pos` ordered by
+distance then reference ID. Radius is 0–100,000 game units.
+The default limit is 64 rows, with 1–256 allowed. No matches gives an empty list.
+Use the gameplay tick for a live search. A callback without the world or physics
+returns `not-loaded`. Audio, motion and visual callbacks return `wrong-stage`.
+
+With `anim.rig` (0.3+), use `local pose, err = anim_ik.actor_bone(actor, "Hand")`
+each gameplay frame. The first request schedules a sample after transforms propagate.
+A missing body or bone gives nil. If present, `pose.pos` and `pose.rot` give the
+bone's position and orientation in game space. Requests expire each frame.
+Each mod can request 16 distinct samples per frame, up to 128 across mods.
+An uncaught event error logs a warning and discards that callback's pending
+samples. Later callbacks can request them again.

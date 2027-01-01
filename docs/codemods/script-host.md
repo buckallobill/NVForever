@@ -135,9 +135,8 @@ Wasm link-time import completeness).
   `ref_id` returned by `content.spawn_world_ref` (requires `content.define`).
   The layer follows the alias to the live actor and ends when its owner retires.
   Check the returned result and error. A successful `pcall` alone does not
-  establish that the host accepted a command. For `actors.set_av` use a live
-  actor reference after spawning. Aggression changes do not cancel forced
-  combat or erase grudges.
+  establish that the host accepted a command. Once the spawn is live, `actors.set_av` accepts
+  the same `ref_id`. Aggression changes do not cancel forced combat or erase grudges.
 - Request `game.read` for read operations on `globals`, `quests`,
   `actors`, `inventory` and `refs` (`refs.position(id)` and the rest, #8681), and for `forms.resolve(plugin, local_id)`
   and `forms.by_editor_id(name)`. Request `game.write` for operations
@@ -163,9 +162,21 @@ permission failures, and fuel exhaustion.
 
 ### Luau reference access
 
-[design] Luau exposes `refs.position` (`game.read`) and `refs.place_at`
-(`game.write`). After placement, `refs.position` accepts the `ref_id` from
-`content.spawn_world_ref`. The owner can also [queue equipment changes before
+[design] Luau exposes the WIT `refs` interface directly. Use `refs.position(id)`
+with `game.read` and `refs.place_at(base, at, count)` with `game.write`.
+After the engine creates a reference at its next sync, `refs`, `actors` and
+`inventory` accept the `ref_id` from `content.spawn_world_ref` (#8461).
+The owner can also [queue equipment changes before
 placement](api-0.3.md#equipping-a-spawned-actor).
-API 0.4 tables such as `nvf.events_v04` and
-`nvf.world_builder_v04` are fields of `nvf`.
+API 0.4 tables such as `nvf.events_v04` and `nvf.world_builder_v04` are fields of `nvf`.
+
+### Reading an item before a trade
+
+In API 0.3 and later with `game.read`, use `local weight = forms.weight(id)` for one unit and
+`local flags = forms.keywords_or_flags(id)` for a sorted list. For example,
+`if table.find(flags, "Quest Item") then return end` leaves a quest item alone.
+Read the weight and flags during gameplay and cache them for audio callbacks.
+Calling either form import during audio traps and disables the mod's audio callbacks.
+Look for `Weapon` or `Armor` before moving an item whose condition matters.
+An unknown form gives nil for weight and an empty list for flags.
+In 0.4, `forms.name(id)` reads the display name. `forms.value(id)` wraps the ID for a script call.
