@@ -1,0 +1,11 @@
+id = "controls-hud"
+name = "Controls and HUD (smoke test)"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Holds fire, hides the crosshair and takes one light toggle for the smoke scenario codemod-controls-hud."
+permissions = ["events", "game.read", "input.bind", "ui.overlay"]
+function-prefix = "ControlsHud_"
