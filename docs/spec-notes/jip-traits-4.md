@@ -243,6 +243,12 @@ not decode yet.
   authored and cloned `SOUN` entries, and restores mutated authored `SOUN`s while
   pruning all stale clones across sessions (including when a new session reuses a
   deterministic clone FormID such as `0x00FE_0000` for a non-`SOUN` form).
+- The path `SetSoundSourceFile` gives may be a folder, as a record's `FNAM` may: each
+  playing takes one of the folder's `.wav` and `.ogg` files [hypothesis: from mods' use,
+  Titans of the New West gives folders (#2541); not tried in the original]. The folder need
+  not be one a `SOUN` record names: when a script's paths change, `script_sound_files` has
+  the folders not known yet listed on a worker (`Sfx::list_folders`), and a sound of theirs
+  waits for the list [design].
 - [observed: Fallout: New Vegas 1.4.0.525 + xNVSE 6.4.9 + JIP LN 57.30, 2026-11-24,
   `GSDocMitchellHouse` (`0x00103DF9`), 10 official base masters,
   `w4c_b1_21_sound_and_diff_bounds` (`tools/capture/nvse/catalogs/wave4c_extenders.json`,

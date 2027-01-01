@@ -221,6 +221,16 @@ jobs:
               }
             }
           ' "$sdk_dir/test.log"
+      # The script host is its own workspace, so `Core tests` does not reach it. The two
+      # greps fail the step if either conversion test is renamed or no longer runs.
+      - name: Script host conversions
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/luau-host-native.log"
+          cargo test --manifest-path crates/fnv-codemod/luau-host/Cargo.toml --locked --lib --target-dir "$RUNNER_TEMP/luau-host" -- --format pretty --color never --test-threads=1 2>&1 | tee "$log"
+          grep -Fx 'test payload::wide_integer_payload_preserves_value_and_tag ... ok' "$log"
+          grep -Fx 'test wide_integer_signed_fields_check_both_limits ... ok' "$log"
       - name: Core clippy
         run: cargo clippy --workspace --all-targets --profile ci-test --locked -- -D warnings
       - uses: ./.github/actions/rust-dep-cache-save

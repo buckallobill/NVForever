@@ -3,7 +3,7 @@
 //!
 //! A guest's game leaves the story's quests and the world's scripts to the host
 //! (`Game::world_logic_off`), so a quest that works through something a *player* holds did
-//! nothing for a guest. Two patterns, both found in the scripts' programs, never by name:
+//! nothing for a guest. Three patterns, all found in the scripts' programs, never by name:
 //!
 //! - **A quest weapon's procedure** ([`QuestTools::procedures`]): the weapon's OnFire block
 //!   starts a quest whose script goes on with the shot, with objects both place in the world
@@ -18,6 +18,14 @@
 //!   host's items only, so a guest was given one when the host was, whatever it carried. Each
 //!   guest now asks the same question of its own items ([`Game::guest_supplies`]) and the
 //!   host's supply is the host's alone.
+//! - **A held item's quest** ([`QuestTools::item_quests`]): the quest's script is what makes an
+//!   item work while the player has it. It asks only about the player, one question being how
+//!   many of an item they have, and then casts something on them (ClassicPack.esm's QUST
+//!   `0x00174095`, the Vault 13 canteen; LonesomeRoad.esm's `0x0100CDCE`, the auto-inject
+//!   stimpaks and the Snakebit Tourniquet; no other quest of the ten masters) [observed: the
+//!   490 quest scripts of FNV 1.4.0.525 and its add-ons, read with `fnvtool script decode
+//!   --all`, 2027-01-01]. Nothing in it is the story's, so each player's game runs it for its
+//!   own player, at the quest's own delay and once per hour that player waits [design].
 //!
 //! A game alone and a host run their quests as before.
 
@@ -33,6 +41,12 @@ use std::collections::BTreeSet;
 const START_QUEST: u16 = 0x1036;
 const ADD_ITEM: u16 = 0x1002;
 const GET_ITEM_COUNT: u16 = 0x102F;
+const CAST_IMMEDIATE_ON_SELF: u16 = 0x11D9;
+const REMOVE_ITEM: u16 = 0x1052;
+const SHOW_MESSAGE: u16 = 0x1059;
+const PLAY_SOUND: u16 = 0x1026;
+const MOD_PC_MISC_STAT: u16 = 0x1137;
+const GET_PLAYER_CONTROLS_DISABLED: u16 = 0x1062;
 
 /// Seconds an object a guest's quest weapon placed runs its script in the guest's game
 /// [design: more than such a procedure takes; it deletes its objects when it is over].
@@ -64,6 +78,8 @@ pub struct QuestTools {
     /// The explosions those scripts place.
     pub blasts: BTreeSet<FormId>,
     pub supplies: Vec<Supply>,
+    /// Quests that only make an item the player holds work (module notes).
+    pub item_quests: BTreeSet<FormId>,
 }
 
 fn form(u: &Compiled, r: fnv_script::ir::RefIndex) -> Option<FormId> {
@@ -81,9 +97,14 @@ fn first_form(u: &Compiled, c: &Call) -> Option<FormId> {
     if let Some(Arg::Ref(r)) = c.args.first() { form(u, *r) } else { None }
 }
 
+/// Whether `c` is called on the player.
+fn of_player(u: &Compiled, c: &Call) -> bool {
+    c.on.and_then(|r| form(u, r)) == Some(FormId::PLAYER_REF)
+}
+
 /// `player.<op> <form>`: the form.
 fn on_player(u: &Compiled, c: &Call, op: u16) -> Option<FormId> {
-    (c.opcode == op && c.on.and_then(|r| form(u, r)) == Some(FormId::PLAYER_REF)).then(|| first_form(u, c)).flatten()
+    (c.opcode == op && of_player(u, c)).then(|| first_form(u, c)).flatten()
 }
 
 impl QuestTools {
@@ -126,6 +147,9 @@ impl QuestTools {
             let Some(script) = def.script.filter(|s| data.enabled_script(*s).is_some()) else { continue };
             let Some(&unit) = data.scripts.get(&script) else { continue };
             out.supplies.extend(supply(data.unit(unit), quest, unit));
+            if works_held_item(data.unit(unit)) {
+                out.item_quests.insert(quest);
+            }
         }
         out.supplies.sort_by_key(|s| s.quest);
         out
@@ -147,6 +171,63 @@ fn walk<'s>(body: &'s [Stmt], f: &mut impl FnMut(&'s Stmt)) {
             _ => {}
         }
     }
+}
+
+/// Whether a quest's script `u` only makes an item the player holds work (module notes): it has
+/// GameMode blocks alone, and in them nothing but `If` chains around what [`works`] allows, a
+/// cast on the player among it. It keeps and reads no variable, so it has no part in a quest's
+/// progress [design].
+fn works_held_item(u: &Compiled) -> bool {
+    let p = &u.program;
+    let mut casts = false;
+    for b in &p.blocks {
+        walk(&b.body, &mut |s| casts |= matches!(s, Stmt::Call { call } if call.opcode == CAST_IMMEDIATE_ON_SELF));
+    }
+    casts && p.top.is_empty() && p.blocks.iter().all(|b| b.event == event::GAME_MODE && works(u, &b.body, false))
+}
+
+/// Whether every statement of `body` is an `If` that asks only about the player or, where one
+/// around it asked how many of an item the player has (`held`), a call that changes the player
+/// alone: a cast on them, an item taken from them, a message, a sound, their misc stats.
+fn works(u: &Compiled, body: &[Stmt], held: bool) -> bool {
+    body.iter().all(|s| match s {
+        Stmt::If { arms, otherwise } => {
+            arms.iter().all(|a| asks_player(u, &a.cond).is_some_and(|counts| works(u, &a.body, held || counts)))
+                && otherwise.as_ref().is_none_or(|o| works(u, o, held))
+        }
+        Stmt::Call { call } if held && fixed_args(u, call) => match call.opcode {
+            CAST_IMMEDIATE_ON_SELF | REMOVE_ITEM => of_player(u, call),
+            SHOW_MESSAGE | PLAY_SOUND | MOD_PC_MISC_STAT => call.on.is_none(),
+            _ => false,
+        },
+        _ => false,
+    })
+}
+
+/// Whether the condition `e` asks how many of an item the player has; `None` when it asks about
+/// anything but the player.
+fn asks_player(u: &Compiled, e: &Expr) -> Option<bool> {
+    let mut counts = false;
+    for t in &e.0 {
+        match t {
+            Token::Num { .. } | Token::Op { .. } => {}
+            Token::Call { call } if fixed_args(u, call) && (of_player(u, call) || (call.on.is_none() && call.opcode == GET_PLAYER_CONTROLS_DISABLED)) => {
+                counts |= call.opcode == GET_ITEM_COUNT;
+            }
+            _ => return None,
+        }
+    }
+    Some(counts)
+}
+
+/// Whether the arguments of `c` are written out in the script: no variable among them.
+fn fixed_args(u: &Compiled, c: &Call) -> bool {
+    c.args.iter().all(|a| match a {
+        Arg::Ref(r) => form(u, *r).is_some(),
+        Arg::FormatVars(v) => v.is_empty(),
+        Arg::Var(_) | Arg::Raw(_) => false,
+        _ => true,
+    })
 }
 
 /// The supply in quest `quest`'s GameMode blocks, if its program has one that a guest can ask
@@ -333,6 +414,12 @@ impl Game<'_> {
             self.with_host_reads(|g| g.run_supply(data.unit(s.unit), &s.body, key, RunCtx { quest: Some(s.quest), ..Default::default() }));
             self.guest_service -= 1;
         }
+    }
+
+    /// Whether `quest` is a story quest that runs in this guest's game all the same, because all
+    /// it does is make an item this player holds work (module notes).
+    pub(crate) fn guest_item_quest(&self, quest: FormId) -> bool {
+        self.world_logic_off && self.story_quest(quest) && self.data.quest_tools().item_quests.contains(&quest)
     }
 
     /// Whether `quest` is of the story the host runs for its guests ([`Game::story_plugins`]).

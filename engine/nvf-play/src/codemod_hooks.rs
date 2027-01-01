@@ -13,12 +13,26 @@ pub use super::codemod_second_action::{SECOND, ShownSecond};
 #[derive(Resource)]
 pub struct FailingMods(pub fn() -> Vec<(String, String)>);
 
+/// Drop bridge bindings and contacts awaiting guest dispatch on pilot reload.
+#[derive(Resource)]
+pub struct ResetVehicleContacts(pub fn(&World));
+
+/// Pilot keeps the app and its event queues, but the new host reuses handle numbers.
+pub fn reset_vehicle_contacts(world: &mut World) {
+    if let Some(mut hooks) = world.get_resource_mut::<Phase2bEventQueue>() {
+        hooks.discard_vehicle_hits();
+    }
+    if let Some(reset) = world.get_resource::<ResetVehicleContacts>() {
+        (reset.0)(world);
+    }
+}
+
 pub use p2b_state::{
     actors_in_radius, collect_spatial_candidates, filter_and_sort_spatial, get_biome,
-    parse_control_name, refs_in_radius, sample_terrain_height, set_ragdoll, BodyVisibility,
+    parse_control_name, refs_in_radius, sample_terrain_height, set_ragdoll, BlastContact, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
-    TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
+    TimeScaleLayerState, TraumaShake, VehicleContact, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
     MAX_FOV_OFFSET_DEG, MAX_TIME_SCALE, MAX_TRAUMA_ENTRIES, MAX_TRAUMA_TURN_RAD,
     MIN_EFFECTIVE_VFOV_DEG, MIN_TIME_SCALE,
 };
@@ -34,7 +48,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 use std::sync::Arc;
 
-/// Exact FormID ranges and music stem cap shared between `nvf-play` and `nvf-codemods`.
+/// Exact FormID ranges and resource limits shared between `nvf-play` and `nvf-codemods`.
 /// `nvf-codemods` enforces compile-time equality against `fnv_codemod` via `const` asserts.
 pub mod consts {
     pub const CODEMOD_QUEST_FORM_BASE: u32 = 0xFE7F_0000;
@@ -50,6 +64,8 @@ pub mod consts {
     pub const CODEMOD_SCULPT_COLLIDER_FORM_END: u32 = 0xFE7F_F000;
     pub const INTERIOR_SHELL_COLLIDER_FORM_ID: u32 = 0xFE7F_BFF0;
     pub const MAX_MUSIC_STEMS: usize = 8;
+    pub const MAX_RADIO_SOURCES: usize = 8;
+    pub const MAX_PHASE4B_ASSET_BYTES: usize = 16 * 1024 * 1024;
     pub const MAX_MELEE_STRIKES_WAITING: usize = 16;
 }
 
@@ -247,7 +263,35 @@ pub struct ActivatorPromptView {
     pub prompt_text: String,
 }
 
+#[derive(Debug)]
+pub struct ContainerItemRuleView {
+    pub item: u32,
+    pub most: Option<u32>,
+    pub text: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct ContainerRulesView {
+    /// None allows any item, an empty list blocks all deposits.
+    pub only: Option<Vec<ContainerItemRuleView>>,
+    pub text: Option<String>,
+    pub quest_text: Option<String>,
+    pub max_weight: Option<f32>,
+    pub weight_text: Option<String>,
+}
+
+/// A live container definition can outlast the rules on a particular reference.
+pub struct ContainerView {
+    /// Stable across rule edits and clears, distinct even when a base ID is reused.
+    pub definition: HandleId,
+    pub rules: Option<Arc<ContainerRulesView>>,
+}
+
 pub trait DialogueHooks: Send + Sync {
+    /// None when the base has no live container definition.
+    fn container_view(&self, _world_ref: u32, _base: u32) -> Option<ContainerView> {
+        None
+    }
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView>;
     fn resolve_bridge_ref(&self, world_ref: u32) -> u32;
     fn resolve_world_ref(&self, raw_ref: u32) -> u32;
@@ -375,6 +419,11 @@ pub trait WorldHooks: Send + Sync {
     fn revive_item_claim(&self) -> Option<FormId>;
 
     // Phase 3B (portals & interior shells)
+    /// Other world hooks can be installed without a portal or interaction provider.
+    fn has_interaction_provider(&self) -> bool {
+        false
+    }
+
     fn find_targeted_portal(
         &self,
         cur_interior: Option<u32>,
@@ -447,8 +496,16 @@ pub struct SeatSnapshotView {
     pub occupant: Option<u32>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VehicleUsePromptView {
+    Default,
+    None,
+    Label(String),
+}
+
 #[derive(Clone, Debug)]
 pub struct VehicleSeatSnapshotView {
+    pub use_prompt: VehicleUsePromptView,
     pub name: String,
     pub pos: [f32; 3],
     pub rot: [f32; 4],
@@ -488,6 +545,9 @@ pub struct PreDamageInput {
     pub is_critical: bool,
     pub is_headshot: bool,
     pub hit_pos: Option<[f32; 3]>,
+    pub blast_center: Option<[f32; 3]>,
+    pub source_pos: Option<[f32; 3]>,
+    pub victim_pos: Option<[f32; 3]>,
 }
 
 #[derive(Clone, Debug)]
@@ -538,6 +598,30 @@ pub struct StemDescriptorView {
     pub stems: Vec<(String, String, f32)>,
 }
 
+/// One station response, with its positional and flat files and playback offset.
+#[derive(Clone, Debug, PartialEq)]
+pub struct RadioSourceLineView {
+    pub file: String,
+    pub flat_file: String,
+    pub song: bool,
+    pub into: f32,
+}
+
+/// A validated receiver snapshot. A reused slot gets a new instance on restart.
+#[derive(Clone, Debug)]
+pub struct RadioSourceView {
+    pub owner: OwnerScopeKey,
+    pub key: String,
+    pub slot: usize,
+    pub instance: u64,
+    pub station: u32,
+    pub pos: [f32; 3],
+    pub range: f32,
+    pub volume: f32,
+    pub listener_inside: bool,
+    pub line: Option<RadioSourceLineView>,
+}
+
 pub trait CombatVatsAudioHooks: Send + Sync {
     fn drain_projectile_impacts(&self) -> Vec<CodemodProjectileImpactView>;
     fn drain_melee_retired(&self) -> Vec<OwnerScopeKey>;
@@ -554,6 +638,8 @@ pub trait CombatVatsAudioHooks: Send + Sync {
     fn bound_vats_objects(&self) -> Vec<(u32, [f32; 3])>;
     fn bound_object_pose(&self, ref_id: u32) -> Option<[f32; 3]>;
     fn vehicle_token_for_ref(&self, ref_id: u32) -> Option<HandleId>;
+    /// Resolve a physics body or a query reference to the same live vehicle.
+    fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleId)>;
     fn rig_token_for_ref(&self, ref_id: u32) -> Option<HandleId>;
     fn apply_vats_hit_with_effective(
         &self,
@@ -567,7 +653,14 @@ pub trait CombatVatsAudioHooks: Send + Sync {
         raw_damage: f32,
     ) -> Option<(f32, f32, bool)>;
     fn active_stem_descriptors(&self) -> Vec<StemDescriptorView>;
+    /// None means no change. An empty snapshot stops all mod receivers.
+    fn radio_sources(&self) -> Option<Vec<RadioSourceView>>;
+    fn reset_radio_sources(&self);
+    fn wants_stations(&self) -> bool;
+    fn set_game_stations(&self, stations: Vec<(u32, String, bool)>);
+    fn set_radio_report(&self, lines: BTreeMap<(OwnerScopeKey, String), RadioSourceLineView>);
     fn active_radio_stations(&self) -> Vec<(HandleId, String, String, f32)>;
+    fn note_radio_pick(&self, token: HandleId);
     fn active_radio_playback(&self, token: HandleId) -> Option<(String, String, f32)>;
     fn read_package_asset(&self, owner_mod_id: &str, asset: &str) -> Result<Vec<u8>, String>;
 }
@@ -602,8 +695,9 @@ pub trait CodemodSession: Send + Sync {
     ) -> Option<Vec<String>>;
     fn run_pre_damage(
         &mut self,
-        game: &mut fnv_game::Game<'_>,
-        event: &PreDamageInput,
+        rt: &mut Runtime,
+        sim: &mut SimState,
+        event: &dyn Fn(&SimState) -> PreDamageInput,
     ) -> Option<FoldedDamageOutput>;
     fn dispatch_custom_activate(
         &mut self,
@@ -766,13 +860,13 @@ pub fn run_hook(
 pub fn run_pre_damage(
     rt: &mut Runtime,
     sim: &mut SimState,
-    event: &PreDamageInput,
+    event: impl Fn(&SimState) -> PreDamageInput,
 ) -> Option<FoldedDamageOutput> {
     if !rt.codemods.as_ref().is_some_and(|m| m.is_host_active()) {
         return None;
     }
     let mut mods = rt.codemods.take()?;
-    let out = crate::script::with_world(rt, sim, |rt| mods.run_pre_damage(&mut rt.game, event));
+    let out = mods.run_pre_damage(rt, sim, &event);
     rt.codemods = Some(mods);
     out
 }

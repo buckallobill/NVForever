@@ -1374,6 +1374,12 @@ pub(crate) fn menu_taken_buttons(at: MenuAt, wasd: bool) -> (Vec<GamepadButton>,
     (taken, own)
 }
 
+/// Run the controller-to-key translation in downstream tests without the full pad plugin.
+#[cfg(feature = "test-support")]
+pub fn add_menu_keys_for_test(app: &mut App) {
+    app.init_resource::<MenuKeys>().add_systems(PreUpdate, menu_keys);
+}
+
 /// Press and release the keys the controller's buttons stand for, after the input
 /// systems have read the keyboard (so a menu sees a just-pressed key this frame). A key
 /// goes down only as its button does (a button still held from before, as after binding

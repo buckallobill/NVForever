@@ -18,7 +18,7 @@ use crate::owned_handles::{
 use crate::phase2a::{Phase2aAction, Phase2aCommand, Phase2aHost, WeatherStateSnapshot};
 use crate::phase2b::{Phase2bAction, Phase2bCommand, Phase2bHost};
 use crate::phase2b1::{Phase2b1Action, Phase2b1Command, Phase2b1Host};
-use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, SpawnTarget};
+use crate::phase2c::{Phase2cAction, Phase2cCommand, Phase2cHost, RuntimeFormSpec, SpawnTarget};
 use crate::phase2c1::{Phase2c1Action, Phase2c1Command, Phase2c1Host};
 use crate::phase2d::{Phase2dAction, Phase2dCommand, Phase2dHost};
 use crate::phase3a::{ModRateLimiter, Phase3aAction, Phase3aCommand, Phase3aHost};
@@ -148,6 +148,10 @@ enum Undo {
 }
 
 enum ScopeAction {
+    RadioSource {
+        key: String,
+        spec: Option<crate::phase4b::RadioSource>,
+    },
     Phase2a(Phase2aCommand),
     Phase2b(Phase2bCommand),
     Phase2b1(Phase2b1Command),
@@ -199,15 +203,39 @@ enum ScopeAction {
 
 type StagedSimUpdate = (Option<[f32; 3]>, Option<Vec<u8>>);
 
-const MAX_TRANSACTION_ACTIONS: usize = 4096;
+pub(super) const MAX_TRANSACTION_ACTIONS: usize = 4096;
+const MAX_CONTAINER_WRITES: u8 = 32;
 
 /// Changes staged by one guest call. Commit publishes the events; rollback
 /// restores the registries and drops the events.
 #[derive(Default)]
 struct Transaction {
-    weather: crate::surface_weather::Pending,
+    radio_picks: Vec<HandleToken>,
+    /// Writes of the current callback. A failed callback does not get them back.
+    container_writes: u8,
+    radio_writes: u8,
+    // Only the final prompt matters. Resolve its bindings after the other commands.
+    prompt: Option<(u32, Box<crate::phase2b::PromptSpec>)>,
     undo: Vec<Undo>,
     actions: Vec<ScopeAction>,
+    pending: Pending,
+    savepoint: Option<Box<CallbackSavepoint>>,
+}
+
+// The logs only grow. Snapshot the mutable staging indexes as well so a later
+// export sees the same quota and lookup results after a recoverable error.
+#[derive(Clone, Default)]
+struct CallbackSavepoint {
+    undo_len: usize,
+    actions_len: usize,
+    radio_picks_len: usize,
+    pending: Pending,
+}
+
+#[derive(Clone, Default)]
+struct Pending {
+    rollback_on_script_error: bool,
+    weather: crate::surface_weather::Pending,
     // Only this call's spawns and releases override the host's live mapping.
     staged_spawns: BTreeMap<u32, SpawnTarget>,
     staged_equipment: BTreeMap<u32, usize>,
@@ -225,6 +253,7 @@ struct Transaction {
     staged_removed_render_cameras: BTreeSet<HandleToken>,
     staged_material_sets: BTreeSet<String>,
     staged_material_clears: BTreeSet<String>,
+    staged_bones: BTreeSet<(u32, String)>,
     staged_ik_sets: BTreeSet<String>,
     staged_ik_clears: BTreeSet<String>,
     staged_ik_cleared_all: bool,
@@ -268,6 +297,8 @@ pub struct ScopeState {
     phase4c_procedural: Option<Arc<dyn Phase4cProceduralHost>>,
     phase4c_bridge: Option<Arc<dyn Phase4cBridgeHost>>,
     phase4c_world: Option<Arc<dyn Phase4cWorldHost>>,
+    // Only the current definition's handle can retire a donor-backed key.
+    committed_face_forms: BTreeMap<OwnerScope, BTreeMap<u32, HandleToken>>,
     committed_sim_agent_keys: BTreeMap<OwnerScope, BTreeMap<HandleToken, String>>,
     committed_reverb_layers: BTreeMap<OwnerScope, BTreeSet<String>>,
     interop: InteropRegistry,
@@ -311,6 +342,7 @@ impl ScopeState {
             phase4c_procedural: None,
             phase4c_bridge: None,
             phase4c_world: None,
+            committed_face_forms: BTreeMap::new(),
             committed_sim_agent_keys: BTreeMap::new(),
             committed_reverb_layers: BTreeMap::new(),
             interop: InteropRegistry::default(),
@@ -406,6 +438,10 @@ impl ScopeState {
         self.phase3h = Some(host);
     }
 
+    pub(super) fn phase3e(&self) -> Option<Arc<dyn Phase3eHost>> {
+        self.phase3e.clone()
+    }
+
     pub(super) fn set_phase4a(&mut self, host: Arc<dyn Phase4aHost>) {
         self.phase4a = Some(host);
     }
@@ -416,6 +452,21 @@ impl ScopeState {
 
     pub(super) fn set_phase4b(&mut self, host: Arc<dyn Phase4bHost>) {
         self.phase4b = Some(host);
+    }
+
+    pub(super) fn take_tune(&mut self, owner: &OwnerScope, token: HandleToken) -> bool {
+        let Some(tx) = self.open.get_mut(owner) else {
+            return false;
+        };
+        if self
+            .phase4b
+            .as_ref()
+            .is_some_and(|host| host.take_tune(owner, token))
+        {
+            tx.radio_picks.push(token);
+            return true;
+        }
+        false
     }
 
     pub(super) fn phase4b(&self) -> Option<Arc<dyn Phase4bHost>> {
@@ -643,7 +694,7 @@ impl ScopeState {
     }
 
     pub(super) fn has_sim_agent_key(&self, owner: &OwnerScope, key: &str) -> bool {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         if let Some(tx) = tx {
             if tx.staged_sim_agents.values().any(|s| s.agent_key == key) {
                 return true;
@@ -666,7 +717,7 @@ impl ScopeState {
         owner: &OwnerScope,
         token: HandleToken,
     ) -> Option<SimAgentSnapshot> {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         if let Some(tx) = tx {
             if tx.staged_removed_sim_agents.contains(&token) {
                 return None;
@@ -690,7 +741,7 @@ impl ScopeState {
     }
 
     pub(super) fn list_sim_agents_effective(&self, owner: &OwnerScope) -> Vec<SimAgentSnapshot> {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let mut by_token: BTreeMap<HandleToken, SimAgentSnapshot> = BTreeMap::new();
         if let Some(phase3h) = &self.phase3h {
             for mut snap in phase3h.list_sim_agents(owner) {
@@ -727,7 +778,7 @@ impl ScopeState {
         owner: &OwnerScope,
         layer: &str,
     ) -> Result<(), String> {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let cleared_all = tx.is_some_and(|t| t.staged_reverb_cleared_all);
         let committed_owner = self.committed_reverb_layers.get(owner);
         let committed_exists = !cleared_all
@@ -832,7 +883,7 @@ impl ScopeState {
         widget_id: &str,
         is_preview: bool,
     ) -> Result<(), String> {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let key = (token, widget_id.to_owned());
 
         // Determine whether this widget already exists on the panel (and if it was a preview).
@@ -1093,7 +1144,7 @@ impl ScopeState {
         mod_id: &str,
         shader_key: &str,
     ) -> bool {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         if tx.is_some_and(|t| t.staged_post_shaders.values().any(|k| k == shader_key)) {
             return true;
         }
@@ -1113,7 +1164,7 @@ impl ScopeState {
         mod_id: &str,
         camera_key: &str,
     ) -> bool {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         if tx.is_some_and(|t| t.staged_render_cameras.values().any(|k| k == camera_key)) {
             return true;
         }
@@ -1137,7 +1188,7 @@ impl ScopeState {
             .phase3c
             .as_deref()
             .is_some_and(|h| h.has_material_layer(mod_id, layer));
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let staged_set = tx.is_some_and(|t| t.staged_material_sets.contains(layer));
         let staged_clear = tx.is_some_and(|t| t.staged_material_clears.contains(layer));
         if staged_set || (committed_exists && !staged_clear) {
@@ -1177,7 +1228,7 @@ impl ScopeState {
         mod_id: &str,
         layer: &str,
     ) -> bool {
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let cleared_all = tx.is_some_and(|t| t.staged_ik_cleared_all);
         let committed_exists = !cleared_all
             && self
@@ -1236,7 +1287,7 @@ impl ScopeState {
             .phase3e
             .as_deref()
             .is_some_and(|h| h.has_ragdoll_layer(mod_id, layer));
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let staged_set = tx.is_some_and(|t| t.staged_ragdoll_sets.contains(layer));
         let staged_clear = tx.is_some_and(|t| t.staged_ragdoll_clears.contains(layer));
         if staged_set || (committed_exists && !staged_clear) {
@@ -1279,7 +1330,7 @@ impl ScopeState {
         if self
             .open
             .get(owner)
-            .is_some_and(|t| t.staged_interior_cells.contains(cell_key))
+            .is_some_and(|t| t.pending.staged_interior_cells.contains(cell_key))
         {
             return true;
         }
@@ -1297,7 +1348,7 @@ impl ScopeState {
         if self
             .open
             .get(owner)
-            .is_some_and(|t| t.staged_door_portals.contains(portal_key))
+            .is_some_and(|t| t.pending.staged_door_portals.contains(portal_key))
         {
             return true;
         }
@@ -1315,7 +1366,7 @@ impl ScopeState {
         if self
             .open
             .get(owner)
-            .is_some_and(|t| t.staged_navmesh_regions.values().any(|k| k == region_key))
+            .is_some_and(|t| t.pending.staged_navmesh_regions.values().any(|k| k == region_key))
         {
             return true;
         }
@@ -1334,7 +1385,7 @@ impl ScopeState {
             .phase3b
             .as_deref()
             .is_some_and(|h| h.has_sculpt_layer(mod_id, layer));
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let staged_set = tx.is_some_and(|t| t.staged_sculpt_sets.contains(layer));
         let staged_clear = tx.is_some_and(|t| t.staged_sculpt_clears.contains(layer));
         if staged_set || (committed_exists && !staged_clear) {
@@ -1388,7 +1439,7 @@ impl ScopeState {
             .phase3a
             .as_deref()
             .is_some_and(|h| h.get_replicated_state(mod_id, table_key, entry_key).is_some());
-        let tx = self.open.get(owner);
+        let tx = self.open.get(owner).map(|tx| &tx.pending);
         let staged_set = tx.is_some_and(|t| t.staged_state_sets.contains(&key));
         let staged_del = tx.is_some_and(|t| t.staged_state_deletes.contains(&key));
         if staged_set || (committed_exists && !staged_del) {
@@ -1433,7 +1484,7 @@ impl ScopeState {
         if self
             .open
             .get(owner)
-            .is_some_and(|t| t.staged_entities.values().any(|k| k == entity_key))
+            .is_some_and(|t| t.pending.staged_entities.values().any(|k| k == entity_key))
         {
             return true;
         }
@@ -1484,17 +1535,37 @@ impl ScopeState {
     ) -> Result<Vec<u8>, &'static str> {
         let weather = self.weather.as_ref().ok_or("surface weather unavailable")?;
         let tx = self.open.get_mut(owner).ok_or("no active guest transaction")?;
-        weather.request(owner, &mut tx.weather, op, bytes)
+        weather.request(owner, &mut tx.pending.weather, op, bytes)
     }
 
     /// Publish `owner`'s staged changes to the adapters in exact chronological order.
     pub(super) fn commit(&mut self, owner: &OwnerScope) {
-        if let Some(transaction) = self.open.remove(owner) {
+        if let Some(mut transaction) = self.open.remove(owner) {
             if let Some(weather) = &self.weather {
-                weather.commit(owner, transaction.weather);
+                weather.commit(owner, transaction.pending.weather);
+            }
+            if let Some((load_ordinal, spec)) = transaction.prompt {
+                transaction
+                    .actions
+                    .push(ScopeAction::Phase2b(Phase2bCommand::Prompt {
+                        owner: owner.clone(),
+                        load_ordinal,
+                        spec,
+                    }));
             }
             for action in transaction.actions {
                 match action {
+                    ScopeAction::RadioSource { key, spec } => {
+                        if let Some(host) = &self.phase4b {
+                            if let Err(err) = host.execute(Phase4bCommand::SetRadioSource {
+                                owner: owner.clone(),
+                                key,
+                                spec,
+                            }) {
+                                tracing::warn!("codemod[{owner}]: {err}");
+                            }
+                        }
+                    }
                     ScopeAction::Phase2a(command) => {
                         if let Some(phase2a) = &self.phase2a {
                             phase2a.apply_action(Phase2aAction::Command(command));
@@ -1511,6 +1582,13 @@ impl ScopeState {
                         }
                     }
                     ScopeAction::Phase2c(command) => {
+                        if let Phase2cCommand::DefineRuntimeForm { form_id, spec, token, .. } = &command {
+                            if matches!(spec, RuntimeFormSpec::Npc(npc) if npc.face_from.is_some()) {
+                                self.committed_face_forms.entry(owner.clone()).or_default().insert(*form_id, *token);
+                            } else if let Some(forms) = self.committed_face_forms.get_mut(owner) {
+                                forms.remove(form_id);
+                            }
+                        }
                         if let Some(phase2c) = &self.phase2c {
                             phase2c.apply_actions(&[Phase2cAction::Command(command)]);
                         }
@@ -1585,6 +1663,16 @@ impl ScopeState {
                     ScopeAction::Scope(event) => {
                         match &event {
                             ScopeEvent::HandlesReleased { owner, released } => {
+                                if let Some(forms) = self.committed_face_forms.get_mut(owner) {
+                                    for (token, res) in released {
+                                        if res.kind == HandleKind::RuntimeForm {
+                                            let id = res.backend as u32;
+                                            if forms.get(&id) == Some(token) {
+                                                forms.remove(&id);
+                                            }
+                                        }
+                                    }
+                                }
                                 if let Some(map) = self.committed_sim_agent_keys.get_mut(owner) {
                                     for (tok, res) in released {
                                         if res.kind == HandleKind::SimAgent {
@@ -1749,12 +1837,67 @@ impl ScopeState {
         released_count
     }
 
+    /// Start the next callback of an outer transaction. The first export starts at the
+    /// beginning of the outer transaction and needs no savepoint.
+    pub(super) fn callback_savepoint(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.container_writes = 0;
+            tx.radio_writes = 0;
+            tx.savepoint = Some(Box::new(CallbackSavepoint {
+                undo_len: tx.undo.len(),
+                actions_len: tx.actions.len(),
+                radio_picks_len: tx.radio_picks.len(),
+                pending: tx.pending.clone(),
+            }));
+        }
+    }
+
+    /// Luau reports recoverable script errors before returning normally to the host.
+    /// The failed callback's own requests of the kinds below always go. The rest of its
+    /// changes go only when one of them needs the whole callback undone.
+    pub(super) fn discard_failed_callback(&mut self, owner: &OwnerScope) {
+        let Some(tx) = self.open.get_mut(owner) else { return };
+        let saved = tx.savepoint.as_deref().cloned().unwrap_or_default();
+        let picks = tx.radio_picks.split_off(saved.radio_picks_len);
+        if let Some(host) = &self.phase4b {
+            for token in picks {
+                host.restore_tune(owner, token);
+            }
+        }
+        // Audio callbacks cannot ask for a prompt, so an earlier export never has one here.
+        tx.prompt = None;
+        let failed = tx.actions.split_off(saved.actions_len);
+        if !tx.pending.rollback_on_script_error {
+            tx.pending.staged_bones = saved.pending.staged_bones;
+            tx.actions.extend(failed.into_iter().filter(|action| {
+                !matches!(
+                    action,
+                    ScopeAction::RadioSource { .. }
+                        | ScopeAction::Phase3e { command: Phase3eCommand::SampleBone { .. }, .. }
+                )
+            }));
+            return;
+        }
+        tx.pending = saved.pending;
+        let undo = tx.undo.split_off(saved.undo_len);
+        self.undo_changes(owner, undo);
+    }
+
     /// Undo `owner`'s staged changes; the adapter never sees them.
     pub(super) fn rollback(&mut self, owner: &OwnerScope) {
         let Some(transaction) = self.open.remove(owner) else {
             return;
         };
-        for undo in transaction.undo.into_iter().rev() {
+        if let Some(host) = &self.phase4b {
+            for token in transaction.radio_picks {
+                host.restore_tune(owner, token);
+            }
+        }
+        self.undo_changes(owner, transaction.undo);
+    }
+
+    fn undo_changes(&mut self, owner: &OwnerScope, undo: Vec<Undo>) {
+        for undo in undo.into_iter().rev() {
             match undo {
                 Undo::LayerRestore(target, name, entry) => {
                     self.layers.insert_unchecked(owner, target, name, entry);
@@ -1833,6 +1976,79 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn discard_prompt(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.prompt = None;
+        }
+    }
+
+    pub(super) fn stage_radio_source(
+        &mut self,
+        owner: &OwnerScope,
+        key: String,
+        spec: Option<crate::phase4b::RadioSource>,
+    ) -> Result<(), String> {
+        let host = self.phase4b.as_ref().ok_or("radio host unavailable")?;
+        let tx = self.open.get(owner).ok_or("no active callback")?;
+        if tx.actions.len() >= MAX_TRANSACTION_ACTIONS {
+            return Err("per-call command queue full".into());
+        }
+        if tx.radio_writes >= 32 {
+            return Err("too many radio writes in one callback".into());
+        }
+        // Replay pending stops and starts in order before promising a free slot.
+        let mut keys: BTreeSet<_> = host.radio_source_keys().into_iter().collect();
+        let mut reserved = 0;
+        for (who, pending) in &self.open {
+            // The per-callback counter can be zero with earlier writes still pending.
+            if pending.actions.is_empty() {
+                continue;
+            }
+            // A nested call may commit before its caller. Reserve the caller's
+            // peak demand, without depending on a stop it could roll back.
+            let mut live = keys.clone();
+            let mut peak = live.len();
+            for action in &pending.actions {
+                if let ScopeAction::RadioSource { key, spec } = action {
+                    let id = (who.clone(), key.clone());
+                    if spec.is_some() {
+                        live.insert(id);
+                        peak = peak.max(live.len());
+                    } else {
+                        live.remove(&id);
+                    }
+                }
+            }
+            if who == owner {
+                keys = live;
+            } else {
+                reserved += peak - keys.len();
+            }
+        }
+        if spec.is_some()
+            && keys.len() + reserved >= crate::phase4b::MAX_RADIO_SOURCES
+            && !keys.contains(&(owner.clone(), key.clone()))
+        {
+            return Err("too many radio sources".into());
+        }
+        let tx = self.open.get_mut(owner).expect("active callback");
+        tx.radio_writes += 1;
+        tx.actions.push(ScopeAction::RadioSource { key, spec });
+        Ok(())
+    }
+
+    pub(super) fn discard_sources(&mut self, owner: &OwnerScope) {
+        if let Some(tx) = self.open.get_mut(owner) {
+            // A guest can request this itself. Never refund its callback's write budget.
+            let start = tx.savepoint.as_ref().map_or(0, |saved| saved.actions_len);
+            tx.actions
+                .extract_if(start.., |a| {
+                    matches!(a, ScopeAction::RadioSource { .. })
+                })
+                .for_each(drop);
+        }
+    }
+
     pub(super) fn record_command(&mut self, owner: &OwnerScope, command: Phase2aCommand) {
         match self.open.get_mut(owner) {
             Some(transaction) => transaction.actions.push(ScopeAction::Phase2a(command)),
@@ -1851,28 +2067,28 @@ impl ScopeState {
     }
 
     fn push_bounded_action(owner: &OwnerScope, transaction: &mut Transaction, action: ScopeAction) {
-        Self::try_push_bounded_action(owner, transaction, action);
+        let _ = Self::try_push_bounded_action(owner, transaction, action);
     }
 
     fn try_push_bounded_action(
         owner: &OwnerScope,
         transaction: &mut Transaction,
         action: ScopeAction,
-    ) -> bool {
+    ) -> Result<(), &'static str> {
         if transaction.actions.len() < MAX_TRANSACTION_ACTIONS {
             // Index only accepted actions. Commit still publishes the original sequence.
             match &action {
                 ScopeAction::Phase2c(Phase2cCommand::SpawnWorldRef { ref_id, .. }) => {
-                    transaction.staged_spawns.insert(*ref_id, SpawnTarget::Pending(0));
-                    transaction.staged_equipment.remove(ref_id);
+                    transaction.pending.staged_spawns.insert(*ref_id, SpawnTarget::Pending(0));
+                    transaction.pending.staged_equipment.remove(ref_id);
                 }
                 ScopeAction::Phase2c(Phase2cCommand::ChangeSpawnEquipment { ref_id, .. }) => {
-                    *transaction.staged_equipment.entry(*ref_id).or_default() += 1;
+                    *transaction.pending.staged_equipment.entry(*ref_id).or_default() += 1;
                 }
                 _ => {}
             }
             transaction.actions.push(action);
-            return true;
+            return Ok(());
         }
         if transaction.actions.len() == MAX_TRANSACTION_ACTIONS {
             tracing::warn!(
@@ -1880,23 +2096,34 @@ impl ScopeState {
                  dropping further commands in this call"
             );
         }
-        false
+        Err("per-call command queue is full")
     }
 
-    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) {
+    pub(super) fn record_phase2b_command(&mut self, owner: &OwnerScope, command: Phase2bCommand) -> bool {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b(command)),
+            Some(transaction) => match command {
+                Phase2bCommand::Prompt {
+                    load_ordinal, spec, ..
+                } => {
+                    transaction.prompt = Some((load_ordinal, spec));
+                    true
+                }
+                other => Self::try_push_bounded_action(owner, transaction, ScopeAction::Phase2b(other)).is_ok(),
+            },
             None => {
                 if let Some(phase2b) = &self.phase2b {
                     phase2b.apply_action(Phase2bAction::Command(command));
                 }
+                true
             }
         }
     }
 
     pub(super) fn record_phase2b1_command(&mut self, owner: &OwnerScope, command: Phase2b1Command) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2b1(command));
+            }
             None => {
                 if let Some(phase2b1) = &self.phase2b1 {
                     phase2b1.apply_action(Phase2b1Action::Command(command));
@@ -1905,10 +2132,102 @@ impl ScopeState {
         }
     }
 
+    pub(super) fn stage_container_rules(
+        &mut self,
+        owner: &OwnerScope,
+        container: u32,
+        reference: Option<HandleToken>,
+        base: u32,
+        rules: Option<crate::phase2c::ContainerRules>,
+    ) -> Result<(), super::types::Error> {
+        use super::{gameplay::error, ErrorCode};
+        use crate::phase2c::{RuntimeFormKind, MAX_CONTAINER_RULES};
+
+        let host = self
+            .phase2c
+            .as_ref()
+            .ok_or_else(|| error(ErrorCode::NotLoaded, "no container host"))?;
+        let tx = self
+            .open
+            .get(owner)
+            .ok_or_else(|| error(ErrorCode::WrongStage, "no active guest transaction"))?;
+        if tx.container_writes >= MAX_CONTAINER_WRITES || tx.actions.len() >= MAX_TRANSACTION_ACTIONS {
+            return Err(error(ErrorCode::Failed, "container rules quota exceeded"));
+        }
+        let mut definition = host.container_token(owner, base);
+        let mut active: BTreeSet<_> = host.ruled_containers().into_iter().collect();
+        // A nested call can commit before its caller. Reserve the caller's additions,
+        // but don't depend on its removals until it actually commits.
+        for (other, pending) in &self.open {
+            if other != owner {
+                for action in &pending.actions {
+                    if let ScopeAction::Phase2c(Phase2cCommand::SetContainerRules {
+                        container,
+                        rules: Some(_),
+                        ..
+                    }) = action
+                    {
+                        active.insert(*container);
+                    }
+                }
+            }
+        }
+        for action in &tx.actions {
+            match action {
+                ScopeAction::Phase2c(Phase2cCommand::DefineRuntimeForm {
+                    form_id,
+                    token,
+                    spec,
+                    ..
+                }) if *form_id == base => {
+                    definition = (spec.kind() == RuntimeFormKind::WorldContainer).then_some(*token);
+                }
+                ScopeAction::Phase2c(Phase2cCommand::SetContainerRules {
+                    container,
+                    rules,
+                    ..
+                }) => {
+                    if rules.is_some() {
+                        active.insert(*container);
+                    } else {
+                        active.remove(container);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let live = |token, kind| self.handles.get(owner, token, kind).is_ok();
+        if !definition.is_some_and(|token| live(token, HandleKind::RuntimeForm))
+            || reference.is_some_and(|token| !live(token, HandleKind::WorldReference))
+        {
+            return Err(error(
+                ErrorCode::Denied,
+                "expected a live container defined by this mod",
+            ));
+        }
+        if rules.is_some() && active.len() >= MAX_CONTAINER_RULES && !active.contains(&container) {
+            return Err(error(ErrorCode::Failed, "container rules quota exceeded"));
+        }
+        if let Some(tx) = self.open.get_mut(owner) {
+            tx.pending.rollback_on_script_error = true;
+            tx.container_writes += 1;
+        }
+        self.record_phase2c_command(
+            owner,
+            Phase2cCommand::SetContainerRules {
+                owner: owner.clone(),
+                container,
+                base,
+                rules,
+            },
+        );
+        Ok(())
+    }
+
     pub(super) fn spawn_target(&self, owner: &OwnerScope, raw: u32) -> SpawnTarget {
         let tx = self.open.get(owner);
         let target = tx
-            .and_then(|t| t.staged_spawns.get(&raw).copied())
+            .and_then(|t| t.pending.staged_spawns.get(&raw).copied())
             .unwrap_or_else(|| {
                 self.phase2c
                     .as_ref()
@@ -1916,7 +2235,7 @@ impl ScopeState {
             });
         match target {
             SpawnTarget::Pending(n) => {
-                let queued = tx.and_then(|t| t.staged_equipment.get(&raw)).copied().unwrap_or(0);
+                let queued = tx.and_then(|t| t.pending.staged_equipment.get(&raw)).copied().unwrap_or(0);
                 SpawnTarget::Pending(n + queued)
             }
             _ => target,
@@ -1929,8 +2248,14 @@ impl ScopeState {
         command: Phase2cCommand,
     ) -> bool {
         if let Some(transaction) = self.open.get_mut(owner) {
+            // Reusing the key can remove a donor even when the new spec omits it.
+            if let Phase2cCommand::DefineRuntimeForm { form_id, spec, .. } = &command {
+                transaction.pending.rollback_on_script_error |=
+                    matches!(spec, RuntimeFormSpec::Npc(npc) if npc.face_from.is_some())
+                        || self.committed_face_forms.get(owner).is_some_and(|forms| forms.contains_key(form_id));
+            }
             let action = ScopeAction::Phase2c(command);
-            return Self::try_push_bounded_action(owner, transaction, action);
+            return Self::try_push_bounded_action(owner, transaction, action).is_ok();
         }
         if let Some(phase2c) = &self.phase2c {
             phase2c.apply_actions(&[Phase2cAction::Command(command)]);
@@ -1945,7 +2270,9 @@ impl ScopeState {
         command: Phase2c1Command,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command)),
+            Some(transaction) => {
+                Self::push_bounded_action(owner, transaction, ScopeAction::Phase2c1(command));
+            }
             None => {
                 if let Some(phase2c1) = &self.phase2c1 {
                     phase2c1.apply_actions(&[Phase2c1Action::Command(command)]);
@@ -1958,9 +2285,17 @@ impl ScopeState {
         &mut self,
         owner: &OwnerScope,
         command: Phase2dCommand,
-    ) {
+    ) -> bool {
+        self.try_record_phase2d_command(owner, command).is_ok()
+    }
+
+    pub(super) fn try_record_phase2d_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase2dCommand,
+    ) -> Result<(), &'static str> {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(
+            Some(transaction) => Self::try_push_bounded_action(
                 owner,
                 transaction,
                 ScopeAction::Phase2d {
@@ -1975,6 +2310,7 @@ impl ScopeState {
                         command,
                     }]);
                 }
+                Ok(())
             }
         }
     }
@@ -1985,7 +2321,8 @@ impl ScopeState {
         command: Phase3aCommand,
     ) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3aCommand::SetReplicatedState {
                         table_key,
@@ -2014,7 +2351,7 @@ impl ScopeState {
                     }
                     _ => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3a {
+                tx.actions.push(ScopeAction::Phase3a {
                     owner: owner.clone(),
                     command,
                 });
@@ -2032,7 +2369,8 @@ impl ScopeState {
 
     pub(super) fn record_phase3b_command(&mut self, owner: &OwnerScope, command: Phase3bCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3bCommand::DefineInteriorCell { spec, .. } => {
                         transaction.staged_interior_cells.insert(spec.cell_key.clone());
@@ -2060,7 +2398,7 @@ impl ScopeState {
                     }
                     Phase3bCommand::TeleportToInterior { .. } | Phase3bCommand::ExitInterior => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3b {
+                tx.actions.push(ScopeAction::Phase3b {
                     owner: owner.clone(),
                     command,
                 });
@@ -2078,7 +2416,8 @@ impl ScopeState {
 
     pub(super) fn record_phase3c_command(&mut self, owner: &OwnerScope, command: Phase3cCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3cCommand::RegisterPostShader { token, spec } => {
                         transaction.staged_removed_post_shaders.remove(token);
@@ -2121,7 +2460,7 @@ impl ScopeState {
                     | Phase3cCommand::SuppressVanillaScope(_)
                     | Phase3cCommand::BindRenderCameraToMesh { .. } => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3c {
+                tx.actions.push(ScopeAction::Phase3c {
                     owner: owner.clone(),
                     command,
                 });
@@ -2139,7 +2478,8 @@ impl ScopeState {
 
     pub(super) fn record_phase3e_command(&mut self, owner: &OwnerScope, command: Phase3eCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3eCommand::SetIkTarget { layer, .. } => {
                         let name = layer.as_str().to_owned();
@@ -2166,6 +2506,13 @@ impl ScopeState {
                         transaction.staged_ragdoll_sets.remove(&name);
                         transaction.staged_ragdoll_clears.insert(name);
                     }
+                    Phase3eCommand::SampleBone { actor, name } => {
+                        if transaction.staged_bones.len() >= 16
+                            || !transaction.staged_bones.insert((*actor, name.clone()))
+                        {
+                            return;
+                        }
+                    }
                     Phase3eCommand::SpawnSkinnedRig { .. }
                     | Phase3eCommand::SetRigTransform { .. }
                     | Phase3eCommand::PlayRigClip { .. }
@@ -2175,7 +2522,7 @@ impl ScopeState {
                     | Phase3eCommand::DestroySkinnedRig { .. }
                     | Phase3eCommand::ImpulseActiveRagdoll { .. } => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3e {
+                tx.actions.push(ScopeAction::Phase3e {
                     owner: owner.clone(),
                     command,
                 });
@@ -2210,7 +2557,8 @@ impl ScopeState {
 
     pub(super) fn record_phase3f_command(&mut self, owner: &OwnerScope, command: Phase3fCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3fCommand::UpsertWidget { token, widget } => {
                         let key = (*token, widget.widget_id.clone());
@@ -2233,7 +2581,7 @@ impl ScopeState {
                     | Phase3fCommand::SetPanelVisible { .. }
                     | Phase3fCommand::SetWidgetValue { .. } => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3f {
+                tx.actions.push(ScopeAction::Phase3f {
                     owner: owner.clone(),
                     command,
                 });
@@ -2251,7 +2599,8 @@ impl ScopeState {
 
     pub(super) fn record_phase3h_command(&mut self, owner: &OwnerScope, command: Phase3hCommand) {
         match self.open.get_mut(owner) {
-            Some(transaction) => {
+            Some(tx) => {
+                let transaction = &mut tx.pending;
                 match &command {
                     Phase3hCommand::RegisterSimAgent { token, spec } => {
                         transaction.staged_removed_sim_agents.remove(token);
@@ -2319,7 +2668,7 @@ impl ScopeState {
                     }
                     Phase3hCommand::SetListenerOverride { .. } => {}
                 }
-                transaction.actions.push(ScopeAction::Phase3h {
+                tx.actions.push(ScopeAction::Phase3h {
                     owner: owner.clone(),
                     command,
                 });
@@ -2414,7 +2763,7 @@ impl ScopeState {
             .iter()
             .any(|t| t.starts_with(crate::phase3h::REVERB_LAYER_TARGET_PREFIX))
         {
-            if let Some(transaction) = self.open.get_mut(owner) {
+            if let Some(transaction) = self.open.get_mut(owner).map(|tx| &mut tx.pending) {
                 transaction.staged_reverb_sets.remove(name.as_str());
                 transaction
                     .staged_reverb_clears
@@ -2445,7 +2794,7 @@ impl ScopeState {
         kind: HandleKind,
     ) -> Result<(), HandleError> {
         let released = self.handles.release(owner, token, kind)?;
-        if let Some(transaction) = self.open.get_mut(owner) {
+        if let Some(transaction) = self.open.get_mut(owner).map(|tx| &mut tx.pending) {
             for (rel_tok, entry) in &released {
                 match entry.resource.kind {
                     HandleKind::WorldReference => {
@@ -2557,6 +2906,7 @@ impl ScopeState {
         if let Some(phase3f) = &self.phase3f {
             phase3f.apply_actions(&[Phase3fAction::Scope(event.clone())]);
         }
+        self.committed_face_forms.remove(owner);
         self.committed_sim_agent_keys.remove(owner);
         self.committed_reverb_layers.remove(owner);
         if let Some(phase4a) = &self.phase4a {
@@ -2693,6 +3043,11 @@ impl TierScope {
 
     pub(super) fn begin(&self) {
         self.state().begin(&self.owner);
+    }
+
+    /// A fresh transaction starts at zero. Advance only between exports in a batch.
+    pub(super) fn next_callback(&self) {
+        self.state().callback_savepoint(&self.owner);
     }
 
     pub(super) fn commit(&self) {
@@ -3102,9 +3457,9 @@ mod tests {
             ));
         }
         let tx = &state.open[&m];
-        assert_eq!(tx.staged_spawns.len(), 1);
-        assert_eq!(tx.staged_equipment.len(), 1);
-        assert_eq!(tx.staged_equipment[&ref_id], 1);
+        assert_eq!(tx.pending.staged_spawns.len(), 1);
+        assert_eq!(tx.pending.staged_equipment.len(), 1);
+        assert_eq!(tx.pending.staged_equipment[&ref_id], 1);
         assert_eq!(state.spawn_target(&m, 42), SpawnTarget::Live(42));
         assert_eq!(state.spawn_target(&m, ref_id), SpawnTarget::Pending(1));
         state
@@ -3127,6 +3482,274 @@ mod tests {
                 value: 1.0,
             },
         }
+    }
+
+    #[test]
+    fn a_failed_callback_leaves_the_station_pick_available() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct Station(AtomicBool);
+        impl Phase4bHost for Station {
+            fn execute(&self, _: Phase4bCommand) -> Result<(), String> {
+                Ok(())
+            }
+
+            fn take_tune(&self, _: &OwnerScope, _: HandleToken) -> bool {
+                self.0.swap(false, Ordering::Relaxed)
+            }
+
+            fn restore_tune(&self, _: &OwnerScope, _: HandleToken) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let mut state = ScopeState::default();
+        let station = HandleToken::new(1).unwrap();
+        let owner = owner(1);
+        state.register(&owner);
+        state.set_phase4b(Arc::new(Station(AtomicBool::new(true))));
+        state.begin(&owner);
+        assert!(state.take_tune(&owner, station));
+        assert!(!state.take_tune(&owner, station));
+        state.rollback(&owner);
+        state.begin(&owner);
+        assert!(state.take_tune(&owner, station));
+        state.commit(&owner);
+        state.begin(&owner);
+        assert!(!state.take_tune(&owner, station));
+        state.commit(&owner);
+
+        // A subsequent warning leaves the first callback's read alone,
+        // but a trap still rolls back the entire pass on a surviving station.
+        let scope = TierScope::new(SharedScope::default(), owner.clone());
+        scope.state().set_phase4b(Arc::new(Station(AtomicBool::new(true))));
+        scope.begin();
+        assert!(scope.state().take_tune(&owner, station));
+        scope.state().callback_savepoint(&owner);
+        scope.state().discard_failed_callback(&owner);
+        assert!(!scope.state().take_tune(&owner, station));
+        scope.rollback();
+        scope.begin();
+        assert!(scope.state().take_tune(&owner, station));
+        scope.commit();
+    }
+
+    #[test]
+    fn a_failed_callback_undoes_its_requests_and_keeps_those_of_the_one_before() {
+        let mut state = ScopeState::new(Box::new(NullScopeAdapter));
+        state.set_phase4b(Arc::new(crate::phase4b::RecordingPhase4bHost::default()));
+        let m = owner(1);
+        state.register(&m);
+        // The last action of each callback stands for one that a plain error leaves alone.
+        let stage = |state: &mut ScopeState, name: &str| {
+            state.stage_radio_source(&m, name.into(), None).unwrap();
+            state.record_phase3e_command(
+                &m,
+                Phase3eCommand::SampleBone { actor: 1, name: name.into() },
+            );
+            state.open.get_mut(&m).unwrap().actions.push(ScopeAction::Scope(
+                ScopeEvent::HandlesReleased { owner: m.clone(), released: Vec::new() },
+            ));
+        };
+        for (whole, left) in [(false, 4), (true, 3)] {
+            state.begin(&m);
+            stage(&mut state, "first");
+            state.callback_savepoint(&m);
+            stage(&mut state, "failed");
+            state.record_phase2b_command(
+                &m,
+                Phase2bCommand::Prompt {
+                    owner: m.clone(),
+                    load_ordinal: 0,
+                    spec: Box::default(),
+                },
+            );
+            state.open.get_mut(&m).unwrap().pending.rollback_on_script_error = whole;
+            state.discard_failed_callback(&m);
+            let tx = &state.open[&m];
+            assert_eq!(tx.actions.len(), left);
+            assert_eq!(tx.pending.staged_bones, BTreeSet::from([(1, "first".to_owned())]));
+            assert!(tx.prompt.is_none());
+            assert_eq!(tx.radio_writes, 1, "a failed callback keeps its write count");
+            assert!(!tx.pending.rollback_on_script_error);
+            state.rollback(&m);
+        }
+    }
+
+    #[test]
+    fn donor_definition_needs_one_free_command_slot() {
+        let mut state = ScopeState::new(Box::new(NullScopeAdapter));
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let action = || {
+            ScopeAction::Scope(ScopeEvent::HandlesReleased {
+                owner: m.clone(),
+                released: Vec::new(),
+            })
+        };
+        state
+            .open
+            .get_mut(&m)
+            .unwrap()
+            .actions
+            .resize_with(MAX_TRANSACTION_ACTIONS - 1, action);
+        assert!(!state.command_queue_full(&m));
+        state.open.get_mut(&m).unwrap().actions.push(action());
+        assert!(state.command_queue_full(&m));
+        state.rollback(&m);
+        assert!(!state.command_queue_full(&m));
+    }
+
+    #[test]
+    fn full_queue_rejects_rules_before_looking_for_a_definition() {
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        state.set_phase2c(crate::phase2c::RecordingPhase2cHost::new());
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let tx = state.open.get_mut(&m).unwrap();
+        tx.actions.resize_with(MAX_TRANSACTION_ACTIONS, || {
+            ScopeAction::Scope(ScopeEvent::HandlesReleased {
+                owner: m.clone(),
+                released: Vec::new(),
+            })
+        });
+        let err = state.stage_container_rules(&m, 1, None, 2, None).unwrap_err();
+        assert!(matches!(err.code, super::super::ErrorCode::Failed));
+        assert_eq!(state.open[&m].container_writes, 0);
+    }
+
+    #[test]
+    fn rule_capacity_counts_pending_adds_replacements_and_removals() {
+        use crate::phase2c::{
+            ContainerRules, RecordingPhase2cHost, RuntimeFormSpec, WorldObjectDef, WorldObjectKind,
+            CODEMOD_RUNTIME_FORM_BASE, MAX_CONTAINER_RULES,
+        };
+
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        let recording = RecordingPhase2cHost::new();
+        state.set_phase2c(recording.clone());
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        let base = CODEMOD_RUNTIME_FORM_BASE;
+        let resource = OwnedResource::new(HandleKind::RuntimeForm, u64::from(base));
+        let token = state.insert_handle(&m, resource, BTreeSet::new()).unwrap();
+        state.record_phase2c_command(
+            &m,
+            Phase2cCommand::DefineRuntimeForm {
+                owner: m.clone(),
+                token,
+                form_id: base,
+                spec: RuntimeFormSpec::WorldObject(WorldObjectDef {
+                    key: "rack".into(),
+                    clone_from: None,
+                    kind: WorldObjectKind::Container,
+                    name: "Rack".into(),
+                    model: None,
+                    light_radius: None,
+                    light_color: None,
+                }),
+            },
+        );
+        for container in 1..=MAX_CONTAINER_RULES as u32 {
+            state.record_phase2c_command(
+                &m,
+                Phase2cCommand::SetContainerRules {
+                    owner: m.clone(),
+                    container,
+                    base,
+                    rules: Some(ContainerRules::default()),
+                },
+            );
+        }
+        let extra = MAX_CONTAINER_RULES as u32 + 1;
+        let mut set = |id, rules| state.stage_container_rules(&m, id, None, base, rules);
+        assert!(set(extra, Some(ContainerRules::default())).is_err());
+        set(1, Some(ContainerRules::default())).unwrap();
+        set(2, None).unwrap();
+        set(extra, Some(ContainerRules::default())).unwrap();
+        state
+            .release_handle(&m, token, HandleKind::RuntimeForm)
+            .unwrap();
+        assert!(state
+            .stage_container_rules(&m, 1, None, base, None)
+            .is_err());
+        state.rollback(&m);
+        assert!(recording.actions().is_empty());
+    }
+
+    #[test]
+    fn only_the_last_prompt_is_queued_even_after_many_replacements() {
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        let host = Arc::new(crate::phase2b::RecordingPhase2bHost::default());
+        state.set_phase2b(host.clone());
+        let m = owner(1);
+        state.register(&m);
+        state.begin(&m);
+        for i in 0..=4096 {
+            state.record_phase2b_command(
+                &m,
+                Phase2bCommand::Prompt {
+                    owner: m.clone(),
+                    load_ordinal: 0,
+                    spec: Box::new(crate::phase2b::PromptSpec {
+                        action: i.to_string(),
+                        ..Default::default()
+                    }),
+                },
+            );
+        }
+        state.commit(&m);
+        assert!(matches!(host.commands().as_slice(),
+            [Phase2bCommand::Prompt { spec, .. }] if spec.action == "4096"));
+    }
+
+    #[test]
+    fn nested_radio_calls_respect_reservations_and_discard_keeps_the_write_limit() {
+        let mut state = ScopeState::new(Box::new(RecordingScopeAdapter::default()));
+        state.set_phase4b(Arc::new(crate::phase4b::RecordingPhase4bHost::default()));
+        let outer = owner(1);
+        let inner = OwnerScope::new(
+            SessionEpoch::FIRST,
+            "inner",
+            InstanceGeneration(1),
+            TierKind::Gameplay,
+        );
+        let source = crate::phase4b::RadioSource {
+            station: 1,
+            pos: [0.0; 3],
+            range: 100.0,
+            volume: 1.0,
+            listener_inside: false,
+            line: None,
+        };
+        for who in [&outer, &inner] {
+            state.register(who);
+        }
+        state.begin(&outer);
+        for i in 0..crate::phase4b::MAX_RADIO_SOURCES {
+            state
+                .stage_radio_source(&outer, i.to_string(), Some(source.clone()))
+                .unwrap();
+        }
+        state.stage_radio_source(&outer, "0".into(), None).unwrap();
+        state.begin(&inner);
+        assert!(state
+            .stage_radio_source(&inner, "new".into(), Some(source.clone()))
+            .is_err());
+        state.rollback(&inner);
+        state.rollback(&outer);
+        state.begin(&inner);
+        for _ in 0..32 {
+            state
+                .stage_radio_source(&inner, "new".into(), Some(source.clone()))
+                .unwrap();
+            state.discard_sources(&inner);
+        }
+        assert!(state
+            .stage_radio_source(&inner, "new".into(), None)
+            .is_err());
     }
 
     #[test]

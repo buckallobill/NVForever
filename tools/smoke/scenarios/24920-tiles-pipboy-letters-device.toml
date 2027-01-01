@@ -1,0 +1,25 @@
+[[scenario]]
+name = "tiles-pipboy-letters-device"
+source = "[design] issue #11231, docs/spec-notes/pipboy.md section 5.1.3: on the Pip-Boy's pages drawn from the menu files the key beside a button's words is the device's in use, over several changes of the device, with a controller connected and without; the keyboard's letters are the strings table's (sPCMenuHint*)"
+note = "[hypothesis until a first run] Each change is one press from NVF_PLAY_TEST_KEYS (pad B or X), which the switch takes, so the page does nothing else with it. `keys shown` names only what stands on the page: before the fix its lines stopped with the first controller press. Shots: the letter stands beside each line, at the same place on a keyboard and a controller, and nothing (no letter twice, no button picture) over it."
+areas = ["ui", "pipboy", "menus", "controller"]
+paths = ["engine/nvf-play/src/tiles/key_hints.rs", "engine/nvf-play/src/tiles/stats_menu.rs", "engine/nvf-play/src/tiles/inventory_menu.rs", "engine/nvf-play/src/tiles/repair_menu.rs", "engine/nvf-play/src/tiles/item_mod_menu.rs", "engine/nvf-play/src/tiles/map_menu.rs", "engine/nvf-play/src/tiles/mod.rs", "engine/nvf-play/src/pad/device.rs"]
+env = { NVFOREVER_HOME = "tiles-pipboy-letters-device-home", NVF_PLAY_TEST_TILE_MENUS = "StatsMenu,InventoryMenu,RepairMenu,ItemModMenu,MapMenu", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SCRIPT = "8:call:player:AddItemHealthPercent:Weap10mmPistol:1:0.4,8.3:call:player:AddItemHealthPercent:Weap10mmPistol:2:0.3,8.6:call:player:AddItem:ModNV10mmPistolExtMags:1", NVF_PLAY_TEST_CONSOLE = "9:player.AddItem 15169 3;9.3:player.AddItem CB05C 1;9.6:player.DamageAV LeftAttackCondition 60;9.9:player.DamageAV Health 50;10.3:close", NVF_PLAY_TEST_PIPBOY = "12:open,13:page=stats,13.5:tab=0,26:tab=4,31:page=items,31.5:tab=0,36:mod=open,40:mod=cancel,41:repair=open,45:repair=cancel,46:page=data,46.5:tab=3,54:close", NVF_PLAY_TEST_KEYS = "15.5:pad-B:0.05,17.5:x:0.05,19.5:pad-B:0.05,21.5:x:0.05,23.5:pad-B:0.05,28:x:0.05,33.5:pad-B:0.05,38:x:0.05,43:pad-B:0.05,48.5:x:0.05,50.5:pad-B:0.05", NVF_PLAY_TEST_TILE_KEYS = "15,17,19,21,23,25,27.5,30,33,35,37.5,39.5,42.5,44.5,48,50,52", NVF_PLAY_TEST_SHOTS = "15.2:letters_cnd_keys.png,17.2:letters_cnd_pad.png,19.2:letters_cnd_keys_again.png,21.2:letters_cnd_pad_again.png,27.7:letters_general_pad.png,30.2:letters_general_keys.png,33.2:letters_items_keys.png,35.2:letters_items_pad.png,37.7:letters_mod_pad.png,39.7:letters_mod_keys.png,42.7:letters_repair_keys.png,44.7:letters_repair_pad.png,48.2:letters_misc_pad.png,50.2:letters_misc_keys.png,52.2:letters_misc_pad_again.png" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700", "--no-voice", "--no-messages", "--hour", "12", "--size", "1280x720"]
+run_seconds = 57
+expect = [
+  { re = 'tiles: keys shown: StatsMenu \(\d+\) Stimpak S\), .*E\)', count = 3, label = "Status CND on the keyboard: before any controller, and twice after one" },
+  { re = 'tiles: keys shown: StatsMenu \(\d+\) Stimpak A\), .*Y\)', count = 3, label = "Status CND on a controller, three times" },
+  { re = 'tiles: keys shown: StatsMenu .*X\)$', min = 1, label = "a controller's own: the limb switch on CND, General's switch" },
+  { re = 'tiles: keys shown: StatsMenu (?!.*Stimpak).*R\)', min = 1, label = "General's switch on the keyboard" },
+  { re = 'tiles: keys shown: InventoryMenu .*R\)', min = 1, label = "ITEMS on the keyboard" },
+  { re = 'tiles: keys shown: InventoryMenu .*Y\)', min = 1, label = "ITEMS on a controller" },
+  { re = 'tiles: keys shown: ItemModMenu .*B\)', min = 1, label = "the weapon mod menu on a controller" },
+  { re = 'tiles: keys shown: ItemModMenu .*E\)', min = 1, label = "the weapon mod menu on the keyboard" },
+  { re = 'tiles: keys shown: RepairMenu .*E\)', min = 1, label = "the repair page on the keyboard" },
+  { re = 'tiles: keys shown: RepairMenu .*B\)', min = 1, label = "the repair page on a controller" },
+  { re = 'tiles: keys shown: MapMenu .*Y\)', min = 2, label = "DATA Misc on a controller, before the keyboard and after" },
+  { re = 'tiles: keys shown: MapMenu .*R\)', min = 1, label = "DATA Misc on the keyboard" },
+  { re = '(StatsMenu|InventoryMenu|RepairMenu|ItemModMenu|MapMenu) drawn by hand', count = 0, label = "every page from its file" },
+  { text = "pipboy stats: used", count = 0, label = "a press that changes the device does nothing else" },
+]

@@ -1,0 +1,254 @@
+# Fallout: New Vegas 1.4.0.525, xNVSE 6.4.8, December 30, 2026.
+# Printed by the console, one block per job. 'first' = typed once, 'second' / 'again' = typed once more.
+# JIP LN was loaded only in the job 'menu'. Neither Fallout.ini nor FalloutPrefs.ini changed in any job.
+# console_toggles.py as it stands printed every line below again on December 31, 2026.
+
+===== baseline =====
+## health normal
+GetActorValue: Health >> 200.00
+GetActorValue: Health >> 190.00
+## first tgm
+God Mode enabled.
+## first tdm
+Demigod Mode enabled.
+## first tcl
+Collision -> Off
+## first tai
+All AI Processing is  Off
+## first tcai
+All Combat AI processing is Off
+## first tdetect
+AI Detection is  Off
+## first tg
+Grass Display Disabled.
+## first ts
+Sky -> Off
+## first tws
+Water System Off
+## first tlv
+Leaves -> Off
+## first tt
+All trees are now CULLED.
+## first ToggleLODLand
+Toggling all LOD.
+## first tlik
+LookIK Off
+## first temo
+NPC Facial Emotions Disabled.
+## first twf
+Wireframe -> On
+## first ToggleFootIK
+FootIK Off
+## first tfow
+Fog of war - DISABLED.
+## health toggled
+GetActorValue: Health >> 190.00
+GetActorValue: Health >> 190.00
+## second tgm
+Demigod Mode disabled
+God Mode disabled.
+## second tdm
+Demigod Mode enabled.
+## second tcl
+Collision -> On
+## second tai
+All AI Processing is  On
+## second tcai
+All Combat AI processing is On
+## second tdetect
+AI Detection is  On
+## second tg
+Grass Display Enabled.
+## second ts
+Sky -> On
+## second tws
+Water System On
+## second tlv
+Leaves -> Off
+## second tt
+All trees are now NOT CULLED.
+## second ToggleLODLand
+Toggling all LOD.
+## second tlik
+LookIK On
+## second temo
+NPC Facial Emotions Enabled.
+## second twf
+Wireframe -> Off
+## second ToggleFootIK
+FootIK On
+## second tfow
+Fog of war - ENABLED.
+
+===== load =====
+## first tgm
+God Mode enabled.
+## first tdm
+Demigod Mode enabled.
+## first tcl
+Collision -> Off
+## first tai
+All AI Processing is  Off
+## first tcai
+All Combat AI processing is Off
+## first tdetect
+AI Detection is  Off
+## first tg
+Grass Display Disabled.
+## first ts
+Sky -> Off
+## first tws
+Water System Off
+## first tlv
+Leaves -> Off
+## first tt
+All trees are now CULLED.
+## first ToggleLODLand
+Toggling all LOD.
+## first tlik
+LookIK Off
+## first temo
+NPC Facial Emotions Disabled.
+## first twf
+Wireframe -> On
+## first ToggleFootIK
+FootIK Off
+## first tfow
+Fog of war - DISABLED.
+## health after load
+GetActorValue: Health >> 200.00
+GetActorValue: Health >> 200.00
+## again tgm
+Demigod Mode disabled
+God Mode disabled.
+## again tdm
+Demigod Mode enabled.
+## again tcl
+Collision -> On
+## again tai
+All AI Processing is  On
+## again tcai
+All Combat AI processing is On
+## again tdetect
+AI Detection is  On
+## again tg
+Grass Display Enabled.
+## again ts
+Sky -> On
+## again tws
+Water System On
+## again tlv
+Leaves -> Off
+## again tt
+All trees are now NOT CULLED.
+## again ToggleLODLand
+Toggling all LOD.
+## again tlik
+LookIK On
+## again temo
+NPC Facial Emotions Enabled.
+## again twf
+Wireframe -> Off
+## again ToggleFootIK
+FootIK On
+## again tfow
+Fog of war - ENABLED.
+
+===== save =====
+## health normal
+GetActorValue: Health >> 200.00
+GetActorValue: Health >> 190.00
+## first tgm
+God Mode enabled.
+## first tdm
+Demigod Mode enabled.
+## first tcl
+Collision -> Off
+## first tai
+All AI Processing is  Off
+## first tcai
+All Combat AI processing is Off
+## first tdetect
+AI Detection is  Off
+## first tg
+Grass Display Disabled.
+## first ts
+Sky -> Off
+## first tws
+Water System Off
+## first tlv
+Leaves -> Off
+## first tt
+All trees are now CULLED.
+## first ToggleLODLand
+Toggling all LOD.
+## first tlik
+LookIK Off
+## first temo
+NPC Facial Emotions Disabled.
+## first twf
+Wireframe -> On
+## first ToggleFootIK
+FootIK Off
+## first tfow
+Fog of war - DISABLED.
+
+===== restart =====
+## health after restart
+GetActorValue: Health >> 190.00
+GetActorValue: Health >> 180.00
+## again tgm
+God Mode enabled.
+## again tdm
+Demigod Mode enabled.
+## again tcl
+Collision -> Off
+## again tai
+All AI Processing is  Off
+## again tcai
+All Combat AI processing is Off
+## again tdetect
+AI Detection is  Off
+## again tg
+Grass Display Disabled.
+## again ts
+Sky -> Off
+## again tws
+Water System Off
+## again tlv
+Leaves -> Off
+## again tt
+All trees are now CULLED.
+## again ToggleLODLand
+Toggling all LOD.
+## again tlik
+LookIK Off
+## again temo
+NPC Facial Emotions Disabled.
+## again twf
+Wireframe -> On
+## again ToggleFootIK
+FootIK Off
+## again tfow
+Fog of war - DISABLED.
+
+===== menu =====
+## first tgm
+God Mode enabled.
+## first tcl
+Collision -> Off
+## first tai
+All AI Processing is  Off
+## first tg
+Grass Display Disabled.
+## health after main menu
+GetActorValue: Health >> 200.00
+GetActorValue: Health >> 200.00
+## again tgm
+God Mode disabled.
+## again tcl
+Collision -> On
+## again tai
+All AI Processing is  On
+## again tg
+Grass Display Enabled.

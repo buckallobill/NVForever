@@ -18,7 +18,7 @@ use fnv_codemod::modifiers::{InstanceGeneration, OwnerScope, SessionEpoch, TierK
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase2b1::{DamageKind, PreDamageEvent};
 use fnv_codemod::phase2c1::{EffectCategory, ObjectiveState, ObjectiveTarget};
-use fnv_codemod::phase2d::SeatRole;
+use fnv_codemod::phase2d::{SeatRole, VehicleUsePrompt};
 use fnv_codemod::phase4b::VatsTarget;
 use fnv_codemod::{ConfigKey, ConfigSchema, ConfigValue, ConfigWidget};
 use fnv_sim::FormId;
@@ -30,11 +30,11 @@ use nvf_play::codemod_hooks::{
     CodemodProjectileImpactView, CodemodQuestView, CodemodSession, CodemodSettingsRowKind,
     CodemodSettingsRowView, CodemodVehicleHooks, CodemodWorldHooks, CombatVatsAudioHooks,
     ConfigKeyView, ConfigSchemaView, ConfigValueView, ConfigWidgetView, DamageKindView,
-    DialogueHooks, EffectCategoryView, FoldedDamageOutput, HandleId, InteriorCellView,
+    ContainerView, DialogueHooks, EffectCategoryView, FoldedDamageOutput, HandleId, InteriorCellView,
     LaunchHooks, MeleeStrikeSpecView, ObjectiveStateView, ObjectiveTargetView, OwnerScopeKey, PreDamageInput,
     PreparedShellCollisionView, RenderFxHooks, SavedCodemods, SeatRoleView, SeatSnapshotView,
-    StemDescriptorView, VatsTargetView, VehicleHooks, VehicleSeatSnapshotView,
-    WorldHooks,
+    RadioSourceLineView, RadioSourceView, StemDescriptorView, VatsTargetView, VehicleHooks,
+    VehicleSeatSnapshotView, VehicleUsePromptView, WorldHooks,
 };
 use nvf_play::phys::PhysState;
 use nvf_play::script::{with_world, Runtime, ScriptState};
@@ -59,6 +59,7 @@ const _: () = {
     assert!(consts::CODEMOD_SCULPT_COLLIDER_FORM_END == fnv_codemod::phase3b::CODEMOD_SCULPT_COLLIDER_FORM_END);
     assert!(consts::INTERIOR_SHELL_COLLIDER_FORM_ID == INTERIOR_SHELL_COLLIDER_FORM_ID);
     assert!(consts::MAX_MUSIC_STEMS == fnv_codemod::phase4b::MAX_MUSIC_STEMS);
+    assert!(consts::MAX_RADIO_SOURCES == fnv_codemod::phase4b::MAX_RADIO_SOURCES);
     assert!(consts::MAX_MELEE_STRIKES_WAITING == fnv_codemod::phase2b1::MAX_MELEE_STRIKES_WAITING);
 };
 
@@ -107,6 +108,24 @@ fn to_handle_id(tok: HandleToken) -> HandleId {
 
 fn from_handle_id(id: HandleId) -> HandleToken {
     HandleToken::new(id.get()).expect("HandleId is non-zero")
+}
+
+pub(crate) fn to_radio_line_view(line: fnv_codemod::phase4b::SourceLine) -> RadioSourceLineView {
+    RadioSourceLineView {
+        file: line.file,
+        flat_file: line.flat_file,
+        song: line.song,
+        into: line.into,
+    }
+}
+
+pub(crate) fn from_radio_line_view(line: RadioSourceLineView) -> fnv_codemod::phase4b::SourceLine {
+    fnv_codemod::phase4b::SourceLine {
+        file: line.file,
+        flat_file: line.flat_file,
+        song: line.song,
+        into: line.into,
+    }
 }
 
 fn to_vats_target(t: VatsTargetView) -> VatsTarget {
@@ -270,14 +289,17 @@ impl CodemodSession for Session {
 
     fn run_pre_damage(
         &mut self,
-        game: &mut fnv_game::Game<'_>,
-        event: &PreDamageInput,
+        rt: &mut Runtime,
+        sim: &mut SimState,
+        event: &dyn Fn(&SimState) -> PreDamageInput,
     ) -> Option<FoldedDamageOutput> {
         let host = self.host.as_ref()?;
         let mut guard = host.try_lock().ok()?;
         if !guard.has_pre_damage_subscribers() {
             return None;
         }
+        // Read positions only for listeners, before with_world swaps the live world out of sim.
+        let event = event(sim);
         let native = PreDamageEvent {
             attacker: event.attacker,
             target: event.target,
@@ -287,8 +309,11 @@ impl CodemodSession for Session {
             is_critical: event.is_critical,
             is_headshot: event.is_headshot,
             hit_pos: event.hit_pos,
+            blast_center: event.blast_center,
+            source_pos: event.source_pos,
+            victim_pos: event.victim_pos,
         };
-        let folded = guard.run_pre_damage(Some(game), &native)?;
+        let folded = with_world(rt, sim, |rt| guard.run_pre_damage(Some(&mut rt.game), &native))?;
         Some(FoldedDamageOutput {
             effective_damage: folded.effective_damage,
             reflect_to_attacker: folded.reflect_to_attacker,
@@ -354,6 +379,10 @@ impl RenderFxHooks for Phase3cBridge {
 }
 
 impl DialogueHooks for Phase2cBridge {
+    fn container_view(&self, world_ref: u32, base: u32) -> Option<ContainerView> {
+        Phase2cBridge::container_view(self, world_ref, base)
+    }
+
     fn activator_prompt(&self, world_ref: u32, base_form: Option<u32>) -> Option<ActivatorPromptView> {
         let p = Phase2cBridge::activator_prompt(self, world_ref, base_form)?;
         Some(ActivatorPromptView {
@@ -428,6 +457,10 @@ impl WorldHooks for WorldHooksImpl {
 
     fn revive_item_claim(&self) -> Option<fnv_sim::FormId> {
         self.p2c.as_ref()?.revive_item_claim()
+    }
+
+    fn has_interaction_provider(&self) -> bool {
+        self.p3b.is_some()
     }
 
     fn find_targeted_portal(
@@ -646,6 +679,11 @@ impl VehicleHooks for Phase2dBridge {
         self.vehicles_snapshot()
             .into_iter()
             .map(|v| VehicleSeatSnapshotView {
+                use_prompt: match v.use_prompt {
+                    VehicleUsePrompt::Default => VehicleUsePromptView::Default,
+                    VehicleUsePrompt::None => VehicleUsePromptView::None,
+                    VehicleUsePrompt::Label(label) => VehicleUsePromptView::Label(label),
+                },
                 name: v.name,
                 pos: v.pos,
                 rot: v.rot,
@@ -785,6 +823,11 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
         self.p4b.as_ref()?.vehicle_token_for_ref(ref_id).map(to_handle_id)
     }
 
+    fn vehicle_binding_for_hit(&self, object: u32) -> Option<(u32, HandleId)> {
+        let (reference, token) = self.p4b.as_ref()?.vehicle_binding_for_hit(object)?;
+        Some((reference, to_handle_id(token)))
+    }
+
     fn rig_token_for_ref(&self, ref_id: u32) -> Option<HandleId> {
         self.p4b.as_ref()?.rig_token_for_ref(ref_id).map(to_handle_id)
     }
@@ -825,6 +868,41 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
             .unwrap_or_default()
     }
 
+    fn radio_sources(&self) -> Option<Vec<RadioSourceView>> {
+        self.p4b.as_ref()?.radio_sources()
+    }
+
+    fn reset_radio_sources(&self) {
+        if let Some(bridge) = &self.p4b {
+            bridge.reset_radio_sources();
+        }
+    }
+
+    fn wants_stations(&self) -> bool {
+        self.p4b.as_ref().is_some_and(Phase4bBridge::wants_stations)
+    }
+
+    fn set_game_stations(&self, stations: Vec<(u32, String, bool)>) {
+        if let Some(bridge) = &self.p4b {
+            bridge.set_game_stations(stations);
+        }
+    }
+
+    fn set_radio_report(&self, lines: BTreeMap<(OwnerScopeKey, String), RadioSourceLineView>) {
+        if let Some(bridge) = &self.p4b {
+            // Only valid game sound paths and offsets may reach a guest.
+            let lines = lines
+                .into_iter()
+                .filter_map(|((owner, key), line)| {
+                    let line = from_radio_line_view(line);
+                    fnv_codemod::phase4b::validate_source_line(&line).ok()?;
+                    Some(((owner_key_to_scope(&owner), key), line))
+                })
+                .collect();
+            bridge.set_radio_report(lines);
+        }
+    }
+
     fn active_radio_stations(&self) -> Vec<(HandleId, String, String, f32)> {
         self.p4b
             .as_ref()
@@ -835,6 +913,12 @@ impl CombatVatsAudioHooks for CombatHooksImpl {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn note_radio_pick(&self, token: HandleId) {
+        if let Some(bridge) = &self.p4b {
+            bridge.note_radio_pick(from_handle_id(token));
+        }
     }
 
     fn active_radio_playback(&self, token: HandleId) -> Option<(String, String, f32)> {
@@ -1133,6 +1217,22 @@ pub fn install_launch(app: &mut App, launch: Launch) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn combat_hooks_from_p4b(p4b: Phase4bBridge) -> CodemodCombatHooks {
     CodemodCombatHooks(Arc::new(CombatHooksImpl { p2b1: None, p4b: Some(p4b) }))
+}
+
+#[cfg(test)]
+pub(crate) fn combat_hooks_from_p2b1(p2b1: Phase2b1Bridge) -> CodemodCombatHooks {
+    CodemodCombatHooks(Arc::new(CombatHooksImpl { p2b1: Some(p2b1), p4b: None }))
+}
+
+#[cfg(test)]
+pub(crate) fn world_hooks_from_p3b(p3b: Phase3bBridge) -> CodemodWorldHooks {
+    CodemodWorldHooks(Arc::new(WorldHooksImpl {
+        p2a: None,
+        p2c: None,
+        p2c1: None,
+        p3b: Some(p3b),
+        p4c_world: None,
+    }))
 }
 
 #[cfg(test)]

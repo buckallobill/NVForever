@@ -72,6 +72,38 @@ fn add(game: &mut Game<'_>, name: &str) {
 }
 
 #[test]
+fn api_01_functions_keep_precedence_over_companion_queries() {
+    let fixture = WorldFixture::new();
+    let ctx = fnv_game::functions::Ctx {
+        unit: "test".into(),
+        opcode: 0,
+        on: Some(fnv_sim::FormId::PLAYER_REF),
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    for (prefix, name) in [("Get", "GetCoopLeader"), ("Is", "IsToldToWait")] {
+        let dir = tempfile::tempdir().unwrap();
+        let pkg = package(
+            dir.path(),
+            &HELLO.replace("HelloScript_", prefix),
+            &LUA.replace("HelloScript_Add", name),
+        );
+        let mut game = fixture.game();
+        let mut h = host();
+        // With no registration the host answers for the actor.
+        assert_eq!(h.call_function(&mut game, name, &ctx, vec![]).unwrap(), XVal::Num(0.0));
+        h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+        Host::attach_to_game(Arc::new(Mutex::new(h)), &mut game);
+        // Only the registered function accepts two numbers and returns their sum.
+        add(&mut game, &name.to_ascii_lowercase());
+    }
+}
+
+#[test]
 fn hello_script_loads_via_discovery_logs_calls_and_restores_storage() {
     let temp = tempfile::tempdir().unwrap();
     let folder = temp.path().join("codemods/hello-script");
@@ -393,6 +425,108 @@ end
     h.load_package_in_game(&pkg, dir.path(), None, &mut game)
         .unwrap();
     assert!(h.gameplay_active("hello-script"));
+}
+
+/// Whole numbers outside an `int`'s range are table keys like any other. They depend on a
+/// compiler flag of the bundled host (`luau-host/README.md`).
+#[test]
+fn luau_tables_find_whole_number_keys_of_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local keys = { 0x7FFFFFFF, 0x80000000, 0xFF000000, 0xFFFFFFFF, 2^53, -2^31, -2^31 - 1, math.huge }
+    local t = {}
+    for i, key in keys do
+        t[key] = 0
+        t[key] = i
+    end
+    for i, key in keys do
+        assert(t[key] == i, `{key}: {t[key]}`)
+        assert(rawget(t, key) == i, `rawget {key}`)
+    end
+    local n = 0
+    for key, value in pairs(t) do
+        n += 1
+        assert(keys[value] == key, `pairs {key}: {value}`)
+    end
+    assert(n == #keys, `{n} entries for {#keys} keys`)
+    for _, key in keys do
+        t[key] = nil
+    end
+    assert(next(t) == nil, "a removed key is still there")
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("hello-script"));
+}
+
+#[test]
+fn luau_returns_large_whole_numbers_without_narrowing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    script.register_function("HelloScript_Echo", {{name = "key", kind = "number"}}, "number")
+end
+function on_call(id, args)
+    return args[1]
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let h = Arc::new(Mutex::new(host()));
+    h.lock()
+        .unwrap()
+        .load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    Host::attach_to_game(h, &mut game);
+    for key in [
+        2147483648.0,
+        -2147483649.0,
+        4294967295.0,
+        9007199254740992.0,
+    ] {
+        let value = game
+            .run_function(
+                &XVal::Str("HelloScript_Echo".into()),
+                None,
+                vec![XVal::Num(key)],
+                None,
+                RunCtx::default(),
+            )
+            .unwrap();
+        assert_eq!(value, XVal::Num(key));
+    }
+}
+
+#[test]
+fn luau_radial_impulse_preserves_unsigned_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.2",
+        r#""physics.write", "save""#,
+        r#"
+function on_init()
+    local count, err = physics.apply_radial_impulse({0, 0, 0}, 1, 1)
+    assert(count == 4294967295, err and err.message or tostring(count))
+    storage.set("done", "1")
+end
+"#,
+    );
+    let physics = crate::phase2b::RecordingPhase2bHost::default();
+    physics.set_radial_count(u32::MAX);
+    let world = WorldFixture::combat();
+    let mut h = host();
+    h.set_phase2b_host(Arc::new(physics)).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["done"], b"1");
 }
 
 #[test]
@@ -1017,6 +1151,77 @@ end
 }
 
 #[test]
+fn luau_get_debug_mode_state_reads_only_local_god_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let manifest = r#"id = "god-read"
+name = "God mode read"
+version = "0.1.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["main.lua"]
+authors = ["Test"]
+license = "MIT"
+description = "GetDebugModeState through script.call"
+permissions = ["script.functions", "game.write", "save"]
+function-prefix = "GodRead_"
+"#;
+    let pkg = package(
+        dir.path(),
+        manifest,
+        r#"
+function on_init()
+    local ok, err = pcall(script.call, "GetDebugModeState", 0x14, {0})
+    assert(not ok and string.find(tostring(err), "no game attached", 1, true))
+end
+
+function on_config_changed(key)
+    local expected = tonumber(key)
+    assert(script.call("GetDebugModeState", 0x14, {0}) == expected)
+    assert(script.call("getdebugmodestate", nil, {0}) == expected)
+    for _, args in ipairs({{}, {1}, {4}, {99}, {-1}, {0.5}, {"0"}, {{form=0}}, {0, 0}}) do
+        assert(not pcall(script.call, "GetDebugModeState", nil, args))
+    end
+    assert(not pcall(script.call, "GetDebugModeState", 0xA01, {0}))
+    assert(not pcall(script.call, "ToggleGodMode"))
+    for _, name in ipairs({"TapControl", "HoldControl", "ReleaseControl", "DisableControl", "EnableControl", "SetControl"}) do
+        assert(not pcall(script.call, name, nil, {9}))
+    end
+    storage.set(key, "ok")
+end
+"#,
+    );
+    let world = WorldFixture::new();
+    for guest in [false, true] {
+        let mut h = host();
+        h.load_package(&pkg, dir.path()).unwrap();
+        let mut game = world.game();
+        game.coop_guest = guest;
+        for enabled in [false, true] {
+            let key = if enabled { "1" } else { "0" };
+            game.toggles.god_mode = enabled;
+            h.config_changed_in_game("god-read", key, &mut game)
+                .unwrap();
+            // Luau callback errors are logged. Require the final line to have run.
+            assert_eq!(h.snapshot()["god-read"].storage[key], b"ok");
+            assert_eq!(game.toggles.god_mode, enabled);
+            assert!(game.toggles.asked.is_empty());
+        }
+    }
+
+    let denied = package(
+        dir.path(),
+        &manifest.replace("\"game.write\", ", ""),
+        r#"function on_init()
+    local ok, err = pcall(script.call, "GetDebugModeState", 0x14, {0})
+    assert(not ok and string.find(tostring(err), "game.write", 1, true))
+end"#,
+    );
+    host()
+        .load_package_in_game(&denied, dir.path(), None, &mut world.game())
+        .unwrap();
+}
+
+#[test]
 fn luau_v04_inherits_v02_content_api() {
     // #8471: `api = "0.4"` is newer than 0.2, so the 0.2 `content` API (installed
     // on "0.2 or newer") must be present and usable. Before the fix the gate was
@@ -1064,6 +1269,60 @@ end
 
 
 #[test]
+fn luau_container_rules_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_rules = api != "0.3.1";
+        // Whether 0.4.1 inherits the 0.4 events is #10819's to decide, so it is not checked here.
+        let events = match api {
+            "0.3.1" => "not events",
+            "0.4" => "events",
+            _ => "true",
+        };
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(inventory.set_rules) == "function") == {has_rules})
+    local events = type(nvf) == "table" and type(nvf.events_v04) == "table"
+    assert({events}, "nvf.events_v04 on {api}")
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
+fn luau_activate_prompt_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_v04 = api != "0.3.1";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(nvf.hud_overlay.prompt) == "function") == {has_v04})
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
 fn luau_v041_keeps_the_v04_bindings() {
     // `api = "0.4.1"` is the 0.4 contract plus `game:/` paths, so its scripts get every
     // 0.4 table; an exact match on "0.4" left them out.
@@ -1075,6 +1334,30 @@ fn luau_v041_keeps_the_v04_bindings() {
 function on_init()
     local v04 = type(nvf) == "table" and type(nvf.forms_v04) == "table"
     assert(v04 == {bound}, "nvf.forms_v04 on {api}")
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
+fn luau_world_reads_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_v04 = api != "0.3.1";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(spatial.water_height) == "function") == {has_v04})
+    assert((type(coop_net.friendly_fire) == "function") == {has_v04})
 end
 "#
         );
@@ -1264,6 +1547,8 @@ function-prefix = "RK_"
         r#"
 function on_init()
     assert(input.set_control_blocked("Menu Mode", true))
+    assert(input.consume_control("prompt"))
+    assert(input.consume_control("pause"))
     local nb, nberr = input.set_control_blocked("Not A Control", true)
     assert(nb == nil and nberr ~= nil, "an unknown control is an error")
     assert(ai.set_approach(0x00FF0001, 140))
@@ -1287,11 +1572,18 @@ end
     let mut h = host();
     let p2b = crate::phase2b::RecordingPhase2bHost::default();
     p2b.set_control("Menu Mode", crate::phase2b::ControlState::default());
-    h.set_phase2b_host(Arc::new(p2b)).unwrap();
+    h.set_phase2b_host(Arc::new(p2b.clone())).unwrap();
     let p2b1 = crate::phase2b1::RecordingPhase2b1Host::default();
     h.set_phase2b1_host(Arc::new(p2b1.clone())).unwrap();
     h.load_package_in_game(&pkg, dir.path(), None, &mut game).unwrap();
     assert!(h.gameplay_active("round-kit"));
+    let requests = p2b.commands();
+    for name in ["prompt", "pause"] {
+        assert!(requests.iter().any(|cmd| matches!(
+            cmd,
+            crate::phase2b::Phase2bCommand::ConsumeControl { control_name, .. } if control_name == name
+        )));
+    }
     assert_eq!(h.snapshot()["round-kit"].storage["ok"], b"1");
     use crate::phase2b1::Phase2b1Command as C;
     let cmds = p2b1.commands();

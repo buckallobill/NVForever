@@ -1,0 +1,16 @@
+[[scenario]]
+name = "loose-skeletons-save-write"
+source = "#11275 (docs/spec-notes/dead-on-spawn.md §5.1): where a pushed clutter skeleton lies is kept in saves (engine part `loose_skeletons`, docs/design/save-load.md §3.3): a grenade throws one about in the Goodsprings cave, it comes to rest, and the game is saved; loose-skeletons-save-load loads it"
+areas = ["save", "ragdoll"]
+paths = ["engine/nvforever/src/loose_skeletons.rs", "engine/nvforever/src/ragdoll/saved.rs", "engine/nvf-play/src/save.rs"]
+env = { NVFOREVER_HOME = "loose-skeletons-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_GOTO = "8:1560:8400:240", NVF_PLAY_TEST_CONSOLE = "10:001531F5.PlaceAtMe GrenadeFragExplosion 1;10.5:close;26:save skeletons-lie;27:close" }
+args = ["--cell", "SLGoodspringsCaveINT", "--play", "--no-voice", "--no-messages"]
+run_seconds = 30
+expect = [
+  { re = 'loose skeletons: 0017B38F (moves|rests)', count = 0, label = "the one nothing reaches never stirs" },
+]
+order = [[
+  { re = 'loose skeletons: 001531F5 moves', label = "the blast moves it" },
+  { re = 'loose skeletons: 001531F5 rests after \S+ s: 1[0-6] of 16 bodies moved', label = "it lies still" },
+  { re = 'save: wrote .*skeletons-lie\.nvfsave', label = "then the game is saved" },
+]]

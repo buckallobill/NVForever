@@ -1,0 +1,14 @@
+[[scenario]]
+name = "console-toggles-main-menu"
+source = "docs/spec-notes/console-toggles.md: in the original a console toggle goes on through the main menu; ours starts the program again for it, so the main menu's run gets the toggles in force and holds them until a game begins (engine/nvf-play/src/console_carry.rs)"
+areas = ["console", "menus"]
+paths = ["engine/nvf-play/src/console_carry.rs", "engine/nvf-play/src/console.rs", "engine/nvf-platform/src/handoff.rs", "engine/nvf-platform/src/seams.rs"]
+env = { NVFOREVER_HOME = "console-carry-menu-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "18:tgm;18.3:tai;18.6:close", NVF_PLAY_TEST_PAUSE = "20:80", NVF_PLAY_TEST_PAUSE_MENU = "21:quit,21.5:up,22:up,22.5:pick", NVF_PLAY_TEST_HANDOFF_EXIT = "1" }
+args = ["--cell", "Goodsprings", "--play", "--pos=-68375,4800,8700"]
+run_seconds = 90
+ends = "test aid NVF_PLAY_TEST_HANDOFF_EXIT: the new run took over and its main menu is in"
+expect = [
+  { re = "load: the new run's command line: .*--menu .*--console-toggles=tgm,tai( |$)", count = 1, label = "the toggles in force go to the main menu's run" },
+  { text = "the new run took over and its main menu is in; ending it", label = "the main menu is open" },
+  { text = "go on from the run before", count = 0, label = "they wait while the main menu is open" },
+]

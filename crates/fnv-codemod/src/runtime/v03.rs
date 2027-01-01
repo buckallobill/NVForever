@@ -1967,6 +1967,39 @@ impl anim_ik::Host for Data {
         Ok(())
     }
 
+    fn actor_bone(
+        &mut self,
+        actor: u32,
+        name: String,
+    ) -> Result<Option<anim_ik::BonePose>, types::Error> {
+        self.v03_stage("anim-ik", "anim.rig", false)?;
+        if self.motion {
+            return Err(gameplay::error(
+                ErrorCode::WrongStage,
+                "actor-bone requires the gameplay tier",
+            ));
+        }
+        let name = phase3e::validate_name("bone", &name).map_err(invalid_arg)?;
+        let owner = &self.scope.owner;
+        let mut state = self.scope.state();
+        let Some(host) = state.phase3e() else {
+            return Ok(None);
+        };
+        state.record_phase3e_command(
+            owner,
+            Phase3eCommand::SampleBone {
+                actor,
+                name: name.clone(),
+            },
+        );
+        Ok(host
+            .actor_bone(owner, actor, name)
+            .map(|pose| anim_ik::BonePose {
+                pos: to_wit_vec3(pose.pos),
+                rot: to_wit_quat(pose.rot),
+            }))
+    }
+
     fn set_ik_target(
         &mut self,
         layer: String,
