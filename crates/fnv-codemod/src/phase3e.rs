@@ -115,6 +115,10 @@ pub struct ActiveRagdollSpec {
 /// Committed Phase 3E command emitted by a guest call transaction.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Phase3eCommand {
+    SampleBone {
+        actor: u32,
+        name: String,
+    },
     SpawnSkinnedRig {
         token: HandleToken,
         spec: SkinnedRigSpec,
@@ -185,9 +189,20 @@ pub enum Phase3eAction {
     Scope(ScopeEvent),
 }
 
+/// Position in game units and orientation of the bone's local axes in game space.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BonePose {
+    pub pos: [f32; 3],
+    pub rot: [f32; 4],
+}
+
 /// Host bridge for Phase 3E (`anim-ik`).
 pub trait Phase3eHost: Send + Sync {
     fn apply_actions(&self, actions: &[Phase3eAction]);
+
+    fn actor_bone(&self, _owner: &OwnerScope, _actor: u32, _name: String) -> Option<BonePose> {
+        None
+    }
 
     /// Number of currently active IK layers owned by `mod_id`.
     fn ik_layer_count(&self, _mod_id: &str) -> usize {

@@ -172,6 +172,9 @@ observed: the five casinos]:
   out].
 - The help message `HelpSlots` (0x00172096, Message Box, Auto Display) comes up the first
   time the menu opens, as roulette's [observed: the flags; hypothesis: once per game].
+  Its box is made smaller about its middle, so that its lines end 40 above the information
+  box and 40 left of the buttons' labels (`casino_hud::help_clear`), as on Caravan's betting
+  screen (caravan.md) [design: the original's placement over this menu is not recorded].
 - Keys besides the file's: Esc and Tab leave, Enter spins [design].
 - Sounds [observed: SOUN records named for them; design: which event each is for]:
   `GAMESlotsActivate` 0x0014D3EB as the menu opens, `GAMESlotsPullLever` 0x001489D3 at a

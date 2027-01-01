@@ -245,7 +245,7 @@ fn drive(mut probe: ResMut<Probe>, mut script: Option<ResMut<ScriptState>>, mut 
         Stage::Restore => probe.restored_request(&mut rt.game, &combat),
         Stage::FirstPending | Stage::SecondPending => {
             let b = probe.backup.as_ref().ok_or("pending diagnostic has no backup")?;
-            if !matches!(combat.script_shots.as_slice(), [shot] if shot.shooter == FormId::PLAYER_REF && shot.weapon == b.weapon) { Err("real script shot scheduling did not preserve its one request".into()) } else { Ok(()) }
+            if !matches!(combat.script_shots.as_slice(), [shot] if shot.fire.shooter == FormId::PLAYER_REF && shot.fire.weapon == b.weapon) { Err("real script shot scheduling did not preserve its one request".into()) } else { Ok(()) }
         },
         _ => Ok(()),
     });
@@ -267,7 +267,7 @@ fn finish(mut probe: ResMut<Probe>, mut script: Option<ResMut<ScriptState>>, mut
     if probe.stage == Stage::Done { return; }
     if probe.stage == Stage::Cleanup {
         if let Some(b) = probe.backup.as_ref() {
-            let foreign = combat.script_shots.iter().any(|s| s.shooter == FormId::PLAYER_REF && s.weapon == b.weapon)
+            let foreign = combat.script_shots.iter().any(|s| s.fire.shooter == FormId::PLAYER_REF && s.fire.weapon == b.weapon)
                 || script.as_deref().and_then(|s| s.rt.as_ref()).is_some_and(|rt| rt.game.combat_requests.iter().any(|r| matches!(r, fnv_game::combat::CombatRequest::Fire { from, weapon, .. } if *from == FormId::PLAYER_REF && *weapon == b.weapon)));
             if foreign { probe.fail("extra matching script request at completion"); }
         }

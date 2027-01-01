@@ -17,8 +17,9 @@
 //! (`SetObjectEffect`) when it did, else the record's ([`object_effect`], #9747).
 //!
 //! The effects are applied before the hit's damage, so a killing hit leaves only those
-//! that outlast a death ("No Death Dispel": a corpse burns on) (§4). The player in god
-//! mode takes none.
+//! that outlast a death ("No Death Dispel": a corpse burns on) (§4). Their scripts read
+//! this hit all the same (`fnv_game::Game::hit_to_come`). The player in god mode takes
+//! none.
 //!
 //! Log: `hit effect: <item> on <target> by <attacker>: <effects>` when one starts (a
 //! repeat that only starts the time again is counted, not logged), `hit effect: <item>

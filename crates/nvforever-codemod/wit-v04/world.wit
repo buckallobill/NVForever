@@ -447,8 +447,28 @@ interface radio-audio {
         volume: f32,
     }
 
+    record game-station { form: u32, name: string, receivable: bool }
+    record source-line { file: string, flat-file: string, into: f32, song: bool }
+    record radio-source {
+        station: u32,
+        pos: vec3,
+        range: f32,
+        volume: f32,
+        listener-inside: bool,
+        line: option<source-line>,
+    }
+    game-stations: func() -> result<list<game-station>, error>;
+    set-source: func(key: string, spec: option<radio-source>) -> result<_, error>;
+    source-line-now: func(key: string) -> result<option<source-line>, error>;
+
+    /// Drop only this caller’s pending radio source writes in the current callback.
+    discard-sources: func();
+
     register-radio-station: func(spec: radio-station-spec) -> result<u64, error>;
     unregister-radio-station: func(handle: u64) -> result<bool, error>;
+    /// Consume a pending local Pip-Boy selection of this owned station.
+    /// Queued travel clears pending picks before the tick runs.
+    take-tune: func(handle: u64) -> result<bool, error>;
     queue-radio-dj-line: func(
         station: u64,
         asset: string,
@@ -1273,6 +1293,100 @@ interface screen-v04 {
     size: func() -> option<screen-size>;
 }
 
+interface vehicle-motion {
+    use nvforever:api/types@0.1.0.{error};
+    use nvforever:api/modifier-types@0.2.0.{owned-handle};
+    /// Local steering input, positive right, zero unless the local player drives without an AI override.
+    get-steering: func(handle: owned-handle) -> result<f32, error>;
+}
+
+interface vehicle-shot-boxes {
+    use nvforever:api/types@0.1.0.{error, vec3};
+
+    /// In the vehicle's own axes (x right, y ahead, z up) about its origin, in game units, as
+    /// `vehicle-spec.half-extents` is.
+    record shot-box { center: vec3, half-extents: vec3 }
+
+    /// Set up to four boxes for weapon rays on this mod's vehicles of `vehicle-key`.
+    /// Scripted projectiles and movement use ordinary collision geometry.
+    /// An empty list clears the definition.
+    set-shot-boxes: func(vehicle-key: string, boxes: list<shot-box>) -> result<_, error>;
+}
+
+// API 0.4, game.write. The inventory interface in 0.1 stays frozen.
+interface container-rules {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// One item that may go in: at most `most` of it in the container, any number when none.
+    /// `text` is what the player reads when no more goes in; none uses that of the rules.
+    record item-rule { item: u32, most: option<u32>, text: option<string> }
+
+    record rules {
+        /// The only items that may go in, at most 64; none allows every item.
+        only: option<list<item-rule>>,
+        /// What the player reads for an item not in `only`. Every text: 120 characters.
+        text: option<string>,
+        /// Given: quest items stay with the player, who reads this.
+        quest-text: option<string>,
+        /// The weight the container holds in all.
+        max-weight: option<f32>,
+        weight-text: option<string>,
+    }
+
+    /// What the player may put into one of this mod's own containers (a reference made from
+    /// its `define-world-object`, kind container) through the container menu, on this
+    /// machine. What is refused never leaves the player. The newest rules count, also with
+    /// the menu open; none takes them away. Taking out is never refused, and what scripts and
+    /// mods put in is not looked at. Not saved: set them again after a load.
+    /// Up to 32 changes per callback, including replacements and clears.
+    set-rules: func(container: u32, rules: option<rules>) -> result<_, error>;
+}
+
+// Gameplay water query gated by game.read (API 0.4).
+// The visual tier uses world-query.water-height-at.
+interface water {
+    use nvforever:api/types@0.1.0.{vec3, error};
+
+    /// The height of the surface of the water a point is in or over, the one characters swim
+    /// at; none where there is no water. Dry ground in a cell that has water gets an answer
+    /// too: compare it with the ground. Placed water counts down to its own bottom.
+    surface-at: func(point: vec3) -> result<option<f32>, error>;
+}
+
+// Gated by net.sync (api = "0.4").
+interface coop-players {
+    use nvforever:api/types@0.1.0.{error};
+
+    /// Whether the host lets players hurt each other. True outside co-op.
+    friendly-fire-on: func() -> result<bool, error>;
+}
+
+// Requires ui.overlay.
+interface crosshair {
+    use nvforever:api/types@0.1.0.{error};
+
+    record prompt-line {
+        key: option<string>,
+        hold: bool,
+        action: string,
+    }
+    record prompt-spec {
+        action: string,
+        name: option<string>,
+        key: option<string>,
+        form: option<u32>,
+        weight: option<f32>,
+        value: option<f32>,
+        note: option<string>,
+        grey: bool,
+        lines: list<prompt-line>,
+    }
+    /// Request the local activation prompt for this frame. Lowest load ordinal wins.
+    prompt: func(spec: prompt-spec) -> result<_, error>;
+    /// Drop only this caller’s pending prompt writes in the current callback.
+    discard-prompt: func();
+}
+
 // Host link surface. Optional exports are resolved separately.
 world code-mod-host-v04 {
     include nvforever:api/code-mod-host-v031@0.3.1;
@@ -1284,7 +1398,10 @@ world code-mod-host-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import crosshair;
     import radio-audio;
+    import vehicle-motion;
+    import vehicle-shot-boxes;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1302,7 +1419,10 @@ world code-mod-host-v04 {
     import lang-v04;
     import split-premades-v04;
     import actor-control-v04;
+    import container-rules;
     import screen-v04;
+    import water;
+    import coop-players;
     import events-v04;
 }
 
@@ -1316,7 +1436,10 @@ world code-mod-v04 {
     import anim-events;
     import physical-rig;
     import motion-debug;
+    import crosshair;
     import radio-audio;
+    import vehicle-motion;
+    import vehicle-shot-boxes;
     import combat-vats;
     import camera-cinematic;
     import world-destruct;
@@ -1334,7 +1457,10 @@ world code-mod-v04 {
     import lang-v04;
     import split-premades-v04;
     import actor-control-v04;
+    import container-rules;
     import screen-v04;
+    import water;
+    import coop-players;
     import events-v04;
     use motion-types.{actor-frame-in, motion-out, actor-post, pose-out};
     use events-v04.{event-v04};

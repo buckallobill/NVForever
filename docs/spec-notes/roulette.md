@@ -118,7 +118,8 @@ As blackjack.md §2, and [observed: all five casinos]:
   refusal or the spin's result there [hypothesis].
 - The help message `HelpRoulette` (0x00172095, Message Box, Auto Display) comes up the
   first time the menu opens, as lockpicking's [observed: the flags; hypothesis: once per
-  game].
+  game]. Its box is made smaller to keep clear of the information box and the buttons, as
+  the slots' (slots.md §5) [design].
 - Keys besides the file's: the arrow keys move the marker to the next bet point that way,
   the mouse moves it to the point under the pointer, a left click places a bet there and
   a right click removes it, Esc and Tab leave [design].

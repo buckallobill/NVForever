@@ -612,8 +612,11 @@ pub fn knockback_force(r: &Rules, damage: f32, agility: f32) -> f32 {
     f.clamp(0.0, r.knockback_force_max)
 }
 
-/// Explosion damage at `distance` from the centre: full at the centre, falling linearly
-/// to `explosion_edge` of it at the radius, nothing beyond [design].
+/// Explosion damage at `distance` from the centre: `damage` × (1 − (distance / radius)²),
+/// nothing at the radius and beyond [observed, #11176, jobs p391 and p392: a frag grenade's
+/// and a frag mine's blast, 14 distances each and other heights, on a trooper, a deathclaw
+/// and the player; combat-rules.md §11]. With the Explosion Radius Buff tweak
+/// (`explosion_inner`) its own line instead [design].
 pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f32) -> f32 {
     if radius <= 0.0 || distance > radius {
         return 0.0;
@@ -623,7 +626,7 @@ pub fn explosion_damage(t: &CombatTuning, damage: f32, radius: f32, distance: f3
         let k = ((k - t.explosion_inner) / (1.0 - t.explosion_inner).max(0.01)).clamp(0.0, 1.0);
         return damage * (1.0 - k * (1.0 - t.explosion_inner_edge));
     }
-    damage * (1.0 - k * (1.0 - t.explosion_edge))
+    damage * (1.0 - k * k)
 }
 
 /// The breakdown of one blast on one actor ([`blast_hit`]).

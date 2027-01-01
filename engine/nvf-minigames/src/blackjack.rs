@@ -1437,7 +1437,7 @@ fn report(mut exit: MessageReader<AppExit>, stats: Res<BlackjackStats>) {
 }
 
 /// [design, #2403] Synthetic logical/ineffective states for detector regressions.
-#[cfg(feature = "report-test-support")]
+#[cfg(any(test, feature = "report-test-support"))]
 #[doc(hidden)]
 pub fn report_progress_fixture(step: usize) -> BlackjackScreen {
     let mut table = Table::new(Rules { min_bet: 1, max_bet: 100, payout: 1.5, stay_soft17: true }, 1, 0.5, ChaCha8Rng::seed_from_u64(42));

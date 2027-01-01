@@ -165,7 +165,9 @@ All of it is sans-IO and tested on its own:
 - Events waiting for the game are capped at `net::EVENTS_MAX`:
   - a newer state or look replaces the waiting one;
   - reliable frames are not taken while the events are full;
-  - the overflow is counted.
+  - the overflow is counted;
+  - the awards a guest did not acknowledge (`Event::Unacked`) come ahead of them, outside the
+    cap: at most what the reliable queues held.
 - Rate buckets are capped at `guard::BUCKETS_MAX`.
 - Every list on the wire has a decode bound.
 

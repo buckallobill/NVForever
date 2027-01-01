@@ -45,8 +45,12 @@ impl NvseHudGame for Game<'_> {
     /// both handlers' counts moved together, in the frame, for every message, MessageExAlt
     /// too (#9310)]. Does not touch `hud.corner_queue` (the engine syncs it from
     /// `CornerMessages::total()`). Nothing when no handler listens [design]. ShowOff's
-    /// before ITR's [design: the capture counted both, not their order].
+    /// before ITR's [design: the capture counted both, not their order]. The text's codes
+    /// are replaced first (`&PCName;`, `&sUActnVats;`), so a handler gets the words the
+    /// corner shows [design, #11134: what the original hands them was not captured].
     fn notify_corner_message(&mut self, text: &str, icon: &str, seconds: f64) {
+        let shown = text.contains('&').then(|| self.expand_shown_codes(text));
+        let text = shown.as_deref().unwrap_or(text);
         self.showoff_corner_message(text, icon, seconds);
         self.itr_corner_message(text, icon, seconds);
         if self.handled(crate::nvse_showoff::ON_SHOW_CORNER_MESSAGE) {

@@ -1009,6 +1009,12 @@ pub enum Event {
     /// a new stream from the host on a guest, id 0): what was sent on it before may be
     /// lost, so the layer above sends its whole state again.
     RelReset { id: u8 },
+    /// The host: numbered awards sent to guest `id` that it did not
+    /// acknowledge, oldest first, when it is lost and when its stream ends (#11273). They are
+    /// of the character the game knew there before this drain, so they come ahead of every
+    /// other event. The guest may have some of them already, and the same award may be
+    /// reported twice.
+    Unacked { id: u8, items: Vec<Vec<u8>> },
     /// The host recognized a new run for guest `id`: by a new token, by a local port handoff,
     /// or by a known token whose states then count from the start, or that has no state yet.
     /// The guest's counters start over. A known token coming back that counts on (the host
@@ -1103,7 +1109,7 @@ impl Event {
     fn about(&self) -> Option<u8> {
         match self {
             Event::Welcomed(id) | Event::Lost(id) | Event::Back(id) | Event::Left(id) => Some(*id),
-            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
+            Event::Joined { id, .. } | Event::State { id, .. } | Event::Look { id, .. } | Event::Named { id, .. } | Event::Reliable { id, .. } | Event::RelReset { id } | Event::Unacked { id, .. } | Event::Restarted { id } | Event::CodemodUnreliable { id, .. } => Some(*id),
             Event::Incompatible(_) | Event::JoinRejected(_) | Event::WrongPassword | Event::Refused | Event::HostLost | Event::HostRestarting | Event::HostNewRun | Event::HostBack | Event::HostGone | Event::Kicked { .. } => Some(0),
             Event::Npcs(_) | Event::Hit { .. } | Event::Unlocked { .. } | Event::KeyUnlocked { .. } | Event::Clock(_) | Event::Scene(_) | Event::StoryWait(_) | Event::Lines(_) | Event::Presence { .. } | Event::Wear(_) | Event::Door { .. } | Event::Revived { .. } | Event::ReviveAsked { .. } | Event::ReviveAnswered { .. } | Event::Actors { .. } | Event::Voice(_) | Event::ItemUse(_) | Event::Acts { .. } | Event::Sneak(_) | Event::Stealth(_) | Event::Cloak(_) | Event::LockedOut { .. } | Event::OutCold(_) | Event::RewardEarly(_) => None,
         }
@@ -1335,6 +1341,9 @@ pub struct Session {
     events: Vec<Event>,
     /// Host only, after the last admitted reliable frame until the next drain.
     guest_changes: Vec<Event>,
+    /// Host only: the [`Event::Unacked`] to go ahead of [`Self::events`] at the next drain. At
+    /// most what the streams held, so an award is not dropped past [`EVENTS_MAX`].
+    unacked: Vec<Event>,
     /// Events dropped past [`EVENTS_MAX`].
     events_dropped: u64,
     /// A guest's reliable stream with the host, and the host's number for it once heard.
@@ -1436,6 +1445,7 @@ impl Session {
             last_names: None,
             events: Vec::new(),
             guest_changes: Vec::new(),
+            unacked: Vec::new(),
             events_dropped: 0,
             rel: Reliable::new(),
             host_epoch: None,
@@ -2289,7 +2299,15 @@ impl Session {
     }
 
     pub fn take_events(&mut self) -> Vec<Event> {
-        let mut events = std::mem::take(&mut self.events);
+        // A guest lost may come back in another slot, before this one's stream ends. Looked at
+        // here, not when it was lost: the game sends to it until it takes that event.
+        for p in &self.peers {
+            if p.lost && self.events.iter().chain(&self.guest_changes).any(|e| *e == Event::Lost(p.id)) {
+                keep_unacked(&mut self.unacked, p);
+            }
+        }
+        let mut events = std::mem::take(&mut self.unacked);
+        events.append(&mut self.events);
         events.append(&mut self.guest_changes);
         events
     }
@@ -2888,6 +2906,7 @@ impl Session {
                     // A Hello starts the reliable stream again (the guest may have started
                     // again, or lost what was on the way).
                     p.epoch = p.epoch.wrapping_add(1);
+                    keep_unacked(&mut self.unacked, p);
                     p.rel = Reliable::new();
                     // Its newest hits' ids are kept, so a late copy is not taken twice: a
                     // game started again numbers from a new random start, not likely
@@ -3219,6 +3238,9 @@ impl Session {
 
     /// The host drops guest `id`: the others are told, and the game.
     fn drop_peer(&mut self, id: u8) {
+        if let Some(p) = self.peers.iter().find(|p| p.id == id) {
+            keep_unacked(&mut self.unacked, p);
+        }
         self.peers.retain(|p| p.id != id);
         self.guard.drop_guest(id);
         self.relay_bye(id);
@@ -3858,6 +3880,15 @@ impl Session {
                 Role::Guest { .. } => return,
             }
         }
+    }
+}
+
+/// Note for the game the awards guest `p` did not acknowledge ([`Event::Unacked`]). An award
+/// sent without its number is left out: the guest could not tell it from one it has.
+fn keep_unacked(out: &mut Vec<Event>, p: &Peer) {
+    let items: Vec<Vec<u8>> = p.rel.unacked().filter(|i| crate::progress::names_award(i)).map(<[u8]>::to_vec).collect();
+    if !items.is_empty() {
+        out.push(Event::Unacked { id: p.id, items });
     }
 }
 

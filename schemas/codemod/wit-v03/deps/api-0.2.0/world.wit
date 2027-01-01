@@ -348,6 +348,8 @@ interface spatial-query {
         material: option<string>,
     }
 
+    record placed-ref { reference: ref-id, base: u32, pos: vec3 }
+    find-refs: func(base-ids: list<u32>, center: vec3, radius: f32, max-count: u32) -> result<list<placed-ref>, error>;
     actors-in-radius: func(pos: vec3, radius: f32, max-count: u32) -> result<list<ref-id>, error>;
     refs-in-radius: func(pos: vec3, radius: f32, form-types: list<string>, max-count: u32) -> result<list<ref-id>, error>;
     find-navmesh-path: func(%from: vec3, to: vec3) -> result<list<vec3>, error>;
@@ -390,6 +392,22 @@ interface events-v02 {
         mods: u32,
         origin: option<vec3>,
         dir: option<vec3>,
+    }
+
+    /// One resolved blast in world game units, even when it hits nobody.
+    /// In co-op only host-simulated detonations count. Guest effects never count.
+    record explosion-info {
+        point: vec3,
+        radius: f32,
+        /// The explosion's own damage, before distance, armour or perks.
+        damage: f32,
+        force: f32,
+        /// The weapon behind it, or 0.
+        weapon: form-id,
+        /// The explosion record.
+        explosion: form-id,
+        /// Who set it off, or 0.
+        shooter: ref-id,
     }
 
     record projectile-hit-info {
@@ -510,6 +528,17 @@ interface events-v02 {
         reason: effect-end-reason,
     }
 
+    record vehicle-hit-info {
+        vehicle: u64,
+        point: vec3,
+        normal: vec3,
+        damage: f32,
+        weapon: form-id,
+        projectile: form-id,
+        shooter: ref-id,
+        hitscan: bool,
+    }
+
     record vehicle-impact-info {
         handle-token: u64,
         hit-ref: option<ref-id>,
@@ -553,6 +582,9 @@ interface events-v02 {
         vehicle-joint-broken(vehicle-joint-broken-info),
     }
 
+    // Additive hooks keep the existing enum and variant ABI for compiled guests.
+    subscribe-explosion: func(enabled: bool) -> result<_, error>;
+    set-vehicle-hit-subscription: func(enabled: bool) -> result<_, error>;
     subscribe: func(kind: event-kind-v02) -> result<_, error>;
     unsubscribe: func(kind: event-kind-v02) -> result<_, error>;
 }
@@ -676,6 +708,13 @@ interface combat-pipeline {
         hit-pos: option<vec3>,
     }
 
+    /// Only available inside on-pre-damage. Keep the original callback ABI.
+    record damage-origins {
+        blast-center: option<vec3>,
+        source-pos: option<vec3>,
+        victim-pos: option<vec3>,
+    }
+
     record damage-decision {
         scale: f32,
         flat-delta: f32,
@@ -704,6 +743,7 @@ interface combat-pipeline {
         lifetime-secs: f32,
     }
 
+    get-damage-origins: func() -> option<damage-origins>;
     subscribe-pre-damage: func() -> result<_, error>;
     unsubscribe-pre-damage: func() -> result<_, error>;
     spawn-projectile: func(spec: projectile-spec) -> result<owned-handle, error>;
@@ -817,6 +857,19 @@ interface content {
         inventory: list<npc-item>,
     }
 
+    record npc-face-def {
+        key: string,
+        clone-from: option<form-id>,
+        name: string,
+        face-from: option<form-id>,
+        race: option<form-id>,
+        female: bool,
+        level: u16,
+        health: option<f32>,
+        factions: list<npc-faction-rank>,
+        inventory: list<npc-item>,
+    }
+
     record world-object-def {
         key: string,
         clone-from: option<form-id>,
@@ -868,6 +921,7 @@ interface content {
     define-perk: func(spec: perk-def) -> result<runtime-form-result, error>;
     define-faction: func(spec: faction-def) -> result<runtime-form-result, error>;
     define-npc: func(spec: npc-def) -> result<runtime-form-result, error>;
+    define-npc-with-face: func(spec: npc-face-def) -> result<runtime-form-result, error>;
     define-world-object: func(spec: world-object-def) -> result<runtime-form-result, error>;
     resolve-runtime-form: func(key: string) -> option<form-id>;
     spawn-world-ref: func(spec: spawn-ref-spec) -> result<spawned-ref-result, error>;
@@ -1198,6 +1252,26 @@ interface vehicles {
     }
 
     define-vehicle: func(spec: vehicle-spec) -> result<_, error>;
+    enum model-forward { pos-x, neg-x, pos-z, neg-z }
+    /// Set before spawning. Without a call, placement stays unchanged. For
+    /// omitted fields, measure from `wheel_rl` to `wheel_fl` in model space.
+    /// Use pos-x if the X displacement exceeds the absolute Z displacement,
+    /// otherwise neg-z. Use scale 70 if the larger absolute X or Z displacement
+    /// is strictly between 0.2 and 15, otherwise 1. If either node is missing,
+    /// the defaults are neg-z and 1. `model-scale` is game units per model unit
+    /// (70 for metres), 0.001..=1000.
+    record model-transform {
+        model-scale: option<f32>,
+        model-forward: option<model-forward>,
+    }
+    set-model-transform: func(vehicle-key: string, transform: model-transform) -> result<_, error>;
+    variant use-prompt { default, none, label(string) }
+    set-use-prompt: func(handle: owned-handle, prompt: use-prompt) -> result<_, error>;
+    set-pass-through: func(handle: owned-handle, refs: list<ref-id>) -> result<_, error>;
+    set-power-limit: func(handle: owned-handle, limit: f32) -> result<_, error>;
+    get-power-limit: func(handle: owned-handle) -> result<f32, error>;
+    /// Dominant ground and each wheel's ground in vehicle-state order.
+    get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;
     spawn-vehicle: func(vehicle-key: string, pos: vec3, rot: quat) -> result<owned-handle, error>;
     set-controls: func(handle: owned-handle, controls: vehicle-controls) -> result<_, error>;
     apply-force: func(handle: owned-handle, force: vec3, local-point: vec3) -> result<_, error>;
@@ -1261,10 +1335,12 @@ world code-mod-v02 {
     import vehicles;
     use nvforever:api/types@0.1.0.{value};
     use nvforever:api/script@0.1.0.{call-ctx};
-    use events-v02.{event-v02};
+    use events-v02.{event-v02, explosion-info, vehicle-hit-info};
     use combat-pipeline.{pre-damage-event, damage-decision};
     use dialogue-audio.{dialogue-choice-event, dialogue-response};
     export call-function: func(id: u32, args: list<value>, ctx: call-ctx) -> result<value, string>;
+    export on-explosion: func(blast: explosion-info);
+    export on-vehicle-hit: func(hit: vehicle-hit-info);
     export on-event-v02: func(e: event-v02);
     export on-pre-damage: func(e: pre-damage-event) -> damage-decision;
     export on-dialogue-choice: func(e: dialogue-choice-event) -> dialogue-response;

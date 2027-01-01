@@ -66,6 +66,12 @@ impl Plugin for CodemodAnimIkPlugin {
             )
             .add_systems(
                 PostUpdate,
+                sample_actor_bones
+                    .after(bevy::transform::TransformSystems::Propagate)
+                    .run_if(nvf_codemods::codemods::host_active),
+            )
+            .add_systems(
+                PostUpdate,
                 apply_anim_ik_actor_overrides.in_set(BoneOverrideSystems::Visual),
             );
     }
@@ -1515,6 +1521,39 @@ fn apply_anim_ik_actor_overrides(
             overrides.set_local_override(&mod_key, 1100, root, bone_idx, local_tf);
         }
     }
+}
+
+/// Sample requested bones after world transforms have propagated.
+fn sample_actor_bones(
+    bridge: Option<Res<Phase3eBridge>>,
+    p2c: Option<Res<Phase2cBridge>>,
+    rigs: LivingActorRigQuery,
+    player: Option<Res<PlayerBody>>,
+    live: Query<&LiveSkeleton, Without<Corpse>>,
+    globals: Query<&GlobalTransform>,
+) {
+    let Some(bridge) = bridge else { return };
+    bridge.sample_actor_bones(|actor, name| {
+        let actor = p2c.as_deref().map_or(actor, |b| b.resolve_world_ref(actor));
+        let root = if actor == PLAYER_REF {
+            player.as_deref()?.third_person_root()?
+        } else {
+            rigs.iter().find(|(_, rig)| rig.reference == actor)?.0
+        };
+        let skel = live.get(root).ok()?;
+        let bone = skel.get(find_live_bone_index(skel, name)?)?;
+        let global = globals.get(bone.entity).ok()?;
+        let (scale, rotation, pos) = global.to_scale_rotation_translation();
+        if !scale.is_finite() || !rotation.is_finite() || !pos.is_finite() {
+            return None;
+        }
+        // Keep the NIF bone's local axes. Only change the world basis.
+        let rot = Quat::from_rotation_x(std::f32::consts::FRAC_PI_2) * rotation;
+        Some(fnv_codemod::phase3e::BonePose {
+            pos: nvf_play::space::to_game(pos),
+            rot: rot.to_array(),
+        })
+    });
 }
 
 fn find_live_bone_index(skel: &LiveSkeleton, name: &str) -> Option<u32> {

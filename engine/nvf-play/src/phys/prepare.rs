@@ -424,6 +424,9 @@ pub fn cell(src: &Source, job: &Job) -> Prepared {
     out
 }
 
+/// (The clutter skeletons are held here too, until nvforever `loose_skeletons.rs` lays
+/// their joined bodies down in place of these, #9288.)
+///
 /// A placed reference with more than one dynamic collision object (a hanging lamp and its
 /// chain, a globe on its stand, a bucket and its handle: the parts the model's constraints
 /// join) keeps them keyframed where it was placed (physics.md §4.3.1): the constraints are

@@ -507,7 +507,7 @@ impl Data {
         ))
     }
 
-    fn check_handle(
+    pub(super) fn check_handle(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,
@@ -1275,9 +1275,38 @@ fn from_wit_event_kind_v02(kind: events_v02::EventKindV02) -> phase2b::EventKind
     }
 }
 
-pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV02 {
+// Keep the original event variant unchanged for already compiled components.
+#[derive(Clone)]
+pub(super) enum EventCallback {
+    Standard(events_v02::EventV02),
+    Explosion(events_v02::ExplosionInfo),
+    VehicleHit(events_v02::VehicleHitInfo),
+}
+
+pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> EventCallback {
     use phase2b::EventV02 as E;
-    match event {
+    EventCallback::Standard(match event {
+        E::VehicleHit {
+            vehicle,
+            point,
+            normal,
+            damage,
+            weapon,
+            projectile,
+            shooter,
+            hitscan,
+        } => {
+            return EventCallback::VehicleHit(events_v02::VehicleHitInfo {
+                vehicle: *vehicle,
+                point: to_wit_vec3(*point),
+                normal: to_wit_vec3(*normal),
+                damage: *damage,
+                weapon: *weapon,
+                projectile: *projectile,
+                shooter: *shooter,
+                hitscan: *hitscan,
+            })
+        }
         E::WeaponFire {
             shooter,
             weapon,
@@ -1293,6 +1322,25 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             origin: origin.map(to_wit_vec3),
             dir: dir.map(to_wit_vec3),
         }),
+        E::Explosion {
+            point,
+            radius,
+            damage,
+            force,
+            weapon,
+            explosion,
+            shooter,
+        } => {
+            return EventCallback::Explosion(events_v02::ExplosionInfo {
+                point: to_wit_vec3(*point),
+                radius: *radius,
+                damage: *damage,
+                force: *force,
+                weapon: *weapon,
+                explosion: *explosion,
+                shooter: *shooter,
+            })
+        }
         E::ProjectileHit {
             shooter,
             weapon,
@@ -1504,7 +1552,7 @@ pub(super) fn to_wit_event_v02(event: &phase2b::EventV02) -> events_v02::EventV0
             vehicle_a_token: *vehicle_a_token,
             reason: reason.clone(),
         }),
-    }
+    })
 }
 
 pub(super) fn p2b_host_err(msg: String) -> types::Error {
@@ -2263,6 +2311,38 @@ impl animations::Host for Data {
 }
 
 impl spatial_query::Host for Data {
+    fn find_refs(
+        &mut self,
+        mut bases: Vec<u32>,
+        center: types::Vec3,
+        radius: f32,
+        max: u32,
+    ) -> Result<Vec<spatial_query::PlacedRef>, types::Error> {
+        self.v02_stage("spatial-query", "game.read", false)?;
+        let center = from_wit_vec3(center);
+        phase2b::validate_spatial_radius(center, radius, max).map_err(invalid_arg)?;
+        if bases.is_empty() || bases.len() > 64 || bases.contains(&0) {
+            return Err(invalid_arg("expected 1..64 nonzero base IDs".into()));
+        }
+        bases.sort_unstable();
+        bases.dedup();
+        if self.motion || self.visual_state.is_some() || self.in_audio_decide {
+            return Err(gameplay::error(ErrorCode::WrongStage, "find-refs needs the gameplay stage"));
+        }
+        let host = self.phase2b_host()
+            .ok_or_else(|| gameplay::error(ErrorCode::NotLoaded, "no spatial host"))?;
+        Ok(host
+            .find_refs(&bases, center, radius, max)
+            .map_err(|msg| gameplay::error(ErrorCode::NotLoaded, msg))?
+            .into_iter()
+            .map(|(reference, base, pos)| spatial_query::PlacedRef {
+                reference,
+                base,
+                pos: to_wit_vec3(pos),
+            })
+            .collect())
+    }
+
     fn actors_in_radius(
         &mut self,
         pos: types::Vec3,
@@ -2361,33 +2441,72 @@ impl spatial_query::Host for Data {
 }
 
 impl events_v02::Host for Data {
-    fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", true)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask |= k.bit();
+    fn subscribe_explosion(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.set_event_subscription(phase2b::EventKindV02::Explosion, enabled)
+    }
+
+    fn set_vehicle_hit_subscription(&mut self, enabled: bool) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        let kind = phase2b::EventKindV02::VehicleHit;
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
+        let command = if enabled {
             Phase2bCommand::SubscribeEventV02 {
                 owner: owner.clone(),
-                kind: k,
-            },
-        );
+                kind,
+            }
+        } else {
+            Phase2bCommand::UnsubscribeEventV02 {
+                owner: owner.clone(),
+                kind,
+            }
+        };
+        if !self.scope.state().record_phase2b_command(&owner, command) {
+            return Err(p2b_host_err("per-call command queue is full".into()));
+        }
+        if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
+        }
         Ok(())
     }
 
+    fn subscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
+        self.set_event_subscription(from_wit_event_kind_v02(kind), true)
+    }
+
     fn unsubscribe(&mut self, kind: events_v02::EventKindV02) -> Result<(), types::Error> {
-        self.v02_stage("events-v02", "events", false)?;
-        let k = from_wit_event_kind_v02(kind);
-        self.extensions.events_v02_mask &= !k.bit();
+        self.set_event_subscription(from_wit_event_kind_v02(kind), false)
+    }
+}
+
+impl Data {
+    fn set_event_subscription(
+        &mut self,
+        kind: phase2b::EventKindV02,
+        enabled: bool,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("events-v02", "events", enabled)?;
+        if enabled && kind == phase2b::EventKindV02::Explosion && !self.has_explosion_callback {
+            return Err(invalid_arg(
+                "explosion subscription requires a compatible on-explosion export".into(),
+            ));
+        }
         let owner = self.scope.owner.clone();
-        self.scope.state().record_phase2b_command(
-            &owner,
+        let command = if enabled {
+            self.extensions.events_v02_mask |= kind.bit();
+            Phase2bCommand::SubscribeEventV02 {
+                owner: owner.clone(),
+                kind,
+            }
+        } else {
+            self.extensions.events_v02_mask &= !kind.bit();
             Phase2bCommand::UnsubscribeEventV02 {
                 owner: owner.clone(),
-                kind: k,
-            },
-        );
+                kind,
+            }
+        };
+        self.scope.state().record_phase2b_command(&owner, command);
         Ok(())
     }
 }
@@ -2512,6 +2631,16 @@ pub(super) fn to_wit_pre_damage_event(
         is_critical: event.is_critical,
         is_headshot: event.is_headshot,
         hit_pos: event.hit_pos.map(to_wit_vec3),
+    }
+}
+
+pub(super) fn to_wit_damage_origins(
+    event: &phase2b1::PreDamageEvent,
+) -> combat_pipeline::DamageOrigins {
+    combat_pipeline::DamageOrigins {
+        blast_center: event.blast_center.map(to_wit_vec3),
+        source_pos: event.source_pos.map(to_wit_vec3),
+        victim_pos: event.victim_pos.map(to_wit_vec3),
     }
 }
 
@@ -2782,6 +2911,10 @@ impl hud_overlay::Host for Data {
 }
 
 impl combat_pipeline::Host for Data {
+    fn get_damage_origins(&mut self) -> Option<combat_pipeline::DamageOrigins> {
+        self.extensions.damage_origins
+    }
+
     fn subscribe_pre_damage(&mut self) -> Result<(), types::Error> {
         self.v02_stage("combat-pipeline", "combat.write", true)?;
         self.extensions.pre_damage_subscribed = true;
@@ -2897,12 +3030,23 @@ impl Data {
         self.scope.state().phase2c()
     }
 
+    // Reject a command that would be dropped before reserving an ID or minting a handle.
+    fn check_content_command_slot(&self) -> Result<(), types::Error> {
+        if self.scope.state().command_queue_full(&self.scope.owner) {
+            return Err(gameplay::error(ErrorCode::Failed, "per-call command queue full"));
+        }
+        Ok(())
+    }
+
     pub(super) fn define_runtime_form_inner(
         &mut self,
         spec: phase2c::RuntimeFormSpec,
     ) -> Result<content::RuntimeFormResult, types::Error> {
         self.v02_stage("content", "content.define", true)?;
         self.gate_assets(|| phase2c::validate_runtime_form_spec(&spec)).map_err(invalid_arg)?;
+        if matches!(&spec, phase2c::RuntimeFormSpec::Npc(npc) if npc.face_from.is_some()) {
+            self.check_content_command_slot()?;
+        }
         self.check_bounded_handle_quota(
             owned_handles::HandleKind::RuntimeForm,
             256,
@@ -3094,9 +3238,28 @@ impl content::Host for Data {
         &mut self,
         spec: content::NpcDef,
     ) -> Result<content::RuntimeFormResult, types::Error> {
+        self.define_npc_with_face(content::NpcFaceDef {
+            key: spec.key,
+            clone_from: spec.clone_from,
+            name: spec.name,
+            face_from: None,
+            race: spec.race,
+            female: spec.female,
+            level: spec.level,
+            health: spec.health,
+            factions: spec.factions,
+            inventory: spec.inventory,
+        })
+    }
+
+    fn define_npc_with_face(
+        &mut self,
+        spec: content::NpcFaceDef,
+    ) -> Result<content::RuntimeFormResult, types::Error> {
         self.define_runtime_form_inner(phase2c::RuntimeFormSpec::Npc(phase2c::NpcDef {
             key: spec.key,
             clone_from: spec.clone_from,
+            face_from: spec.face_from,
             name: spec.name,
             race: spec.race,
             female: spec.female,
@@ -3165,6 +3328,7 @@ impl content::Host for Data {
             scale: spec.scale,
         };
         phase2c::validate_spawn_ref_spec(&domain).map_err(invalid_arg)?;
+        self.check_content_command_slot()?;
         self.check_bounded_handle_quota(
             owned_handles::HandleKind::WorldReference,
             256,
@@ -4463,6 +4627,141 @@ impl vehicles::Host for Data {
             crate::phase2d::Phase2dCommand::OpenVehicleTrunk { token },
         );
         Ok(())
+    }
+
+    fn set_model_transform(
+        &mut self,
+        vehicle_key: String,
+        transform: vehicles::ModelTransform,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let transform = crate::phase2d::ModelTransform {
+            scale: transform.model_scale,
+            forward: transform.model_forward.map(|f| match f {
+                vehicles::ModelForward::PosX => crate::phase2d::ModelForward::PosX,
+                vehicles::ModelForward::NegX => crate::phase2d::ModelForward::NegX,
+                vehicles::ModelForward::PosZ => crate::phase2d::ModelForward::PosZ,
+                vehicles::ModelForward::NegZ => crate::phase2d::ModelForward::NegZ,
+            }),
+        };
+        crate::phase2d::validate_model_transform(&transform).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetModelTransform {
+                    vehicle_key,
+                    transform,
+                },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_use_prompt(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        prompt: vehicles::UsePrompt,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let prompt = match prompt {
+            vehicles::UsePrompt::Default => crate::phase2d::VehicleUsePrompt::Default,
+            vehicles::UsePrompt::None => crate::phase2d::VehicleUsePrompt::None,
+            vehicles::UsePrompt::Label(text) => crate::phase2d::VehicleUsePrompt::Label(text),
+        };
+        crate::phase2d::validate_use_prompt(&prompt).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_pass_through(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        refs: Vec<u32>,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if refs.len() > 64 {
+            return Err(invalid_arg(
+                "a vehicle drives through at most 64 references".into(),
+            ));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "only the host says what a vehicle drives through",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPassThrough { token, refs },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        limit: f32,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if !(0.0..=1.0).contains(&limit) {
+            return Err(invalid_arg("power limit must be in 0..1".into()));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "send a power request to the host",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn get_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        self.scope
+            .state()
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicles unavailable".into()))?
+            .power_limit(&self.scope.owner, token)
+            .map_err(p2b_host_err)
+    }
+
+    fn get_vehicle_surfaces(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<(String, Vec<String>), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let state = match self.scope.state().phase2d() {
+            Some(host) => host
+                .get_vehicle_state(&owner, token)
+                .map_err(p2b_host_err)?,
+            None => crate::phase2d::VehicleState::default(),
+        };
+        Ok(state.surfaces())
     }
 
     fn get_vehicle_state(

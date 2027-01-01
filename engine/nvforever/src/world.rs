@@ -3591,6 +3591,7 @@ pub fn spawn_model(
     };
     let mut boards = nvf_assets::model::BakedBillboards::default();
     let mut skins_posed = 0;
+    let mut spawned = Vec::new();
     // Without the parts a weapon's holder shows (#10622).
     for (index, s) in model.shapes_at_rest() {
         // A skinned shape of a posed reference: baked in its pose, a mesh of its own (#8961).
@@ -3640,6 +3641,9 @@ pub fn spawn_model(
             }
             None => commands.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::from_matrix(m), RefVisual(r), ChildOf(parent))).id(),
         };
+        if posed.is_some() {
+            spawned.push((e, s));
+        }
         // In the same command as the spawn: no system sees the entity without its mark.
         if scenery {
             commands.entity(e).insert(nvf_play::DrawOnly);
@@ -3672,6 +3676,10 @@ pub fn spawn_model(
             commands.entity(e).insert(crate::light_shadows::LightFixture);
         }
         stats.shapes += 1;
+    }
+    // A clutter skeleton lies loose (loose_skeletons.rs, #9288).
+    if let Some((loose, &(e, _))) = posed.as_ref().and_then(|o| nvf_play::clutter_pose::loose_skeleton(&base.sig, p, &path, &model.nodes, o, rt, &spawned)).zip(spawned.first()) {
+        commands.entity(e).insert(loose);
     }
     if skins_posed > 0 {
         info!("clutter pose: 0x{r:08X} {path}: {skins_posed} skinned shape(s) drawn from the posed bones");

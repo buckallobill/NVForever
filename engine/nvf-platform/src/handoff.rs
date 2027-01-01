@@ -68,6 +68,10 @@
 //! quality_governor.rs, #8572), so the picture does not go back to the rows' full values
 //! after each load and step down again a little later.
 //!
+//! The console toggles in force go on in the new run (`--console-toggles`,
+//! `nvf_play::console_carry`), after a load and in the main menu, as they do in the original,
+//! where the program goes on.
+//!
 //! A timed run (`--run-seconds`) keeps its limit across the hand-over: the new run is given
 //! the seconds left ([`Budget`]), and a run whose time is up ends instead of handing over
 //! (log: `load: the run's time (--run-seconds) is up: the run ends ...`) [design, #6186].
@@ -633,6 +637,10 @@ fn ready_file() -> PathBuf {
     std::env::temp_dir().join(format!("nvforever-handoff-{}-{nanos}.ready", std::process::id()))
 }
 
+/// What goes on in the new run: adaptive quality's step, and the console toggles in force
+/// and those still waiting for a game.
+type GoesOn<'w> = (Option<Res<'w, crate::quality_governor::Governor>>, Option<Res<'w, nvf_play::console_carry::Switched>>, Option<Res<'w, nvf_play::console_carry::Carried>>);
+
 /// The old run's side (module notes, steps 1 and 3): loads asked for while playing
 /// (`LoadRequest`) and the pause menu's return to the main menu (`MainMenuRequest`).
 /// A save not yet on disk (its thumbnail, its writer thread) is waited for.
@@ -640,7 +648,7 @@ fn ready_file() -> PathBuf {
 pub fn leave<H: crate::seams::LeaveHold>(
     (mut asked, mut to_menu, mut refused): (MessageReader<LoadRequest>, MessageReader<nvf_play::pause::MainMenuRequest>, MessageReader<nvf_play::save::LoadRefused>),
     (writes, hold, run_time): (Res<SaveWrites>, Option<Res<H>>, Option<Res<RunTime>>),
-    governor: Option<Res<crate::quality_governor::Governor>>,
+    (governor, toggles, waiting): GoesOn,
     mut handoff: ResMut<Handoff>,
     (mut cover, mut uncover): (MessageWriter<CoverRequest>, MessageWriter<Uncover>),
     #[cfg(not(target_os = "android"))]
@@ -713,6 +721,7 @@ pub fn leave<H: crate::seams::LeaveHold>(
                 args.truncate(args.len() - 2);
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 args.extend(crate::quality_governor::carry_args(governor.as_deref()));
+                args.extend(toggles.as_deref().map(|t| t.args(waiting.as_deref())).unwrap_or_default());
                 match crate::android::restart(&args) {
                     Ok(()) => { *h = Leaving::HandedOver(None); }
                     Err(error) => { warn!("load: {error}; staying"); uncover.write(Uncover); }
@@ -727,6 +736,7 @@ pub fn leave<H: crate::seams::LeaveHold>(
                 args.extend(handoff.1.iter().map(|why| format!("--load-refused={why}")));
                 // Adaptive quality's step goes on in the new run (quality_governor.rs, #8572).
                 args.extend(crate::quality_governor::carry_args(governor.as_deref()));
+                args.extend(toggles.as_deref().map(|t| t.args(waiting.as_deref())).unwrap_or_default());
                 std::env::current_exe()
                     .map_err(|e| format!("cannot find this program to start it again: {e}"))
                     .and_then(|exe| {
