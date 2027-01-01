@@ -410,7 +410,9 @@ fn explosion_falloff_reaches_get_hit_base_weapon_damage() {
         query(a, &format!("ref struck\nlet struck := StringToRef \"{:08X}\"\nSetFunctionValue ({expr})", TARGET.0))
     };
 
-    // 1. Point-blank blast at target center (0, 80, 50) -> full 100.0 base damage.
+    // The share lost is the square of distance / radius, taken to where the target stands,
+    // (0, 80, 0) (combat-rules.md §11.1, #11176).
+    // 1. Point-blank blast at the target's center (0, 80, 50), 50 from its feet -> 98.4375.
     a.world_mut().resource_mut::<Combat>().boom.push(QueuedBlast {
         id: expl_id,
         at: [0.0, 80.0, 50.0],
@@ -430,10 +432,10 @@ fn explosion_falloff_reaches_get_hit_base_weapon_damage() {
     let XVal::Num(hd_close) = target_get(&mut a, "struck.GetHitHealthDamage") else {
         panic!("close health damage must be numeric");
     };
-    assert!((bd_close - 100.0).abs() < 1e-3, "point-blank blast GetHitBaseWeaponDamage must be 100.0, got {bd_close}");
+    assert!((bd_close - 98.4375).abs() < 1e-3, "point-blank blast GetHitBaseWeaponDamage must be 98.4375, got {bd_close}");
     assert!((hd_close - bd_close).abs() < 1e-3, "unarmored normal-difficulty health damage must match base ({hd_close} vs {bd_close})");
 
-    // 2. Distant blast at (0, 280, 50) (d ~ 200u within radius 400u) -> attenuated base damage (< 100.0).
+    // 2. Distant blast at (0, 280, 50): d² = 200² + 50² in a radius of 400 -> 73.4375.
     a.world_mut().resource_mut::<Combat>().boom.push(QueuedBlast {
         id: expl_id,
         at: [0.0, 280.0, 50.0],
@@ -453,6 +455,6 @@ fn explosion_falloff_reaches_get_hit_base_weapon_damage() {
     let XVal::Num(hd_far) = target_get(&mut a, "struck.GetHitHealthDamage") else {
         panic!("distant health damage must be numeric");
     };
-    assert!(bd_far > 0.0 && bd_far < 99.0, "distant blast GetHitBaseWeaponDamage must include distance falloff (< 100), got {bd_far}");
+    assert!((bd_far - 73.4375).abs() < 1e-3, "distant blast GetHitBaseWeaponDamage must include distance falloff (73.4375), got {bd_far}");
     assert!((hd_far - bd_far).abs() < 1e-3, "distant blast health damage must scale from attenuated base ({hd_far} vs {bd_far})");
 }

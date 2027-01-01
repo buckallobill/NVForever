@@ -4679,6 +4679,8 @@ struct PhysView<'a> {
     /// The characters of the actors another system walks (`PhysState::npcs`).
     npcs: Vec<Key>,
     actors: Vec<(ActorId, V3, f32)>,
+    /// Where each of `actors` stands ([`CombatWorld::stands_at`]).
+    standing: HashMap<ActorId, V3>,
     /// Published scaled BBX widths used by actor blocking [design, #2535].
     actor_block_radii: &'a HashMap<u32, f32>,
     /// The corpses whose ragdoll took over from their hit volume (`crate::hitvol`), with
@@ -4856,6 +4858,10 @@ impl CombatWorld for PhysView<'_> {
         self.actors.iter().chain(&self.corpses).filter(near).map(|&(id, c, _)| (id, c)).collect()
     }
 
+    fn stands_at(&self, actor: ActorId) -> Option<V3> {
+        self.standing.get(&actor).copied()
+    }
+
     fn aim_points(&self, actor: ActorId) -> Vec<V3> {
         let physics = self.physics.borrow();
         if self.actors.iter().any(|&(id, ..)| id == actor) {
@@ -4943,6 +4949,18 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let ghosts = ghosts(script, phys, sim);
     let mut actors: Vec<(ActorId, V3, f32)> =
         phys.world.actor_volumes().filter_map(|id| phys.world.actor_volume(id).map(|v| (id as ActorId, v.center(), v.radius))).collect();
+    // Where they stand is the reference's position; a co-op player's stand-in is met where its
+    // hit volume is, ahead of its drawn body (`crate::hitvol::CoopHitPoses`) [design].
+    let game = script.and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
+    let mut standing: HashMap<ActorId, V3> = actors
+        .iter()
+        .filter_map(|&(a, ..)| {
+            let id = FormId(a as u32);
+            let led = game.is_some_and(|g| g.is_coop_player(id));
+            let at = sim.filter(|_| !led).and_then(|s| s.world.peek(id)).map(|r| r.pos);
+            at.or_else(|| phys.world.actor_volume(id.0).map(|v| v.feet)).map(|p| (a, p))
+        })
+        .collect();
     // The player has no hit volume (its capsule is its body), so it was never among the
     // actors a blast reaches: mines, grenades and an NPC's incinerator did it no harm
     // (the owner's playtest list 7 items 19 and 29). Its capsule's middle stands in for
@@ -4950,6 +4968,7 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     if let Some(ch) = phys.player.as_ref() {
         let h = ch.params.height.max(0.0);
         actors.push((PLAYER, [ch.feet[0], ch.feet[1], ch.feet[2] + h / 2.0], ch.params.radius));
+        standing.insert(PLAYER, ch.feet);
     }
     // A corpse's hit volume is dropped once its ragdoll is built (`crate::hitvol`): blasts
     // reach it by its ragdoll's bodies instead, or a mine or grenade beside a settled corpse
@@ -4965,7 +4984,7 @@ fn view<'p>(phys: &'p mut PhysState, script: Option<&ScriptState>, sim: Option<&
     let player = phys.player.as_ref().map(|c| c.key());
     let npcs = phys.npcs.values().map(|b| b.ch.key()).collect();
     let held = phys.world.held_key();
-    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
+    PhysView { physics: std::cell::RefCell::new(&mut phys.world), player, npcs, actors, standing, actor_block_radii: &phys.actor_block_radii, corpses, ghosts, protected: Vec::new(), passes: layers::shot_ignores(), only: std::cell::Cell::new(None), held }
 }
 
 fn coop_blocks_hit(script: Option<&ScriptState>, by: Option<FormId>, target: FormId) -> bool {

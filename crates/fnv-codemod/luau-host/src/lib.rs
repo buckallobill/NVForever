@@ -130,6 +130,8 @@ mod bindings {
             "nvforever:api/screen-v04@0.4.0": nvforever_codemod::v04::screen_v04,
             "nvforever:api/light-input@0.4.0": nvforever_codemod::v04::light_input,
             "nvforever:api/crosshair@0.4.0": nvforever_codemod::v04::crosshair,
+            "nvforever:api/water@0.4.0": nvforever_codemod::v04::water,
+            "nvforever:api/coop-players@0.4.0": nvforever_codemod::v04::coop_players,
             "nvforever:api/events-v04@0.4.0": nvforever_codemod::v04::events_v04,
         },
     });

@@ -949,6 +949,13 @@ impl Plugin for CoopPlugin {
                     .chain()
                     .after(nvf_play::PlaySet::Physics),
             )
+            .add_systems(
+                Update,
+                codemod_sync::publish_friendly_fire
+                    .after(take_events)
+                    .before(nvf_play::PlaySet::Scripts)
+                    .before(codemod_sync::pump),
+            )
             .add_systems(Update, hold_joining_world.before(nvf_play::PlaySet::Scripts).run_if(coop_runs))
             .add_systems(Update, sync_coop_game.after(lobby).before(send).before(nvf_play::PlaySet::Activation).run_if(coop_runs))
             .add_systems(Update, test_service::test_pickup.run_if(test_service::pickup_wanted))
@@ -1698,6 +1705,7 @@ impl Coop {
     /// [`loopback::Udp`] with its secret, any other code through [`connect::guest_link`],
     /// with the password typed.
     fn start_joining(&mut self, at: &str) {
+        self.codemod.guest_friendly_fire = None;
         if let Some((addr, secret)) = crate::split::parse_join(at) {
             // One token for every run of player 2's game in this lobby (`split::p2_token`).
             let token = crate::split::p2_token(secret);
@@ -1741,6 +1749,7 @@ impl Coop {
     /// host is not asked about this game again. `code` is the lobby's, joined by when the
     /// host does not answer there ([`GoBack`]).
     fn start_going_back(&mut self, code: &str, r: &nvf_coop::stack::Resume) {
+        self.codemod.guest_friendly_fire = None;
         self.carried = Some((code.to_string(), *r));
         match connect::guest_link_again(r, &self.name) {
             Ok((link, control)) => {
@@ -3484,6 +3493,9 @@ fn take_events(
         coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
     }
     for e in events {
+        if !is_host {
+            coop.codemod.observe_guest_rule(&e);
+        }
         if let Some(id) = guest_started_over(&e, is_host) {
             forget_slots(id, tables.as_deref_mut(), &mut coop.actions_in);
         }

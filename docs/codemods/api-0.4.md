@@ -78,6 +78,8 @@ checks.
 | `ui.overlay` *(0.2+)* | `screen-v04` | The screen's size in logical pixels |
 | `input.bind` *(0.2+)* | `light-input` | Claim the personal light toggle during a gameplay tick |
 | `ui.overlay` *(0.2+)* | `crosshair` | Read crosshair visibility and the HUD colour |
+| `game.read` *(0.1+)* | `water` | Read the swimming surface height at a point |
+| `net.sync` *(0.3+)* | `coop-players` | Read the host's friendly fire policy |
 | `events` *(0.1+)* | `events-v04` | Subscribe to `0.4` events (`on-event-v04`) |
 
 ### Character motion tier capabilities (`api = "0.4"`, Wasm-only)
@@ -185,6 +187,8 @@ permissions = ["events", "audio.radio"]
 | `screen-v04` | `nvf.screen_v04` | `v04::screen_v04` |
 | `light-input` | `input.take_light_toggle` | `v04::light_input` |
 | `crosshair` | `hud_overlay.crosshair`, `hud_overlay.color` | `v04::crosshair` |
+| `water` | `spatial.water_height` | `v04::water` |
+| `coop-players` | `coop_net.friendly_fire` | `v04::coop_players` |
 | `events-v04` | `nvf.events_v04` | `v04::events_v04` |
 
 API `0.4` adds the `on_event_v04(event)` Luau callback (`CodeModV04::on_event_v04`
@@ -452,6 +456,9 @@ with no mod at all. A mod can do two things around it.
   has no script.
 - Luau: `nvf.world_read_v04.refs_near(ref, 150, { "LIGH", "MSTT" }, 16)`,
   `nvf.world_read_v04.script_forms(base)`.
+- To search by base ID around a point, use `world.find_refs` (0.2+, `game.read`).
+  It skips runtime-created references. `refs_near` searches around a reference
+  and includes created references. Its centre can be a live spawn's `ref_id`.
 
 ### 17. Your mod's words in the player's language (`lang-v04`, no permission)
 - Put one file per language in the package: `assets/lang/<id>.toml`, with the ids of
@@ -541,3 +548,16 @@ An uncaught event error logs a warning and discards that callback's light
 claim, gunfire and crosshair holds, and view request. The callback can still
 consume other controls, set or release control blocks, and mark actions as
 consumed or unconsumed. Later events still run.
+
+### Swimming water and friendly fire
+
+With `game.read`, `local z, err = spatial.water_height(point)` reads the swimming
+surface at a finite point. Nil without an error means no water. Zero is a valid
+height. Compare with ground height because a dry bank may share a water cell.
+A callback without access to physics returns `not-loaded`. Retry on a gameplay tick.
+
+With `net.sync`, `local allowed, err = coop_net.friendly_fire()` reads the host's
+policy. It returns true outside co-op. While a guest waits for the host's rules
+on a new or restarted stream, it returns `nil, err` with code `not-loaded`.
+Audio callbacks get `wrong-stage`. Apply a scripted hit to a teammate only
+when `allowed == true`.

@@ -28,7 +28,7 @@ use fnv_codemod::modifiers::{BlendMode, OwnerScope};
 use fnv_codemod::owned_handles::{HandleKind, HandleToken};
 use fnv_codemod::phase2b::{
     AxisKind, CameraLayerPatch, ControlState, EventKindV02, EventV02, FalloffMode, GroundInfo as HostGroundInfo,
-    LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost, RayFilter,
+    LedgeHit as HostLedgeHit, PadSnapshot, Phase2bAction, Phase2bCommand, Phase2bHost, PlacedRefHit, RayFilter,
     RayHit as HostRayHit, RaySegment, SweepHit as HostSweepHit, SwingMode, MAX_RAYCAST_BATCH,
 };
 use fnv_codemod::ScopeEvent;
@@ -794,7 +794,9 @@ impl RawStickState {
 }
 
 // Pure engine-side Phase 2B state lives in `nvf_play::codemod_hooks::p2b_state` (#9334).
-use nvf_play::codemod_hooks::p2b_state::{camera_needs_restore, query_loaded_spatial_on_world, SpatialQuery, SpatialRefHit};
+use nvf_play::codemod_hooks::p2b_state::{
+    camera_needs_restore, query_loaded_spatial_on_world, SpatialQuery, SpatialRefHit, MAX_FIND_REFS_CANDIDATES,
+};
 pub use nvf_play::codemod_hooks::p2b_state::{
     actors_in_radius, apply_camera_cosmetics, clear_consumed_controls,
     collect_loaded_candidates, collect_spatial_candidates, drain_reload_hooks,
@@ -1289,6 +1291,15 @@ pub trait LivePhase2bQueries {
         max_reach: f32,
     ) -> Option<HostLedgeHit>;
     fn ground_info(&self, r: u32) -> Option<HostGroundInfo>;
+    fn find_refs(
+        &self,
+        _bases: &[u32],
+        _pos: [f32; 3],
+        _radius: f32,
+        _max: u32,
+    ) -> Option<Vec<PlacedRefHit>> {
+        None
+    }
     fn actors_in_radius(&self, pos: [f32; 3], radius: f32, max_count: u32) -> Vec<u32>;
     fn refs_in_radius(
         &self,
@@ -1298,6 +1309,9 @@ pub trait LivePhase2bQueries {
         max_count: u32,
     ) -> Vec<u32>;
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32>;
+    fn water_surface_at(&self, _point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Err("water query unavailable")
+    }
     fn get_biome(&self, pos: [f32; 3]) -> Option<String>;
     fn raycast(&self, from: [f32; 3], to: [f32; 3]) -> Option<HostRayHit>;
     fn raycast_batch(&self, rays: &[RaySegment], filter: RayFilter) -> Vec<Option<HostRayHit>> {
@@ -1345,6 +1359,24 @@ fn with_lent_queries<R>(f: impl FnOnce(&dyn LivePhase2bQueries) -> R) -> Option<
             f(unsafe { &*ptr })
         })
     })
+}
+
+fn placed_refs(
+    candidates: &[SpatialCandidate],
+    bases: &[u32],
+    pos: [f32; 3],
+    radius: f32,
+    max: u32,
+) -> Vec<PlacedRefHit> {
+    let matches = candidates.iter().take(MAX_FIND_REFS_CANDIDATES).copied().filter(|c| {
+        c.placed
+            && c.base_id
+                .is_some_and(|id| bases.binary_search(&id.0).is_ok())
+    });
+    filter_and_sort_spatial(matches, pos, radius, false, None, max as usize)
+        .into_iter()
+        .filter_map(|h| Some((h.form_id.0, h.base_id?.0, h.pos)))
+        .collect()
 }
 
 /// Live query implementation backed by a `Mutex<&mut PhysState>` and either pre-collected
@@ -1413,7 +1445,14 @@ impl<'a, 'b> ScriptTickPhase2bQueries<'a, 'b> {
                     world,
                     &phys,
                     None,
-                    SpatialQuery { origin, radius, actors_only, form_types, max_count },
+                    SpatialQuery {
+                        origin,
+                        radius,
+                        actors_only,
+                        form_types,
+                        placed_bases: None,
+                        max_count,
+                    },
                 )
             })
             .unwrap_or_default()
@@ -1536,6 +1575,10 @@ impl LivePhase2bQueries for AudioDecidePhase2bQueries<'_> {
         sample_terrain_height(&self.phys.borrow(), x, y)
     }
 
+    fn water_surface_at(&self, point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Ok(self.phys.borrow().world.water_surface_for(point))
+    }
+
     fn get_biome(&self, _pos: [f32; 3]) -> Option<String> {
         None
     }
@@ -1630,6 +1673,36 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_, '_> {
             .collect()
     }
 
+    fn find_refs(
+        &self,
+        bases: &[u32],
+        origin: [f32; 3],
+        radius: f32,
+        max: u32,
+    ) -> Option<Vec<PlacedRefHit>> {
+        if let Some(candidates) = self.candidates {
+            return Some(placed_refs(candidates, bases, origin, radius, max));
+        }
+        fnv_codemod::with_active_codemod_world(|world| {
+            query_loaded_spatial_on_world(
+                world,
+                &self.lock_phys(),
+                None,
+                SpatialQuery {
+                    origin,
+                    radius,
+                    actors_only: false,
+                    form_types: None,
+                    placed_bases: Some(bases),
+                    max_count: max as usize,
+                },
+            )
+            .into_iter()
+            .filter_map(|hit| Some((hit.form_id.0, hit.base_id?.0, hit.pos)))
+            .collect()
+        })
+    }
+
     fn refs_in_radius(
         &self,
         pos: [f32; 3],
@@ -1646,6 +1719,10 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_, '_> {
 
     fn sample_terrain_height(&self, x: f32, y: f32) -> Option<f32> {
         sample_terrain_height(&self.lock_phys(), x, y)
+    }
+
+    fn water_surface_at(&self, point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        Ok(self.lock_phys().world.water_surface_for(point))
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -1912,6 +1989,18 @@ impl Phase2bHost for Phase2bBridge {
         Ok(with_lent_queries(|q| q.actors_in_radius(pos, radius, max_count)).unwrap_or_default())
     }
 
+    fn find_refs(
+        &self,
+        bases: &[u32],
+        pos: [f32; 3],
+        radius: f32,
+        max: u32,
+    ) -> Result<Vec<PlacedRefHit>, &'static str> {
+        with_lent_queries(|q| q.find_refs(bases, pos, radius, max))
+            .flatten()
+            .ok_or("no loaded reference query in this callback")
+    }
+
     fn refs_in_radius(
         &self,
         pos: [f32; 3],
@@ -1936,6 +2025,11 @@ impl Phase2bHost for Phase2bBridge {
             Some(f) => f(x, y, base_z),
             None => base_z,
         })
+    }
+
+    fn water_surface_at(&self, point: [f32; 3]) -> Result<Option<f32>, &'static str> {
+        with_lent_queries(|q| q.water_surface_at(point))
+            .unwrap_or(Err("no water query in this callback"))
     }
 
     fn get_biome(&self, pos: [f32; 3]) -> Option<String> {
@@ -3064,14 +3158,101 @@ mod tests {
     }
 
     #[test]
+    fn placed_ref_query_filters_before_limiting_and_skips_dynamic_refs() {
+        let row = SpatialCandidate {
+            placed: true,
+            form_id: FormId(10),
+            base_id: Some(FormId(7)),
+            form_type: None,
+            pos: [3., 4., 0.],
+            is_actor: false,
+            enabled: true,
+        };
+        let rows = [
+            SpatialCandidate {
+                form_id: FormId(1),
+                base_id: Some(FormId(8)),
+                pos: [0.; 3],
+                ..row
+            },
+            SpatialCandidate {
+                form_id: FormId(2),
+                placed: false,
+                pos: [0.; 3],
+                ..row
+            },
+            SpatialCandidate {
+                form_id: FormId(3),
+                enabled: false,
+                pos: [0.; 3],
+                ..row
+            },
+            row,
+        ];
+        assert_eq!(
+            placed_refs(&rows, &[7], [0.; 3], 5., 1),
+            vec![(10, 7, row.pos)]
+        );
+        assert!(placed_refs(&rows, &[7], [0.; 3], 4., 1).is_empty());
+    }
+
+    #[test]
     fn spatial_batch_query_dedupes_filters_and_sorts_deterministically_by_distance_then_form_id() {
         let candidates = vec![
-            SpatialCandidate { form_id: FormId(30), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true },
-            SpatialCandidate { form_id: FormId(10), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [100.0, 0.0, 0.0], is_actor: true, enabled: true }, // dup
-            SpatialCandidate { form_id: FormId(20), base_id: Some(FormId(2)), form_type: Some(*b"STAT"), pos: [50.0, 0.0, 0.0], is_actor: false, enabled: true },
-            SpatialCandidate { form_id: FormId(40), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [10.0, 0.0, 0.0], is_actor: true, enabled: false }, // disabled
-            SpatialCandidate { form_id: FormId(50), base_id: Some(FormId(1)), form_type: Some(*b"NPC_"), pos: [500.0, 0.0, 0.0], is_actor: true, enabled: true }, // out of radius
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(30),
+                base_id: Some(FormId(1)),
+                form_type: Some(*b"NPC_"),
+                pos: [100.0, 0.0, 0.0],
+                is_actor: true,
+                enabled: true,
+            },
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(10),
+                base_id: Some(FormId(1)),
+                form_type: Some(*b"NPC_"),
+                pos: [100.0, 0.0, 0.0],
+                is_actor: true,
+                enabled: true,
+            },
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(10),
+                base_id: Some(FormId(1)),
+                form_type: Some(*b"NPC_"),
+                pos: [100.0, 0.0, 0.0],
+                is_actor: true,
+                enabled: true,
+            }, // dup
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(20),
+                base_id: Some(FormId(2)),
+                form_type: Some(*b"STAT"),
+                pos: [50.0, 0.0, 0.0],
+                is_actor: false,
+                enabled: true,
+            },
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(40),
+                base_id: Some(FormId(1)),
+                form_type: Some(*b"NPC_"),
+                pos: [10.0, 0.0, 0.0],
+                is_actor: true,
+                enabled: false,
+            }, // disabled
+            SpatialCandidate {
+                placed: true,
+                form_id: FormId(50),
+                base_id: Some(FormId(1)),
+                form_type: Some(*b"NPC_"),
+                pos: [500.0, 0.0, 0.0],
+                is_actor: true,
+                enabled: true,
+            }, // out of radius
         ];
 
         // Actors only: FormId(10) before FormId(30) on tied distance 100.
@@ -4204,6 +4385,41 @@ end
     }
 
     #[test]
+    fn missing_spatial_context_is_distinct_from_dry_or_empty() {
+        let bridge = Phase2bBridge::default();
+        let pos = [0.0; 3];
+        assert!(bridge.find_refs(&[7], pos, 10.0, 1).is_err());
+        assert!(bridge.water_surface_at(pos).is_err());
+        let mut phys = PhysState::default();
+        {
+            let cell = std::cell::RefCell::new(&mut phys);
+            let audio = AudioDecidePhase2bQueries::new(&cell);
+            with_live_phase2b_queries(&audio, || {
+                assert!(bridge.find_refs(&[7], pos, 10.0, 1).is_err());
+                assert_eq!(bridge.water_surface_at(pos), Ok(None));
+            });
+        }
+        let phys = std::sync::Mutex::new(&mut phys);
+        let queries = ScriptTickPhase2bQueries::new(&phys, &[], 0, None);
+        with_live_phase2b_queries(&queries, || {
+            assert_eq!(bridge.find_refs(&[7], pos, 10.0, 1), Ok(Vec::new()));
+            assert_eq!(bridge.water_surface_at(pos), Ok(None));
+        });
+    }
+
+    #[test]
+    fn the_water_surface_is_the_one_characters_swim_at() {
+        let mut phys = PhysState::default();
+        phys.world
+            .set_water(fnv_phys::WaterArea::Exterior(0, 0), Some(64.0));
+        let phys = std::sync::Mutex::new(&mut phys);
+        let queries = ScriptTickPhase2bQueries::new(&phys, &[], 0, None);
+        assert_eq!(queries.water_surface_at([512.0, 512.0, -300.0]), Ok(Some(64.0)));
+        assert_eq!(queries.water_surface_at([512.0, 512.0, 900.0]), Ok(Some(64.0)));
+        assert_eq!(queries.water_surface_at([-512.0, 512.0, 0.0]), Ok(None));
+    }
+
+    #[test]
     fn ray_filter_sight_matches_single_raycast_and_skips_actor_zone() {
         let expected_filter = fnv_phys::world::Filter {
             exclude_layers: fnv_phys::layers::object_ignores()
@@ -4419,9 +4635,12 @@ end
     #[test]
     fn lazy_spatial_query_without_a_lent_world_is_empty() {
         let mut phys = PhysState::default();
-        // Lazy ScriptTickPhase2bQueries returns empty cleanly when no code-mod world is lent.
+        // A placement search distinguishes a missing world from a successful empty query.
         let phys_cell = std::sync::Mutex::new(&mut phys);
         let lazy = ScriptTickPhase2bQueries::new_lazy(&phys_cell, 0, None);
+        with_live_phase2b_queries(&lazy, || {
+            assert!(Phase2bBridge::default().find_refs(&[0x10], [0.0; 3], 200.0, 10).is_err());
+        });
         assert!(lazy.actors_in_radius([0.0; 3], 200.0, 10).is_empty());
         assert!(lazy.refs_in_radius([0.0; 3], 200.0, &[], 10).is_empty());
         assert_eq!(lazy.estimate_radial_count([0.0; 3], 200.0, true), 0);

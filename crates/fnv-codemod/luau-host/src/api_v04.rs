@@ -194,6 +194,7 @@ pub fn install(lua: &Lua) -> Result<()> {
     let globals = lua.globals();
     let nvf: Table = globals.get("nvf")?;
 
+    crate::api_v031::install_spatial_v04(lua)?;
     let input: Table = globals.get("input")?;
     input.set(
         "take_light_toggle",

@@ -392,6 +392,20 @@ fn switching_cancels_a_holdable_activate_tap_before_it_can_take_the_item() {
 }
 
 
+/// A door standing open in its place with its lock on (an older save's, #11173) says Close,
+/// as E does (`World::activate`); shut, it says Locked.
+#[test]
+fn a_door_standing_open_says_close_whatever_its_lock() {
+    let mut sim = sim();
+    let door = FormId(DOOR_DEST);
+    sim.world.lock(door, Some(75)).unwrap();
+    assert_eq!(describe(&sim, index(), DOOR_DEST).unwrap().1, Action::Locked { level: 75 });
+    sim.world.get(door).unwrap().open = true;
+    assert_eq!(describe(&sim, index(), DOOR_DEST).unwrap().1, Action::Close);
+    sim.world.activate(FormId::PLAYER_REF, door).unwrap();
+    assert_eq!(describe(&sim, index(), DOOR_DEST).unwrap().1, Action::Open);
+}
+
 /// [design, #2538] Both HUD states use the same partner lock as activation.
 #[test]
 fn load_door_lock_prompt_uses_partner_level_and_key() {

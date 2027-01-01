@@ -648,5 +648,7 @@ implements all `0.1`–`0.3.1` modules (including `coop_net`) plus all non-motio
 
 - `light-input` (`input.bind`) exposes `input.take_light_toggle`.
 - `crosshair` (`ui.overlay`) exposes `hud_overlay.crosshair`, `hud_overlay.color`.
+- `water` (`game.read`) exposes `spatial.water_height`.
+- `coop-players` (`net.sync`) exposes `coop_net.friendly_fire`.
 
 Motion-tier interfaces remain Wasm-only.

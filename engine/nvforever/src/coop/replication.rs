@@ -5070,6 +5070,78 @@ mod tests {
             .unwrap();
     }
 
+    #[test]
+    fn guest_waits_for_friendly_fire_on_each_stream() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_codemods::codemod_p3a::Phase3aBridge;
+        use nvf_codemods::codemods::host_api::phase3a::{FriendlyFirePolicy, Phase3aHost};
+
+        let mut world = guest_of_an_older_run(&[]);
+        let bridge = Phase3aBridge::new();
+        world.insert_resource(bridge.clone());
+        let policy = |world: &mut bevy::prelude::World| {
+            world.run_system_once(super::super::codemod_sync::publish_friendly_fire).unwrap();
+            bridge.friendly_fire_policy()
+        };
+        world.resource_mut::<Coop>().friendly_fire = true;
+        assert_eq!(policy(&mut world), FriendlyFirePolicy::WaitingForHost);
+        for (friendly_fire, reset) in [(false, Event::RelReset { id: 0 }), (true, Event::HostRestarting)] {
+            let items = repl::pack_effects(&[Effect::Rules { friendly_fire }], ITEM);
+            for item in &items {
+                let event = Event::Reliable { id: 0, item: item.clone() };
+                world.resource_mut::<Coop>().codemod.observe_guest_rule(&event);
+            }
+            assert_eq!(policy(&mut world), FriendlyFirePolicy::Known(friendly_fire));
+            world.resource_mut::<Coop>().codemod.observe_guest_rule(&reset);
+            // The old packet can still reach native replication after the restart notice.
+            hear(&mut world, false, items);
+            assert_eq!(world.resource::<Coop>().friendly_fire, friendly_fire);
+            assert_eq!(policy(&mut world), FriendlyFirePolicy::WaitingForHost);
+        }
+        world.resource_mut::<Coop>().stop_joining();
+        assert_eq!(policy(&mut world), FriendlyFirePolicy::Known(true));
+        let session = net::Session::host_on(
+            Box::new(super::super::tests::NoTransport),
+            Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()),
+        );
+        world.resource_mut::<Coop>().link = Some(Link::new(session).unwrap());
+        let mut lobby = nvf_play::lobby_settings::LobbySettings::default();
+        assert!(lobby.set_own("friendly-fire", "0"));
+        world.insert_resource(lobby);
+        assert_eq!(policy(&mut world), FriendlyFirePolicy::Known(false));
+    }
+
+    /// The host tells the rule once per stream. A mod turned on long after it, with other
+    /// items heard in between, still reads it; a new stream clears it.
+    #[test]
+    fn a_mod_turned_on_later_reads_the_friendly_fire_rule_of_the_stream() {
+        use bevy::ecs::system::RunSystemOnce;
+        use nvf_codemods::codemod_p3a::Phase3aBridge;
+        use nvf_codemods::codemods::host_api::phase3a::{FriendlyFirePolicy, Phase3aHost};
+
+        let mut world = guest_of_an_older_run(&[]);
+        for friendly_fire in [false, true] {
+            // No mod reads the rule yet.
+            world.remove_resource::<Phase3aBridge>();
+            let mut items = repl::pack_effects(&[Effect::Rules { friendly_fire }], ITEM);
+            items.extend(repl::pack_effects(&[Effect::Music { music: 0 }], ITEM));
+            items.extend(says(TWICE, &[THERE]));
+            for item in items {
+                world.resource_mut::<Coop>().codemod.observe_guest_rule(&Event::Reliable { id: 0, item });
+            }
+            world.run_system_once(super::super::codemod_sync::publish_friendly_fire).unwrap();
+
+            let bridge = Phase3aBridge::new();
+            world.insert_resource(bridge.clone());
+            world.run_system_once(super::super::codemod_sync::publish_friendly_fire).unwrap();
+            assert_eq!(bridge.friendly_fire_policy(), FriendlyFirePolicy::Known(friendly_fire));
+
+            world.resource_mut::<Coop>().codemod.observe_guest_rule(&Event::RelReset { id: 0 });
+            world.run_system_once(super::super::codemod_sync::publish_friendly_fire).unwrap();
+            assert_eq!(bridge.friendly_fire_policy(), FriendlyFirePolicy::WaitingForHost);
+        }
+    }
+
     fn says(reference: FormId, values: &[Value]) -> Vec<Vec<u8>> {
         let changes: Vec<Change> = values.iter().map(|v| Change { reference: reference.0, value: v.clone() }).collect();
         repl::pack_changes(&changes, ITEM)

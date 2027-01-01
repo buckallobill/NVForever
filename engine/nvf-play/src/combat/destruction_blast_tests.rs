@@ -288,12 +288,13 @@ fn stage_explosion_does_not_self_nuke_emitting_car_but_damages_neighbor_and_burn
     assert_eq!(stage_of(&mut a, CAR_A), (3, false, Some(10.0)));
 
     // One frame detonates MediumExplosion: CAR_A must NOT self-damage into stage 4 (damage_stage = 5),
-    // while adjacent CAR_B (150u away, inside 220u radius) takes attenuated blast damage (~22.3 -> damage_stage 1).
+    // while adjacent CAR_B (150u away, inside 220u radius) takes attenuated blast damage:
+    // 75 × (1 − (distance / 220)²) is past the 11% of 325 (35.75) of damage_stage 2 (combat-rules.md §11.1).
     let blasts = step(&mut a, 0.05);
     assert_eq!(blasts.iter().map(|b| b.explosion).collect::<Vec<_>>(), vec![EXPL_MED]);
     assert_eq!(stage_of(&mut a, CAR_A), (3, false, Some(10.0)), "CAR_A must not self-damage into stage 4 from its own stage-2 explosion");
     let (stage_b, destroyed_b, _) = stage_of(&mut a, CAR_B);
-    assert_eq!((stage_b, destroyed_b), (1, false), "adjacent CAR_B must still take damage from CAR_A's stage-2 explosion");
+    assert_eq!((stage_b, destroyed_b), (2, false), "adjacent CAR_B must still take damage from CAR_A's stage-2 explosion");
 
     // Burning at 10 dps: after 3s (90 dmg total) CAR_A reaches stage 3 (75% = 81.25 dmg, damage_stage = 4), still not destroyed.
     let mid_blasts = step(&mut a, 3.0);

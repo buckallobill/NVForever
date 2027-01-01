@@ -653,6 +653,12 @@ pub fn lock(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     // "Lock 0 (default) will lock it but NOT change the lock level"].
     let level = a.num(0).ok().filter(|&l| l != 0.0).map(|l| l.clamp(0.0, 255.0) as u8);
     g.world.lock(r, level).map_err(|e| e.to_string())?;
+    // A door standing open in place shuts, so that none is open and locked [observed,
+    // #11173, job p397: doors.md §3.1].
+    let door = crate::functions::base_of(g, r).is_some_and(|b| g.data.sig(b).as_ref() == Some(b"DOOR"));
+    if door && g.world.placed.get(r).is_none_or(|p| p.teleport.is_none()) && g.world.peek(r).is_some_and(|s| s.open) {
+        g.set_ref_open(r, false)?;
+    }
     none()
 }
 

@@ -163,7 +163,8 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
     }
     // [design, #2538] Use the same applicable lock as activation, including a load
     // door's partner (`World::lock_of`, docs/spec-notes/cells-refs.md section 6).
-    let lock = sim.world.lock_of(id).filter(|l| l.locked).map(|l| (l.level, l.key));
+    // None on a door standing open in its place: E closes it (`World::activate`, doors.md §3.1).
+    let lock = sim.world.lock_of(id).filter(|l| l.locked && !sim.world.stands_open(id)).map(|l| (l.level, l.key));
     let carried = |k: FormId| {
         sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).is_some_and(|inv| inv.count(k) > 0)
     };

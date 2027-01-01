@@ -14,7 +14,7 @@
 
 use crate::functions;
 use crate::game::Game;
-use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, TargetKind};
+use crate::package::{flags, Clock, Day, LocationKind, PackageCheck, PackageDef, PackageType, TargetKind};
 use crate::trace::EventKind;
 use fnv_sim::FormId;
 use std::collections::BTreeSet;
@@ -147,6 +147,12 @@ pub const PACKAGE_INTERVAL: f64 = 20.0;
 /// (`fnv_ai::process`), seconds [observed: a changed condition showed after 20 to 125 s, job
 /// p152b_fixed_condition_away_10408; design: that it is the Low level's 120 s].
 pub const UNLOADED_PACKAGE_INTERVAL: f64 = 120.0;
+
+/// How often one in the loaded area does that stands at the end of a Travel package with Must
+/// Reach Location, seconds ([`Game::looks_for_a_package`]) [observed, #11069, jobs p380 to p384:
+/// it had its new package within 0.05 s of the script's change of state, over waits of 14 to
+/// 27 s; design: a few looks a second rather than one a frame, for their cost].
+pub const FINISHED_REACH_INTERVAL: f64 = 0.2;
 
 impl<'a> Game<'a> {
     /// The AI package list of an actor reference: its base form's `PKID` list, or its
@@ -539,7 +545,7 @@ impl<'a> Game<'a> {
     fn begin_package(&mut self, actor: FormId, package: FormId) {
         self.run_package_event(actor, package, 0);
         let scripted = self.data.packages.get(&package).is_some_and(|p| p[0].is_some());
-        let rolls = self.package_def(&package).is_some_and(|d| d.conditions.iter().any(|c| c.function == GET_RANDOM_PERCENT));
+        let rolls = self.package_rolls(&package);
         let current = |g: &Game| g.extra.get(&actor).and_then(|e| e.current_package) == Some(package);
         let past = scripted && !rolls && current(self) && self.package_has_done_state(package) && !self.package_conditions_pass(actor, package);
         if let Some(e) = self.extra.get_mut(&actor).filter(|e| e.current_package == Some(package)) {
@@ -633,6 +639,7 @@ impl<'a> Game<'a> {
         if !self.at_package_location(actor, package) {
             return 0;
         }
+        self.extra.entry(actor).or_default().location_doors_at = Some(self.time);
         self.package_doors(actor, package, flags::LOCK_DOORS_AT_LOCATION, flags::UNLOCK_DOORS_AT_LOCATION)
     }
 
@@ -953,7 +960,13 @@ impl<'a> Game<'a> {
         let Some(e) = self.extra.get_mut(&actor) else { return };
         e.package_goal_met = true;
         e.package_goal_met_at = Some(now);
+        let due = e.package_due;
         if self.runs_packages() {
+            // One that looks for a package from here on does not wait for the turn it had.
+            let look = now + FINISHED_REACH_INTERVAL;
+            if due.is_some_and(|d| d > look) && self.loaded_cells_hold(actor) && self.looks_for_a_package(actor) {
+                self.set_package_due(actor, look);
+            }
             // The goal met is the place reached: the "at location" doors now, before the
             // end script.
             self.package_location_doors(actor, p);
@@ -1535,6 +1548,7 @@ impl<'a> Game<'a> {
         // A run without loaded cells has no picture to hold up, and every actor of the
         // world in the queue.
         let most = if self.loaded_cells.is_empty() { usize::MAX } else { MOST_CHOICES };
+        let interval = self.cfg.package_interval.unwrap_or(PACKAGE_INTERVAL);
         let (mut taken, mut started) = (0, None);
         while taken < most {
             let Some(&(bits, a)) = self.package_queue.first() else { break };
@@ -1550,9 +1564,14 @@ impl<'a> Game<'a> {
             }
             started.get_or_insert_with(std::time::Instant::now);
             taken += 1;
+            let extra_look = self.looks_for_a_package(a);
             self.update_package(a);
-            // Doors kept locked or unlocked while the actor is at the package's location.
-            if let Some(p) = self.extra.get(&a).and_then(|e| e.current_package) {
+            // Doors kept locked or unlocked while the actor is at the package's location. A
+            // new package's were done as it began; the extra looks at the end of a Must Reach
+            // travel leave them to the turn they would have without those, or a lock the
+            // player picked would be back at once [design, #11069].
+            let doors_due = !extra_look || self.extra.get(&a).and_then(|e| e.location_doors_at).is_none_or(|at| now >= at + interval);
+            if let Some(p) = self.extra.get(&a).and_then(|e| e.current_package).filter(|_| doors_due) {
                 self.package_location_doors(a, p);
             }
             self.package_chosen(a);
@@ -1571,8 +1590,43 @@ impl<'a> Game<'a> {
 
     /// How long after a choice of `a`'s the next one comes.
     fn package_pace(&self, a: FormId, interval: f64) -> f64 {
-        let loaded = self.loaded_cells.is_empty() || self.cell_of(a).is_some_and(|c| self.loaded_cells.contains(&c));
-        if loaded { interval } else { UNLOADED_PACKAGE_INTERVAL + 2.0 * NEWCOMER_SCAN }
+        if !self.loaded_cells_hold(a) {
+            UNLOADED_PACKAGE_INTERVAL + 2.0 * NEWCOMER_SCAN
+        } else if self.looks_for_a_package(a) {
+            interval.min(FINISHED_REACH_INTERVAL)
+        } else {
+            interval
+        }
+    }
+
+    /// Whether `a` is in the loaded area; with no cells loaded (a headless run) everybody is.
+    fn loaded_cells_hold(&self, a: FormId) -> bool {
+        self.loaded_cells.is_empty() || self.cell_of(a).is_some_and(|c| self.loaded_cells.contains(&c))
+    }
+
+    /// Whether `actor` has finished a Travel package with Must Reach Location and so looks for
+    /// another all the time, not at its turn of [`PACKAGE_INTERVAL`] [observed, #11069: two
+    /// guards at the end of PACK 0x0101000E and 0x0101000D changed at once; at the end of
+    /// 0x01010015, a Travel without the flag, at their turn; hypothesis: that this flag is what
+    /// tells them apart, the packages differ in others too]. Not one under way, nor a package
+    /// given up or whose actor a script moved off (it would be taken up again at every look),
+    /// nor a script package, which has its own hold [design]. Nor one with a random roll
+    /// among its packages' conditions: every look would roll again, and the trooper of the
+    /// Silver Rush warehouse (NPC_ 0x00173FB5), all of whose packages are such travels, would
+    /// never stand still [design: what the original does there was not measured].
+    fn looks_for_a_package(&self, actor: FormId) -> bool {
+        self.extra.get(&actor).is_some_and(|e| {
+            e.package_goal_met
+                && !e.package_invalidated
+                && !e.package_relocated
+                && e.script_package.is_none()
+                && e.current_package.and_then(|p| self.package_def(&p)).is_some_and(|d| d.ty == PackageType::Travel && d.has(flags::MUST_REACH_LOCATION))
+        }) && !self.package_list(actor).iter().any(|p| self.package_rolls(p))
+    }
+
+    /// Whether `package` has a random roll among its conditions.
+    fn package_rolls(&self, package: &FormId) -> bool {
+        self.package_def(package).is_some_and(|d| d.conditions.iter().any(|c| c.function == GET_RANDOM_PERCENT))
     }
 
     /// Sets `actor`'s next turn, queued when it comes before the next scan.
