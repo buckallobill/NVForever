@@ -1,0 +1,29 @@
+[[scenario]]
+name = "codemod-controls-hud"
+source = "[design] A Luau code mod's one-frame holds on fire and the crosshair, and its claim on the light toggle (docs/codemods/api-0.4.md, The local HUD and controls), called by a made-up script mod (tools/smoke/fixtures/codemod-controls-hud)"
+note = "Not run yet when it was written. The mod holds fire and hides the crosshair from its first tick until the light toggle it takes: the 10mm Pistol's trigger is down for 1.5 s from 13 s and no round leaves. Tab held at 16 s goes to the mod, which then lets go of everything; the trigger at 19 s fires one round, and Tab held at 21 s switches the game's own light. The mod changes over on the light toggle and not on the trigger it reads, because a mod reads no controls while the window is not in front. God mode is off: it would spend no ammunition. What the log does not show is that the crosshair is gone from the picture; a unit test in reticle.rs checks that."
+areas = ["codemod", "combat", "hud", "flashlight"]
+paths = ["engine/nvf-play/src/flashlight.rs", "engine/nvf-play/src/reticle.rs", "engine/nvf-play/src/combat.rs", "engine/nvf-play/src/codemod_hooks/p2b_state.rs", "tools/smoke/fixtures/codemod-controls-hud/**"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_EQUIP = "0000434F", NVF_PLAY_TEST_GIVE = "00004241:50", NVF_PLAY_TEST_CONTROL = "8:weapon,9.5:reload", NVF_PLAY_TEST_KEYS = "13:mouse-left:1.5,16:tab:1.5,19:mouse-left:0.3,21:tab:1.5" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--pos=-69850,5700,8650", "--hour", "12", "--codemod", "{repo}/tools/smoke/fixtures/codemod-controls-hud"]
+run_seconds = 25
+order = [[
+  { text = "test aid: real input Mouse(Left) pressed", label = "the trigger goes down while the mod holds fire" },
+  { text = "test aid: real input Mouse(Left) let go", label = "and comes up again" },
+  { re = 'codemod\[controls-hud\]: fire held: 0 of [1-9]\d* rounds left the gun', label = "no round left" },
+  { text = "codemod[controls-hud]: light toggle taken from ", label = "the mod takes the first light toggle" },
+  { text = "test aid: real input Mouse(Left) pressed", label = "the trigger goes down with the hold over" },
+  { re = 'combat: kick: shot 1 in a row', label = "the gun fires" },
+  { text = "codemod[controls-hud]: fire let go: 1 round left the gun", label = "the mod sees one round gone" },
+  { text = "flashlight: on", label = "the next light toggle is the game's" },
+]]
+expect = [
+  { text = "codemod[controls-hud]: crosshair hidden, the game's own still counts as shown", count = 1, label = "the mod's own hold does not count as hidden" },
+  { re = 'combat: kick: shot \d+ in a row', count = 1, label = "one shot in the whole run" },
+  { text = "flashlight: on", count = 1, label = "only the second light toggle switches the light" },
+]
+forbid = [
+  { text = "flashlight: off", label = "the light is switched once" },
+  { re = 'codemod\[controls-hud\]: .*(runtime error|gameplay stopped|init failed|refused|assertion failed)', label = "the mod runs" },
+  { re = 'panicked', label = "nothing panics" },
+]
