@@ -263,6 +263,32 @@ impl CoopProgress {
         });
     }
 
+    /// Awards sent to slot `id` and never acknowledged (#11273): ahead of what its character
+    /// missed since, or of what waits for the slot while the loss is not noticed yet. One that
+    /// did arrive is refused by its number in the guest's game.
+    pub fn keep_unacked(&mut self, id: u8, unacked: Vec<Shared>) {
+        // The same award live and in a catch-up, both on the way.
+        let mut awards: Vec<Shared> = Vec::new();
+        for w in unacked {
+            if !awards.contains(&w) {
+                awards.push(w);
+            }
+        }
+        if let Some(away) = self.joint_peers.get(&id).and_then(|(character, _)| self.returns.away.get_mut(character)) {
+            awards.retain(|w| !away.backlog.iter().any(|(kept, _)| kept == w));
+            awards.truncate(Returns::KEEP_MAX.saturating_sub(away.backlog.len()));
+            away.backlog.splice(0..0, awards.into_iter().map(|w| (w, 0)));
+            return;
+        }
+        let waiting = self.returns.waiting.entry(id).or_default();
+        let mut awards: Vec<_> = awards.into_iter().map(|w| Shared::For { to: id, what: Box::new(w) }).filter(|w| !waiting.contains(w)).collect();
+        awards.truncate(Returns::KEEP_MAX.saturating_sub(waiting.len()));
+        waiting.splice(0..0, awards);
+        if waiting.is_empty() {
+            self.returns.waiting.remove(&id);
+        }
+    }
+
     /// Both a new character's deferred broadcasts and a return's addressed
     /// catch-up stay queued until that stream accepts them. A full stream
     /// holds only its own suffix, ahead of later live progress.
@@ -378,7 +404,8 @@ pub const HOLD_FOR: std::time::Duration = std::time::Duration::from_secs(120);
 ///   answers for any more, lost or gone, is **away** from that moment.
 /// - Everything the host sends its players while one is away (stage offers, quest
 ///   rewards, hand-outs, quests ended) is kept for it, at most [`Returns::KEEP_MAX`], for
-///   as long as the host's game runs.
+///   as long as the host's game runs. So is a reward sent before that and never
+///   acknowledged ([`CoopProgress::keep_unacked`]).
 /// - When it is back (its connection heard again, or a new join with the same
 ///   character), it gets all of it, in order, for it alone ([`Shared::For`]): a stage
 ///   offer only when it shares quest progress this time. Its own game's checks decide
@@ -2011,6 +2038,57 @@ mod tests {
         let (_, back) = p.returns.track(&joint, &[2, 3].into(), &default(), now);
         assert_eq!(back.len(), 1);
         assert_eq!(back[0].items, [full, next].map(|what| Shared::For { to: 3, what: Box::new(what) }));
+    }
+
+    /// #11273: what a character did not acknowledge comes first in its catch-up, once however
+    /// often it is told, through a second loss, and never to another character in its slot.
+    #[test]
+    fn an_unacknowledged_award_goes_back_to_its_character_once() {
+        let now = std::time::Instant::now();
+        let reward = |award| Shared::Reward { quest: 0, award, xp: 40, caps: 0 };
+        let to = |to, n| Shared::For { to, what: Box::new(reward(n)) };
+        for replaced in [false, true] {
+            let mut p = CoopProgress { role: Role::Host, connected: [1].into(), joint_peers: [(1, (81, false))].into(), ..default() };
+            // Told at the loss, before this game marks the character away.
+            p.keep_unacked(1, vec![reward(7)]);
+            p.connected.clear();
+            p.returns.track(&p.joint_peers, &p.connected, &default(), now);
+            p.returns.record(&reward(8), |_| None, now);
+            // Told again when the stream ends, with an older one.
+            p.keep_unacked(1, vec![reward(6), reward(7)]);
+            if replaced {
+                p.forget_join(1);
+                p.joint_peers = [(1, (82, false)), (2, (81, false))].into();
+            }
+            let slot = if replaced { 2 } else { 1 };
+            p.connected = p.joint_peers.keys().copied().collect();
+            let (_, back) = p.returns.track(&p.joint_peers, &p.connected, &default(), now);
+            assert_eq!(back.len(), 1);
+            assert_eq!(back[0].items, [to(slot, 6), to(slot, 7), to(slot, 8)]);
+            // The catch-up went out, and the link ended again before the loss was noticed.
+            p.keep_unacked(slot, vec![reward(7), reward(8), reward(7)]);
+            let mut sent = Vec::new();
+            p.send_waiting(|id, w| {
+                sent.push((id, w.clone()));
+                true
+            });
+            assert_eq!(sent, [(slot, to(slot, 7)), (slot, to(slot, 8))]);
+            assert!(!p.has_waiting());
+        }
+    }
+
+    #[test]
+    fn a_full_catch_up_takes_no_unacknowledged_award() {
+        let now = std::time::Instant::now();
+        let reward = |award| Shared::Reward { quest: 0, award, xp: 1, caps: 0 };
+        let mut p = CoopProgress { role: Role::Host, joint_peers: [(1, (81, false))].into(), ..default() };
+        p.returns.track(&p.joint_peers, &p.connected, &default(), now);
+        for n in 1..Returns::KEEP_MAX as u64 {
+            p.returns.record(&reward(n), |_| None, now);
+        }
+        p.keep_unacked(1, vec![reward(90_001), reward(90_002)]);
+        let (_, back) = p.returns.track(&p.joint_peers, &[1].into(), &default(), now);
+        assert_eq!(back[0].items.len(), Returns::KEEP_MAX);
     }
 
     #[test]

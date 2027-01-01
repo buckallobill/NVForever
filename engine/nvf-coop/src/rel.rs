@@ -84,6 +84,12 @@ impl Reliable {
         self.unacked.len()
     }
 
+    /// The items not acknowledged, oldest first. The other side may have some of them: an
+    /// acknowledgement can be lost too.
+    pub fn unacked(&self) -> impl Iterator<Item = &[u8]> {
+        self.unacked.iter().map(|u| u.1.as_slice())
+    }
+
     /// The other side has every item before `ack`.
     pub fn acked(&mut self, ack: u32) {
         self.acked_at(ack, None);
