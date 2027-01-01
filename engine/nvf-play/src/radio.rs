@@ -673,6 +673,9 @@ pub struct Radio {
     /// ([`pipboy_holds_music`]). The place's music and battle music are turned down while
     /// it does (`crate::music`, #3311).
     pub pipboy_playing: bool,
+    /// When a mod's source heard from inside it last sounded, on the radios' clock. The
+    /// place's music stays down for [`MUSIC_HOLD`] after it, as after the Pip-Boy's last line.
+    inside_heard_at: Option<f64>,
     /// The station (placed reference) the Pip-Boy last made one of its lines or songs
     /// heard on, and when (the radios' clock); cleared on retuning, switching off and a
     /// muted line ([`pipboy_line_seen`]).
@@ -2067,6 +2070,15 @@ fn play(
         now,
     );
     let covered = *state.get() == PlayState::Loading && carried.is_none();
+    let inside_sounds = radio.mod_sources.iter().any(|s| {
+        s.spec.listener_inside
+            && radio.playing.get(&s.want_key()).is_some_and(|p| {
+                !matches!(p.track, Track::Loop(_))
+                    && f32::from_bits(p.level.load(Ordering::Relaxed)) > 0.0
+                    && sinks.contains(p.entity)
+            })
+    });
+    radio.inside_heard_at = inside_heard(radio.inside_heard_at, inside_source, inside_sounds, now);
     // A mod's source heard from inside it counts as the Pip-Boy does, the Esc menu included.
     radio.pipboy_playing = pipboy_holds_music(
         tuned.map(|(s, _)| s),
@@ -2074,17 +2086,7 @@ fn play(
         radio_volume,
         radio.pipboy_line_at,
         now,
-    ) || (inside_source
-        && !covered
-        && radio_volume > 0.0
-        && radio.mod_sources.iter().any(|s| {
-            s.spec.listener_inside
-                && radio.playing.get(&s.want_key()).is_some_and(|p| {
-                    !matches!(p.track, Track::Loop(_))
-                        && f32::from_bits(p.level.load(Ordering::Relaxed)) > 0.0
-                        && sinks.contains(p.entity)
-                })
-        }));
+    ) || (!covered && radio_volume > 0.0 && radio.inside_heard_at.is_some_and(|t| now - t < MUSIC_HOLD));
     for (e, sink) in &sinks {
         match (held && !(travelling && radio.is_pipboys(e)), sink.is_paused()) {
             (true, false) => sink.pause(),
@@ -2353,6 +2355,18 @@ pub fn pipboy_line_seen(last: Option<(FormId, f64)>, tuned: Option<FormId>, line
 /// Static alone and a station with nothing to play leave the music alone [design].
 pub fn pipboy_holds_music(tuned: Option<FormId>, covered: bool, radio_volume: f32, line: Option<(FormId, f64)>, now: f64) -> bool {
     !covered && radio_volume > 0.0 && tuned.is_some_and(|st| line.is_some_and(|(s, t)| s == st && now - t < MUSIC_HOLD))
+}
+
+/// When a source heard from inside last sounded: kept over the gap between two lines or
+/// songs, and forgotten as soon as no source is heard from inside (`inside`).
+fn inside_heard(before: Option<f64>, inside: bool, sounds: bool, now: f64) -> Option<f64> {
+    if !inside {
+        None
+    } else if sounds {
+        Some(now)
+    } else {
+        before
+    }
 }
 
 fn report(mut exit: MessageReader<AppExit>, radio: Res<Radio>, script: Res<ScriptState>, places: Option<Res<RadioPlaces>>) {
@@ -3054,6 +3068,21 @@ mod tests {
         // Without a mono file, the named file.
         assert_eq!(receiver_file("sound\\songs\\radio\\x.mp3", have), "sound\\songs\\radio\\x.mp3");
         assert_eq!(receiver_file("sound\\voice\\a.ogg", have), "sound\\voice\\a.ogg");
+    }
+
+    /// A talking station has a gap after every line: the place's music stays down over it.
+    #[test]
+    fn a_source_heard_from_inside_bridges_the_gap_between_two_lines() {
+        let at = inside_heard(None, true, true, 10.0);
+        assert_eq!(at, Some(10.0));
+        let gap = inside_heard(at, true, false, 10.0 + GAP);
+        assert!(gap.is_some_and(|t| 10.0 + GAP - t < MUSIC_HOLD));
+        // Nothing more to play: it ends like the Pip-Boy's.
+        let end = inside_heard(gap, true, false, 10.0 + MUSIC_HOLD);
+        assert!(!end.is_some_and(|t| 10.0 + MUSIC_HOLD - t < MUSIC_HOLD));
+        // Out of it, or switched off: the music comes back at once.
+        assert_eq!(inside_heard(gap, false, false, 10.1), None);
+        assert_eq!(inside_heard(None, true, false, 10.0), None);
     }
 
     #[test]
