@@ -259,6 +259,8 @@ pub const JOIN_PASSWORD_ENV: &str = "NVF_COOP_JOIN_PASSWORD";
 /// with (`nvf_coop::stack::Resume::to_text`): it goes straight back there before it asks
 /// by the lobby's code again ([`carry_join`], [`GoBack`]).
 pub const RESUME_ENV: &str = "NVF_COOP_RESUME";
+/// Last Party request of the character a guest load replaces.
+const PARTY_RESTORE_ENV: &str = "NVF_COOP_PARTY_RESTORE";
 /// A guest's run that a load started asks at the host's address for this long (seconds)
 /// before it joins by the lobby's code again [design: a host that is there answers within
 /// a second; an address that no longer leads to it (a router that forgot the path) never
@@ -865,6 +867,11 @@ impl Plugin for CoopPlugin {
         std::env::remove_var(leave::NO_LOBBY_ENV);
         let join = carried_join();
         let resume = carried_resume();
+        let restore = std::env::var(PARTY_RESTORE_ENV).ok().and_then(|s| s.parse::<u32>().ok());
+        std::env::remove_var(PARTY_RESTORE_ENV);
+        if !ended && join.is_some() && restore.is_some() {
+            app.insert_resource(nvf_play::coop_party::PartyHandoff { restore, last: None });
+        }
         if ended {
             info!("co-op: the lobby ended in the run before: not hosting or joining");
         } else if let Some(port) = c.host {
@@ -921,7 +928,7 @@ impl Plugin for CoopPlugin {
                         // (`checks::unlock`), so nothing comes of them. `share_npcs`,
                         // `share_doors` and the replication readers likewise.
                         take_events,
-                        (social::pump.before(nvf_play::coop_companions::PackReplies), voice::pump, matches::near, matches::mirror_extra).chain(),
+                        (social::pump.before(nvf_play::coop_companions::PackReplies).before(nvf_play::coop_chat::ChatUpdate), voice::pump, matches::near, matches::mirror_extra).chain(),
                         share_doors,
                         social_mates,
                         areas::coop_areas,
@@ -983,7 +990,7 @@ impl Plugin for CoopPlugin {
             // Like send_uses, consume pickup notices outside a lobby too, so the first
             // shared frame cannot claim an item picked up in single player.
             // The last private Take All must reach this reader before lobby sync.
-            .add_systems(Update, loot::tick.after(replication::replicate).after(nvf_play::PlaySet::Ui).before(follow_looks))
+            .add_systems(Update, loot::tick.after(replication::replicate).after(nvf_play::PlaySet::Ui).before(follow_looks).before(leave::guest_leaves))
             // Always, for the same reason: what a guest takes for itself is kept with its save.
             .init_resource::<nvf_play::save::GuestLoot>()
             .add_systems(
@@ -1495,6 +1502,9 @@ impl Coop {
                 info!("co-op: {host} is loading a save: waiting for the host's new run");
                 self.host_lost = true;
                 self.host_restarting = true;
+                // A pose can follow the welcome before the first reliable reset.
+                self.forget_host_npcs();
+                self.repl.forget_host_actors();
                 self.repl.drop_old_world();
                 // The old run's destination cannot be used in the new world.
                 self.scene.clear_story();
@@ -1826,8 +1836,32 @@ impl Coop {
         self.story = Default::default();
     }
 
+    fn queue_stream_reset(&mut self, id: u8, is_host: bool) {
+        self.progress.views.again();
+        self.codemod.rel_resets.push(id);
+        if is_host {
+            // A guest's game started again in its slot: its place waits (places.rs).
+            self.told_again.push(id);
+            self.progress.places.started_again(id);
+        } else {
+            // take_events applies movement immediately. Waiting for the inbox
+            // drain would also discard movement heard after this reset.
+            self.forget_npc_movement();
+            self.progress.host_stream(&Event::RelReset { id });
+        }
+        self.repl.inbox.push(Event::RelReset { id });
+    }
+
+    fn forget_npc_movement(&mut self) {
+        self.npc_moves.clear();
+        self.npc_limps.clear();
+    }
+
     fn forget_host_npcs(&mut self) {
         self.npcs.clear();
+        self.forget_npc_movement();
+        self.struck_by.clear();
+        self.unseen_told.clear();
         self.streamed_since = None;
         self.unheard.clear();
         self.host_disabled = HostDisables::default();
@@ -1835,20 +1869,17 @@ impl Coop {
         self.repl.enabled_heard.clear();
     }
 
-    /// [`Coop::presence_disables_by`] with each flag taken as it is.
-    #[cfg(test)]
-    fn presence_disables(&mut self, now: f32) -> Vec<u32> {
-        self.presence_disables_by(now, |_, enabled| !enabled)
-    }
-
     /// Apply presence pages only where the reliable stream has no recent enabled flag.
-    /// `hides`: whether a reference with that flag of its own is out of the host's world
-    /// ([`host_hides`]).
-    fn presence_disables_by(&mut self, now: f32, hides: impl Fn(u32, bool) -> bool) -> Vec<u32> {
+    /// A page has no deletion bit, so it cannot bring back a deleted actor.
+    fn presence_disables(&mut self, sim: Option<&nvf_play::sim::SimState>, now: f32) -> Vec<u32> {
         self.repl.enabled_heard.retain(|_, at| now - *at < STREAM_WINS);
         let mut removed = Vec::new();
         for &(r, enabled) in &self.presence.fresh {
-            if !self.repl.enabled_heard.contains_key(&r) && self.host_disabled.hear(&mut self.npcs, r, !hides(r, enabled)) {
+            if self.repl.enabled_heard.contains_key(&r) {
+                continue;
+            }
+            let deleted = sim.is_some_and(|s| s.is_actor(r) && s.world.peek(FormId(r)).is_some_and(|st| st.deleted()));
+            if self.host_disabled.hear(&mut self.npcs, sim, r, enabled, deleted) {
                 removed.push(r);
             }
         }
@@ -2343,7 +2374,7 @@ fn tell_failed_join(mut coop: ResMut<Coop>, screen: Option<Res<nvf_play::lobby::
     }
 }
 
-fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>) {
+fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff::Handoff>>, party: Option<Res<nvf_play::coop_party::PartyHandoff>>) {
     let Some(h) = handoff else { return };
     let coop = &mut *coop;
     // Split screen's lobby, for this PC only, is not handed over: the new run opens it
@@ -2368,9 +2399,13 @@ fn hand_over_on_load(mut coop: ResMut<Coop>, handoff: Option<Res<crate::handoff:
         connect::hand_over(coop);
     } else if h.leaving() && h.loading() && coop.is_guest() && !coop.handed_off {
         hand_over_join(coop);
+        if let Some(seq) = party.filter(|_| coop.handed_off).and_then(|p| p.last.or(p.restore)) {
+            std::env::set_var(PARTY_RESTORE_ENV, seq.to_string());
+        }
     } else if !h.leaving() && coop.handed_off && coop.joined_code.is_some() {
         // The new run did not take over: this one joins again.
         coop.handed_off = false;
+        std::env::remove_var(PARTY_RESTORE_ENV);
         let _ = carried_join();
         let code = coop.joined_code.clone().unwrap_or_default();
         if let Some(resume) = carried_resume() {
@@ -2438,6 +2473,8 @@ struct Peer {
     name: String,
     /// States as they came (seconds of `Time`, state), oldest first.
     samples: VecDeque<(f32, PlayerState)>,
+    /// A missed departure left samples from another chat address.
+    stale_chat_position: bool,
     /// Its last state before it changed place or began to load, and when it did
     /// ([`judged_lately`]).
     left_from: Option<(f32, PlayerState)>,
@@ -2590,6 +2627,7 @@ impl Peer {
     /// Its state number `seq` heard at `now`, stamped by its own clock rather than when it
     /// came (`player_clock`, #6391). `speed`: how fast this game's clock runs (0: stopped).
     fn heard(&mut self, now: f32, speed: f32, seq: u32, state: PlayerState) {
+        self.stale_chat_position = false;
         self.heard_at = now;
         // A loading pose is not a step towards the arrival point, even in one worldspace.
         if let Some(was) = self.newest().filter(|s| s.loading() != state.loading() || s.place != state.place) {
@@ -3473,6 +3511,79 @@ fn forget_station(id: u8, host: bool, audio: &mut nvf_play::coop_audio::SharedAu
     inbox.retain(|(from, item)| !Action::decode(item).is_some_and(|a| a.game == AUDIO && (if host { *from } else { a.from }) == id));
 }
 
+fn reconcile_chat(coop: &mut Coop, t: &mut nvf_play::coop_tables::Tables, chat_roster: net::ChatRoster) {
+    // A full event queue can lose the departure and join. Keep the old samples
+    // out of both sides of the hearing check until the next state.
+    let stale: Vec<_> = t.whisper_keys.iter()
+        .filter_map(|(&id, old)| (chat_roster.get(&id) != Some(old)).then_some(id))
+        .collect();
+    for id in stale {
+        if chat_roster.get(&id).map(|p| p.0) != Some(t.whisper_keys[&id].0) {
+            if let Some(peer) = coop.peers.get_mut(&id) {
+                peer.stale_chat_position = true;
+            }
+        }
+        forget_chat(id, true, None, t, &mut coop.actions_in);
+    }
+    // A restarted guest's Hello can change its name without another Joined.
+    // Only replace the name after retiring any public tail under the old one.
+    for (&id, (_, name)) in &chat_roster {
+        if let Some(peer) = coop.peers.get_mut(&id) {
+            peer.name.clone_from(name);
+        }
+    }
+    t.whisper_keys = chat_roster;
+    t.whisper_sync = true;
+}
+
+fn forget_chat(id: u8, host: bool, name: Option<&str>, tables: &mut nvf_play::coop_tables::Tables, inbox: &mut Vec<(u8, Vec<u8>)>) {
+    use nvf_play::{coop_chat::{Kind, Part, NO_ONE}, coop_tables::game};
+    tables.chat_resets.insert(id);
+    tables.whisper_keys.remove(&id);
+    if host {
+        tables.whisper_sync = true;
+    }
+    // A guest addresses a whisper by table. The host also queues separate copies
+    // for each listener, with both participants named inside the part.
+    let old = |from, table, kind, blob: &[u8]| {
+        kind == game::CHAT && Part::decode(social::request_body(blob).1).is_some_and(|part| {
+            part.kind != Kind::Public && (from == id || table == u32::from(id) || (!host || from == NO_ONE) && part.sender == id || part.other == id)
+        })
+    };
+    tables.actions_out.retain(|(table, kind, blob)| {
+        !(host && *kind == game::CHAT && *table == u32::from(id) || old(NO_ONE, *table, *kind, blob))
+    });
+    tables.actions_in.retain(|(from, table, kind, blob)| !old(*from, *table, *kind, blob));
+    inbox.retain(|(from, item)| {
+        let Some(a) = nvf_coop::action::Action::decode(item) else { return true };
+        // Session checked CHAT_FEATURE when the item arrived, before slot reuse.
+        if host && *from == id && a.game == game::CHAT && a.table == game::EVERYONE
+            && Part::decode(&a.blob).is_some_and(|p| p.kind == Kind::Public)
+        {
+            tables.actions_in.push((id, a.table, a.game, a.blob));
+            return false;
+        }
+        if host && *from == id && a.game == game::CHAT {
+            return false; // Never recheck a departed sender under the next player's agreement.
+        }
+        !old(if host { *from } else { a.from }, a.table, a.game, &a.blob)
+    });
+    if host {
+        let mut parts = Vec::new();
+        tables.actions_in.retain_mut(|(from, _, kind, blob)| {
+            if *from == id && *kind == game::CHAT && Part::decode(blob).is_some_and(|p| p.kind == Kind::Public) {
+                parts.push(std::mem::take(blob));
+                return false;
+            }
+            true
+        });
+        // Even an empty boundary ends the previous assembler and budget. Another
+        // occupant can join, speak and leave in this same batch.
+        let name = name.map_or_else(|| tables.name(id), |s| label(id, s));
+        tables.chat_departures.push(nvf_play::coop_chat::Departure { id, name, parts });
+    }
+}
+
 // [design] Drop both directions before the social pump can address the replacement.
 fn forget_party(id: u8, tables: Option<&mut nvf_play::coop_tables::Tables>, inbox: &mut Vec<(u8, Vec<u8>)>) {
     use nvf_play::coop_tables::game::PARTY;
@@ -3556,7 +3667,7 @@ fn take_events(
     let is_host = link.is_host();
     let mut notes = Vec::new();
     let mut refusal: Option<nvf_coop::join_error::JoinError> = None;
-    let mut events = link.events();
+    let (mut events, chat_roster) = link.events_with_chat();
     if is_host {
         coop.repl.take_guest_perks(&mut events, &coop.peers, rt.as_deref_mut().map(|rt| &mut rt.game));
     }
@@ -3591,6 +3702,9 @@ fn take_events(
             if let (Some(a), Some(t)) = (audio.as_deref_mut(), tables.as_deref_mut()) {
                 forget_station(*id, is_host, a, t, &mut coop.actions_in);
             }
+            if let Some(t) = tables.as_deref_mut() {
+                forget_chat(*id, is_host, coop.peers.get(id).map(|p| p.name.as_str()), t, &mut coop.actions_in);
+            }
         }
         if let Event::Left(id) | Event::Restarted { id } = &e {
             if let (Some(s), Some(t)) = (social.as_deref_mut(), tables.as_deref_mut()) {
@@ -3598,7 +3712,12 @@ fn take_events(
             }
         }
         if let Some(id) = guest_started_over(&e, is_host) {
+            coop.repl.forget_guest_drops(id);
             forget_player(&coop.social_open, id);
+            coop.repl.forget_guest_actors(id);
+            if let Some(t) = tables.as_deref_mut() {
+                t.party_downed.retain(|&guest| guest != id);
+            }
             // Only actions after this event belong to the new occupant of the slot.
             coop.actions_in.retain(|(from, item)| {
                 *from != id || nvf_coop::action::Action::decode(item).is_none_or(|a| a.game != nvf_play::coop_tables::game::PARTY)
@@ -3696,6 +3815,9 @@ fn take_events(
                 }
             }
             Event::State { id, seq, state } => {
+                if let Some(t) = tables.as_deref_mut().filter(|_| is_host) {
+                    nvf_play::coop_party::note_pose(t, id, &state);
+                }
                 if coop.state_logged.get(&id).is_none_or(|&t| now - t >= STATE_LOG_EVERY) {
                     coop.state_logged.insert(id, now);
                     info!("co-op: {}", state_line(id, &state));
@@ -4074,7 +4196,7 @@ fn take_events(
                             coop.npc_moves.entry(r).or_default().told(now, swimming, in_air);
                         }
                         (who, nvf_coop::acts::What::Reacts { location }) => coop.reactions.push((who, location, now)),
-                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Dies { location, point, dv }) => {
+                        (nvf_coop::acts::Who::Npc(r), nvf_coop::acts::What::Dies { location, point, dv, .. }) => {
                             let location = location.map_or(-1, i32::from);
                             info!("co-op: the host's {r:08X} died of a blow (location {location}, shoved by {dv:?})");
                             coop.killed.insert(r, acts::Killed { at: now, location, point: point.map(|v| v as f32), dv: dv.map(f32::from) });
@@ -4219,24 +4341,30 @@ fn take_events(
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
             // For `replication::replicate`; a stream started again also sends the host's
             // progress views again from the start.
-            e @ (Event::Reliable { .. } | Event::RelReset { .. } | Event::Actors { .. }) => {
-                if let Event::RelReset { id } = &e {
-                    if let Some(t) = tables.as_deref_mut() {
-                        refresh_slots(is_host, t, &mut coop.actions_in);
-                    }
-                    coop.progress.views.again();
-                    coop.codemod.rel_resets.push(*id);
-                    // A guest's game started again in its slot: its place waits (places.rs).
+            Event::RelReset { id } => {
+                if let Some(t) = tables.as_deref_mut() {
+                    refresh_slots(is_host, t, &mut coop.actions_in);
                     if is_host {
-                        coop.told_again.push(*id);
-                        coop.progress.places.started_again(*id);
+                        t.whisper_sync = true;
                     } else {
-                        coop.progress.host_stream(&e);
+                        t.chat_resets.extend(t.whisper_keys.keys().copied());
+                        t.whisper_keys.clear();
+                        t.chat_stream_reset = true;
+                        // The prior stream's roster must not repopulate new addresses.
+                        coop.actions_in.retain(|(_, item)| !item.starts_with(&[nvf_coop::action::ACTION, nvf_coop::action::CHAT]));
+                        t.actions_in.retain(|a| a.2 != nvf_play::coop_tables::game::CHAT);
                     }
                 }
-                coop.repl.inbox.push(e)
+                if let Some(t) = tables.as_deref_mut().filter(|_| coop.link.as_ref().is_some_and(|l| l.supports_peer(id, nvf_coop::net::PARTY_USE_FEATURE))) {
+                    nvf_play::coop_party::stream_reset(t, &mut coop.actions_in, id, is_host);
+                }
+                coop.queue_stream_reset(id, is_host);
             }
+            e @ (Event::Reliable { .. } | Event::Actors { .. }) => coop.repl.inbox.push(e),
         }
+    }
+    if let Some(mut tables) = tables.filter(|t| is_host && t.whisper_keys != chat_roster) {
+        reconcile_chat(coop, &mut tables, chat_roster);
     }
     note_bad(coop);
     // The doors whose unlock never came are refused after all.
@@ -5348,6 +5476,7 @@ fn follow_npcs(
         if let Some(was) = coop.ai_was_off.take() {
             coop.parting = false;
             stats.relay = None;
+            stats.local_blast_shoves.clear();
             if let Some(r) = residents.as_deref_mut() {
                 r.remote = None;
             }
@@ -5378,8 +5507,7 @@ fn follow_npcs(
             }
             coop.hidden.clear();
             coop.presence_was.clear();
-            coop.presence = HostPresence::default();
-            coop.unheard.clear();
+            coop.forget_host_npcs();
             coop.host_lines = None;
             for (e, v, _, _, marked, _, _) in &mut actors {
                 if marked {
@@ -5387,9 +5515,6 @@ fn follow_npcs(
                     fighters.set_puppet(v.0, None);
                 }
             }
-            coop.npcs.clear();
-            coop.npc_moves.clear();
-            coop.npc_limps.clear();
             coop.reactions.clear();
             coop.killed.clear();
             coop.disarmed.clear();
@@ -5412,7 +5537,7 @@ fn follow_npcs(
     // host's scene disabled was enabled here again from the samples sent just before, and
     // 6 of 7 stayed standing): an NPC the host disabled is forgotten here, so the disable
     // below reaches it, and no older sample shows it again until the host enables it.
-    for r in coop.presence_disables_by(now, |r, on| sim.as_deref().map_or(!on, |s| host_hides(&s.world, FormId(r), on, false))) {
+    for r in coop.presence_disables(sim.as_deref(), now) {
         info!("co-op: the host disabled {}: not followed here any more", g.data.name(FormId(r)));
     }
     if let Some(sim) = sim.as_deref_mut() {
@@ -5434,13 +5559,14 @@ fn follow_npcs(
                 placed: coop.repl.knows_place_of(r),
                 present: sim.world.present(id),
             });
-            // It is alive over there: the word that it is disabled is out of date.
-            coop.host_disabled.current.remove(&r);
+            let may_enable = coop.host_disabled.unseen_striker(&sim.world, id);
             // A hit names only the number. Still ask for the attacker if its
             // identity is missing, without revealing a different actor here.
             let identified = !coop.hidden.contains(&id) || coop.repl.identifies_actor(&sim.world, id);
             if identified && release_hide(&mut coop.hidden, &mut coop.unheard, id) {
-                let _ = sim.world.set_enabled(id, true);
+                if may_enable {
+                    let _ = sim.world.set_enabled(id, true);
+                }
                 for child in with_enable_children(&sim.world, vec![id]) {
                     changed.write(nvf_play::RefChanged::new(child.0));
                 }
@@ -5971,18 +6097,57 @@ struct HostDisables {
     current: HashSet<u32>,
     // Preserve a Disable followed by an Enable before the guest next follows NPCs.
     pending: HashSet<u32>,
+    // The host's raw off flags survive a local change of enable parent.
+    // Deletions never enter this set, so a new parent cannot undo one.
+    off_actors: HashSet<u32>,
+    checked_presence: u64,
 }
 
 impl HostDisables {
-    fn hear(&mut self, npcs: &mut HashMap<u32, NpcTrack>, reference: u32, enabled: bool) -> bool {
-        if enabled {
-            self.current.remove(&reference);
+    fn hear(&mut self, npcs: &mut HashMap<u32, NpcTrack>, sim: Option<&nvf_play::sim::SimState>, r: u32, enabled: bool, deleted: bool) -> bool {
+        if !enabled && !deleted && !FormId(r).is_dynamic() && sim.is_some_and(|s| s.is_actor(r)) {
+            self.off_actors.insert(r);
+        } else {
+            self.off_actors.remove(&r);
+        }
+        let hidden = sim.map_or(deleted || !enabled, |s| host_hides(&s.world, FormId(r), enabled, deleted));
+        Self::set(&mut self.current, &mut self.pending, npcs, r, hidden)
+    }
+
+    fn recheck(&mut self, npcs: &mut HashMap<u32, NpcTrack>, world: &fnv_sim::World) {
+        let serial = world.presence_serial();
+        if serial != self.checked_presence {
+            self.checked_presence = serial;
+            for &r in &self.off_actors {
+                Self::set(&mut self.current, &mut self.pending, npcs, r, host_hides(world, FormId(r), false, false));
+            }
+        }
+    }
+
+    fn set(current: &mut HashSet<u32>, pending: &mut HashSet<u32>, npcs: &mut HashMap<u32, NpcTrack>, r: u32, hidden: bool) -> bool {
+        if !hidden {
+            current.remove(&r);
             return false;
         }
-        if self.current.insert(reference) {
-            self.pending.insert(reference);
+        if current.insert(r) {
+            pending.insert(r);
         }
-        npcs.remove(&reference).is_some()
+        npcs.remove(&r).is_some()
+    }
+
+    // A hit makes an ordinary disable suspect (#10425). Keep a deletion
+    // until the host corrects it, and keep a child's own off flag while its
+    // parent decides. Return whether a locally hidden actor can be enabled.
+    fn unseen_striker(&mut self, world: &fnv_sim::World, id: FormId) -> bool {
+        if world.peek(id).is_some_and(|s| s.deleted()) {
+            return false;
+        }
+        self.current.remove(&id.0);
+        if world.enable_source(id).is_some() {
+            return false;
+        }
+        self.off_actors.remove(&id.0);
+        true
     }
 
     fn end_knockdowns(&mut self, g: &mut fnv_game::Game) -> Vec<FormId> {
@@ -6261,7 +6426,7 @@ const UNSEEN_EVERY: f32 = 5.0;
 /// guest that took the flag for a disable dropped every place the host sent of it, so it
 /// was never drawn while its hits still landed (#10425).
 fn host_hides(world: &fnv_sim::World, r: FormId, enabled: bool, deleted: bool) -> bool {
-    deleted || (!enabled && (world.keeps_own_enable(r) || world.enable_parent(r).is_none()))
+    deleted || (!enabled && world.enable_source(r).is_none())
 }
 
 /// What this game knows of an NPC of the host's that hit its player and is not drawn here.
@@ -6356,8 +6521,7 @@ fn place_like_host<'a>(
         // unlike the host's, which disabled it again and the next sample enabled it
         // (a raid's actors, children of its markers, were sent again every 6-9 s) [observed: buckallobill, in game, FNV 1.4.0.525].
         let shown = world.is_enabled(id).unwrap_or(false);
-        let by_parent = world.placed.get(id).is_some_and(|p| p.enable_parent.is_some());
-        let enable = !shown && !by_parent;
+        let enable = !shown && world.enable_source(id).is_none();
         let Ok(st_cell) = world.get(id).map(|st| st.cell) else { continue };
         // Where the host has it (`NpcState::space`, protocol 129): another interior than
         // this player's is that interior; this player's space (or none told) is the cell
@@ -9570,6 +9734,114 @@ mod tests {
     }
 
     #[test]
+    fn a_missed_slot_change_cannot_lend_either_player_a_chat_position() {
+        use nvf_play::{coop_chat::{split, HostChat, Kind, Room, NO_ONE}, coop_tables::Tables};
+        let session = Session::host_on(Box::new(NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new("Host".into());
+        coop.link = Some(Link::new(session).unwrap());
+        let state = PlayerState::at(Place::Exterior(7), [0.0; 3], 0.0);
+        for id in [1, 2] {
+            coop.peers.entry(id).or_default().heard(0.0, 1.0, 1, state);
+        }
+        let mut t = Tables::default();
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        // The full queue lost both Left and Joined. Only the address changed.
+        let roster = [(0, (10, "Host".into())), (1, (11, "Ann".into())), (2, (13, "Bo".into()))].into();
+        reconcile_chat(&mut coop, &mut t, roster);
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(t).add_systems(Update, social::pump);
+        let overhears = |app: &App, target, listener| {
+            let t = app.world().resource::<Tables>();
+            let room = Room { players: t.chat_peers.clone(), spots: t.chat_spots.clone() };
+            let whisper = split("hello", Kind::Whisper, target, NO_ONE, 1).remove(0);
+            let sent = HostChat::default().take(0, &whisper, 0.0, 256, &room);
+            assert!(sent.iter().any(|d| d.to == target && d.kind == Kind::Whisper));
+            sent.iter().any(|d| d.to == listener && d.kind == Kind::Overheard)
+        };
+        app.update();
+        assert!(!overhears(&app, 1, 2));
+        assert!(!overhears(&app, 2, 1));
+        assert!(app.world().resource::<Tables>().spots.contains_key(&2), "other systems keep their samples");
+        app.world_mut().resource_mut::<Coop>().peers.get_mut(&2).unwrap().heard(1.0, 1.0, 1, state);
+        app.update();
+        assert!(overhears(&app, 1, 2));
+        assert!(overhears(&app, 2, 1));
+    }
+
+    #[test]
+    fn a_changed_hello_name_reaches_the_hosts_social_row_after_restart() {
+        use nvf_play::coop_tables::Tables;
+        let session = Session::host_on(Box::new(NoTransport), Box::new(nvf_coop::seam::SharedSecret::new(7).unwrap()));
+        let mut coop = Coop::new("Host".into());
+        coop.link = Some(Link::new(session).unwrap());
+        coop.peers.entry(1).or_default().name = "Ann".into();
+        let mut t = Tables::default();
+        t.whisper_keys.insert(1, (11, "Ann".into()));
+        forget_chat(1, true, Some("Ann"), &mut t, &mut coop.actions_in);
+        coop.restart_peer(1, &mut Fighters::default(), 1.0);
+        reconcile_chat(&mut coop, &mut t, [(0, (10, "Host".into())), (1, (12, "Cy".into()))].into());
+        let mut app = App::new();
+        app.insert_resource(coop).insert_resource(t).add_systems(Update, social::pump);
+        app.update();
+        let t = app.world().resource::<Tables>();
+        assert_eq!(t.chat_departures[0].name, "Ann");
+        assert_eq!(t.name(1), "Cy");
+        assert!(t.can_whisper(1));
+    }
+
+    #[test]
+    fn leaving_keeps_queued_public_chat_for_the_remaining_players() {
+        use nvf_play::{coop_chat::{split, Kind, NO_ONE}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        tables.chat_peers.push(1);
+        let public = split("bye", Kind::Public, NO_ONE, 1, 1).remove(0);
+        tables.actions_out.push((2, game::CHAT, public.clone()));
+        tables.actions_in.push((1, game::EVERYONE, game::CHAT, public.clone()));
+        let action = nvf_coop::action::Action { game: game::CHAT, from: NO_ONE, table: game::EVERYONE, blob: split("bye", Kind::Public, NO_ONE, NO_ONE, 2).remove(0) };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(1, true, Some("Ann"), &mut tables, &mut inbox);
+        assert!(inbox.is_empty());
+        assert!(tables.actions_in.is_empty());
+        assert_eq!(tables.chat_departures.len(), 1);
+        assert_eq!(tables.chat_departures[0].id, 1);
+        assert_eq!(tables.chat_departures[0].name, "Ann");
+        assert_eq!(tables.chat_departures[0].parts, [public.clone(), action.blob]);
+        assert_eq!(tables.actions_out, [(2, game::CHAT, public)]);
+    }
+
+    #[test]
+    fn a_guests_untrusted_sender_byte_cannot_cancel_an_unrelated_whisper() {
+        use nvf_play::{coop_chat::{split, Kind}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        let blob = split("still here", Kind::Whisper, 2, 3, 1).remove(0);
+        let action = nvf_coop::action::Action { game: game::CHAT, from: 3, table: 2, blob };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(3, true, None, &mut tables, &mut inbox);
+        assert_eq!(inbox.len(), 1);
+        forget_chat(2, true, None, &mut tables, &mut inbox);
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn leaving_clears_queued_whispers_even_when_the_new_name_matches() {
+        use nvf_play::{coop_chat::{split, Kind}, coop_tables::{game, Tables}};
+        let mut tables = Tables::default();
+        let whisper = split("x", Kind::Whisper, 2, 1, 1).remove(0);
+        let overheard = split("x", Kind::Overheard, 2, 1, 2).remove(0);
+        tables.actions_out.push((3, game::CHAT, overheard));
+        tables.actions_out.push((2, game::CHAT, whisper.clone()));
+        tables.actions_out.push((2, game::PARTY, vec![]));
+        tables.actions_in.push((1, 2, game::CHAT, whisper.clone()));
+        let action = nvf_coop::action::Action { game: game::CHAT, from: 1, table: 2, blob: whisper };
+        let mut inbox = vec![(1, action.encode().unwrap())];
+        forget_chat(2, true, None, &mut tables, &mut inbox);
+        assert!(inbox.is_empty() && tables.actions_in.is_empty());
+        assert_eq!(tables.actions_out, [(2, game::PARTY, vec![])]);
+        assert!(tables.chat_resets.contains(&2));
+        assert_eq!(tables.chat_departures.len(), 1, "even without a public tail, retire the old run");
+    }
+
+    #[test]
     fn a_restarted_guest_gets_no_old_cards_bets_or_stack() {
         use nvf_minigames::coop_tables::{blackjack as bj, game, poker, roulette, Tables};
         let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
@@ -9840,11 +10112,11 @@ mod tests {
         let mut coop = Coop::new(String::new());
         coop.npcs.insert(ENABLED, NpcTrack::default());
         coop.npcs.insert(PRESENCE_ONLY, NpcTrack::default());
-        coop.host_disabled.hear(&mut coop.npcs, DISABLED, false);
+        coop.host_disabled.hear(&mut coop.npcs, None, DISABLED, false, false);
         coop.repl.enabled_heard.extend([(ENABLED, 1.0), (DISABLED, 1.0)]);
         coop.presence.hear(1, 0, 1, vec![(ENABLED, false), (DISABLED, true), (PRESENCE_ONLY, false)]);
 
-        assert_eq!(coop.presence_disables(2.0), vec![PRESENCE_ONLY]);
+        assert_eq!(coop.presence_disables(None, 2.0), vec![PRESENCE_ONLY]);
         assert!(coop.npcs.contains_key(&ENABLED));
         assert_eq!(coop.host_disabled.current, HashSet::from([DISABLED, PRESENCE_ONLY]));
     }
@@ -9860,8 +10132,8 @@ mod tests {
         let mut host_disabled = HostDisables::default();
         assert_eq!(follow_knockdowns(&mut g, &npcs, &host_disabled.current), vec![(FormId(NPC), true)]);
 
-        assert!(host_disabled.hear(&mut npcs, NPC, false));
-        host_disabled.hear(&mut npcs, NPC, true);
+        assert!(host_disabled.hear(&mut npcs, None, NPC, false, false));
+        host_disabled.hear(&mut npcs, None, NPC, true, false);
         npcs.entry(NPC).or_default().heard(1.0, NpcState { reference: NPC, ..ede_state(at, 0) });
 
         assert_eq!(host_disabled.end_knockdowns(&mut g), vec![FormId(NPC)]);
@@ -9874,7 +10146,7 @@ mod tests {
         const NPC: u32 = 0x0200_0001;
         for host_loaded in [true, false] {
             let mut coop = Coop::new(String::new());
-            coop.host_disabled.hear(&mut coop.npcs, NPC, false);
+            coop.host_disabled.hear(&mut coop.npcs, None, NPC, false, false);
             coop.repl.enabled_heard.insert(NPC, 1.0);
             coop.presence.hear(1, 0, 1, vec![(NPC, false)]);
             coop.npcs.insert(NPC + 1, NpcTrack::default());
@@ -10866,17 +11138,20 @@ mod tests {
         let mut table = fnv_sim::RefTable::default();
         for (id, disabled) in [(MARKER, false), (CHILD, true), (LONE, true)] {
             let mut p = placed(id, disabled);
+            if id != MARKER {
+                p.sig = *b"ACHR";
+            }
             p.enable_parent = (id == CHILD).then_some(fnv_sim::refs::EnableParent { reference: FormId(MARKER), opposite: false, pop_in: false });
             table.refs.insert(p.id, p);
         }
-        let forms = fnv_sim::FormStore::default();
-        let world = fnv_sim::World::new(&forms, &table, Default::default());
-        let hides = |r: u32, enabled: bool| host_hides(&world, FormId(r), enabled, false);
+        let forms: &'static fnv_sim::FormStore = Box::leak(Box::default());
+        let refs = Box::leak(Box::new(table));
+        let sim = nvf_play::sim::SimState { forms, refs, world: fnv_sim::World::new(forms, refs, Default::default()) };
         let mut coop = Coop::new("Guest".into());
         // As the stream's flag is taken (`replication::guest_side`).
         let told = |coop: &mut Coop, r: u32, enabled: bool, now: f32| {
             coop.repl.enabled_heard.insert(r, now);
-            coop.host_disabled.hear(&mut coop.npcs, r, !hides(r, enabled))
+            coop.host_disabled.hear(&mut coop.npcs, Some(&sim), r, enabled, false)
         };
         for r in [CHILD, LONE] {
             coop.npcs.insert(r, NpcTrack::default());
@@ -10891,12 +11166,19 @@ mod tests {
             coop.npcs.insert(r, NpcTrack::default());
         }
         coop.presence.fresh = vec![(CHILD, false), (LONE, false)];
-        assert!(coop.presence_disables_by(2.5, hides).is_empty());
+        assert!(coop.presence_disables(Some(&sim), 2.5).is_empty());
         assert!(coop.host_disabled.current.is_empty());
         // With no word of the stream left, the list counts: for the one without a parent.
-        assert_eq!(coop.presence_disables_by(2.5 + STREAM_WINS, hides), vec![LONE]);
+        assert_eq!(coop.presence_disables(Some(&sim), 2.5 + STREAM_WINS), vec![LONE]);
         assert_eq!(coop.host_disabled.current, HashSet::from([LONE]));
         assert!(coop.npcs.contains_key(&CHILD));
+
+        // Asking for an unseen striker invalidates only a stale, independent disable.
+        assert!(!coop.host_disabled.unseen_striker(&sim.world, FormId(CHILD)));
+        assert!(coop.host_disabled.unseen_striker(&sim.world, FormId(LONE)));
+        assert_eq!(coop.host_disabled.off_actors, HashSet::from([CHILD]));
+        assert!(coop.host_disabled.current.is_empty());
+        assert!(coop.host_disabled.pending.contains(&LONE));
     }
 
     #[test]

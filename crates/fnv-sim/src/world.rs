@@ -2243,42 +2243,30 @@ impl<'a> World<'a> {
         placing: Placing,
         take: impl FnOnce(&mut Inventory) -> Vec<(Extra, i32)>,
     ) -> Result<Vec<FormId>, SimError> {
-        let temporary = self.guest_scene_bases.contains(&item);
-        let mut next = self.next_dynamic;
-        let inv = self.inventory(from)?;
-        if temporary {
+        // Stage removal in the copy so a failed drop keeps group order, tokens and worn flags.
+        let mut holder = self.get(from)?.clone();
+        if holder.deleted() {
+            return Err(SimError::Deleted(from));
+        }
+        let mut inventory = holder.inventory.take().ok_or(SimError::NoInventory(from))?;
+        if self.guest_scene_bases.contains(&item) {
             return Err(SimError::UnsupportedTemporaryBase(item));
         }
-        // Each source group produces at most one reference. Even if we skip
-        // the entire reserved range, the tail below u32::MAX is available.
-        let guaranteed = u32::MAX - next.max(AFTER_PATH_SOUNDS);
-        let groups = if inv.group_count(item) > guaranteed as usize {
-            // A filter or a small count can still fit. Check the actual groups
-            // before committing any removal, including tokens and worn flags.
-            let mut staged = inv.clone();
-            let groups = take(&mut staged);
-            for _ in &groups {
-                next_world_ref(&mut next)?;
-            }
-            *inv = staged;
-            groups
-        } else {
-            take(inv)
-        };
+        let groups = unequipped(take(&mut inventory));
+        let mut next = self.next_dynamic;
+        let out = (0..groups.len()).map(|_| self.allocate_dynamic(&mut next)).collect::<Result<Vec<_>, _>>()?;
+        self.get(from)?.inventory = Some(inventory);
+        self.next_dynamic = next;
         self.prune_equip_locks(from);
-        let groups = unequipped(groups);
-        let holder = self.get(from)?.clone();
         // A z rotation turns clockwise seen from above and 0 faces +Y (world.md §4), so
         // the heading's direction is (sin z, cos z).
         let (sin, cos) = holder.rot[2].sin_cos();
         let ahead = [holder.pos[0] + DROP_AHEAD * sin, holder.pos[1] + DROP_AHEAD * cos, holder.pos[2] + DROP_ABOVE];
-        let mut out = Vec::new();
-        for (extra, n) in groups {
+        for (&id, (extra, n)) in out.iter().zip(groups) {
             let pos = match placing {
                 Placing::Ahead => ahead,
                 Placing::Ring => self.player_drop_place(&holder),
             };
-            let id = next_world_ref(&mut self.next_dynamic)?;
             self.note_presence(Some(id));
             self.touch(id);
             self.touched_refs.insert(id);
@@ -2312,7 +2300,6 @@ impl<'a> World<'a> {
                 },
             );
             self.note_dynamic_touch(id, Some(item));
-            out.push(id);
         }
         Ok(out)
     }
@@ -2728,7 +2715,14 @@ impl<'a> World<'a> {
     /// [hypothesis: GECK wiki "Enable Parent"; to be captured] Does not materialise
     /// anything, so it never consumes randomness.
     pub fn is_enabled(&self, id: FormId) -> Result<bool, SimError> {
-        self.enabled_inner(id, false)
+        self.enabled_inner(id, false).map(|(enabled, _)| enabled)
+    }
+
+    /// The other reference whose flag decides this one's state, if any.
+    /// Broken chains and own-flag overrides use the reference's own flag.
+    pub fn enable_source(&self, id: FormId) -> Option<FormId> {
+        let (_, source) = self.enabled_inner(id, false).ok()?;
+        (source != id).then_some(source)
     }
 
     /// Whether the reference exists, has not been deleted, and is effectively enabled.
@@ -2738,13 +2732,13 @@ impl<'a> World<'a> {
 
     /// Use the caller's presence policy for reference kinds absent from the simulation.
     pub fn present_or(&self, id: FormId, untracked: bool) -> bool {
-        self.enabled_inner(id, true).unwrap_or(untracked)
+        self.enabled_inner(id, true).map_or(untracked, |(enabled, _)| enabled)
     }
 
-    fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<bool, SimError> {
+    fn enabled_inner(&self, id: FormId, require_present: bool) -> Result<(bool, FormId), SimError> {
         let state = self.refs.get(&id);
         if require_present && state.is_some_and(RefState::deleted) {
-            return Ok(false);
+            return Ok((false, id));
         }
         let own_override = !self.own_enable.is_empty() && self.own_enable.contains(&id);
         let edit = self.enable_parent_edits.get(&id);
@@ -2758,7 +2752,7 @@ impl<'a> World<'a> {
             .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
             .ok_or(SimError::UnknownRef(id))?;
         let Some(mut parent) = Self::effective_parent(placed, own_override, edit) else {
-            return Ok(start);
+            return Ok((start, id));
         };
         let mut invert = false;
         let mut seen_inline = [FormId(0); 8];
@@ -2768,7 +2762,7 @@ impl<'a> World<'a> {
         loop {
             let (cur, slot, opposite) = parent;
             if seen_inline[..seen_len].contains(&cur) || seen_overflow.contains(&cur) {
-                return Ok(start);
+                return Ok((start, id));
             }
             if seen_len < seen_inline.len() {
                 seen_inline[seen_len] = cur;
@@ -2793,12 +2787,12 @@ impl<'a> World<'a> {
                 .map(RefState::enabled)
                 .or_else(|| placed.map(|p| p.flags & PlacedHot::DISABLED == 0))
             else {
-                return Ok(start);
+                return Ok((start, id));
             };
             invert ^= opposite;
             match Self::effective_parent(placed, own_override, edit) {
                 Some(next) => parent = next,
-                None => return Ok(enabled ^ invert),
+                None => return Ok((enabled ^ invert, cur)),
             }
         }
     }
@@ -3406,8 +3400,21 @@ impl<'a> World<'a> {
         if self.forms.sig(base).is_none() {
             return Err(SimError::UnknownForm(base));
         }
-        let id = next_world_ref(&mut self.next_dynamic)?;
+        let mut next = self.next_dynamic;
+        let id = self.allocate_dynamic(&mut next)?;
+        self.next_dynamic = next;
         self.put_new(id, base, cell, pos, rot, count)
+    }
+
+    /// A host copy placed by number can be ahead of this game's counter.
+    /// Skip its slot when we get there, without reserving the whole gap.
+    fn allocate_dynamic(&self, next: &mut u32) -> Result<FormId, SimError> {
+        loop {
+            let id = next_world_ref(next)?;
+            if !self.refs.contains_key(&id) && !self.deleted_created.contains_key(&id) {
+                return Ok(id);
+            }
+        }
     }
 
     /// Exclude a created reference from generic snapshots when its owner saves it separately.

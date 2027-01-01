@@ -1083,6 +1083,7 @@ fn enable_parent_chains() {
     assert!(!w.is_enabled(id(CHILD_SAME)).unwrap());
     assert!(w.is_enabled(id(CHILD_OPPOSITE)).unwrap());
     assert!(w.is_enabled(id(GRANDCHILD)).unwrap());
+    assert_eq!(w.enable_source(id(GRANDCHILD)), Some(id(KEY_REF)));
     // Item activation ignores the enabled state (observed in game), the state stays.
     assert!(matches!(w.activate(p, id(CHILD_SAME)).unwrap().outcome, Outcome::PickedUp { .. }));
     assert!(!w.is_enabled(id(CHILD_SAME)).unwrap());
@@ -1097,6 +1098,21 @@ fn enable_parent_chains() {
     let fresh = World::new(&f.forms, &f.refs, SimConfig::default());
     fresh.is_enabled(id(GRANDCHILD)).unwrap();
     assert_eq!(fresh.changed().count(), 0);
+}
+
+#[test]
+fn only_a_resolved_parent_chain_controls_the_child() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let (child, parent) = (id(CHILD_SAME), id(KEY_REF));
+    w.keep_own_enable(child);
+    assert_eq!(w.enable_source(child), None);
+    w.set_enable_parent(child, Some(parent));
+    assert_eq!(w.enable_source(child), Some(parent));
+    w.set_enable_parent(parent, Some(child));
+    assert_eq!(w.enable_source(child), None, "a cycle uses the child's flag");
+    w.set_enable_parent(parent, Some(FormId(0xdead)));
+    assert_eq!(w.enable_source(child), None, "a missing ancestor does too");
 }
 
 /// `World::presence_serial` moves with every change that can change whether a reference
@@ -3141,6 +3157,54 @@ fn builtin_default_gmsts_resolve_mutate_and_yield_to_esm_overrides() {
     assert_eq!(w_esm.setting_value("FCharacterDefaultTurningSpeed"), Some(&Setting::Float(135.0)));
     w_esm.change_setting("FCharacterDefaultTurningSpeed", Setting::Float(225.0)).unwrap();
     assert_eq!(w_esm.setting_f32("fCharacterDefaultTurningSpeed"), Some(225.0));
+}
+
+#[test]
+fn a_new_drop_and_a_placement_skip_numbers_already_in_use() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let first = FormId::FIRST_DYNAMIC;
+    let third = FormId(first.0 + 2);
+    for id_here in [first, third] {
+        w.place_as(id_here, id(PISTOL), None, [7.0; 3], [0.0; 3]).unwrap();
+    }
+    let holder = id(SAFE_REF);
+    w.add_item(holder, id(PISTOL), 1).unwrap();
+    assert_eq!(w.drop_item(holder, id(PISTOL), 1).unwrap(), [FormId(first.0 + 1)]);
+    assert_eq!(w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap(), FormId(first.0 + 3));
+    for id_here in [first, third] {
+        let kept = w.peek(id_here).unwrap();
+        assert_eq!((kept.base, kept.pos), (id(PISTOL), [7.0; 3]));
+    }
+    let retired = FormId(first.0 + 4);
+    w.place_as(retired, id(PISTOL), None, [0.0; 3], [0.0; 3]).unwrap();
+    w.set_deleted(retired, true).unwrap();
+    assert!(w.retire_deleted(retired));
+    assert_eq!(w.place(id(GUARD), None, [0.0; 3], [0.0; 3], 1).unwrap(), FormId(first.0 + 5));
+    assert_eq!(w.deleted_base(retired), Some(id(PISTOL)));
+}
+
+#[test]
+fn exhausting_dynamic_numbers_keeps_the_whole_drop_in_inventory() {
+    use fnv_sim::inventory::Extra;
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let holder = id(SAFE_REF);
+    let gun = id(PISTOL);
+    for condition in [0.4, 0.6, 0.8] {
+        w.add_item_extra(holder, gun, 1, Extra { condition: Some(condition), ..Extra::default() }).unwrap();
+    }
+    let before = w.peek(holder).unwrap().inventory.clone();
+    let occupied = FormId(u32::MAX - 1);
+    w.place_as(occupied, gun, None, [7.0; 3], [0.0; 3]).unwrap();
+    w.number_created_from(u32::MAX - 2);
+    assert!(w.drop_item(holder, gun, 2).is_err());
+    assert_eq!(w.peek(holder).unwrap().inventory, before);
+    assert_eq!(w.snapshot().next_dynamic, u32::MAX - 2);
+    assert_eq!(w.place(gun, None, [0.0; 3], [0.0; 3], 1).unwrap(), FormId(u32::MAX - 2));
+    assert!(w.place(gun, None, [0.0; 3], [0.0; 3], 1).is_err());
+    assert_eq!(w.peek(occupied).unwrap().pos, [7.0; 3]);
+    assert_eq!(w.snapshot().next_dynamic, occupied.0);
 }
 
 /// An actor's death drop is the host's to make in co-op: it is marked as one every player

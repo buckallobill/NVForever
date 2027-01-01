@@ -297,6 +297,34 @@ fn mixed_builds_share_state_and_negotiate_optional_chat() {
     }
 }
 
+/// Party mode's unasked talks (#9950): agreed per guest, never a reason to refuse a join.
+#[test]
+fn party_talks_from_objects_are_agreed_only_when_both_have_the_same_revision() {
+    assert_eq!((PARTY_USE_FEATURE, features::feature_name(9950)), (9950, Some("Party Talks From Objects")));
+    for (host_has, guest_has, rev_mismatch) in [(true, true, false), (false, true, false), (true, false, false), (true, true, true)] {
+        let hub = Hub::new();
+        let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+        let mut guest = guest(&hub, 2);
+        if !host_has {
+            host.offer.without_feature(PARTY_USE_FEATURE);
+        }
+        if !guest_has {
+            guest.offer.without_feature(PARTY_USE_FEATURE);
+        }
+        if rev_mismatch {
+            guest.offer.bump_revision(PARTY_USE_FEATURE);
+        }
+        host.set_state(state(1.0));
+        guest.set_state(state(2.0));
+        let mut clock = Instant::now();
+        let has_state = |events: &[Event]| events.iter().any(|e| matches!(e, Event::State { .. }));
+        run(&mut [&mut host, &mut guest], &mut clock, Duration::from_millis(10), |seen| has_state(&seen[0]) && has_state(&seen[1]));
+        let both = host_has && guest_has && !rev_mismatch;
+        assert_eq!(host.supports_peer(1, PARTY_USE_FEATURE), both);
+        assert_eq!(guest.supports_peer(0, PARTY_USE_FEATURE), both);
+    }
+}
+
 /// A build with Listen to Conversation and one without it play together, whichever hosts, and
 /// a lobby with both kinds tells them apart (#5218).
 #[test]
@@ -318,6 +346,34 @@ fn a_game_without_listen_to_conversation_joins_and_goes_without_it() {
         assert!(!host.supports_peer(old_id, LISTEN_FEATURE));
         assert!(!old.supports_peer(0, LISTEN_FEATURE));
     }
+}
+
+/// The host repeats its drop numbers only to a guest that knows them (#10368). It asks when
+/// a guest's stream starts again, so the answer must hold then too.
+#[test]
+fn only_a_guest_that_agreed_gets_drop_numbers_again_after_a_stream_restart() {
+    let hub = Hub::new();
+    let mut host = Session::host_on(Box::new(hub.endpoint(addr(1))), Box::new(secret()));
+    let (mut new, mut old) = (guest(&hub, 2), guest(&hub, 3));
+    old.offer.without_feature(features::DROP_REPEATS);
+    let mut clock = Instant::now();
+    let welcomed = |events: &[Event]| events.iter().any(|e| matches!(e, Event::Welcomed(_)));
+    run(&mut [&mut host, &mut new, &mut old], &mut clock, Duration::from_millis(10), |seen| seen[1..].iter().all(|s| welcomed(s)));
+    let [new_id, old_id] = [&new, &old].map(|g| g.id().expect("let in"));
+    host.take_events();
+    for (from, g) in [(2, &new), (3, &old)] {
+        let Role::Guest { token, .. } = &g.role else { panic!("a guest") };
+        let hello = encode(&Msg::Hello { token: *token, lobby: 0, proof: g.admission.hello(), name: "Guest".into(), offer: g.offer.clone() });
+        hub.endpoint(addr(from)).send_to(&hello, addr(1)).unwrap();
+    }
+    clock += Duration::from_millis(10);
+    host.tick(clock);
+    let seen = host.take_events();
+    for id in [new_id, old_id] {
+        assert!(seen.contains(&Event::RelReset { id }), "{seen:?}");
+    }
+    assert!(host.supports_peer(new_id, DROP_REPEATS_FEATURE));
+    assert!(!host.supports_peer(old_id, DROP_REPEATS_FEATURE));
 }
 
 /// A power attack of the host's NPC reaches the guest that agreed to the lane and not the one

@@ -91,8 +91,40 @@ drawn copy. Drawing catches up to short jumps over several frames. Without a
 pose the guest holds its resident, including during arrival and clock changes.
 Once the host's stream settles, the guest hides nearby drawn actors absent
 from the host's world, including placed actors. The guest ignores a pose until
-it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
-same tick, this only delays the first frame.
+the actor's reliable Anim supplies a space. The host sends Look and Anim on
+entry. If a pose arrives first, the guest waits for another pose.
+
+[design] A placed actor that follows an enable parent can have its own flag
+off even while the host draws it. Keep the actor's poses when that flag arrives,
+including before the parent's update. The guest can then move it from its
+holding cell and let the parent decide when it appears. Keep the child's own
+flag for the world digest. Deletion and a disable on an actor that controls
+its own enable state still block old poses (#10016).
+
+[design] Use the same enable chain as the simulation, including session edits,
+own-flag overrides and the fallback for missing or circular links. On actor
+entry, include the placed reference that controls its flag even if both
+stored placements are outside the guest's area. Keep sending flag changes
+while the guest has a recent pose, including when the actor disappears on
+the same tick the guest crosses a cell border. Both games must know the
+parent link. The update carries the flag alone.
+The guest rechecks an off flag when the chain changes. The host keeps
+watching the actor and its source across area changes for the ten seconds
+of pose history. A new player in that slot starts with no history.
+
+[design] A host load invalidates old actor state at the load notice. A pose
+can arrive after the welcome and before the reliable stream restarts.
+After any stream restart, wait for fresh Anim just as on first entry.
+Keep only a known death until Life corrects it, so a Look that comes
+first cannot dress a looted body again.
+If the reliable queue refuses Life, Anim or Look, send the current value
+the next time the actor is sampled, even if it missed a tick. Retry a
+placed actor's changed placement even when no walker is being sampled.
+
+[design] A placed actor based on a leveled list can receive a reliable
+placement before its first pose. When that placement changes in a loaded
+cell and the actor has no walker, hand it to the residents as a script move.
+An existing walker continues following the pose stream (#10016).
 
 [design] Outdoors, sharing a worldspace can still put the players many cells
 apart. Once the guest has heard nearby host actors for three seconds, it also
@@ -203,3 +235,11 @@ holds again once the player is up, if the actor is still there and alive: after 
 after a respawn too. A guest who leaves takes it along. StopCombat or an
 essential actor's knockout ends it for good, and so does restraining the actor or switching its
 combat off, even if that is undone before the revive. The original has no revive.
+
+## A guest's blast and the host's death report
+
+[design] A [blast](coop-blast-shove.md) can push a ragdoll directly on the
+firing guest. Count bodies given a nonzero impulse in the same two-second
+window as local shots. The host's death report can then push a newly fallen
+body without repeating a recent local shove. The window is per body, so two
+different hits close together can share it.

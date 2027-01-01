@@ -207,8 +207,22 @@ pub struct Tables {
     pub slot_refresh: bool,
     /// The host: each guest's actor in this world (the reference), when it has one.
     pub actors: HashMap<u8, u32>,
+    /// A fresh address for each current chat participant, paired with its wire name.
+    pub whisper_keys: nvf_coop::net::ChatRoster,
+    /// The ordered stream from the host restarted. Old fragments cannot cross it.
+    pub chat_stream_reset: bool,
+    /// The host owes the negotiated guests an updated address list.
+    pub whisper_sync: bool,
+    /// Retry only the guests whose reliable stream refused the roster.
+    pub whisper_pending: Vec<u8>,
+    /// Public parts already admitted when a slot was retired, before any replacement's parts.
+    pub chat_departures: Vec<crate::coop_chat::Departure>,
     /// The host: each guest's place by the pose the host heard (space, feet).
     pub spots: HashMap<u8, (u32, [f32; 3])>,
+    /// The host: chat positions for peers that are connected and out of loading screens.
+    pub chat_spots: HashMap<u8, (u32, [f32; 3])>,
+    /// Slots that changed hands since chat last ran, even if the names match.
+    pub chat_resets: std::collections::BTreeSet<u8>,
     /// Host real time of each guest's last accepted quest weapon blast, for this session.
     pub quest_blasts: HashMap<u8, f64>,
     /// Negotiated text chat (`nvf_coop::net::CHAT_FEATURE`) is active with our peer link
@@ -220,7 +234,8 @@ pub struct Tables {
     pub mechanism_peers: Vec<u8>,
     /// The host: the objects of pending mechanism requests that it draws.
     pub mechanisms_drawn: HashSet<u32>,
-    /// The host: guests whose game joined, left or started again since this was last read.
+    /// The host: guests whose game joined, left or started again since this was last read:
+    /// nothing opened for them before is on their screen.
     pub started_over: Vec<u8>,
     /// Negotiated Listen to Conversation (`nvf_coop::net::LISTEN_FEATURE`) is active with our
     /// peer link (as [`Tables::chat`]).
@@ -235,6 +250,17 @@ pub struct Tables {
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,
+    /// Peers that take a talk or a box a use opens later (on a guest, 0 for the host)
+    /// (`nvf_coop::net::PARTY_USE_FEATURE`, `crate::coop_party::Msg::Show`).
+    pub party_use_peers: Vec<u8>,
+    /// The host: the guests that are down.
+    pub party_down: Vec<u8>,
+    /// DOWN seen since the last Party cleanup, even if the latest pose is upright.
+    pub party_downed: Vec<u8>,
+    /// [design] The first host stream keeps requests queued before it was heard.
+    pub party_stream_seen: bool,
+    /// Screens lost on a replacement stream, separate from a character restart.
+    pub party_stream_resets: Vec<u8>,
     /// Actions to send: table, game, blob.
     pub actions_out: Vec<(u32, u8, Vec<u8>)>,
     /// Actions from the others: from, table, game, blob.
@@ -285,6 +311,19 @@ pub struct Tables {
 }
 
 impl Tables {
+    /// The host knows each agreement. A guest waits for the host's addressed roster.
+    pub fn can_whisper(&self, id: u8) -> bool {
+        if !self.chat || self.me == Some(id) || (self.host && !self.chat_peers.contains(&id)) {
+            return false;
+        }
+        let Some((_, name)) = self.whisper_keys.get(&id) else { return false };
+        // The host keeps the raw wire name. An unnamed guest has a numbered Social row.
+        if self.host && name.is_empty() {
+            return self.names.get(&id) == Some(&trf("Player {n}", &[("n", &(u16::from(id) + 1))]));
+        }
+        self.names.get(&id) == Some(name)
+    }
+
     /// A co-op session is on, from what this game may have of it (`None`: no co-op side in
     /// this app). The social layer (the emote wheel, pings, name tags, the interaction
     /// wheel, one talk per NPC) works only then [owner decision 2026-11-28, #4875: nothing
@@ -503,6 +542,26 @@ impl<'a> R<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_known_chat_recipient_can_be_selected_for_a_whisper() {
+        let mut t = Tables { chat: true, host: true, me: Some(0), ..default() };
+        t.names.insert(2, "Bo".into());
+        assert!(!t.can_whisper(2));
+        t.chat_peers.push(2);
+        assert!(!t.can_whisper(2));
+        t.whisper_keys.insert(2, (12, "Cy".into()));
+        assert!(!t.can_whisper(2), "the Social row still names the old run");
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        assert!(t.can_whisper(2));
+        t.host = false;
+        t.whisper_keys.clear();
+        assert!(!t.can_whisper(2));
+        t.whisper_keys.insert(2, (12, "Bo".into()));
+        assert!(t.can_whisper(2));
+        t.names.insert(2, "Cy".into());
+        assert!(!t.can_whisper(2));
+    }
 
     #[test]
     fn actions_go_out_only_in_a_session_and_come_in_by_game() {

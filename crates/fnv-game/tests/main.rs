@@ -310,6 +310,7 @@ mod coop_bout;
 mod coop_joint;
 mod coop_party;
 mod coop_party_menu;
+mod coop_party_use;
 mod coop_quest_tools;
 mod coop_quest_tools_data;
 mod coop_prereqs_data;

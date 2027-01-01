@@ -164,7 +164,8 @@ pub enum What {
     Limps { on: bool },
     /// A blow killed it: where it struck (`None`: no place), and the shove its body took, at
     /// `point` (game space) by `dv` (game units a second; zero: none).
-    Dies { location: Option<u8>, point: [i32; 3], dv: [i16; 3] },
+    /// If the shove includes a guest blast, use a tag older guests skip.
+    Dies { location: Option<u8>, point: [i32; 3], dv: [i16; 3], blast: bool },
     /// A knockdown threw its body, falling or lying already, with this velocity (game units a
     /// second, game space: [`thrown`]). Whether it lies is its pose's to say.
     Thrown { velocity: [i16; 3] },
@@ -198,9 +199,10 @@ impl What {
             What::Moves { .. } => 3,
             What::Reacts { .. } => 4,
             What::Limps { .. } => 5,
-            What::Dies { .. } => 6,
+            What::Dies { blast: false, .. } => 6,
             What::Thrown { .. } => 7,
             What::Lies(_) => 8,
+            What::Dies { blast: true, .. } => 9,
             What::Disarmed { .. } => 10,
         }
     }
@@ -286,7 +288,7 @@ pub fn encode(acts: &[Act]) -> Option<Vec<u8>> {
             What::Reacts { location } => b.push(location),
             What::Limps { on } => b.push(u8::from(on)),
             What::Dies { location: Some(l), .. } if l > LOCATION_LAST => return None,
-            What::Dies { location, point, dv } => {
+            What::Dies { location, point, dv, .. } => {
                 b.push(location.unwrap_or(NO_LOCATION));
                 b.extend(point.iter().flat_map(|v| v.to_le_bytes()));
                 b.extend(dv.iter().flat_map(|v| v.to_le_bytes()));
@@ -314,8 +316,7 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
         let (&[tag, len], rest) = b.split_first_chunk::<2>()?;
         let (body, rest) = rest.split_at_checked(usize::from(len))?;
         b = rest;
-        // 9 is another open change's (#10405).
-        if !matches!(tag, 1..=8 | 10) {
+        if !matches!(tag, 1..=10) {
             continue;
         }
         let (&[class, i0, i1, i2, i3, c0, c1], what) = body.split_first_chunk::<7>()?;
@@ -331,10 +332,11 @@ pub fn decode(b: &[u8]) -> Option<Vec<Act>> {
             (3, &[m @ 0..=2]) => What::Moves { swimming: m == 1, in_air: m == 2 },
             (4, &[location @ 0..=LOCATION_LAST]) => What::Reacts { location },
             (5, &[on @ (0 | 1)]) => What::Limps { on: on == 1 },
-            (6, &[location @ (0..=LOCATION_LAST | NO_LOCATION), ref shove @ ..]) => {
+            (6 | 9, &[location @ (0..=LOCATION_LAST | NO_LOCATION), ref shove @ ..]) => {
                 let (point, dv) = shove.split_first_chunk::<12>()?;
                 let dv: &[u8; 6] = dv.try_into().ok()?;
                 What::Dies {
+                    blast: tag == 9,
                     location: (location != NO_LOCATION).then_some(location),
                     point: std::array::from_fn(|i| i32::from_le_bytes([point[4 * i], point[4 * i + 1], point[4 * i + 2], point[4 * i + 3]])),
                     dv: std::array::from_fn(|i| i16::from_le_bytes([dv[2 * i], dv[2 * i + 1]])),
@@ -365,7 +367,7 @@ const TOLD_AGAIN: Duration = Duration::from_millis(500);
 /// load].
 const JUST_NOW: Duration = Duration::from_secs(1);
 
-/// The order and duplicate check on the acts heard: one run of counts per actor and tag.
+/// The order and duplicate check on the acts heard. Both death tags share a counter.
 #[derive(Default)]
 pub struct Receiver {
     last: HashMap<(Who, u8), (u16, Instant)>,
@@ -382,7 +384,8 @@ impl Receiver {
             self.last.retain(|_, (_, at)| !quiet(*at));
         }
         acts.retain(|a| {
-            let key = (a.who, a.what.tag());
+            // A delayed copy must not replace a newer death of the other kind.
+            let key = (a.who, if matches!(a.what, What::Dies { .. }) { 6 } else { a.what.tag() });
             let state = matches!(a.what, What::Moves { .. } | What::Limps { .. } | What::Lies(Lie { at_rest: true, .. }));
             let new = self.last.get(&key).is_none_or(|&(last, at)| {
                 quiet(at) || newer(a.count, last) || (a.count == last && state && now.saturating_duration_since(at) >= TOLD_AGAIN)
@@ -452,8 +455,8 @@ mod tests {
             Act { who: Who::Player(2), count: 1, what: What::Reacts { location: 0 } },
             Act { who: Who::Npc(7), count: 1, what: What::Limps { on: true } },
             Act { who: Who::Player(3), count: 2, what: What::Limps { on: false } },
-            Act { who: Who::Npc(7), count: 1, what: What::Dies { location: Some(1), point: [26574, -33489, 7043], dv: [120, -30, i16::MIN] } },
-            Act { who: Who::Npc(8), count: 1, what: What::Dies { location: None, point: [0; 3], dv: [0; 3] } },
+            Act { who: Who::Npc(7), count: 1, what: What::Dies { blast: false, location: Some(1), point: [26574, -33489, 7043], dv: [120, -30, i16::MIN] } },
+            Act { who: Who::Npc(8), count: 1, what: What::Dies { blast: false, location: None, point: [0; 3], dv: [0; 3] } },
             throw(7, 1, [272.4, -155.0, 75.0]),
             lies(7, 1, lie()),
             lies(8, 65535, Lie { chest: None, at_rest: true, face_up: Some(false), left_up: Some(true), ..lie() }),
@@ -609,6 +612,29 @@ mod tests {
     }
 
     #[test]
+    fn a_blast_death_is_skippable_and_shares_the_death_count() {
+        let death = |count, blast| Act {
+            who: Who::Npc(5),
+            count,
+            what: What::Dies { location: None, point: [1, 2, 3], dv: [0, -4, 5], blast },
+        };
+        let (direct, blast) = (death(1, false), death(2, true));
+        let next = swing(Who::Npc(5), 1);
+        let mut bytes = encode(&[blast, next]).unwrap();
+        assert_eq!(&bytes[1..3], &[9, 26]);
+        assert_eq!(decode(&bytes), Some(vec![blast, next]));
+        assert_eq!(encode(&[direct]).unwrap()[1], 6);
+        // Model a reader that does not know the new tag.
+        bytes[1] = 200;
+        assert_eq!(decode(&bytes), Some(vec![next]));
+        assert!(!check(2, &[Act { who: Who::Player(2), ..blast }]));
+        let mut receiver = Receiver::default();
+        let now = Instant::now();
+        assert_eq!(receiver.take(vec![blast, blast, direct], now), [blast]);
+        assert_eq!(receiver.take(vec![death(3, false)], now), [death(3, false)]);
+    }
+
+    #[test]
     fn a_throw_told_three_times_is_taken_once() {
         let t = Instant::now();
         let mut r = Receiver::default();
@@ -646,7 +672,7 @@ mod tests {
             *b.last_mut().unwrap() = bad;
             assert!(decode(&b).is_none(), "{what:?}");
         }
-        let dies = |location| Act { who: Who::Npc(5), count: 1, what: What::Dies { location, point: [1; 3], dv: [1; 3] } };
+        let dies = |location| Act { who: Who::Npc(5), count: 1, what: What::Dies { blast: false, location, point: [1; 3], dv: [1; 3] } };
         assert!(encode(&[dies(Some(LOCATION_LAST + 1))]).is_none());
         // A class no actor has, and a player id over a byte.
         for (at, v) in [(3, 2), (5, 1)] {
