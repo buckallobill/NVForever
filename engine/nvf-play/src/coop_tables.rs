@@ -153,7 +153,7 @@ pub mod game {
     pub const TALK: u8 = 40;
     /// A guest's conversation run by the host, in party mode (`crate::coop_party`): the
     /// guest's requests (table 0) and the host's answers (table the guest's id).
-    pub const PARTY: u8 = 41;
+    pub const PARTY: u8 = nvf_coop::action::PARTY;
     /// A chat message's part, public or a whisper (`crate::coop_chat`; the table [`EVERYONE`]
     /// for a public message, the target for a whisper). A guest's go to the host alone, which
     /// cleans them and sends them on to whoever should have them, so they are not relayed
@@ -225,6 +225,11 @@ pub struct Tables {
     pub listen: bool,
     /// The host: players in the session that negotiated Listen to Conversation (the host too).
     pub listen_peers: Vec<u8>,
+    /// A guest: the host runs what a terminal's item does in its world when told of the choice
+    /// (`nvf_coop::net::TERMINAL_CHOICE_FEATURE`, `fnv_game::coop_terminal`).
+    pub terminal_stream: Option<u64>,
+    pub terminal_peers: Vec<u8>,
+    pub party_resets: std::collections::BTreeSet<u8>,
     /// The host: guests that negotiated optional feature 8621 (`nvf_coop::net::PARTY_BOX_VARS_FEATURE`),
     /// whose Party-mode boxes carry their text's numbers (#8621). Others get the box without them.
     pub box_vars_peers: Vec<u8>,

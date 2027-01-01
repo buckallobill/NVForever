@@ -41,7 +41,8 @@
 //! [`Game::take_coop_gift`]:
 //! - nothing of a batch whose quest its own game has completed, or whose stage its own
 //!   game has done (a guest whose save finished the story gets none of
-//!   the items it already received there, and nothing stacks twice) [design];
+//!   the items it already received there, and nothing stacks twice). For a stage
+//!   first run here by a shared terminal choice, match actual grants instead [design];
 //! - otherwise ammo, aid and chips always (a gun's rounds come with the gun);
 //! - Caravan cards only if it had none when the batch began (one deck), into its Caravan
 //!   cards as AddCardToPlayer puts them, not its inventory (the card's own script takes the
@@ -79,6 +80,10 @@ pub const AFTER: u64 = 60;
 /// complete before it goes to the guests as script XP [design: Sunny Smiles' caps came
 /// 5 s before VCG02 completed].
 pub const WAIT: u64 = 900;
+
+/// A guest's stage caps from a terminal choice wait this many frames for the host's reward (two
+/// minutes at 60 a second: the host's may wait [`WAIT`] frames of a slower game) [design].
+pub const CHOICE_KEPT: u64 = 7200;
 
 /// The "quest" of script XP no completion claimed (module notes).
 pub const SCRIPT_XP: FormId = FormId(0);
@@ -200,6 +205,116 @@ pub struct RewardLedger {
     /// The quest or object script running now outside any result script
     /// ([`RewardLedger::open_script`]).
     scripted: Option<ScriptRun>,
+    /// A guest: the current terminal item, stage caps and notices.
+    pub choice: ChoicePay,
+}
+
+/// A guest's stage caps and quest notices expire after [`CHOICE_KEPT`] frames.
+/// Only the host awards nested script XP.
+#[derive(Debug, Clone, Default)]
+pub struct ChoicePay {
+    /// The terminal item's own script while it runs (its unit's key): the host pays nothing for
+    /// its own calls.
+    pub unit: Option<std::sync::Arc<str>>,
+    /// Stage runs and actual grants this session, cleared on leaving the host.
+    grants: BTreeMap<(FormId, i32), StageGrants>,
+    /// A transfer excluded from the host's reward ledger.
+    pub(crate) transferring: bool,
+    /// (frame, the quest whose stage paid, caps).
+    paid: Vec<(u64, FormId, i32)>,
+    /// (frame, quest, failed).
+    ended: Vec<(u64, FormId, bool)>,
+}
+
+/// Match a repeated stage's runs to the host's successive gift batches [design].
+/// A positive balance was given here first, a negative one by the host.
+#[derive(Debug, Clone, Default)]
+struct StageGrants {
+    local: usize,
+    remote: usize,
+    batch: Option<u32>,
+    balance: BTreeMap<(usize, FormId), i32>,
+}
+
+impl ChoicePay {
+    pub(crate) fn start_stage(&mut self, key: (FormId, i32), already_done: bool) {
+        if self.unit.is_none() {
+            return;
+        }
+        let grants = self.grants.entry(key).or_default();
+        // A stage already done in this character's own game stays protected.
+        if !already_done || grants.local != 0 {
+            grants.local += 1;
+        }
+    }
+
+    /// Spend earlier deliveries once, even across successive choices.
+    pub(crate) fn local_count(&mut self, key: (FormId, i32), item: FormId, count: i32) -> i32 {
+        let Some(g) = self.grants.get_mut(&key) else { return count };
+        let Some(balance) = g.balance.get_mut(&(g.local.max(1), item)) else { return count };
+        let matched = count.min(balance.saturating_neg().max(0));
+        *balance += matched;
+        count - matched
+    }
+
+    pub(crate) fn granted(&mut self, grant: &crate::coop_story::HandOut) {
+        let (Some(q), Some(s)) = (grant.quest, grant.stage) else { return };
+        if let Some(g) = self.grants.get_mut(&(q, s)) {
+            let balance = g.balance.entry((g.local.max(1), grant.item)).or_default();
+            *balance = balance.saturating_add(grant.count);
+        }
+    }
+
+    fn expire(&mut self, frame: u64) {
+        self.paid.retain(|p| frame.saturating_sub(p.0) <= CHOICE_KEPT);
+        self.ended.retain(|e| frame.saturating_sub(e.0) <= CHOICE_KEPT);
+    }
+
+    pub(crate) fn quest_ended(&mut self, frame: u64, quest: FormId, failed: bool) {
+        if self.unit.is_some() {
+            self.expire(frame);
+            self.ended.push((frame, quest, failed));
+        }
+    }
+
+    /// Whether this player's own choice ended `quest` this way just now: its line was shown.
+    pub fn told(&self, frame: u64, quest: FormId, failed: bool) -> bool {
+        self.ended.iter().any(|&(f, q, how)| q == quest && how == failed && frame.saturating_sub(f) <= CHOICE_KEPT)
+    }
+
+    // Another completion may claim stage caps only inside the host's window.
+    fn matches_payment(ended: &[(u64, FormId, bool)], frame: u64, quest: FormId, paid: u64, source: FormId) -> bool {
+        if source == quest {
+            return true;
+        }
+        let completed = |f, failed: bool| !failed && frame.saturating_sub(f) <= CHOICE_KEPT;
+        // A stage's own quest can claim it even after the cross-quest window closed.
+        if ended.iter().any(|&(f, id, failed)| id == source && completed(f, failed)) {
+            return false;
+        }
+        ended.iter().any(|&(f, id, failed)| {
+            id == quest && completed(f, failed) && f.saturating_sub(paid) <= BEFORE && paid.saturating_sub(f) <= AFTER
+        })
+    }
+
+    /// Wait for the reliable award before settling this stage's caps.
+    pub fn pays(&self, frame: u64, quest: FormId) -> bool {
+        self.paid.iter().any(|p| frame.saturating_sub(p.0) <= CHOICE_KEPT && Self::matches_payment(&self.ended, frame, quest, p.0, p.1))
+    }
+
+    /// Caps still owed after the local stage's payment.
+    pub fn caps_left(&mut self, frame: u64, quest: FormId, mut caps: i32) -> i32 {
+        self.expire(frame);
+        for (paid, q, had) in &mut self.paid {
+            if Self::matches_payment(&self.ended, frame, quest, *paid, *q) {
+                let used = (*had).min(caps);
+                *had -= used;
+                caps -= used;
+            }
+        }
+        self.paid.retain(|p| p.2 > 0);
+        caps
+    }
 }
 
 impl Default for RewardLedger {
@@ -221,6 +336,7 @@ impl Default for RewardLedger {
             batch: 0,
             last_award: 0,
             scripted: None,
+            choice: ChoicePay::default(),
         }
     }
 }
@@ -522,7 +638,10 @@ impl RewardLedger {
     pub fn early(&mut self, frame: u64) -> Vec<QuestReward> {
         let mut out = Vec::new();
         for o in &mut self.open {
-            if !o.early_sent && frame < o.until && o.reward.quest != SCRIPT_XP && (o.reward.xp >= 1.0 || o.reward.caps > 0) {
+            if o.early_sent || frame >= o.until || o.reward.quest == SCRIPT_XP {
+                continue;
+            }
+            if o.reward.xp >= 1.0 || o.reward.caps > 0 {
                 o.early_sent = true;
                 out.push(o.reward.clone());
             }
@@ -678,7 +797,7 @@ struct Paid {
     /// Nominal XP and caps, before this player's perks.
     xp: u32,
     caps: i32,
-    /// The part of an XP point it dropped, for the rest to add.
+    /// Scaled XP minus whole points given, possibly negative after rounding.
     dropped: f64,
 }
 
@@ -772,13 +891,11 @@ impl Game<'_> {
         Ok(Some(gained))
     }
 
-    /// A co-op guest takes the full amount of the host's `award` for `quest`, less what its
-    /// early part paid, once however often it comes (live, and again in a catch-up). The XP
-    /// and caps given; `None`: nothing was left to take. A host that names no award (0) goes
-    /// by [`Self::take_coop_quest_reward`].
+    /// Take the host's full award once, less its early part and any stage caps
+    /// already paid locally. Unnumbered awards use [`Self::take_coop_quest_reward`].
     pub fn take_coop_award(&mut self, quest: FormId, award: u64, xp: f64, caps: i32) -> Result<Option<(f64, i32)>, String> {
         if award == 0 {
-            return Ok(self.take_coop_quest_reward(quest, xp, caps)?.map(|gained| (gained, caps.max(0))));
+            return self.take_coop_quest_reward_parts(quest, xp, caps);
         }
         if self.player.coop_awards.done.contains(&award) {
             return Ok(None);
@@ -786,9 +903,48 @@ impl Game<'_> {
         let paid = self.player.coop_awards.early.get(&award).copied().unwrap_or_default();
         let xp = (xp.clamp(0.0, f64::from(u32::MAX)).trunc() as u32).saturating_sub(paid.xp);
         let caps = (caps.max(0) - paid.caps).max(0);
-        let (gained, _) = self.take_coop_reward_part(f64::from(xp), caps, paid.dropped)?;
+        let given = self.take_coop_reward_less_choice(quest, f64::from(xp), caps, paid.dropped)?;
         self.player.coop_awards.finish(award);
-        Ok((xp > 0 || caps > 0).then_some((gained, caps)))
+        Ok((xp > 0 || caps > 0).then_some(given))
+    }
+
+    /// Settle local stage caps only when the reward succeeds.
+    fn take_coop_reward_less_choice(&mut self, quest: FormId, xp: f64, caps: i32, carry: f64) -> Result<(f64, i32), String> {
+        let choice = &self.coop_rewards.choice;
+        let before = (choice.paid.clone(), choice.ended.clone());
+        let offered = caps;
+        let caps = self.coop_rewards.choice.caps_left(self.frame, quest, caps);
+        match self.take_coop_reward_part(xp, caps, carry) {
+            Ok((gained, _)) => {
+                // The local stage's AddItem was logged as reversible story loot.
+                // The part that replaces actual shared pay belongs in the save.
+                let kept = offered - caps;
+                if kept > 0 {
+                    self.coop_story.record_items(&[(CAPS, Default::default(), kept)], &[]);
+                }
+                Ok((gained, caps))
+            }
+            Err(e) => {
+                let choice = &mut self.coop_rewards.choice;
+                (choice.paid, choice.ended) = before;
+                Err(e)
+            }
+        }
+    }
+
+    /// Stage caps are reversible story items until the host pays for them.
+    pub(crate) fn coop_choice_caps(&mut self, caps: i32) {
+        let Some((q, stage)) = self.coop_rewards.stage else { return };
+        let choice = &mut self.coop_rewards.choice;
+        if caps <= 0 || choice.unit.is_none() || choice.transferring {
+            return;
+        }
+        let done = !self.data.quests.get(&q).is_some_and(|d| d.repeated_stages())
+            && self.coop_host_story.quests.get(&q).is_some_and(|h| h.stage_done(stage));
+        if !done {
+            choice.expire(self.frame);
+            choice.paid.push((self.frame, q, caps));
+        }
     }
 
     /// A co-op guest takes the host's reward for `quest` at most once per completion
@@ -799,15 +955,20 @@ impl Game<'_> {
     /// Script XP with no quest ([`SCRIPT_XP`]) has no quest stage and is always taken so
     /// repeated identical-amount script awards (such as speech checks) are not blocked.
     pub fn take_coop_quest_reward(&mut self, quest: FormId, xp: f64, caps: i32) -> Result<Option<f64>, String> {
+        Ok(self.take_coop_quest_reward_parts(quest, xp, caps)?.map(|(gained, _)| gained))
+    }
+
+    /// [`Self::take_coop_quest_reward`], with the caps given too.
+    fn take_coop_quest_reward_parts(&mut self, quest: FormId, xp: f64, caps: i32) -> Result<Option<(f64, i32)>, String> {
         let stage = self.coop_host_story.quests.get(&quest).map(|s| s.stage);
         let xp_key = xp.clamp(0.0, f64::from(u32::MAX)).trunc() as u32;
         let caps_key = caps.max(0);
         if self.coop_rewards_taken.has(quest, stage, xp_key, caps_key) {
             return Ok(None);
         }
-        let gained = self.take_coop_reward(xp, caps)?;
+        let given = self.take_coop_reward_less_choice(quest, xp, caps_key, 0.0)?;
         self.coop_rewards_taken.record(quest, stage, xp_key, caps_key);
-        Ok(Some(gained))
+        Ok(Some(given))
     }
 
     /// Updates the guest's taken-reward guard when the host's story entry for `quest`
@@ -824,8 +985,15 @@ impl Game<'_> {
     /// Whether this player's own game has done what gave the host `gift` already: its
     /// quest completed, or its stage done (module notes).
     pub fn coop_gift_done_here(&self, gift: &Gift) -> bool {
+        if self.choice_stage(gift) {
+            return false;
+        }
         let Some(q) = gift.quest.and_then(|q| self.quests.get(&q)) else { return false };
         q.completed || gift.stage.is_some_and(|s| q.stages_done.contains(&s))
+    }
+
+    fn choice_stage(&self, gift: &Gift) -> bool {
+        gift.quest.zip(gift.stage).and_then(|key| self.coop_rewards.choice.grants.get(&key)).is_some_and(|g| g.local != 0)
     }
 
     /// A co-op guest takes a hand-out of the host's scripts (module notes): `gift.batch`
@@ -880,7 +1048,34 @@ impl Game<'_> {
             *last = Some((batch, had));
             had
         });
-        let give = gift_given(kind, had, has, self.player.notes.contains(&item), every);
+        // A failed local stage condition counts as zero. A matching local
+        // stack, even if spent, covers only that many units of this gift.
+        let choice = self.choice_stage(gift) && !card && kind != Some(ItemKind::Note);
+        let delivery = gift.quest.zip(gift.stage).filter(|_| !card && kind != Some(ItemKind::Note)
+            && (choice || (self.coop_guest && self.party.terminals_shared)));
+        let mut count = count;
+        if let Some(key) = delivery {
+            let repeated = self.data.quests.get(&key.0).is_some_and(|d| d.repeated_stages());
+            let g = self.coop_rewards.choice.grants.entry(key).or_default();
+            if g.batch.is_none() || (repeated && g.batch != Some(batch)) {
+                g.batch = Some(batch);
+                g.remote += 1;
+            }
+            if let Some(balance) = g.balance.get_mut(&(g.remote, item)) {
+                let matched = count.max(0).min((*balance).max(0));
+                *balance -= matched;
+                // The local stage already gave these units. They are as much
+                // on loan as the remainder that we add below.
+                if matched > 0 {
+                    self.coop_note_loan(0, Loan { item, count: matched, quest: gift.quest });
+                }
+                count -= matched;
+                if count == 0 {
+                    return Ok(0);
+                }
+            }
+        }
+        let give = gift_given(kind, had, has, self.player.notes.contains(&item), every || choice);
         // Lent by the host's story (`Game::follow_story_gear`: Sunny's script equips the
         // varmint rifle on the host): handed out too, it is this player's to keep.
         // An add-on checkpoint's gear stays that checkpoint's until the way out: what the
@@ -927,6 +1122,11 @@ impl Game<'_> {
         // player has none) were 1 [design: a found bug]. A weapon or an armour piece is one.
         let n = if matches!(kind, Some(ItemKind::Weapon | ItemKind::Armor)) { 1 } else { count.max(1) };
         let added = self.world.add_item(FormId::PLAYER_REF, item, n).map_err(|e| e.to_string())?;
+        if let Some(key) = delivery {
+            let g = self.coop_rewards.choice.grants.get_mut(&key).unwrap();
+            let balance = g.balance.entry((g.remote, item)).or_default();
+            *balance = balance.saturating_sub(n);
+        }
         for (item, count) in added {
             record(&mut self.coop_story, item, count, crate::coop_story::HandOutKind::Item);
             self.coop_note_loan(0, Loan { item, count, quest: gift.quest });
@@ -992,6 +1192,40 @@ mod tests {
 
     fn ledger() -> RewardLedger {
         RewardLedger { on: true, ..RewardLedger::default() }
+    }
+
+    #[test]
+    fn loose_gains_are_not_paid_again_at_completion_or_expiry() {
+        let mut l = ledger();
+        l.paying(Some(Q1));
+        l.gain(1, 10.0, 0);
+        l.gain(1, 5.0, 0);
+        l.paying(None);
+        l.gain(1, 15.0, 0);
+        l.gain(1, 15.0, 0);
+        let loose = l.due(1).pop().unwrap();
+        assert_eq!((loose.quest, loose.xp), (SCRIPT_XP, 45.0));
+        l.completed(2, Q1);
+        l.gain(3, 15.0, 0);
+        let full = l.due(2 + AFTER).pop().unwrap();
+        assert_eq!(full.xp, 15.0);
+        l.send_loose_now = false;
+        l.gain(100, 8.0, 0);
+        assert!(l.due(100 + BEFORE).is_empty());
+        let expired = l.due(101 + BEFORE).pop().unwrap();
+        assert_eq!((expired.quest, expired.xp), (SCRIPT_XP, 8.0));
+    }
+
+    #[test]
+    fn terminal_xp_can_join_an_open_award_after_its_early_send() {
+        let mut l = ledger();
+        l.completed(1, Q1);
+        l.gain(1, 15.0, 0);
+        let early = l.early(1).pop().unwrap();
+        l.gain(2, 30.0, 0);
+        l.gain(3, 5.0, 0);
+        let full = l.due(1 + AFTER).pop().unwrap();
+        assert_eq!((early.xp, full.xp, full.award), (15.0, 50.0, early.award));
     }
 
     #[test]
@@ -1388,6 +1622,22 @@ mod tests {
     }
 
     #[test]
+    fn a_later_terminal_completion_cannot_consume_an_unrelated_stages_pay() {
+        let mut choice = ChoicePay::default();
+        choice.paid.push((1, Q1, 5));
+        let now = BEFORE + 2;
+        choice.ended.push((now, Q2, false));
+        assert!(!choice.pays(now, Q2));
+        assert_eq!(choice.caps_left(now, Q2, 3), 3);
+        assert_eq!(choice.caps_left(now, Q1, 5), 0);
+        assert!(choice.paid.is_empty());
+        choice.paid.push((1, Q1, 5));
+        choice.ended.push((now, Q1, false));
+        assert!(!choice.pays(now, SCRIPT_XP));
+        assert_eq!(choice.caps_left(now, Q1, 5), 0);
+    }
+
+    #[test]
     fn losses_are_not_rewards() {
         let mut l = ledger();
         l.gain(10, -50.0, 0);
@@ -1708,6 +1958,23 @@ mod tests {
             g.take_coop_award(r.quest, r.award, r.xp, r.caps).unwrap();
         }
         assert_eq!(g.player.xp, xp0 + 50.0);
+    }
+
+    #[test]
+    fn a_split_award_keeps_the_unrounded_remainder_in_both_directions() {
+        let (data, forms, refs) = empty_game();
+        for (factor, early, full) in [(0.3332, 1.0, 3.0), (0.9996, 1.0, 2.0), (f64::from(0.9_f32), 10500.0, 21000.0)] {
+            let mut split = guest_game(&data, &forms, &refs);
+            let mut whole = guest_game(&data, &forms, &refs);
+            split.tweaks.xp_multiplier = factor;
+            whole.tweaks.xp_multiplier = factor;
+            split.take_coop_early_reward(7, early, 0).unwrap();
+            for g in [&mut split, &mut whole] {
+                g.take_coop_award(Q1, 7, full, 0).unwrap();
+                assert_eq!(g.take_coop_early_reward(7, early, 0).unwrap(), None);
+            }
+            assert_eq!(split.player.xp, whole.player.xp, "factor {factor}");
+        }
     }
 
     /// Paid in two parts or whole, this player's XP factor gives the same total.
