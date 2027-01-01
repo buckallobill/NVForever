@@ -2165,6 +2165,21 @@ Five people of the Mojave read every 0.5 s with the player indoors far away [obs
     choose at once (§9).
   - Not modelled: the shorter delays at a fast clock (above). No rule is made for them.
 
+### 9.2 A package that sends its actor off with a fade (#11207)
+
+- The Strip's walkers between the casino doors run a travel package whose end script calls
+  ResetAI and then MoveToMarkerWithFade [documented: FalloutNV.esm PACK 0x0016BA46 and
+  0x0016BA4A, `fnvtool`]. In the original each kept its package all along and made 6 such
+  moves in 2 h [observed: npc-behaviour-compare.md].
+- The actor stands at the package's end until its fade out is over, 2 s (`FADE_OUT_HOLD`).
+  ResetAI has the package begun afresh, so it was done again at once: the end script ran and
+  the package was chosen in every frame of the wait [observed in NVForever, #11207].
+- **In NVForever** [design: what the original does during the fade is not measured]: a package
+  that ended while its actor waits for such a move does not end again before the move, and
+  the AI takes it up afresh only once the move is made, from the new place
+  (`Game::ended_before_its_move`). Another package given meanwhile runs as usual. The wait is
+  not saved: a load makes the move at once.
+
 ## 10. A Find package for the player: Cachino in Gomorrah (issue #2473)
 
 - **The data** [observed: `fnvtool ai show --actor VMS21CachinoREF`, `script decompile`,

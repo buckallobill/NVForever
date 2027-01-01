@@ -983,6 +983,11 @@ pub struct FadeMove {
     pub marker: fnv_sim::FormId,
     pub offset: [f64; 3],
     pub at: f64,
+    /// The package that ended during the wait, or whose end script asked for the move: it is
+    /// not begun and ended again before the move (`Game::ended_before_its_move`, #11207).
+    /// Not saved: a load makes the move at once.
+    #[serde(skip)]
+    pub ended: Option<fnv_sim::FormId>,
 }
 
 impl ScriptLooks {

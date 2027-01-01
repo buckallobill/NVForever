@@ -63,6 +63,11 @@ const T_MODDED: u32 = 0x93F + 0x20;
 const I_MODDED: u32 = 0xA13;
 const MODDED_PERK: u32 = 0x705;
 const S_QUEST: u32 = 0x954;
+const M_BOX: u32 = 0x960;
+const T_LEAVE: u32 = 0x93B;
+const I_LEAVE: u32 = 0xA0E;
+const T_JOIN: u32 = 0x93C;
+const I_JOIN: u32 = 0xA0F;
 const S_BOX: u32 = 0x950;
 const BOX_BASE: u32 = 0x951;
 const BOX_REF: u32 = 0x351;
@@ -85,6 +90,7 @@ const GET_STAGE: u16 = 58;
 const GET_QUEST_VARIABLE: u16 = 79;
 const ADD_PERK: u16 = 0x1176;
 const GET_IN_SAME_CELL: u16 = 32;
+const SHOW_MESSAGE: u16 = 0x1059;
 const SPEECH: u32 = 43;
 
 fn u32b(v: u32) -> Vec<u8> {
@@ -156,11 +162,15 @@ fn hello_conds(needs_key: bool, story: bool) -> Vec<Subrecord> {
 }
 
 fn info(id: u32, flags: u16, text: &str, conds: Vec<Subrecord>, end: Vec<Subrecord>) -> Vec<u8> {
+    info_with_begin(id, flags, text, conds, unit(0, &[], &[], &[]), end)
+}
+
+fn info_with_begin(id: u32, flags: u16, text: &str, conds: Vec<Subrecord>, begin: Vec<Subrecord>, end: Vec<Subrecord>) -> Vec<u8> {
     let trdt = [u32b(0), u32b(50), vec![0; 4], vec![1, 0, 0, 0], u32b(0), vec![0; 4]].concat();
     let mut s = vec![sub(b"DATA", vec![0, 0, flags as u8, (flags >> 8) as u8]), sub(b"QSTI", u32b(QC))];
     s.extend([sub(b"TRDT", trdt), sub(b"NAM1", z(text)), sub(b"NAM2", z("")), sub(b"NAM3", z(""))]);
     s.extend(conds);
-    s.extend(unit(0, &[], &[], &[]));
+    s.extend(begin);
     s.push(sub(b"NEXT", vec![]));
     s.extend(end);
     s.push(sub(b"ANAM", u32b(CLERK)));
@@ -223,6 +233,9 @@ struct Opts {
     /// Two lessons, each a perk no level-up offers: one said once, one until the
     /// quest variable its script sets; and a said-once prize, a perk with caps.
     lessons: bool,
+    /// Two lines that show a message box: a Goodbye as it begins, whose end script sets the
+    /// quest's stage 10, and one as it ends, which goes on to a choice of its own.
+    message_lines: bool,
 }
 
 /// A script compiled from its source at load (it declares a string variable, which makes
@@ -234,7 +247,7 @@ fn source_script(fid: u32, edid: &str, source: &str) -> Vec<u8> {
 }
 
 fn plugin_bytes(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>) -> Vec<u8> {
-    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, boxes, delivery_rewards, speech_in_cell, hello_kills, lessons } = o;
+    let Opts { hello_flags, trade, goodbye_trade, trade_is_goodbye_topic, submenu, hello_needs_key, intercom, no_repair, farewell, companion, intro_hire, intro_needs_key, intro_before_stage, intro_follow_up, hello_story, boxes, delivery_rewards, speech_in_cell, hello_kills, lessons, message_lines } = o;
     let misc = |id: u32, edid: &str| record(b"MISC", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
     let reward = |value: i32| st(0x1204, &[le16(1), vec![b'n'], value.to_le_bytes().to_vec()].concat());
     let mut quest = vec![sub(b"EDID", z("QClerk")), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat()), sub(b"INDX", 10i16.to_le_bytes().to_vec()), sub(b"QSDT", vec![0])];
@@ -320,6 +333,16 @@ fn plugin_bytes(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>
         Vec::new()
     };
     let hello_result = if hello_kills { unit(0, &[le16(0x1C), le16(1), st(KILL_ACTOR, &le16(0))].concat(), &[], &[CLERK_REF]) } else { hello_end };
+    let show_box = || unit(0, &st(SHOW_MESSAGE, &[le16(1), vec![b'r'], le16(1), le16(0), 0i32.to_le_bytes().to_vec()].concat()), &[], &[M_BOX]);
+    let message_topics = if message_lines {
+        [
+            topic(T_LEAVE, "TestLeave", topic_type::TOPIC, 2, info_with_begin(I_LEAVE, info_flag::GOODBYE, "I'm leaving", vec![], show_box(), unit(0, &set_stage(1, 10), &[], &[QC]))),
+            topic(T_JOIN, "TestJoin", topic_type::TOPIC, 2, info(I_JOIN, 0, "I'm in", vec![sub(b"TCLT", u32b(T_YES))], show_box())),
+        ]
+        .concat()
+    } else {
+        Vec::new()
+    };
     let top_level = 2u8;
     let farewell = if farewell { topic(T_FAREWELL, "TestFarewell", topic_type::TOPIC, top_level, info(I_FAREWELL, info_flag::GOODBYE, "See you", vec![], farewell_end)) } else { Vec::new() };
     let mut speech_conds = vec![speaks_well()];
@@ -338,6 +361,7 @@ fn plugin_bytes(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>
         farewell,
         hire_topic,
         lesson_topics,
+        message_topics,
     ]
     .concat();
     let placed = record(b"ACHR", 0, CLERK_REF, &[sub(b"EDID", z("ClerkREF")), sub(b"NAME", u32b(CLERK)), sub(b"DATA", vec![0; 24])]);
@@ -372,6 +396,7 @@ fn plugin_bytes(o: Opts, hello_end: Vec<Subrecord>, farewell_end: Vec<Subrecord>
         top(b"QUST", &qust),
         tact,
         box_forms,
+        if message_lines { top(b"MESG", &record(b"MESG", 0, M_BOX, &[sub(b"EDID", z("TestBoxMsg")), sub(b"DESC", z("A test message.")), sub(b"DNAM", u32b(1))])) } else { Vec::new() },
         top(b"DIAL", &dial),
         top(b"CELL", &group(0i32.to_le_bytes(), 2, &group(0i32.to_le_bytes(), 3, &[cell, children].concat()))),
     ]
@@ -1075,6 +1100,31 @@ fn the_hosts_pip_boy_after_its_own_talk_does_not_hold_a_guests_talk() {
         assert!(host.party_leave(1));
         host.close_menu();
     }
+}
+
+#[test]
+fn a_message_box_a_line_shows_does_not_cut_a_guests_talk_short() {
+    let f = fixture_opts(Opts { message_lines: true, submenu: true, ..Opts::default() });
+    // Shown as a Goodbye line begins: its end script still runs.
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_LEAVE)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_LEAVE));
+    assert_eq!((r.lines, r.then), (vec![(FormId(T_LEAVE), FormId(I_LEAVE))], Then::Ended));
+    assert_eq!(host.quests.get(&FormId(QC)).map(|q| q.stage()), Some(10), "the line's end script ran");
+    assert_eq!((host.menu, host.boxes.len()), (Some(menus::MESSAGE), 1), "the box is still up for the host to close");
+    host.close_menu();
+    assert_eq!((host.menu, host.boxes.len()), (None, 0));
+    // Shown as a line ends: what follows the line is offered; the host's Pip-Boy is under the box.
+    let (mut host, guest) = host_with_guest(&f, 100.0);
+    let r = open(&mut host, guest, &[]);
+    host.open_menu(menus::MAP);
+    let at = choices(&r).iter().position(|i| *i == FormId(I_JOIN)).unwrap();
+    let r = host.party_pick(1, Some(guest), &items(&[]), at, FormId(I_JOIN));
+    assert!(choices(&r).contains(&FormId(I_YES)), "the talk goes on");
+    assert_eq!((host.menu, host.menu_under), (Some(menus::MESSAGE), Some(menus::MAP)));
+    host.close_menu();
+    assert_eq!(host.menu, Some(menus::MAP));
 }
 
 #[test]

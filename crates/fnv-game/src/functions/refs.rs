@@ -188,6 +188,18 @@ fn note_player_mover(g: &mut Game, ctx: &Ctx, r: FormId, function: &'static str)
 pub fn move_to(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let r = ctx.subject()?;
     let marker = a.form(0)?;
+    // An arena moves its fighter, another player's character (`crate::coop_bout`): that
+    // player's own game makes the move, and the actor here follows it.
+    if g.player_is == Some(r) {
+        let (cell, pos, rot) = place(g, marker)?;
+        let cell = cell.ok_or_else(|| format!("{} is in no cell", g.data.name(marker)))?;
+        let offset = move_offsets(a);
+        let pos = std::array::from_fn(|i| pos[i] + offset[i] as f32);
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+            out.push(crate::sound::CoopEffect::GuestMoved { who: r, cell, pos, yaw: rot[2] });
+        }
+        return none();
+    }
     move_ref(g, r, marker, move_offsets(a))?;
     note_player_mover(g, ctx, r, "MoveTo");
     // A script's MoveTo of the player lifts EnableFastTravel's ban made without the keep
@@ -233,14 +245,14 @@ pub(crate) fn start_fade_move(g: &mut Game, r: FormId, marker: FormId, offset: [
         let _ = move_ref(g, r, marker, offset);
         return;
     }
-    let at = match g.script_looks.fade_moves.get(&r) {
-        Some(m) => m.at,
+    let (at, ended) = match g.script_looks.fade_moves.get(&r) {
+        Some(m) => (m.at, m.ended),
         None => {
             g.script_looks.fades.push((r, false));
-            g.time + FADE_OUT_HOLD
+            (g.time + FADE_OUT_HOLD, None)
         }
     };
-    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at });
+    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at, ended });
 }
 
 /// Put `r` at `pos` in `cell` (with `angles` in radians, else its own), told as MoveTo
@@ -336,8 +348,9 @@ pub(crate) fn move_ref(g: &mut Game, r: FormId, marker: FormId, offset: [f64; 3]
         g.player_entered(cell);
         g.bring_teammates(from);
         // A co-op host's guests go with it (a script's move, not a door's or travel's)
-        // [design].
-        if let Some(out) = g.coop_effects.as_mut().filter(|o| o.len() < crate::sound::MAX_PENDING) {
+        // [design]. Not into an arena's cage: that is the fighter's alone (`crate::coop_bout`).
+        let alone = g.moves_alone;
+        if let Some(out) = g.coop_effects.as_mut().filter(|o| !alone && o.len() < crate::sound::MAX_PENDING) {
             out.push(crate::sound::CoopEffect::PlayerMoved);
         }
     }

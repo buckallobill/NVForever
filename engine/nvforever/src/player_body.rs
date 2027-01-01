@@ -3273,11 +3273,14 @@ pub struct PlayerBodyPlugin {
     pub third_motion: bool,
 }
 
-/// The Tweaks tab's key turns true iron sights on and off [design: docs/design/tweaks.md].
-fn toggle_iron_sights(input: nvf_play::bindings::ControlInput, mut body: ResMut<PlayerBody>) {
+/// The Tweaks tab's key turns true iron sights on and off for this run; the settings page's
+/// row keeps what the INI has [design: docs/design/tweaks.md].
+fn toggle_iron_sights(input: nvf_play::bindings::ControlInput, mut body: ResMut<PlayerBody>, mut commands: Commands) {
     if !input.suppressed() && input.just_pressed(nvf_play::bindings::Control::ToggleIronSights) {
         body.true_iron_sights = !body.true_iron_sights;
         info!("player body: true iron sights {} (key)", if body.true_iron_sights { "on" } else { "off" });
+        let was = !body.true_iron_sights;
+        commands.queue(move |world: &mut World| nvf_play::settings::keep_saved(world, "true-iron-sights", was));
     }
 }
 
@@ -8711,6 +8714,40 @@ fn can_use_true_sights(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The True Iron Sights key switches the row's state for the run: a change of another row
+    /// does not write it.
+    #[test]
+    fn the_iron_sights_key_is_not_saved_with_another_row() {
+        use nvf_play::bindings::{Binding, Bindings, Control};
+        use nvf_play::settings::{add_setting, flip, Setting, Settings, SettingsFile, SECTION};
+        #[derive(Resource, Default)]
+        struct Other(bool);
+        let dir = std::env::temp_dir().join(format!("nvf-iron-sights-key-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut bindings = Bindings::default();
+        bindings.set(Control::ToggleIronSights, Binding { key: Some(KeyCode::KeyX), mouse: None });
+        let mut app = App::new();
+        app.insert_resource(bindings)
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<ButtonInput<MouseButton>>()
+            .insert_resource(PlayerBody { true_iron_sights: true, ..default() })
+            .init_resource::<Other>()
+            .insert_resource(SettingsFile(Some(path.clone())))
+            .add_systems(Update, toggle_iron_sights);
+        let row = |key, get, set| Setting { key, group: "Test", label: "Row", note: "On: a row.", switches: "", get, set, slider: None };
+        add_setting(&mut app, row("true-iron-sights", |w| w.resource::<PlayerBody>().true_iron_sights, |w, on| w.resource_mut::<PlayerBody>().true_iron_sights = on));
+        add_setting(&mut app, row("other", |w| w.resource::<Other>().0, |w, on| w.resource_mut::<Other>().0 = on));
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyX);
+        app.update();
+        assert!(!app.world().resource::<PlayerBody>().true_iron_sights, "the key works in this run");
+        let other = app.world().resource::<Settings>().index("other").unwrap();
+        flip(app.world_mut(), other);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&text, SECTION, "true-iron-sights").as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An idle whose clip switches the `Weapon` node off takes the whole weapon model out
     /// of the hand while it says so, and the weapon is back when it says so or is gone

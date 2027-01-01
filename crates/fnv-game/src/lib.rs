@@ -86,6 +86,7 @@ pub mod world_read;
 pub mod coop;
 pub mod coop_companions;
 pub mod coop_disguises;
+pub mod coop_bout;
 pub mod coop_joint;
 pub mod coop_opening;
 pub mod coop_prereqs;

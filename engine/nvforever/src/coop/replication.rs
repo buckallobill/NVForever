@@ -1579,6 +1579,15 @@ fn host_side(coop: &mut Coop, sim: &mut nvf_play::sim::SimState, mut script: Opt
                 fnv_game::sound::CoopEffect::AnimReset(on) => Some(Effect::AnimReset { on: on.0 }),
                 fnv_game::sound::CoopEffect::Shader { on, shader, millis } => Some(Effect::Shader { on: on.0, shader: shader.0, millis }),
                 fnv_game::sound::CoopEffect::ShaderStop { on, shader } => Some(Effect::ShaderStop { on: on.0, shader: shader.0 }),
+                fnv_game::sound::CoopEffect::GuestMoved { who, cell, pos, yaw } => {
+                    let summon = summon_to(&sim.world, cell, pos, yaw);
+                    let to: Vec<u8> = actors_of.iter().filter(|(_, a)| **a == who).map(|(id, _)| *id).collect();
+                    info!("replication: a script moved player {} to {cell} {pos:?}: it alone goes there", to.first().map_or(0, |i| i + 1));
+                    if !to.is_empty() {
+                        summons.push((summon, to));
+                    }
+                    None
+                }
                 fnv_game::sound::CoopEffect::PlayerMoved => {
                     // Where the script put the host's player.
                     let summon = summon_here(&sim.world)?;
@@ -4599,11 +4608,15 @@ fn goes_along(scene: bool, host: Option<(Place, [f32; 3])>, guests: &[GuestAt]) 
 /// A summon to where the host's player is now.
 fn summon_here(world: &fnv_sim::World) -> Option<Effect> {
     let s = world.peek(FormId::PLAYER_REF)?;
-    let cell = s.cell?;
-    Some(match world.placed.world_of(cell) {
-        Some(w) => Effect::Summon { interior: 0, world: w.0, pos: s.pos, yaw: s.rot[2] },
-        None => Effect::Summon { interior: cell.0, world: 0, pos: s.pos, yaw: s.rot[2] },
-    })
+    Some(summon_to(world, s.cell?, s.pos, s.rot[2]))
+}
+
+/// A summon to a spot in `cell`.
+fn summon_to(world: &fnv_sim::World, cell: FormId, pos: [f32; 3], yaw: f32) -> Effect {
+    match world.placed.world_of(cell) {
+        Some(w) => Effect::Summon { interior: 0, world: w.0, pos, yaw },
+        None => Effect::Summon { interior: cell.0, world: 0, pos, yaw },
+    }
 }
 
 /// Of the guests a greeting waits for (`far`) in a story scene that holds the host `since`,

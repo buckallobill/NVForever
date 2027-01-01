@@ -227,7 +227,9 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   fatigue), the effects' areas, the push on the body part struck (a kill's ragdoll falls
   the way the shot went) and what the scripts' hit blocks read (`GetHit3DData`,
   `GetHitExtendedFlag 7`). The same goes the other way: the host's NPCs' hits on a guest's
-  player carry their effects.
+  player carry their effects, including a spent weapon poison. The host locates
+  [NPC blows and shots without a posed part](../spec-notes/coop-npc-hits.md)
+  on the guest's hit volume [design].
 - [design] A blast's knockdown and its limb damage (the torso and the legs) are decided by
   the game that applies the hit, as for a blast of its own: by its own EXPL record's flags,
   the target as it is there and its own roll (`blast_knockdown`, `blast_limb_hits`). A
@@ -242,7 +244,8 @@ A refused action is dropped and counted (`Session::guard_stats`). A guest's stat
   (768 units, [design]: a large creature's reach and about a second of a fast one's run) of the
   target, as the guest's copy of a moving actor is a little behind. A hit that fails a check
   is dropped; a point that is too far off is dropped and the hit still lands.
-  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds.
+  [design] A direct hit with an unresolved weapon uses unarmed reach and damage bounds and
+  loses the ammunition effects.
   [design] A hit may deal 12 times its weapon's damage (times its projectiles and critical
   multiplier), and no weapon's limit is below 400. A melee or unarmed hit may deal more by what
   a sneak attack and the strongest power attack multiply it by in the combat rules, over the 2

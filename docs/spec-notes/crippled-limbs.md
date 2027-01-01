@@ -160,7 +160,8 @@ them.
   0.7 and 0.5 [design]) and for every other actor. An NPC's walker keeps that share of
   whatever speed its package or fight asks for (`fnv_nav::follow::Walker::pace`, set
   by `limping.rs` through `fnv_ai::Ai::set_pace`), whether its skeleton has limping
-  clips or not. `fMoveLegConditionMult` (0.9) is not used: what it multiplies is not
+  clips or not, and also one a co-op host simulates round a guest and does not draw
+  [design]. `fMoveLegConditionMult` (0.9) is not used: what it multiplies is not
   known.
 - **Limp** (already there): actors.md §8.11. One crippled leg is enough, for the player
   and NPCs (owner 2026-10-16). The notes say two legs for the player.

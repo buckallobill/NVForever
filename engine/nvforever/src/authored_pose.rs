@@ -27,7 +27,9 @@
 //! bodies' poses in game space, which `ragdoll.rs` puts the ragdoll in, at rest.
 
 use bevy::math::{Mat3, Vec3};
+use fnv_collide::ragdoll::Ragdoll;
 use fnv_collide::Iso;
+use fnv_phys::ragdoll::widest_joint_gap;
 use nvf_assets::actor::PreparedSkeleton;
 
 pub use fnv_world::xrgd::{parse, Bone};
@@ -42,14 +44,32 @@ pub use fnv_world::xrgd::{parse, Bone};
 /// human entries all do, so the reading does not hold for that skeleton [observed].
 pub const CHECKED_ROOT: &str = "Bip01 NonAccum";
 
-/// Whether a corpse's stored pose is held as it is, at rest: only a placed NPC (`ACHR`)
-/// whose skeleton's root body is [`CHECKED_ROOT`], the human skeleton the reading was
-/// checked on. Any other starts awake in it and settles (`deaths.rs`). A creature's
-/// skeleton may share the root body's name: Quarry Junction's dead deathclaws
-/// (`QJDeathclawDead` 0x000E744A and 0x000E744C, `Bip01 NonAccum`) read so were held
-/// with their trunk 77 units over their lowest bone, floating [observed 2026-12-04, #5765].
-pub fn held_as_stored(placed_sig: &[u8; 4], root_body: Option<&str>) -> bool {
-    placed_sig == b"ACHR" && root_body == Some(CHECKED_ROOT)
+/// Whether a corpse's stored pose is held as it is, at rest: on a skeleton whose root body is
+/// [`CHECKED_ROOT`], a placed NPC (`ACHR`), the human skeleton the reading was checked on,
+/// or a creature whose pose `fits` its skeleton's joints ([`fits_joints`], asked for a
+/// creature only). Any other starts awake in it and settles (`deaths.rs`). The root body's
+/// name alone is not enough: Quarry Junction's dead deathclaws (`QJDeathclawDead` 0x000E744A
+/// and 0x000E744C, `Bip01 NonAccum`) read so were held with their trunk 77 units over their
+/// lowest bone, floating [observed 2026-12-04, #5765]; their joints do not meet. Nor is the
+/// fit: most brahmin's joints meet, on another root body, and they hung upside down (above).
+pub fn held_as_stored(placed_sig: &[u8; 4], root_body: Option<&str>, fits: impl FnOnce() -> bool) -> bool {
+    root_body == Some(CHECKED_ROOT) && (placed_sig == b"ACHR" || fits())
+}
+
+/// How far apart a joint's two pivots may lie in a stored pose that fits, game units at scale
+/// 1, and how far past its limits it may be turned, radians [design, dead-on-spawn.md §5:
+/// between the failed FEV subjects and the deathclaws of `fnvtool world posed-corpses`].
+const FIT_GAP: f32 = 2.0;
+const FIT_TURN: f32 = 0.3;
+
+/// Whether the bodies of `data`, put in the world poses `pose` ([`pose`]'s, by bone), meet at
+/// every joint and turn within every joint's limits: then the reading holds for this pose.
+pub fn fits_joints(data: &Ragdoll, pose: &[Option<Iso>], scale: f32) -> bool {
+    let body = |i: usize| Some(pose.get(i).copied().flatten()?.compose(&data.bodies.get(i)?.object.body_transform));
+    !data.joints.is_empty()
+        && pose.iter().all(Option::is_some)
+        && widest_joint_gap(data, scale, &[], pose).is_some_and(|(_, gap)| gap <= FIT_GAP * scale)
+        && data.joints.iter().all(|j| matches!((body(j.a), body(j.b)), (Some(a), Some(b)) if j.within(&j.angles(&a, &b), FIT_TURN)))
 }
 
 /// A reference-style rotation as a matrix (`v' = M v`).
@@ -114,16 +134,68 @@ mod tests {
     use bevy::prelude::Transform;
     use std::collections::HashMap;
 
-    /// #5765: only a placed NPC on the checked root body is held in its stored pose; a
-    /// creature settles even when its skeleton's root body has the same name, and so
-    /// does an NPC on another skeleton (#3408).
+    /// A placed NPC on the checked root body is held in its stored pose, and a creature on
+    /// it whose pose fits its joints (#9511). A creature whose pose does not fit settles
+    /// even when its skeleton's root body has that name (#5765), and so does anyone on
+    /// another skeleton, fitting or not (#3408).
     #[test]
-    fn only_a_placed_npc_on_the_human_root_is_held_in_its_stored_pose() {
-        assert!(held_as_stored(b"ACHR", Some(CHECKED_ROOT)));
-        assert!(!held_as_stored(b"ACRE", Some(CHECKED_ROOT)));
-        assert!(!held_as_stored(b"ACHR", Some("Bip01 Spine0")));
-        assert!(!held_as_stored(b"ACRE", Some("Bip01 Spine0")));
-        assert!(!held_as_stored(b"ACHR", None));
+    fn a_stored_pose_is_held_on_the_human_root_and_for_a_creature_only_when_it_fits() {
+        let no = || panic!("not asked");
+        assert!(held_as_stored(b"ACHR", Some(CHECKED_ROOT), no));
+        assert!(held_as_stored(b"ACRE", Some(CHECKED_ROOT), || true));
+        assert!(!held_as_stored(b"ACRE", Some(CHECKED_ROOT), || false));
+        for sig in [b"ACHR", b"ACRE"] {
+            assert!(!held_as_stored(sig, Some("Bip01 Spine0"), || true));
+            assert!(!held_as_stored(sig, None, || true));
+        }
+    }
+
+    /// Two bodies and a hinge about z, 0 to 1 radian, 10 units from each.
+    fn hinged() -> Ragdoll {
+        use fnv_collide::ragdoll::{JointKind, RagdollBody, RagdollJoint};
+        use fnv_collide::{CollisionObject, Motion, Shape};
+        let body = || RagdollBody {
+            object: CollisionObject {
+                node: None,
+                node_block: 0,
+                node_transform: Iso::IDENTITY,
+                body_transform: Iso::IDENTITY,
+                motion: Motion::Dynamic,
+                layer: fnv_phys::layers::BIPED,
+                mass: 1.0,
+                friction: 0.3,
+                restitution: 0.0,
+                shape: Shape::Sphere { radius: 4.0 }.into(),
+                shell: 0.0,
+                material: None,
+                wind: false,
+            },
+            linear_damping: 0.1,
+            angular_damping: 0.05,
+            stored: Iso::IDENTITY,
+            unit: 7.0,
+            inertia: None,
+        };
+        let (z, x) = ([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let kind = JointKind::Hinge { axis_a: z, perp_a: x, axis_b: z, perp_b: x, limits: Some([0.0, 1.0]) };
+        let joint = RagdollJoint { block: 0, a: 1, b: 0, pivot_a: [0.0, 0.0, -10.0], pivot_b: [0.0, 0.0, 10.0], kind, max_friction: 0.0, strength: None };
+        Ragdoll { bodies: vec![body(), body()], joints: vec![joint], problems: vec![] }
+    }
+
+    /// #9511: a stored pose fits when its bodies meet at the joints, at the actor's scale,
+    /// and turn within their limits.
+    #[test]
+    fn a_pose_fits_when_its_joints_meet_within_their_limits() {
+        let rag = hinged();
+        let at = |z: f32, turn: f32| Some(iso(Vec3::Z * z, Mat3::from_rotation_z(turn)));
+        let fits = |second: Option<Iso>, scale: f32| fits_joints(&rag, &[at(0.0, 0.0), second], scale);
+        assert!(fits(at(20.0, 0.5), 1.0));
+        assert!(fits(at(21.5, 1.2), 1.0), "a little apart and a little past the limit");
+        assert!(!fits(at(24.0, 0.5), 1.0), "parted");
+        assert!(!fits(at(20.0, 2.0), 1.0), "turned past its limit");
+        assert!(fits(at(40.0, 0.5), 2.0) && !fits(at(20.0, 0.5), 2.0), "at twice the size");
+        assert!(!fits(None, 1.0), "a body with no pose");
+        assert!(!fits_joints(&Ragdoll::default(), &[], 1.0), "nothing to judge by");
     }
 
     /// Root -> pelvis (body 0) -> hip (no body) -> thigh (body 1).
