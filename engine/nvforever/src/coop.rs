@@ -4258,6 +4258,11 @@ fn take_events(
                 coop.progress.early_heard.push(r);
             }
             Event::RewardEarly(_) => {}
+            Event::Unacked { id, items } => {
+                if let Some(p) = progress.as_deref_mut() {
+                    progress::keep_unacked(p, id, &items);
+                }
+            }
             // Code Mods 0.3 Pillar 1 (`coop-net`).
             Event::Reliable { id, item } if nvf_coop::codemod_net::is_codemod_item(&item) => coop.codemod.inbound_rel.push((id, item)),
             Event::CodemodUnreliable { id, payload } => coop.codemod.inbound_unrel.push((id, payload)),
