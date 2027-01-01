@@ -1948,6 +1948,7 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
     // Retired scene aliases are runtime identities (index FE or the local 00 range), not
     // plugin records: the walker would drop or move them. Only their originals move (#7411).
     let retired = take_retired_scenes(&mut raw, &remap).map_err(|e| format!("{}: {e}", path.display()))?;
+    return_lost_holds(&mut raw, &remap);
     let report = fnv_save::remap_json_with(&mut raw, &remap, &fnv_game::game::SAVE_PAIR_FIELDS);
     let mut body = null_floats::from_value_with(
         &mut raw,
@@ -1995,6 +1996,30 @@ pub fn read_for_load(path: &std::path::Path, current: &[PluginEntry]) -> Result<
         eprintln!("load: {}", missing_content_text(&missing));
     }
     Ok((f.header, body, Some(OrderChange { remap, missing })))
+}
+
+/// A co-op checkpoint holds the player's own things under its container's FormID
+/// (`GameSnapshot::coop_checked`). With that container's plugin gone the walk would drop them
+/// all, also those of plugins still loaded, so they are owed to the player instead
+/// (`GameSnapshot::coop_pending_returns`, given back as the save is restored). The walk then
+/// drops the stacks whose own plugin is gone, as everywhere else.
+fn return_lost_holds(raw: &mut serde_json::Value, remap: &fnv_save::PluginRemap) {
+    let Some(game) = raw.get_mut("game").and_then(|g| g.as_object_mut()) else { return };
+    let Some(checked) = game.get_mut("coop_checked").and_then(|c| c.as_object_mut()) else { return };
+    let lost: Vec<String> = checked.keys().filter(|k| k.parse::<fnv_sim::FormId>().is_ok_and(|id| remap.map(id.0).is_none())).cloned().collect();
+    let mut due = Vec::new();
+    for key in lost {
+        if let Some(serde_json::Value::Array(stacks)) = checked.remove(&key) {
+            due.extend(stacks);
+        }
+    }
+    if due.is_empty() {
+        return;
+    }
+    eprintln!("load: a co-op checkpoint of a plugin no longer loaded held {} stack(s) of the player's: owed back, but for items of a missing plugin", due.len());
+    if let Some(pending) = game.entry("coop_pending_returns").or_insert_with(|| serde_json::Value::Array(Vec::new())).as_array_mut() {
+        pending.extend(due);
+    }
 }
 
 /// The retired scene records of a save body ([`fnv_game::game::RetiredSceneBase`]), taken
@@ -2678,6 +2703,34 @@ mod tests {
         let (_, loaded, order) = read_for_load(&path, &current_plugins).unwrap();
         assert!(order.is_some());
         assert_eq!(loaded.engine.chosen_ammo, BTreeMap::from([(0x0000_1001, 0x0100_2002)]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A guest's gear held by an add-on's checkpoint is not lost with the add-on.
+    #[test]
+    fn gear_held_by_a_missing_plugins_checkpoint_is_owed_to_the_player() {
+        use fnv_sim::{inventory::Extra, FormId};
+        let st = ScriptState::over_no_plugins();
+        let mut game = st.rt.as_ref().unwrap().game.snapshot();
+        let worn = Extra { condition: Some(0.5), mods: 1, ..Extra::default() };
+        let (own, gone, moved, owed) = (FormId(0x0000_1001), FormId(0x0100_2002), FormId(0x0200_3003), FormId(0x0000_4004));
+        game.coop_checked.insert(FormId(0x0100_0B00), vec![(own, 1, worn), (gone, 1, worn), (moved, 7, Extra::default())]);
+        game.coop_checked.insert(FormId(0x0200_0B00), vec![(own, 2, Extra::default())]);
+        game.coop_pending_returns.push((owed, 3, Extra::default()));
+        let body = SaveBody::new(game, EngineSnapshot { format: ENGINE_FORMAT.into(), ..default() });
+        let plugin = |name: &str| PluginEntry { name: name.into(), size: 0 };
+        let mut header = SaveHeader::new(SaveKind::Manual);
+        header.plugins = vec![plugin("Master.esm"), plugin("Gone.esm"), plugin("Kept.esm")];
+        let dir = std::env::temp_dir().join(format!("nvf-lost-hold-{}", std::process::id()));
+        let path = dir.join("held.nvfsave");
+        fnv_save::write(&path, &header, &[], &fnv_game::snapshot_serde::save_body_to_vec(&body).unwrap(), false).unwrap();
+        let (_, loaded, _) = read_for_load(&path, &[plugin("Master.esm"), plugin("Kept.esm")]).unwrap();
+        assert_eq!(loaded.game.coop_pending_returns, [(owed, 3, Extra::default()), (own, 1, worn), (FormId(0x0100_3003), 7, Extra::default())]);
+        assert_eq!(loaded.game.coop_checked, BTreeMap::from([(FormId(0x0100_0B00), vec![(own, 2, Extra::default())])]));
+        // Only moved, the checkpoint still holds it all.
+        let (_, loaded, _) = read_for_load(&path, &[plugin("Master.esm"), plugin("Kept.esm"), plugin("Gone.esm")]).unwrap();
+        assert_eq!(loaded.game.coop_pending_returns, [(owed, 3, Extra::default())]);
+        assert_eq!(loaded.game.coop_checked[&FormId(0x0200_0B00)].len(), 3);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
