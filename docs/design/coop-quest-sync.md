@@ -642,7 +642,14 @@ Queue the snapshot and choice together only on the established stream that
 agreed to them. A replacement stream cannot inherit them. With 8652, live
 and catch-up copies have the same award number and amount. The saved receipt
 deducts only what arrived early. Without 8652 the usual unnumbered reward
-rules apply, including no replay protection for loose XP. A guest who leaves
+rules apply, including no replay protection for loose XP.
+An award counts as delivered only when the guest acknowledged it (#11273). When the
+host notices a lost guest, and when that guest's reliable stream ends (it says Hello
+again, or leaves), what it did not acknowledge goes first into its character's catch-up
+(`net::Event::Unacked`, `CoopProgress::keep_unacked`). If only the acknowledgement was
+lost, the guest refuses the second copy by its number. Without 8652 an unacknowledged
+award is not sent again, as the guest could not tell the two apart. Gifts, stage
+offers and quest endings lost the same way are not kept yet. A guest who leaves
 before delivery needs the same host run and its retained catch-up. Loading
 the host starts a fresh ledger.
 
