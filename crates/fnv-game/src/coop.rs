@@ -2437,8 +2437,18 @@ impl Game<'_> {
         let mut taken_off: Vec<String> = Vec::new();
         for container in &containers {
             self.coop_settle_grants(*container, false);
+            let (mut loans, marked) = (self.coop_loan_stacks.clone(), self.coop_checkpoint_lent.clone());
             for (item, n) in self.coop_checkpoint_gear.remove(container).unwrap_or_default() {
                 self.coop_take_gear_back(item, n.max(1), true);
+                // Gear only lent for the hold has no note (`Game::take_coop_gift_or_loan`).
+                let borrowed = match loans.get_mut(&item) {
+                    Some(stacks) => stacks.iter().position(|&size| size == n).map(|i| stacks.swap_remove(i)).is_some(),
+                    // A save predating the stack counts only marked whole forms.
+                    None => marked.contains(&item),
+                };
+                if !borrowed {
+                    self.coop_gear_went_back(*container, item, n.max(1));
+                }
                 self.coop_checkpoint_lent.remove(&item);
                 self.coop_loan_stacks.remove(&item);
                 taken_off.push(format!("{} x{}", self.data.name(item), n.max(1)));
@@ -2905,6 +2915,7 @@ impl Game<'_> {
             if let Some(collar) = self.data.by_edid("NVDLC01ExplosiveCollar") {
                 if !self.coop_checkpoint_lent.contains(&collar) {
                     self.coop_take_gear_back(collar, 1, true);
+                    self.coop_gear_went_back(container, collar, 1);
                 }
                 self.coop_story_kept.remove(&collar);
             }

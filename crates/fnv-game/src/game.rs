@@ -13483,6 +13483,7 @@ impl<'a> Game<'a> {
             corpses_laid_out: self.corpses_laid_out.clone(),
             actor_picks,
         };
+        snap.player.coop_loans.lent = self.coop_lent_notes_in_save();
         self.save_scripted_progress(&mut snap);
         snap.mark_extender_saved();
         snap

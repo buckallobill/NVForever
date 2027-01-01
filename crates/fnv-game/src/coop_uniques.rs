@@ -446,6 +446,19 @@ impl Game<'_> {
         }
         stacks
     }
+
+    /// The notes of what this player was lent (`crate::coop_loans`), without the hand-outs the
+    /// save keeps as the checkpoint's own loans ([`Game::coop_loan_stacks_in_save`]): the hold
+    /// takes those back after a load, and a note would ask for them a second time.
+    pub(crate) fn coop_lent_notes_in_save(&self) -> Vec<crate::coop_loans::Loan> {
+        let mut notes = self.player.coop_loans.lent.clone();
+        for h in &self.coop_story.hand_outs {
+            if self.coop_gear_held(h) && !hand_out_earned(&self.player.claims, h) {
+                crate::coop_loans::settle(&mut notes, crate::coop_loans::Loan { item: h.item, count: h.count, quest: h.quest }, false);
+            }
+        }
+        notes
+    }
 }
 
 /// Whether `ledger` claimed the stage that gave `h` (waiting or replayed): a hand-out of a

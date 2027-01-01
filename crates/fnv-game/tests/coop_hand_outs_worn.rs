@@ -8,6 +8,7 @@ use common::*;
 use fnv_esm::{LoadOrder, Plugin, Schema};
 use fnv_game::coop::HostQuestState;
 use fnv_game::coop_joint::ClaimedStage;
+use fnv_game::coop_loans::Loan;
 use fnv_game::coop_rewards::Gift;
 use fnv_game::game::{Game, GameConfig, GameSnapshot};
 use fnv_game::GameData;
@@ -648,6 +649,68 @@ fn the_lent_gear_goes_when_the_guests_own_comes_back() {
         let me = &s.sim.refs[&ME];
         assert_eq!(me.inventory.as_ref().map_or((0, 0), |i| (i.count(LENT_SUIT), i.count(LENT_COLLAR))), (1, 0));
         assert!(me.equip_locks.is_empty(), "{:?}", me.equip_locks);
+    }
+}
+
+/// The add-on's gear that goes as the strip gives the player's things back is no longer lent:
+/// a quest that asks for the item later must not take the player's own.
+#[test]
+fn a_quest_cannot_ask_for_add_on_gear_the_strip_took_back() {
+    let mut f = add_on();
+    f.data.edids.insert("nvdlc01explosivecollar".into(), LENT_COLLAR);
+    let (gifts, _) = add_on_stage(&f);
+    let suit = |quest| Loan { item: LENT_SUIT, count: 1, quest: Some(quest) };
+    for load in [false, true] {
+        let mut g = stripped_unsynced(&f);
+        g.player.quest_sync.on = Some(true);
+        // This quest's unique items are allowed, but the stage that gives them was missed.
+        g.player.claims.stages.entry(ADD_ON_QUEST).or_default().push(ClaimedStage { stage: STAGE + 1, line: None });
+        assert_eq!(take(&mut g, &gifts), [1, 1, TEST_STACK]);
+        assert_eq!(g.player.coop_loans.lent.len(), 3);
+        // A quest outside the add-on lent the same item before: its note is not the strip's.
+        assert!(g.coop_note_loan(0, suit(Q)));
+        let mut g = if load { reloaded(&f, &g) } else { g };
+        assert_eq!(g.coop_check_out_on_leave(), (1, false));
+        assert_eq!(gear_counts(&mut g), (1, 0, 0), "load: {load}");
+        assert_eq!(g.player.coop_loans.lent, [suit(Q)], "load: {load}");
+        assert_eq!(g.coop_take_back(0, suit(ADD_ON_QUEST)), Ok(0));
+        assert_eq!(count(&mut g, LENT_SUIT), 1, "its own suit stays, load: {load}");
+    }
+}
+
+/// At the way out only the collar goes: what the player keeps can still be asked for.
+#[test]
+fn only_the_collars_note_goes_at_the_way_out() {
+    let mut f = add_on();
+    f.data.edids.insert("nvdlc01explosivecollar".into(), LENT_COLLAR);
+    let (gifts, _) = add_on_stage(&f);
+    let mut g = stripped_unsynced(&f);
+    g.player.quest_sync.on = Some(true);
+    g.player.claims.stages.entry(ADD_ON_QUEST).or_default().push(ClaimedStage { stage: STAGE, line: None });
+    assert_eq!(take(&mut g, &gifts), [1, 1, TEST_STACK]);
+    assert_eq!(g.coop_check_out_at_way_out(STRIP), 1);
+    assert_eq!(gear_counts(&mut g), (2, 0, TEST_STACK));
+    let lent: Vec<_> = g.player.coop_loans.lent.iter().map(|l| (l.item, l.count)).collect();
+    assert_eq!(lent, [(LENT_SUIT, 1), (LENT_CELLS, TEST_STACK)]);
+}
+
+/// Gear only lent for the hold never had a note, so its return leaves the others alone.
+#[test]
+fn gear_only_lent_for_the_hold_takes_no_note_with_it() {
+    let f = add_on();
+    for older_save in [false, true] {
+        let mut g = stripped_unsynced(&f);
+        // Kept from an earlier visit.
+        let kept = Loan { item: LENT_SUIT, count: 1, quest: Some(ADD_ON_QUEST) };
+        assert!(g.coop_note_loan(0, kept));
+        lend(&mut g, &f);
+        if older_save {
+            // It marked what was lent, without the counts.
+            g.coop_loan_stacks.clear();
+        }
+        assert_eq!(g.player.coop_loans.lent, [kept]);
+        assert_eq!(g.coop_check_out_on_leave(), (1, false));
+        assert_eq!(g.player.coop_loans.lent, [kept], "older save: {older_save}");
     }
 }
 

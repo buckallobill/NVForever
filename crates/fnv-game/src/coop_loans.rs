@@ -235,6 +235,22 @@ impl Game<'_> {
         Ok(n)
     }
 
+    /// `count` of `item`, which the quests of checkpoint `container`'s add-on gave this
+    /// player, went back to it (`Game::coop_check_out_at_way_out`, `coop_check_out_all`): no
+    /// longer lent. Another quest's note of the same item stays.
+    pub(crate) fn coop_gear_went_back(&mut self, container: FormId, item: FormId, count: i32) {
+        let plugin = container.0 >> 24;
+        let lent = &mut self.player.coop_loans.lent;
+        let mut left = count;
+        // A gift with no quest known is the add-on's by its item, as it was when it came.
+        for l in lent.iter_mut().filter(|l| l.item == item && l.quest.unwrap_or(item).0 >> 24 == plugin) {
+            let n = l.count.min(left);
+            l.count -= n;
+            left -= n;
+        }
+        lent.retain(|l| l.count > 0);
+    }
+
     /// A guest's talk took `n` of `item` from it (the host's answer): no longer lent, and
     /// given back to the quests that lent it.
     pub(crate) fn coop_gave_back(&mut self, item: FormId, n: i32) {

@@ -140,7 +140,8 @@ lent an item may take it; another quest only a quest item, as its other removals
 Caps, money and casino chips are never lent. The host sends `Progress::Loan { id, item, count,
 quest, who, lent }` (tag 20) on the reliable stream, only to guests with the optional feature
 `features/quest-loans.wire`; a guest without it keeps its copy, as before. A guest that does not
-take the quest's progress gives nothing back.
+take the quest's progress gives nothing back. Add-on gear that leaves with its checkpoint (the strip
+gives the player's own things back) is not lent any more either.
 
 The guest is told (#9521) [design]: when one of its saves leaves such items, notes or cards out, a
 corner message names them and says that the host's story gave them, each item once per visit and
