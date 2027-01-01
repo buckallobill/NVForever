@@ -199,6 +199,8 @@ pub struct Tables {
     pub names: HashMap<u8, String>,
     /// Guest slots whose old seats and views the host must forget before the next spin.
     pub slot_resets: std::collections::BTreeSet<u8>,
+    /// Each table pump consumes its own pending guest changes before reading asks.
+    pub seat_resets: HashMap<u8, std::collections::BTreeSet<u8>>,
     /// The reliable stream restarted. Refresh the machines without evicting a player.
     pub slot_refresh: bool,
     /// The host: each guest's actor in this world (the reference), when it has one.

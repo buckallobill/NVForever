@@ -1035,11 +1035,27 @@ impl Game<'_> {
     /// response is skipped over as the player's click would. The lines said since the
     /// conversation had `before` lines are added to `lines`. Stops at the choices, at an end,
     /// or when a menu or loading screen holds the game or [`MAX_STEPS`] lines are said.
+    ///
+    /// A message box a line's script shows does not hold the run: it is set aside until the
+    /// run is over and is then the host's to close [design: alone, the player closes the box
+    /// and the talk goes on]. Held by it, the talk ended there: a box shown as a line begins
+    /// lost the line's end script (such lines are INFO 0x0015D3AB and 0x0013A293), and one
+    /// shown as it ends lost what follows the line (0x00163394) [observed: FalloutNV.esm,
+    /// `fnvtool dialogue lines` and `fnvtool script decompile`].
     fn party_run(&mut self, lines: &mut Vec<(FormId, FormId)>, before: u32) {
         let mut done = before;
+        let mut boxed = None;
         for _ in 0..MAX_STEPS * 4 {
-            let Some(c) = self.dialogue.as_ref() else { return };
-            let Some(l) = c.line.as_ref() else { return };
+            boxed = self.menu.take_if(|m| *m == crate::game::menus::MESSAGE).or(boxed);
+            let Some(c) = self.dialogue.as_ref() else { break };
+            let Some(l) = c.line.as_ref() else {
+                // What follows the line waited for the box alone ([`Game::finish_line`]).
+                if self.menu.is_none() && self.line_after_menu.as_ref().is_some_and(|(a, ..)| *a == c.actor) {
+                    self.update_dialogue(0.0);
+                    continue;
+                }
+                break;
+            };
             if c.lines > done {
                 lines.push((l.topic, l.info));
                 done = c.lines;
@@ -1051,11 +1067,14 @@ impl Game<'_> {
                 break;
             }
         }
-        // Held by a menu, or a chain that does not end: the talk ends here.
+        // Held by another menu, or a chain that does not end: the talk ends here.
         // The guest did not close it, so what its line teaches is not lost (#10550).
         if self.dialogue.as_ref().is_some_and(|c| c.line.is_some()) {
             self.teach_cut_line();
             self.end_dialogue_as(ended::LEFT);
+        }
+        if self.menu.is_none() {
+            self.menu = boxed;
         }
     }
 

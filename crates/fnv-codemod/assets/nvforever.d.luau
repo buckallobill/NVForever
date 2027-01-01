@@ -3,6 +3,8 @@
 -- Point luau-lsp at this file (definitionFiles) for full autocomplete & typechecking.
 
 export type FormId = number
+-- Luau sends whole signed 32-bit values as int and other finite numbers as number.
+-- Numeric script.call results use int only for a declared int return. Integers through ±2^53 are exact.
 export type ScriptValue = nil | number | string | { form: FormId }
 
 export type ParamKind = "int" | "number" | "form" | "ref" | "text" | "actor-value" | "any"
@@ -214,7 +216,18 @@ declare refs: {
     player: () -> FormId,
 }
 
+export type ContainerRules = {
+    only: { { item: FormId, most: number?, text: string? } }?,
+    text: string?,
+    quest_text: string?,
+    max_weight: number?,
+    weight_text: string?,
+}
+
 declare inventory: {
+    -- API 0.4, game.write. A live reference to this mod's container. nil clears its rules.
+    -- Up to 32 changes per callback, including replacements and clears.
+    set_rules: (container: FormId, rules: ContainerRules?) -> (boolean?, HostError?),
     count: (holder: FormId, item: FormId) -> number,
     items: (holder: FormId) -> { InventoryStack },
     add: (holder: FormId, item: FormId, count: number, silent: boolean?) -> (),
@@ -518,9 +531,25 @@ export type EventKindV02 =
     | "terminal-choice"
     | "effect-tick"
     | "effect-end"
+    -- events, only for the owner of the struck vehicle.
+    | "vehicle-hit"
     | "vehicle-impact"
     | "vehicle-ai-arrived"
     | "vehicle-joint-broken"
+    | "explosion"
+
+-- events permission. One callback per local authoritative blast, in game units.
+-- In co-op only host-simulated detonations count. Replayed effects never count.
+export type ExplosionInfo = {
+    point: Vec3,
+    radius: number,
+    damage: number, -- the explosion's own, before distance and armour
+    force: number,
+    weapon: FormId, -- 0 when there is none
+    explosion: FormId,
+    shooter: FormId, -- 0 when nobody
+    shooter_key: string, -- the shooter for use as a table key
+}
 
 export type SweepHit = {
     point: Vec3,
@@ -727,6 +756,8 @@ export type DamageKind = "ballistic" | "melee" | "explosion" | "projectile" | "f
 export type PreDamageEvent = {
     attacker: FormId?, target: FormId, base_damage: number, weapon: FormId?,
     damage_kind: DamageKind, is_critical: boolean, is_headshot: boolean, hit_pos: Vec3?,
+    -- combat.write, only during on_pre_damage.
+    blast_center: Vec3?, source_pos: Vec3?, victim_pos: Vec3?,
 }
 export type DamageDecision = {
     scale: number?, flat_delta: number?, cancel: boolean?, reflect_to_attacker: number?,
@@ -741,7 +772,14 @@ export type ProjectileSpec = {
 
 export type HudStroke = { x: number, y: number, color: Rgba, width: number?, z_order: number?, ttl_secs: number? }
 export type VanillaHudElement = "crosshair" | "compass" | "hp" | "ap" | "ammo" | "sneak"
+export type PromptLine = { key: string?, hold: boolean?, action: string }
+export type PromptSpec = {
+    action: string, name: string?, key: string?, form: FormId?,
+    weight: number?, value: number?, note: string?, grey: boolean?, lines: { PromptLine }?,
+}
 declare hud_overlay: {
+    -- API 0.4, ui.overlay. Call each tick. Keys name your registered actions, nil uses Activate.
+    prompt: (spec: PromptSpec) -> (boolean?, HostError?),
     set_vanilla_hud_hidden: (element: VanillaHudElement, hidden: boolean) -> (boolean?, HostError?),
     draw_image: (spec: HudIconSpec) -> (OwnedHandle?, HostError?),
     draw_line: (spec: HudStroke & { x2: number, y2: number }) -> (OwnedHandle?, HostError?),
@@ -803,9 +841,11 @@ declare content: {
     define_misc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_perk: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_faction: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    -- API 0.2+, content.define. face_from selects a loaded NPC base for appearance.
+    -- With face_from, only NPC clones apply.
     -- With clone_from: `inventory` comes on top of the cloned actor's items. An item's
     -- `equip`, and `level` and `health`, are checked but not used yet.
-    define_npc: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
+    define_npc: (spec: { clone_from: FormId?, face_from: FormId?, [string]: any }) -> (RuntimeFormResult?, HostError?),
     define_world_object: (spec: { [string]: any }) -> (RuntimeFormResult?, HostError?),
     resolve_runtime_form: (key: string) -> FormId?,
     spawn_world_ref: (spec: { base: FormId, cell: FormId?, position: Vec3, rotation: Vec3?, scale: number? }) -> (SpawnedRefResult?, HostError?),
@@ -884,6 +924,17 @@ declare vehicles: {
         tuning: { engine_force: number?, brake_force: number?, max_speed_units: number?, anti_roll: number?, bike_lean_max_rad: number?, hover_height: number?, buoyancy_strength: number?, vtol_lift_force: number?, vtol_torque: number?, linear_drag: number?, angular_drag: number? }?,
     }) -> (boolean?, HostError?),
     spawn_vehicle: (vehicle_key: string, pos: Vec3, rot: { x: number, y: number, z: number, w: number }?) -> (OwnedHandle?, HostError?),
+    -- API 0.4, vehicles.control. Pass {} to clear.
+    -- Weapon rays only. Scripted projectiles use ordinary collision geometry.
+    set_shot_boxes: ((vehicle_key: string, boxes: { { center: Vec3, half_extents: Vec3 } }) -> (boolean?, HostError?))?,
+    -- vehicles.control. Power and pass-through writes require host authority.
+    set_pass_through: ((handle: OwnedHandle, refs: { FormId }) -> (boolean?, HostError?))?,
+    set_power_limit: (handle: OwnedHandle, limit: number) -> (boolean?, HostError?),
+    get_power_limit: (handle: OwnedHandle) -> (number?, HostError?),
+    set_model_transform: (vehicle_key: string, transform: { scale: number?, forward: ("+x" | "-x" | "+z" | "-z")? }) -> (boolean?, HostError?),
+    set_use_prompt: (handle: OwnedHandle, prompt: "default" | "none" | { label: string }) -> (boolean?, HostError?),
+    -- API 0.4 only, positive right.
+    get_steering: ((handle: OwnedHandle) -> (number?, HostError?))?,
     set_controls: (handle: OwnedHandle, controls: { throttle: number?, steer: number?, brake: number?, handbrake: boolean?, pitch: number?, roll: number?, lift: number? }) -> (boolean?, HostError?),
     apply_force: (handle: OwnedHandle, force: Vec3, local_point: Vec3?) -> (boolean?, HostError?),
     apply_torque: (handle: OwnedHandle, torque: Vec3) -> (boolean?, HostError?),
@@ -891,7 +942,8 @@ declare vehicles: {
     mount_actor: (handle: OwnedHandle, seat_index: number, actor: FormId) -> (boolean?, HostError?),
     dismount_actor: (handle: OwnedHandle, actor: FormId) -> (boolean?, HostError?),
     open_vehicle_trunk: (handle: OwnedHandle) -> (boolean?, HostError?),
-    get_vehicle_state: (handle: OwnedHandle) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, wheels: { { grounded: boolean, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
+    -- Pass true to include the vehicle and wheel surfaces.
+    get_vehicle_state: (handle: OwnedHandle, surfaces: boolean?) -> ({ pos: Vec3, rot: { x: number, y: number, z: number, w: number }, linear_vel: Vec3, angular_vel: Vec3, speed_kmh: number, rpm: number, altitude: number, submerged: number, surface: string?, wheels: { { grounded: boolean, surface: string?, slip: number, travel: number, contact_pos: Vec3, spin_rad: number } } }?, HostError?),
     ai_drive_to: (handle: OwnedHandle, spec: {
         waypoints: { Vec3 },
         max_speed: number?,
@@ -1688,6 +1740,22 @@ export type EventV04Kind =
     | "dialogue-choice" | "dialogue_choice"
     | "dialogue-closed" | "dialogue_closed"
 
+-- API 0.4, permission audio.radio: the game's own stations, played from a mod's source (a car radio).
+declare radio_audio: {
+    stations: (() -> ({ { form: FormId, name: string, receivable: boolean } }?, HostError?)),
+    set_source: ((key: string, spec: { station: FormId, pos: Vec3, range: number, volume: number, listener_inside: boolean?, line: { file: string, flat_file: string, into: number, song: boolean? }? }?) -> (boolean?, HostError?)),
+    source_line: ((key: string) -> ({ file: string, flat_file: string, into: number, song: boolean }?, HostError?)),
+    register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
+    unregister_radio_station: (handle: number) -> (boolean?, HostError?),
+    -- audio.radio. True once per pending local Pip-Boy selection. Multiple picks coalesce.
+    -- Queued travel clears pending picks before the tick runs.
+    take_tune: (handle: number) -> (boolean?, HostError?),
+    queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
+    set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
+    update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),
+    clear_music_stems: (handle: number, fade_ms: number?) -> (boolean?, HostError?),
+}
+
 export type PlaceKey = {
     mod_id: string,
     world_key: string,
@@ -1855,14 +1923,7 @@ export type ApparelStats = {
 declare nvf: {
     hud_overlay: typeof(hud_overlay),
     combat: typeof(combat),
-    radio_audio: {
-        register_radio_station: (spec: RadioStationSpec) -> (number?, HostError?),
-        unregister_radio_station: (handle: number) -> (boolean?, HostError?),
-        queue_radio_dj_line: (station: number, asset: string, subtitle: string?, interrupt: boolean?) -> (boolean?, HostError?),
-        set_music_stems: (spec: MusicStemsSpec) -> (number?, HostError?),
-        update_music_stem_weights: (handle: number, weights: { [string]: number }, crossfade_ms: number?) -> (boolean?, HostError?),
-        clear_music_stems: (handle: number, fade_ms: number?) -> (boolean?, HostError?),
-    },
+    radio_audio: typeof(radio_audio),
 
     combat_vats: {
         register_vats_part: (target_kind: "actor_ref" | "actor" | "vehicle" | "rig", target_id: number, spec: VatsPartSpec) -> (number?, HostError?),

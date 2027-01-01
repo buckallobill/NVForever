@@ -947,6 +947,10 @@ impl<'a> Game<'a> {
     /// [`Game::package_goal_met`]; `done` false: without the package's end event.
     fn package_settled(&mut self, actor: FormId, done: bool) {
         let Some(p) = self.extra.get(&actor).and_then(|e| e.current_package.filter(|_| !e.package_goal_met)) else { return };
+        // Ended already, and its actor still stands at its end until its fade is over.
+        if self.ended_before_its_move(actor) {
+            return;
+        }
         if !self.package_has_done_state(p) {
             if let Some(e) = self.extra.get_mut(&actor) {
                 e.package_reached = true;
@@ -972,8 +976,21 @@ impl<'a> Game<'a> {
             self.package_location_doors(actor, p);
             if done {
                 self.run_package_event(actor, p, 1);
+                if let Some(m) = self.script_looks.fade_moves.get_mut(&actor) {
+                    m.ended = Some(p);
+                }
             }
         }
+    }
+
+    /// Whether `actor` waits for a MoveToMarkerWithFade move and its current package has
+    /// ended during that wait. An end script that calls ResetAI and then asks for the move
+    /// has the package chosen again while the actor still stands at the package's end: it
+    /// would begin and end again in every frame until the move (#11207). It is begun afresh
+    /// once the move is made [design: what the original does during the fade is not known].
+    pub fn ended_before_its_move(&self, actor: FormId) -> bool {
+        let Some(ended) = self.script_looks.fade_moves.get(&actor).and_then(|m| m.ended) else { return false };
+        self.extra.get(&actor).and_then(|e| e.current_package) == Some(ended)
     }
 
     /// Finish an invalidated errand and let a later evaluation restart it if selected again.
@@ -997,8 +1014,9 @@ impl<'a> Game<'a> {
     /// invalidated errand asked for `actor`'s package to be taken up afresh
     /// (`RefExtra::ai_reset`). The request is cleared when read [design].
     pub fn take_ai_reset(&mut self, actor: FormId) -> bool {
-        // Held with the package while the actor is in a conversation with a player.
-        if self.in_player_conversation(actor) {
+        // Held with the package while the actor is in a conversation with a player, or until
+        // the move its end script asked for is made.
+        if self.in_player_conversation(actor) || self.ended_before_its_move(actor) {
             return false;
         }
         self.extra.get_mut(&actor).is_some_and(|e| std::mem::take(&mut e.ai_reset))

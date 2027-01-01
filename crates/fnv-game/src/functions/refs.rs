@@ -233,14 +233,14 @@ pub(crate) fn start_fade_move(g: &mut Game, r: FormId, marker: FormId, offset: [
         let _ = move_ref(g, r, marker, offset);
         return;
     }
-    let at = match g.script_looks.fade_moves.get(&r) {
-        Some(m) => m.at,
+    let (at, ended) = match g.script_looks.fade_moves.get(&r) {
+        Some(m) => (m.at, m.ended),
         None => {
             g.script_looks.fades.push((r, false));
-            g.time + FADE_OUT_HOLD
+            (g.time + FADE_OUT_HOLD, None)
         }
     };
-    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at });
+    g.script_looks.fade_moves.insert(r, super::misc::FadeMove { marker, offset, at, ended });
 }
 
 /// Put `r` at `pos` in `cell` (with `angles` in radians, else its own), told as MoveTo

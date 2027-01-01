@@ -928,6 +928,33 @@ fn gore_pieces_float() {
     assert!((z - 400.0).abs() < 5.0, "the piece floats: z {z}");
 }
 
+#[test]
+fn vehicle_pass_through_covers_object_ragdoll_anchors() {
+    let mut w = PhysWorld::new(PhysParams::default());
+    let anchor = body("gate", Shape::Box { half_extents: [80.0, 40.0, 5.0] }, 0.0, [0.0; 3]);
+    let rag = Arc::new(Ragdoll { bodies: vec![anchor], joints: vec![], problems: vec![] });
+    assert_eq!(w.add_object_ragdoll(&start(42, &rag, &[Iso::IDENTITY])).bodies, 1);
+    let car = VEHICLE_PHYS_ID_BASE;
+    for (id, x) in [(car, -30.0), (car + 1, 30.0)] {
+        w.add_vehicle(id, VehicleSpawnSpec {
+            drive_kind: DriveKind::Wheeled,
+            mass: 900.0,
+            half_extents: [10.0; 3],
+            com_offset: [0.0; 3],
+            wheels: vec![],
+            tuning: VehicleTuning::default(),
+            position: [x, 0.0, 14.0],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        }).unwrap();
+    }
+    assert!(w.set_vehicle_pass_through(car, [42]));
+    w.step();
+    assert_eq!(w.ragdoll_contacts(42, None).refs, [car + 1]);
+    assert!(w.set_vehicle_pass_through(car, []));
+    w.step();
+    assert!(w.ragdoll_contacts(42, None).refs.contains(&car));
+}
+
 /// A placed object's jointed bodies (a swinging trap, `add_object_ragdoll`): its
 /// keyframed anchor stays fixed in the air while its dynamic arm, held out level, swings
 /// down on the joint.
@@ -2441,4 +2468,99 @@ fn stats_count_solver_contacts_of_awake_bodies_only() {
     assert!(w.ragdoll_asleep(0x10), "the figure comes to rest");
     let s = w.stats();
     assert_eq!((s.contact_pairs, s.manifolds, s.solver_contacts), (0, 0, 0), "an asleep pair holds no solver load");
+}
+
+/// Two pairs of jointed bones that overlap the ground a little where they were placed, as
+/// a clutter skeleton's do (#9288).
+fn two_bones() -> (Arc<Ragdoll>, Vec<Iso>) {
+    let bone = |name: &str, x: f32| {
+        let mut b = body(name, Shape::Capsule { a: [0.0; 3], b: [20.0, 0.0, 0.0], radius: 3.0 }, 40.0, [x, 100.0, 2.0]);
+        b.object.motion = Motion::Dynamic;
+        b.object.layer = 4;
+        b
+    };
+    let bodies = vec![bone("thigh", 100.0), bone("calf", 120.0), bone("arm", 300.0), bone("hand", 320.0)];
+    let pair = |a, b| joint(a, b, [20.0, 0.0, 0.0], [0.0; 3], JointKind::Ball);
+    let rest = bodies.iter().map(|b| b.rest()).collect();
+    (Arc::new(Ragdoll { bodies, joints: vec![pair(0, 1), pair(2, 3)], problems: vec![] }), rest)
+}
+
+fn moved(w: &PhysWorld, id: u32, from: &[Iso]) -> Vec<f32> {
+    nodes(w, id).iter().zip(from).map(|(a, b)| (0..3).map(|i| (a.translation[i] - b.translation[i]).powi(2)).sum::<f32>().sqrt()).collect()
+}
+
+/// #9288: a clutter skeleton laid down asleep stays exactly as placed; a shot and a blast
+/// move the parts they reach and the parts joined to those, which stay joined; then it lies
+/// still again.
+#[test]
+fn a_laid_object_rests_until_struck_and_moves_by_its_joined_parts() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let seconds = |w: &mut PhysWorld, s: f32| (0..(s * 60.0) as usize).for_each(|_| w.step());
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    seconds(&mut w, 3.0);
+    assert!(w.ragdoll_asleep(BONES));
+    assert!(moved(&w, BONES, &rest).iter().all(|&d| d < 1e-3), "untouched: {:?}", moved(&w, BONES, &rest));
+    // A shot on the calf.
+    assert!(w.push_ref(BONES, [130.0, 100.0, 5.0], [0.0, 40.0 * 120.0, 0.0], 300.0).is_some());
+    seconds(&mut w, 3.0);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[1] > 2.0 && m[2] < 1e-3 && m[3] < 1e-3, "the group that was hit alone: {m:?}");
+    // A blast by the other pair.
+    assert!(w.push_dynamic([310.0, 60.0, 0.0], 120.0, 400.0) >= 2);
+    seconds(&mut w, 0.5);
+    assert!(moved(&w, BONES, &rest)[2] > 5.0);
+    seconds(&mut w, 6.0);
+    w.rest_object_ragdoll(BONES);
+    seconds(&mut w, 0.2);
+    assert!(w.ragdoll_asleep(BONES));
+    let now: Vec<Option<Iso>> = nodes(&w, BONES).into_iter().map(Some).collect();
+    let gap = fnv_phys::ragdoll::widest_joint_gap(&rag, 1.0, &[], &now).unwrap().1;
+    assert!(gap < 1.0, "joined still: {gap}");
+    // A trap's or a wreck's parts, not laid down, take no shot, as before.
+    w.add_object_ragdoll(&start(BONES + 1, &rag, &rest));
+    assert!(w.push_ref(BONES + 1, [130.0, 100.0, 5.0], [0.0, 4800.0, 0.0], 300.0).is_none());
+}
+
+/// #9288: a shot at a placed object's jointed bodies finds the model's surface material,
+/// as one at its held bodies does; without one it would look and sound like dirt.
+#[test]
+fn an_objects_jointed_bodies_keep_their_surface_material() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut rag = (*rag).clone();
+    rag.bodies[1].object.material = Some(6);
+    rag.bodies[2].object.shape = box_shell(5.0).into();
+    let rag = Arc::new(rag);
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    w.update_queries();
+    let mut under = |x: f32| {
+        let hit = w.queries().ray([x, 100.0, 50.0], [0.0, 0.0, -1.0], 100.0, &Filter::default()).expect("a bone");
+        assert!(matches!(hit.owner, Owner::Ref { form_id: BONES, .. }), "{:?}", hit.owner);
+        hit.material
+    };
+    assert_eq!(under(130.0), Some(6), "a convex shape: the object's");
+    assert_eq!(under(301.0), Some(0), "a mesh: its triangle's");
+    assert_eq!(under(110.0), None, "the model names none");
+}
+
+/// #9288: a laid skeleton does not stop a character, who shoves the bones in the way aside
+/// and leaves the others.
+#[test]
+fn a_character_walks_through_a_laid_object_and_shoves_it() {
+    const BONES: u32 = 0x0015_3170;
+    let (rag, rest) = two_bones();
+    let mut w = ground();
+    w.lay_object_ragdoll(&start(BONES, &rag, &rest));
+    let mut c = w.add_character(1, CharacterParams::default(), [115.0, 30.0, 3.5]);
+    for _ in 0..120 {
+        w.move_character(&mut c, CharacterInput { velocity: [0.0, 200.0], ..Default::default() });
+        w.step();
+    }
+    assert!(c.feet[1] > 300.0, "stopped at {:?}", c.feet);
+    let m = moved(&w, BONES, &rest);
+    assert!(m[0].max(m[1]) > 1.0, "shoved: {m:?}");
+    assert!(m[2] < 1e-3 && m[3] < 1e-3, "the others lie still: {m:?}");
 }

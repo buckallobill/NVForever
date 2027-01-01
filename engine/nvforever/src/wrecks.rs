@@ -158,23 +158,26 @@ impl Wrecks {
         let key = fnv_vfs::normalize(path);
         self.cache
             .entry(key.clone())
-            .or_insert_with(|| {
-                let bytes = data.read(&key)?;
-                let read = guarded(|| {
-                    let file = NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
-                    let dec = Decoded::new(&file, &bytes, &data.schema);
-                    Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
-                });
-                match read {
-                    Ok(r) if r.bodies.iter().any(|b| b.object.motion == Motion::Dynamic) => Some(Arc::new(r)),
-                    Ok(_) => None,
-                    Err(e) => {
-                        warn!("wrecks: {key}: not read ({e})");
-                        None
-                    }
-                }
-            })
+            .or_insert_with(|| read_bodies(data, &key))
             .clone()
+    }
+}
+
+/// The bodies and joints of the model at `key` (archive path), when some of them move.
+pub(crate) fn read_bodies(data: &GameData, key: &str) -> Option<Arc<Ragdoll>> {
+    let bytes = data.read(key)?;
+    let read = guarded(|| {
+        let file = NifFile::parse(&bytes, Some(&data.schema)).map_err(|e| e.to_string())?;
+        let dec = Decoded::new(&file, &bytes, &data.schema);
+        Ok(fnv_collide::ragdoll::ragdoll(&file, &dec))
+    });
+    match read {
+        Ok(r) if r.bodies.iter().any(|b| b.object.motion == Motion::Dynamic) => Some(Arc::new(r)),
+        Ok(_) => None,
+        Err(e) => {
+            warn!("wrecks: {key}: not read ({e})");
+            None
+        }
     }
 }
 

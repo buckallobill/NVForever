@@ -574,6 +574,11 @@ pub struct RefExtra {
     /// In no save.
     #[serde(skip)]
     pub codemod_held: bool,
+    /// Visual base selected at creation by a code mod's explicit face request.
+    /// Keep it separate from AgeRace and SexChange overrides. In no save: the mod's first
+    /// definition after a load sets it again ([`Game::restore_codemod_faces`]).
+    #[serde(skip)]
+    pub codemod_face: Option<FormId>,
     /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
     /// actor whose package is a Sleep on furniture beside it then lies on that furniture
     /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).
@@ -3472,8 +3477,9 @@ pub struct Game<'a> {
     /// going (a doctor's, `crate::coop_services`), with the seconds left that it runs
     /// here, as a world reference's script otherwise does not on a guest.
     pub guest_own_refs: BTreeMap<FormId, f32>,
-    /// A co-op guest's: inside a script of its own dialogue line or of a reference in
-    /// [`Game::guest_own_refs`], whose changes to the player are the guest's own, not the
+    /// A co-op guest's: inside a script of its own dialogue line, of a reference in
+    /// [`Game::guest_own_refs`] or of a quest that makes an item it holds work
+    /// (`crate::coop_quest_tools`), whose changes to the player are the guest's own, not the
     /// host's story (`crate::coop_story`).
     pub guest_service: u32,
     /// The doctors of the load order, found once (`crate::coop_services`).
@@ -9131,13 +9137,14 @@ impl<'a> Game<'a> {
         // ToggleScripts: no per-frame block runs (`functions::toggles`).
         let scripts = !self.toggles.scripts_off;
         // A replication guest leaves the story's quests to the host (`Game::story_plugins`),
-        // except those its own scripts started (`Game::guest_own_quests`).
+        // except those its own scripts started (`Game::guest_own_quests`) and those that only
+        // make an item its player holds work (`crate::coop_quest_tools`).
         let story: &[u8] = if self.world_logic_off { &self.story_plugins } else { &[] };
         let due: Vec<(FormId, FormId)> = self
             .quests
             .iter_mut()
             .filter(|(_, s)| scripts && s.running)
-            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q) || data.quest_tools().item_quests.contains(q))
             .filter_map(|(q, s)| {
                 let def = data.quests.get(q)?;
                 let script = def.script.filter(|s| data.enabled_script(*s).is_some())?;
@@ -9167,7 +9174,11 @@ impl<'a> Game<'a> {
             if !in_menu {
                 self.mark_run(key, Some(script));
             }
+            // A used-up item is the guest's own loss, not the host's story.
+            let own = self.guest_item_quest(q);
+            self.guest_service += u32::from(own);
             self.run_event(key, script, ev, subject, RunCtx { quest: Some(q), ..Default::default() });
+            self.guest_service -= u32::from(own);
         }
         let mut active = if scripts && world_logic { self.active_refs() } else { Vec::new() };
         // A guest's doctor runs here while it sees to the guest (`crate::coop_services`).
@@ -9316,7 +9327,7 @@ impl<'a> Game<'a> {
             .quests
             .iter()
             .filter(|(_, s)| s.running)
-            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q) || data.quest_tools().item_quests.contains(q))
             .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
             .filter(|(_, s)| data.enabled_script(*s).is_some_and(|u| u.has_block(event::GAME_MODE)))
             .collect();
@@ -9330,7 +9341,10 @@ impl<'a> Game<'a> {
             // GetSecondsPassed reads `run_last - run_prev` while `run_last` is now.
             inst.run_prev = inst.run_last.map(|_| now - seconds);
             inst.run_last = Some(now);
+            let own = self.guest_item_quest(q);
+            self.guest_service += u32::from(own);
             self.run_event(key, script, event::GAME_MODE, None, RunCtx { quest: Some(q), ..Default::default() });
+            self.guest_service -= u32::from(own);
         }
     }
 

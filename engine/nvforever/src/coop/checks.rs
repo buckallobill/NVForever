@@ -57,7 +57,7 @@ pub const BLAST_TARGET_SIZE: f32 = 1_024.0;
 /// raises a melee or unarmed one's [design: what skill and perks add does not depend on the
 /// weapon's damage, so a weak weapon needs more than [`DAMAGE_BONUS`] times its own].
 pub const UNARMED_DEALT_MAX: f32 = 400.0;
-/// How far from its target's place in the host's world a hit may say it struck (units):
+/// Maximum distance from the target's place to a reported direct hit (units), covering
 /// the target's own size and how far it moved while the guest's copy of it lagged
 /// [design: a large creature's reach from its feet, and about a second of a fast one's
 /// run]. A point further off is not used; the hit still lands ([`hit_point`]).
@@ -303,7 +303,7 @@ pub fn hit(w: &dyn HostWorld, g: &Guest, h: &HitView, s: &Struck) -> Verdict {
     if h.dealt > hit_most(w, h, s) {
         return Err(why::HIT_DEALT);
     }
-    // (A weapon this world cannot resolve gives a hit no effects either way.)
+    // With an unresolved weapon the damage still lands. remote_hits drops the ammo.
     if h.ammo != 0 && weapon_of(w, h).is_some() && !w.fires(h.weapon, h.ammo) {
         return Err(why::HIT_AMMO);
     }
@@ -385,13 +385,12 @@ pub fn hit_numbers(w: &dyn HostWorld, guest: Option<&Guest>, h: &HitView, s: &St
     out.join("; ")
 }
 
-/// Where a guest's hit says it struck, when that is within [`HIT_POINT_REACH`] of its
-/// target in the host's world; None otherwise, and the hit goes on without its point
-/// (no push on the body, nothing for the scripts' `GetHit3DData`) rather than be refused:
-/// the guest's copy of a moving actor is a little behind the host's [design].
+/// Keep a blast centre already checked by [`hit`] against the explosion's reach.
+/// For a shot or blow, omit a distant point but still land the hit. A moving
+/// actor can lag behind the host on a guest's screen.
 pub fn hit_point(w: &dyn HostWorld, h: &HitView) -> Option<[f32; 3]> {
     let (at, t) = (h.at?, w.thing(h.target)?);
-    (dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
+    (h.blast != 0 || dist(at.point, t.pos) <= HIT_POINT_REACH).then_some(at.point)
 }
 
 /// The most limb damage a hit that `dealt` with `weapon` may carry: the damage times the
@@ -846,6 +845,9 @@ mod tests {
         let mut near = world();
         near.things.insert(NPC, thing(ThingKind::Actor, [120.0, 0.0, 0.0]));
         assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, KNIFE, 10.0) }), Err(why::HIT_AMMO));
+        for weapon in [0, 0x7777] {
+            assert_eq!(hit(&near, &guest(), &HitView { ammo: ROUND, ..shot(NPC, weapon, 10.0) }), Ok(()));
+        }
         // The damage bound stands whatever the ammunition.
         assert_eq!(hit(&w, &guest(), &HitView { ammo: ROUND, ..shot(NPC, PISTOL, 1.0e6) }), Err(why::HIT_DEALT));
     }
@@ -918,6 +920,10 @@ mod tests {
         assert_eq!(check(HitView { at: at(0.0), ..h }), Err(why::HIT_BLAST));
         assert_eq!(check(HitView { dealt: 2.0 * DAMAGE_BONUS + 1.0, ..h }), Err(why::HIT_DEALT));
         assert_eq!(check(HitView { ammo: CELL, ..h }), Err(why::HIT_AMMO));
+        let wide = Struck { blast: Some(BlastOf { damage: 2.0, radius: 1200.0 }), ..Struck::default() };
+        let distant = HitView { at: at(0.0), ..h };
+        assert_eq!(super::hit(&w, &guest(), &distant, &wide), Ok(()));
+        assert_eq!(hit_point(&w, &distant), Some([0.0; 3]));
     }
 
     /// #5574: a car is a static the physics may not move, and a blast reaches it from

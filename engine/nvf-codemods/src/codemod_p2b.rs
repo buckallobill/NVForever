@@ -10,7 +10,7 @@
 //!   running in [`PlaySet::Sync`] after `aim_zoom` and `dialogue_zoom` with an empty-layer
 //!   fast path and pre-frame base restoration so vanilla camera/aim/FOV never drift.
 //! - **Expanded gameplay hook capture queue** ([`Phase2bEventQueue`]) gated by a zero-overhead
-//!   subscription bitmask across all 11 audited commit boundaries.
+//!   subscription bitmask across the audited commit boundaries.
 //! - **Deterministic spatial batch queries** ([`actors_in_radius`], [`refs_in_radius`],
 //!   [`sample_terrain_height`], [`get_biome`]).
 
@@ -801,10 +801,10 @@ pub use nvf_play::codemod_hooks::p2b_state::{
     actors_in_radius, apply_camera_cosmetics, clear_consumed_controls,
     collect_loaded_candidates, collect_spatial_candidates, drain_reload_hooks,
     filter_and_sort_spatial, get_biome, observe_weapon_fire, parse_control_name, refs_in_radius,
-    restore_camera_cosmetics, sample_terrain_height, set_ragdoll, BodyVisibility,
+    restore_camera_cosmetics, sample_terrain_height, set_ragdoll, BlastContact, BodyVisibility,
     CameraLayerSpec, CameraLayerState, CameraPoseLayer, ControlConsumeState, Phase2bEvent,
     Phase2bEventQueue, Phase2bHook, RagdollError, ResolvedCameraPose, SpatialCandidate,
-    TimeScaleLayerState, TraumaShake, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
+    TimeScaleLayerState, TraumaShake, VehicleContact, MAX_CAMERA_ROLL_RAD, MAX_EFFECTIVE_VFOV_DEG,
     MAX_FOV_OFFSET_DEG, MAX_TIME_SCALE, MAX_TRAUMA_ENTRIES, MAX_TRAUMA_TURN_RAD,
     MIN_EFFECTIVE_VFOV_DEG, MIN_TIME_SCALE,
 };
@@ -883,6 +883,7 @@ pub struct CodemodPhase2bPlugin;
 impl Plugin for CodemodPhase2bPlugin {
     fn build(&self, app: &mut App) {
         nvf_play::ScriptStep::CodeModHooks.configure(app);
+        schedule_prompts(app);
         app.insert_resource(DynamicInputRegistry::new())
             .init_resource::<HeldFacing>()
             .add_systems(
@@ -896,6 +897,7 @@ impl Plugin for CodemodPhase2bPlugin {
             .init_resource::<CameraLayerState>()
             .init_resource::<TimeScaleLayerState>()
             .init_resource::<Phase2bEventQueue>()
+            .insert_resource(nvf_play::codemod_hooks::ResetVehicleContacts(reset_vehicle_bridge))
             .init_resource::<Phase2bBridge>()
             .init_resource::<Phase2bPlayRuntime>()
             .add_systems(
@@ -989,6 +991,8 @@ fn to_blend_op(mode: BlendMode) -> BlendOp {
 fn to_p2b_hook(kind: EventKindV02) -> Option<Phase2bHook> {
     Some(match kind {
         EventKindV02::WeaponFire => Phase2bHook::WeaponFire,
+        EventKindV02::Explosion => Phase2bHook::Explosion,
+        EventKindV02::VehicleHit => Phase2bHook::VehicleHit,
         EventKindV02::ProjectileHit => Phase2bHook::ProjectileHit,
         EventKindV02::Jump => Phase2bHook::Jump,
         EventKindV02::Reload => Phase2bHook::Reload,
@@ -1029,6 +1033,25 @@ fn to_event_v02(ev: Phase2bEvent) -> EventV02 {
             mods,
             origin,
             dir,
+        },
+        Phase2bEvent::Explosion(blast) => EventV02::Explosion {
+            point: blast.point,
+            radius: blast.radius,
+            damage: blast.damage,
+            force: blast.force,
+            weapon: blast.weapon,
+            explosion: blast.explosion,
+            shooter: blast.shooter,
+        },
+        Phase2bEvent::VehicleHit(vehicle, hit) => EventV02::VehicleHit {
+            vehicle,
+            point: hit.point,
+            normal: hit.normal,
+            damage: hit.damage,
+            weapon: hit.weapon,
+            projectile: hit.projectile,
+            shooter: hit.shooter,
+            hitscan: hit.hitscan,
         },
         Phase2bEvent::ProjectileHit {
             shooter,
@@ -1753,6 +1776,8 @@ impl LivePhase2bQueries for ScriptTickPhase2bQueries<'_, '_> {
 #[derive(Default)]
 struct Phase2bBridgeQueues {
     play_actions: Vec<Phase2bAction>,
+    prompts_closed: bool,
+    prompts: BTreeMap<OwnerScope, (u32, Box<fnv_codemod::phase2b::PromptSpec>)>,
     anim_actions: Vec<Phase2bAction>,
     finished_handles: Vec<(OwnerScope, HandleToken)>,
     pending_events: Vec<EventV02>,
@@ -2109,6 +2134,10 @@ impl Phase2bHost for Phase2bBridge {
         Ok(points)
     }
 
+    fn accepts_prompts(&self) -> bool {
+        !self.queues.lock().unwrap_or_else(PoisonError::into_inner).prompts_closed
+    }
+
     fn apply_action(&self, action: Phase2bAction) {
         // The bridge can outlive a host or a restore of that host. A single mod
         // unloading leaves the current decision available to the remaining mods.
@@ -2124,6 +2153,11 @@ impl Phase2bHost for Phase2bBridge {
         let mut q = self.queues.lock().unwrap_or_else(PoisonError::into_inner);
         match action {
             Phase2bAction::Command(cmd) => match cmd {
+                Phase2bCommand::Prompt { owner, load_ordinal, spec } => {
+                    if !q.prompts_closed {
+                        q.prompts.insert(owner, (load_ordinal, spec));
+                    }
+                }
                 Phase2bCommand::PlayAnim { .. }
                 | Phase2bCommand::StopAnim { .. }
                 | Phase2bCommand::AttachPropToBone { .. } => {
@@ -2134,6 +2168,9 @@ impl Phase2bHost for Phase2bBridge {
                 }
             },
             Phase2bAction::Scope(event) => {
+                if let ScopeEvent::OwnerRetired { owner, .. } = &event {
+                    q.prompts.remove(owner);
+                }
                 q.play_actions.push(Phase2bAction::Scope(event.clone()));
                 q.anim_actions.push(Phase2bAction::Scope(event));
             }
@@ -2219,6 +2256,20 @@ impl Phase2bPlayRuntime {
     }
 }
 
+/// Clear bindings and contacts already transferred out of the play queue.
+fn reset_vehicle_bridge(world: &World) {
+    if let Some(vehicles) = world.get_resource::<crate::codemod_p4b::Phase4bBridge>() {
+        vehicles.clear_vehicle_bindings();
+    }
+    if let Some(bridge) = world.get_resource::<Phase2bBridge>() {
+        bridge.queues
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_events
+            .retain(|ev| !matches!(ev, EventV02::VehicleHit { .. }));
+    }
+}
+
 fn sync_phase2b_inputs_and_events(
     bridge: Res<Phase2bBridge>,
     mut input: ResMut<DynamicInputRegistry>,
@@ -2284,6 +2335,118 @@ fn to_camera_spec(
         fov_offset_deg: patch.fov_offset,
         fov_multiplier: patch.fov_multiplier,
         body_visibility: crate::hooks_impl::to_hook_body_visibility(patch.body_visibility),
+    }
+}
+
+fn mod_prompt(
+    spec: fnv_codemod::phase2b::PromptSpec,
+    sim: Option<&SimState>,
+    bindings: Option<&Bindings>,
+    resolve: impl Fn(&str) -> Option<DynamicBind>,
+) -> nvf_play::reticle::Prompt {
+    use nvf_play::bindings::{key_name, mouse_name};
+    use nvf_play::reticle::{base_figures, weight_text, Prompt, KEY};
+    let key = |id: Option<&str>| {
+        let Some(id) = id else {
+            return bindings
+                .map(|b| b.prompt(Control::Activate))
+                .unwrap_or_default();
+        };
+        let bind = resolve(id).unwrap_or_default();
+        let pad = bind.pad.map(nvf_play::pad::pad_shown).map(String::from);
+        let keyboard = bind
+            .key
+            .and_then(key_name)
+            .map(String::from)
+            .or_else(|| bind.mouse.map(mouse_name))
+            .or_else(|| match bind.wheel {
+                1 => Some("Wheel Up".into()),
+                -1 => Some("Wheel Down".into()),
+                _ => None,
+            });
+        let label = if bindings.is_some_and(|b| b.device == InputDevice::Controller) {
+            pad
+        } else {
+            keyboard
+        };
+        format!("{})", label.as_deref().unwrap_or("?"))
+    };
+    let figures = spec
+        .form
+        .and_then(|id| base_figures(sim?, fnv_sim::FormId(id), 1))
+        .or_else(|| {
+            (spec.weight.is_some() || spec.value.is_some())
+                .then(|| [weight_text(spec.weight), weight_text(spec.value)])
+        });
+    let lines = spec
+        .lines
+        .into_iter()
+        .map(|line| {
+            let mut label = key(line.key.as_deref());
+            if label.is_empty() {
+                label = KEY.into();
+            }
+            if line.hold {
+                label = format!("{} {label}", fnv_util::words::tr("Hold"));
+            }
+            (label, line.action)
+        })
+        .collect();
+    Prompt {
+        action: spec.action,
+        name: spec.name,
+        key: key(spec.key.as_deref()),
+        figures,
+        note: spec.note,
+        grey: spec.grey,
+        lines,
+        ..Default::default()
+    }
+}
+
+fn schedule_prompts(app: &mut App) {
+    app.add_systems(First, begin_prompt_frame)
+        .add_systems(Update, publish_prompts.after(PlaySet::Scripts).before(PlaySet::Ui));
+}
+
+// Open before input callbacks. An init request before the first frame is already pending.
+fn begin_prompt_frame(bridge: Res<Phase2bBridge>) {
+    bridge.queues.lock().unwrap_or_else(PoisonError::into_inner).prompts_closed = false;
+}
+
+// Phase 4 events can still replace a tick's prompt after the play queue drains.
+// Resolve bindings once the play queue's registrations and releases have run.
+fn publish_prompts(
+    bridge: Res<Phase2bBridge>,
+    input: Res<DynamicInputRegistry>,
+    mut consumed: ResMut<ControlConsumeState>,
+    sim: Option<Res<SimState>>,
+    bindings: Option<Res<Bindings>>,
+    script: Option<Res<nvf_play::script::ScriptState>>,
+) {
+    let pending = {
+        let mut q = bridge.queues.lock().unwrap_or_else(PoisonError::into_inner);
+        q.prompts_closed = true;
+        std::mem::take(&mut q.prompts)
+    };
+    if pending.is_empty() || !crate::codemods::host_active_or_standalone(script) {
+        return;
+    }
+    for (owner, (load_ordinal, spec)) in pending {
+        let resolve = |name: &str| {
+            input
+                .actions
+                .get(&namespaced_action_key(&owner.mod_id, name))
+                .filter(|a| a.owner == owner.mod_id.as_ref() && a.name == name)
+                .map(|a| a.active_bind)
+        };
+        let prompt = mod_prompt(
+            *spec,
+            sim.as_deref(),
+            bindings.as_deref(),
+            resolve,
+        );
+        consumed.request_prompt(load_ordinal, owner_scope_key(&owner), prompt);
     }
 }
 
@@ -2672,7 +2835,8 @@ fn drive_phase2b_play(
                         hooks.unsubscribe(&okey, hook);
                     }
                 }
-                Phase2bCommand::PlayAnim { .. }
+                Phase2bCommand::Prompt { .. }
+                | Phase2bCommand::PlayAnim { .. }
                 | Phase2bCommand::StopAnim { .. }
                 | Phase2bCommand::AttachPropToBone { .. } => {}
             },
@@ -3128,6 +3292,80 @@ mod tests {
     }
 
     #[test]
+    fn vehicle_hit_resolves_body_and_query_ref_only_while_bound_and_subscribed() {
+        let mut queue = Phase2bEventQueue::default();
+        let bridge = crate::codemod_p4b::Phase4bBridge::new();
+        let token = fnv_codemod::owned_handles::HandleToken::new(73).unwrap();
+        bridge.bind_vehicle_ref(token, 31);
+        bridge.bind_vehicle_body(32, 31);
+        let combat = crate::hooks_impl::combat_hooks_from_p4b(bridge.clone());
+        let hit = VehicleContact {
+            point: [0.0; 3],
+            normal: [0.0, 0.0, 1.0],
+            damage: 1.0,
+            weapon: 10,
+            projectile: 11,
+            shooter: 12,
+            hitscan: true,
+        };
+        queue.vehicle_hit(&combat, 31, hit.clone());
+        assert!(queue.is_empty());
+        queue.subscribe("observer", Phase2bHook::VehicleHit);
+        for object in [31, 32] {
+            queue.vehicle_hit(&combat, object, hit.clone());
+            assert_eq!(
+                queue.drain(),
+                vec![Phase2bEvent::VehicleHit(73, hit.clone())]
+            );
+        }
+        bridge.unbind_vehicle_ref(token);
+        queue.vehicle_hit(&combat, 32, hit);
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn pilot_reload_discards_vehicle_hits_on_both_sides_of_input_sync() {
+        let mut app = App::new();
+        let vehicles = crate::codemod_p4b::Phase4bBridge::new();
+        let token = HandleToken::new(73).unwrap();
+        vehicles.bind_vehicle_ref(token, 31);
+        vehicles.bind_vehicle_body(32, 31);
+        let combat = crate::hooks_impl::combat_hooks_from_p4b(vehicles.clone());
+        vehicles.update_bound_object_pose(31, [0.0; 3]);
+        let events = Phase2bBridge::default();
+        let mut queue = Phase2bEventQueue::default();
+        queue.subscribe("owner", Phase2bHook::VehicleHit);
+        queue.subscribe("owner", Phase2bHook::Jump);
+        let hit = VehicleContact {
+            point: [0.0; 3], normal: [0.0, 0.0, 1.0], damage: 1.0,
+            weapon: 10, projectile: 11, shooter: 12, hitscan: true,
+        };
+        assert!(queue.vehicle_hit(&combat, 32, hit.clone()));
+        queue.push(Phase2bEvent::Jump { actor: FormId(17), feet: [0.0; 3] });
+        app.insert_resource(queue)
+            .insert_resource(events.clone())
+            .insert_resource(DynamicInputRegistry::new())
+            // The plugin sets this up beside the registry.
+            .init_resource::<ControlConsumeState>()
+            .add_systems(Update, sync_phase2b_inputs_and_events);
+        app.update();
+        assert_eq!(events.queues.lock().unwrap().pending_events.len(), 2);
+        assert!(app.world_mut().resource_mut::<Phase2bEventQueue>().vehicle_hit(&combat, 31, hit.clone()));
+
+        app.insert_resource(vehicles.clone())
+            .insert_resource(nvf_play::codemod_hooks::ResetVehicleContacts(reset_vehicle_bridge));
+        nvf_play::codemod_hooks::reset_vehicle_contacts(app.world_mut());
+        assert_eq!(vehicles.vehicle_token_for_hit(32), None);
+        assert_eq!(vehicles.bound_object_pose(31), None);
+        vehicles.bind_vehicle_ref(token, 41);
+        app.update();
+        assert!(matches!(events.drain_events().as_slice(), [EventV02::Jump { .. }]));
+        assert!(app.world_mut().resource_mut::<Phase2bEventQueue>().vehicle_hit(&combat, 41, hit));
+        app.update();
+        assert!(matches!(events.drain_events().as_slice(), [EventV02::VehicleHit { vehicle: 73, .. }]));
+    }
+
+    #[test]
     fn hook_event_queue_gates_zero_overhead_when_unsubscribed_and_dedupes_crosshair_weather() {
         let mut q = Phase2bEventQueue::default();
         assert!(!q.wants(Phase2bHook::Jump));
@@ -3443,6 +3681,224 @@ mod tests {
     }
 
     #[test]
+    fn a_mod_item_uses_the_native_layout_and_live_figures() {
+        use nvf_play::activate::{outcome::Action, pick::Source, Targeted};
+        use nvf_play::reticle::{layout, Prompt};
+        use nvf_play::sim::test_world::{item_base, placed, sim};
+        use fnv_codemod::phase2b::{PromptLine, PromptSpec};
+        let sim = sim(vec![item_base(42)], vec![placed(101, 42)]);
+        let target = Targeted {
+            form_id: 101,
+            name: "Pump".into(),
+            action: Action::Take { count: 1 },
+            distance: 60.0,
+            source: Source::Bounds,
+            crime: false,
+            empty: false,
+            through: None,
+        };
+        let font = nvf_play::interface::plain_font(36.0, 17.0);
+        let bindings = Bindings::game_defaults();
+        let native = Prompt::bound(&target, &sim, Some(&bindings));
+        let spec = PromptSpec {
+            action: native.action.clone(),
+            name: native.name.clone(),
+            form: Some(42),
+            weight: Some(99.0),
+            value: Some(77.0),
+            ..default()
+        };
+        let requested = mod_prompt(spec.clone(), Some(&sim), Some(&bindings), |_| None);
+        assert_eq!(requested.figures, Some(["0.5".into(), "1".into()]));
+        assert_eq!(requested, native);
+        assert_eq!(layout(&requested, &font), layout(&native, &font));
+
+        let extra = mod_prompt(
+            PromptSpec {
+                note: Some("Spare".into()),
+                grey: true,
+                lines: vec![PromptLine {
+                    key: Some("fly".into()),
+                    hold: true,
+                    action: "Fly".into(),
+                }],
+                ..spec
+            },
+            Some(&sim),
+            Some(&bindings),
+            |name| {
+                assert_eq!(name, "fly");
+                Some(DynamicBind::key(KeyCode::KeyG))
+            },
+        );
+        assert!(extra.grey && extra.lines[0].0.ends_with(" G)"));
+        let drawn = layout(&extra, &font);
+        assert!(drawn.divider.unwrap().y > drawn.texts[5].base);
+    }
+
+    #[test]
+    fn mod_hints_only_use_the_active_device() {
+        use fnv_codemod::phase2b::{PromptLine, PromptSpec};
+
+        let spec = PromptSpec {
+            action: "Use".into(),
+            key: Some("use".into()),
+            lines: vec![PromptLine {
+                action: "Inspect".into(),
+                key: Some("inspect".into()),
+                hold: false,
+            }],
+            ..default()
+        };
+        let pad = PadInput::Button(GamepadButton::South);
+        let draw = |device| {
+            let mut bindings = Bindings::game_defaults();
+            bindings.device = device;
+            mod_prompt(spec.clone(), None, Some(&bindings), |id| match id {
+                "use" => Some(DynamicBind::key(KeyCode::KeyG)),
+                "inspect" => Some(DynamicBind::pad(pad)),
+                _ => None,
+            })
+        };
+        let keyboard = draw(InputDevice::KeyboardMouse);
+        assert_eq!(keyboard.key, "G)");
+        assert_eq!(keyboard.lines[0].0, "?)");
+        let controller = draw(InputDevice::Controller);
+        assert_eq!(controller.key, "?)");
+        assert_eq!(controller.lines[0].0, format!("{})", nvf_play::pad::pad_shown(pad)));
+    }
+
+    #[test]
+    fn prompt_order_retirement_and_expiry_follow_the_control_frame() {
+        use bevy::ecs::system::RunSystemOnce;
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase2b::PromptSpec;
+        let mut app = App::new();
+        app.init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .insert_resource(Bindings::game_defaults())
+            .add_systems(Update, (drive_phase2b_play, publish_prompts).chain());
+        let owner = |id: &str| {
+            OwnerScope::new(
+                SessionEpoch(1),
+                id.to_owned(),
+                InstanceGeneration(1),
+                TierKind::Gameplay,
+            )
+        };
+        let first = owner("z-first");
+        let later = owner("a-later");
+        let bridge = app.world().resource::<Phase2bBridge>().clone();
+        let submit = |owner: &OwnerScope, load_ordinal, action: &str| {
+            bridge.apply_action(Phase2bAction::Command(Phase2bCommand::Prompt {
+                owner: owner.clone(),
+                load_ordinal,
+                spec: Box::new(PromptSpec {
+                    action: action.into(),
+                    ..default()
+                }),
+            }));
+        };
+        submit(&later, 2, "Later");
+        submit(&first, 0, "Old");
+        submit(&first, 0, "First");
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(!held.is_consumed(Control::Activate));
+        assert_eq!(held.requested_prompt().unwrap().action, "First");
+        app.world_mut()
+            .resource_mut::<ControlConsumeState>()
+            .set_blocked(&owner_scope_key(&first), Control::MenuMode, true);
+        app.world_mut().run_system_once(begin_prompt_frame).unwrap();
+        submit(&first, 0, "Pending at unload");
+        bridge.apply_action(Phase2bAction::Scope(ScopeEvent::OwnerRetired {
+            owner: first,
+            reason: fnv_codemod::RetireReason::Unload,
+            targets: vec![],
+            released: vec![],
+        }));
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(!held.is_blocked(Control::MenuMode));
+        assert_eq!(held.requested_prompt().unwrap().action, "Later");
+        app.add_systems(Update, clear_consumed_controls.before(drive_phase2b_play));
+        app.update();
+        let held = app.world().resource::<ControlConsumeState>();
+        assert!(held.is_empty());
+        assert!(held.requested_prompt().is_none());
+    }
+
+    #[test]
+    fn prompt_uses_the_last_script_request_and_current_binding_before_ui() {
+        use fnv_codemod::modifiers::{InstanceGeneration, SessionEpoch, TierKind};
+        use fnv_codemod::phase2b::PromptSpec;
+        let owner = OwnerScope::new(SessionEpoch(1), "late", InstanceGeneration(1), TierKind::Gameplay);
+        let mut app = App::new();
+        app.init_resource::<Phase2bBridge>()
+            .init_resource::<Phase2bPlayRuntime>()
+            .init_resource::<DynamicInputRegistry>()
+            .init_resource::<ControlConsumeState>()
+            .init_resource::<CameraLayerState>()
+            .init_resource::<TimeScaleLayerState>()
+            .init_resource::<Phase2bEventQueue>()
+            .insert_resource(Bindings::game_defaults());
+        let bridge = app.world().resource::<Phase2bBridge>().clone();
+        let request = |action: &str| Phase2bAction::Command(Phase2bCommand::Prompt {
+            owner: owner.clone(),
+            load_ordinal: 0,
+            spec: Box::new(PromptSpec {
+                action: action.into(),
+                key: Some("inspect".into()),
+                ..default()
+            }),
+        });
+        bridge.apply_action(request("Tick"));
+        bridge.apply_action(Phase2bAction::Command(Phase2bCommand::RegisterAction {
+            owner: owner.clone(),
+            token: HandleToken::new(1).unwrap(),
+            name: "inspect".into(),
+            default_bind: "KeyG".into(),
+        }));
+        let mut ticks = [None, Some(request("Tick"))].into_iter();
+        let mut late = [None, Some(request("Event"))].into_iter();
+        schedule_prompts(&mut app);
+        app.configure_sets(Update, (PlaySet::Scripts, PlaySet::Ui).chain());
+        app.add_systems(Update, (
+            clear_consumed_controls,
+            move |bridge: Res<Phase2bBridge>| {
+                assert!(bridge.accepts_prompts());
+                if let Some(Some(tick)) = ticks.next() {
+                    bridge.apply_action(tick);
+                }
+            },
+            drive_phase2b_play,
+            move |bridge: Res<Phase2bBridge>| {
+                if let Some(Some(event)) = late.next() {
+                    bridge.apply_action(event);
+                }
+            },
+        ).chain().in_set(PlaySet::Scripts));
+        app.add_systems(Update, (|bridge: Res<Phase2bBridge>| {
+            assert!(!bridge.accepts_prompts());
+        }).in_set(PlaySet::Ui));
+        app.update();
+        let shown = app.world().resource::<ControlConsumeState>().requested_prompt().unwrap();
+        assert_eq!(shown.key, "G)");
+        app.update();
+        let shown = app.world().resource::<ControlConsumeState>().requested_prompt().unwrap();
+        assert_eq!(shown.action, "Event");
+        assert!(!bridge.accepts_prompts());
+        bridge.apply_action(request("After UI"));
+        app.update();
+        assert!(app.world().resource::<ControlConsumeState>().requested_prompt().is_none());
+    }
+
+    #[test]
     fn a_shot_and_the_crosshair_are_held_for_one_frame() {
         let mut c = ControlConsumeState::default();
         assert!(!c.consume_control("", "gunfire") && !c.holds_gunfire());
@@ -3500,7 +3956,10 @@ mod tests {
         for name in ["Jump", "prompt", "pause"] {
             assert!(c.consume_control("menu", name));
         }
-        assert_eq!(c.retire_owner("menu"), 5);
+        c.request_prompt(0, "menu".into(), Default::default());
+        assert!(!c.is_empty());
+        assert_eq!(c.retire_owner("menu"), 6);
+        assert!(c.requested_prompt().is_none());
         assert!(c.is_empty() && !c.is_blocked(Control::MenuMode));
         assert!(c.is_blocked(Control::Use));
     }
@@ -4644,5 +5103,34 @@ end
         assert!(lazy.actors_in_radius([0.0; 3], 200.0, 10).is_empty());
         assert!(lazy.refs_in_radius([0.0; 3], 200.0, &[], 10).is_empty());
         assert_eq!(lazy.estimate_radial_count([0.0; 3], 200.0, true), 0);
+    }
+
+    #[test]
+    fn an_explosion_is_queued_only_for_a_listener() {
+        let blast = BlastContact {
+            point: [1.0, 2.0, 3.0],
+            radius: 900.0,
+            damage: 125.0,
+            force: 40.0,
+            weapon: 10,
+            explosion: 20,
+            shooter: 30,
+        };
+        let mut queue = Phase2bEventQueue::default();
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty(), "nobody listens");
+        let hook = to_p2b_hook(EventKindV02::Explosion).unwrap();
+        assert_eq!(hook, Phase2bHook::Explosion);
+        queue.subscribe("listener", hook);
+        queue.push(Phase2bEvent::Explosion(blast));
+        let events = queue.drain();
+        assert_eq!(events, vec![Phase2bEvent::Explosion(blast)]);
+        assert!(matches!(
+            to_event_v02(events[0].clone()),
+            EventV02::Explosion { radius, shooter: 30, explosion: 20, .. } if radius == 900.0
+        ));
+        queue.unsubscribe("listener", Phase2bHook::Explosion);
+        queue.push(Phase2bEvent::Explosion(blast));
+        assert!(queue.drain().is_empty());
     }
 }

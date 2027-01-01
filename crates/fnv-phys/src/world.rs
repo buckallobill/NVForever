@@ -483,6 +483,8 @@ pub struct PhysWorld {
     /// The cut joints of ragdolls set aside to be built again
     /// ([`PhysWorld::set_ragdoll_aside`]), by actor reference FormID.
     pub(crate) kept_cuts: HashMap<u32, Vec<usize>>,
+    /// Reference exclusions keyed by the one vehicle body they affect.
+    pub(crate) pass_through: HashMap<RigidBodyHandle, BTreeSet<u32>>,
     /// References whose bodies pass through one actor's ragdoll, by reference FormID:
     /// that actor's ([`PhysWorld::set_ref_passes_ragdoll`]).
     pub(crate) passes_ragdoll: HashMap<u32, u32>,
@@ -512,7 +514,7 @@ pub struct PhysWorld {
     pub(crate) struck: Vec<RigidBodyHandle>,
     /// Dynamic bodies added asleep ([`PreparedRef::asleep`]) whose contacts have not been
     /// found yet (see [`PhysWorld::update_queries`]).
-    pending_sleep: Vec<RigidBodyHandle>,
+    pub(crate) pending_sleep: Vec<RigidBodyHandle>,
     pub(crate) steps: u64,
     /// Game seconds stepped: each step's `dt` summed ([`PhysWorld::stepped_secs`]).
     stepped_secs: f64,
@@ -546,6 +548,7 @@ pub struct PhysWorld {
     next_mod_grab: u64,
     /// Unified rigid-body vehicles (`crate::vehicles`) solved once per fixed substep.
     pub(crate) vehicles: BTreeMap<u32, crate::vehicles::VehicleBody>,
+    pub(crate) shot_boxes: BTreeMap<u32, Vec<crate::vehicles::ShotBox>>,
     pub(crate) vehicle_bodies: HashMap<RigidBodyHandle, u32>,
     pub(crate) vehicle_impacts: Vec<crate::vehicles::VehicleImpact>,
     pub(crate) vehicle_ai_arrivals: Vec<crate::vehicles::VehicleAiArrived>,
@@ -611,6 +614,7 @@ impl PhysWorld {
             steering: BTreeMap::new(),
             ragdoll_of: HashMap::new(),
             kept_cuts: HashMap::new(),
+            pass_through: HashMap::new(),
             passes_ragdoll: HashMap::new(),
             gore: BTreeMap::new(),
             debris_bodies: BTreeMap::new(),
@@ -638,6 +642,7 @@ impl PhysWorld {
             mod_grabs: BTreeMap::new(),
             next_mod_grab: 0,
             vehicles: BTreeMap::new(),
+            shot_boxes: BTreeMap::new(),
             vehicle_bodies: HashMap::new(),
             vehicle_impacts: Vec::new(),
             vehicle_ai_arrivals: Vec::new(),
@@ -925,17 +930,22 @@ impl PhysWorld {
                 c = c.restitution(o.restitution);
             }
             let h = self.w.insert_collider(c, Some(body));
-            if !leaf.materials.is_empty() {
-                self.materials.insert(h, leaf.materials);
-            } else if let Some(code) = o.code {
-                // A convex leaf: one material for the whole of it.
-                self.materials.insert(h, Arc::new([code]));
-            }
+            self.set_material(h, leaf.materials, o.code);
             if shell.is_finite() && shell > 0.0 {
                 self.shells.insert(h, shell);
             }
         }
         n
+    }
+
+    /// Collider `h`'s surface material: its triangles', or for a convex leaf the object's
+    /// `code` for the whole of it.
+    pub(crate) fn set_material(&mut self, h: ColliderHandle, triangles: Arc<[u32]>, code: Option<u32>) {
+        if !triangles.is_empty() {
+            self.materials.insert(h, triangles);
+        } else if let Some(code) = code {
+            self.materials.insert(h, Arc::new([code]));
+        }
     }
 
     /// A fixed body on a layer that stops actors only ([`crate::layers::actor_only`], the
@@ -1293,15 +1303,19 @@ impl PhysWorld {
     /// to `at` gains `impulse ÷ mass` of speed, at most `max_dv`, and is turned as a blow
     /// at `at` turns it, by at most [`crate::ragdoll::MAX_PUSH_SPIN`] (as
     /// [`PhysWorld::push_ragdoll`] bounds it: a small body struck off centre would
-    /// otherwise spin fast enough to pass through what it rests on). Returns the speed
+    /// otherwise spin fast enough to pass through what it rests on). The parts of a
+    /// placed object that lie loose ([`PhysWorld::lay_object_ragdoll`]) count as its bodies. Returns the speed
     /// gained, `None` when the reference has no dynamic body.
     pub fn push_ref(&mut self, form_id: u32, at: [f32; 3], impulse: [f32; 3], max_dv: f32) -> Option<f32> {
         let k = self.k;
         let p = vec3(at) * k;
+        let parts = self.ragdolls.get(&form_id).filter(|r| r.laid).into_iter().flat_map(|r| r.bodies.iter().flatten());
         let (b, _) = self
             .refs
-            .get(&form_id)?
-            .iter()
+            .get(&form_id)
+            .into_iter()
+            .flatten()
+            .chain(parts)
             .filter_map(|&b| {
                 let body = self.w.bodies.get(b).filter(|x| x.is_dynamic())?;
                 Some((b, (body.center_of_mass() - p).length_squared()))
@@ -2209,6 +2223,7 @@ impl PhysWorld {
             steering: self.steering.clone(),
             ragdoll_of: self.ragdoll_of.clone(),
             kept_cuts: self.kept_cuts.clone(),
+            pass_through: self.pass_through.clone(),
             passes_ragdoll: self.passes_ragdoll.clone(),
             gore: self.gore.clone(),
             debris_bodies: self.debris_bodies.clone(),
@@ -2236,6 +2251,7 @@ impl PhysWorld {
             mod_grabs: self.mod_grabs.clone(),
             next_mod_grab: self.next_mod_grab,
             vehicles: self.vehicles.clone(),
+            shot_boxes: self.shot_boxes.clone(),
             vehicle_bodies: self.vehicle_bodies.clone(),
             vehicle_impacts: self.vehicle_impacts.clone(),
             vehicle_ai_arrivals: self.vehicle_ai_arrivals.clone(),
@@ -2396,7 +2412,7 @@ impl Filter {
         self.no_actors || (self.exclude_layers.contains(crate::layers::BIPED) && self.exclude_layers.contains(crate::layers::DEAD_BIP))
     }
 
-    fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
+    pub(crate) fn accepts(&self, c: &Collider, bodies: &RigidBodySet) -> bool {
         let Some(owner) = Owner::decode(c.user_data) else { return false };
         if self.no_terrain && matches!(owner, Owner::Terrain { .. }) {
             return false;
@@ -2467,6 +2483,40 @@ impl Queries<'_> {
             filter.accepts(c, &w.bodies)
         };
         f(QueryFilter::default().exclude_sensors().predicate(&pred))
+    }
+
+    /// Weapon fire alone also meets a vehicle's optional local boxes.
+    pub fn shot_ray(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+    ) -> Option<RayHit> {
+        self.shot_ray_with_source(origin, direction, reach, filter, shooter)
+            .map(|(hit, _)| hit)
+    }
+
+    /// As [`Self::shot_ray`], with a flag set only when an extra box won the ray.
+    pub fn shot_ray_with_source(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        reach: f32,
+        filter: &Filter,
+        shooter: Option<u32>,
+    ) -> Option<(RayHit, bool)> {
+        let found = self.ray(origin, direction, reach, filter);
+        if self.world.shot_boxes.is_empty() {
+            return found.map(|hit| (hit, false));
+        }
+        let ray = Ray::new(
+            vec3(origin) * self.world.k,
+            vec3(direction).try_normalize()?,
+        );
+        self.world
+            .meet_shot_boxes(&ray, reach, filter, shooter, found)
     }
 
     /// First hit along the ray from `origin` in `direction` (normalised here) within

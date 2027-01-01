@@ -7,6 +7,7 @@ mod companion_wheel;
 mod data;
 mod falls;
 mod pause;
+mod radio;
 mod script;
 mod script_input;
 mod vats_mode;

@@ -516,6 +516,13 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
+    if let Some(reset) = tables.seat_resets.remove(&game::BLACKJACK) {
+        for t in net.host.tables.values_mut() {
+            for &player in &reset {
+                t.forget(player, now);
+            }
+        }
+    }
     let lookup = |id: u32| casino_of(script.as_deref(), id);
     for (from, table, blob) in tables.take_actions(game::BLACKJACK) {
         if host {

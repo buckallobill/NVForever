@@ -427,6 +427,108 @@ end
     assert!(h.gameplay_active("hello-script"));
 }
 
+/// Whole numbers outside an `int`'s range are table keys like any other. They depend on a
+/// compiler flag of the bundled host (`luau-host/README.md`).
+#[test]
+fn luau_tables_find_whole_number_keys_of_any_size() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local keys = { 0x7FFFFFFF, 0x80000000, 0xFF000000, 0xFFFFFFFF, 2^53, -2^31, -2^31 - 1, math.huge }
+    local t = {}
+    for i, key in keys do
+        t[key] = 0
+        t[key] = i
+    end
+    for i, key in keys do
+        assert(t[key] == i, `{key}: {t[key]}`)
+        assert(rawget(t, key) == i, `rawget {key}`)
+    end
+    local n = 0
+    for key, value in pairs(t) do
+        n += 1
+        assert(keys[value] == key, `pairs {key}: {value}`)
+    end
+    assert(n == #keys, `{n} entries for {#keys} keys`)
+    for _, key in keys do
+        t[key] = nil
+    end
+    assert(next(t) == nil, "a removed key is still there")
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let mut h = host();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    assert!(h.gameplay_active("hello-script"));
+}
+
+#[test]
+fn luau_returns_large_whole_numbers_without_narrowing() {
+    let dir = tempfile::tempdir().unwrap();
+    let script = r#"
+function on_init()
+    script.register_function("HelloScript_Echo", {{name = "key", kind = "number"}}, "number")
+end
+function on_call(id, args)
+    return args[1]
+end
+"#;
+    let pkg = package(dir.path(), HELLO, script);
+    let fixture = WorldFixture::combat();
+    let mut game = fixture.game();
+    let h = Arc::new(Mutex::new(host()));
+    h.lock()
+        .unwrap()
+        .load_package_in_game(&pkg, dir.path(), None, &mut game)
+        .unwrap();
+    Host::attach_to_game(h, &mut game);
+    for key in [
+        2147483648.0,
+        -2147483649.0,
+        4294967295.0,
+        9007199254740992.0,
+    ] {
+        let value = game
+            .run_function(
+                &XVal::Str("HelloScript_Echo".into()),
+                None,
+                vec![XVal::Num(key)],
+                None,
+                RunCtx::default(),
+            )
+            .unwrap();
+        assert_eq!(value, XVal::Num(key));
+    }
+}
+
+#[test]
+fn luau_radial_impulse_preserves_unsigned_count() {
+    let dir = tempfile::tempdir().unwrap();
+    let pkg = forms_package(
+        dir.path(),
+        "0.2",
+        r#""physics.write", "save""#,
+        r#"
+function on_init()
+    local count, err = physics.apply_radial_impulse({0, 0, 0}, 1, 1)
+    assert(count == 4294967295, err and err.message or tostring(count))
+    storage.set("done", "1")
+end
+"#,
+    );
+    let physics = crate::phase2b::RecordingPhase2bHost::default();
+    physics.set_radial_count(u32::MAX);
+    let world = WorldFixture::combat();
+    let mut h = host();
+    h.set_phase2b_host(Arc::new(physics)).unwrap();
+    h.load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+        .unwrap();
+    assert_eq!(h.snapshot()["forms-ui"].storage["done"], b"1");
+}
+
 #[test]
 fn js_manifests_are_rejected() {
     let js_runtime = r#"
@@ -1180,6 +1282,60 @@ function on_init()
     assert((type(input.take_light_toggle) == "function") == {has_v04})
     assert((type(hud_overlay.crosshair) == "function") == {has_v04})
     assert((type(hud_overlay.color) == "function") == {has_v04})
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
+fn luau_container_rules_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4", "0.4.1"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_rules = api != "0.3.1";
+        // Whether 0.4.1 inherits the 0.4 events is #10819's to decide, so it is not checked here.
+        let events = match api {
+            "0.3.1" => "not events",
+            "0.4" => "events",
+            _ => "true",
+        };
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(inventory.set_rules) == "function") == {has_rules})
+    local events = type(nvf) == "table" and type(nvf.events_v04) == "table"
+    assert({events}, "nvf.events_v04 on {api}")
+end
+"#
+        );
+        let pkg = package(dir.path(), &manifest, &script);
+        let world = WorldFixture::new();
+        host()
+            .load_package_in_game(&pkg, dir.path(), None, &mut world.game())
+            .unwrap();
+    }
+}
+
+#[test]
+fn luau_activate_prompt_alongside_v031_controls() {
+    for api in ["0.3.1", "0.4"] {
+        let dir = tempfile::tempdir().unwrap();
+        let manifest = HELLO.replace("api = \"0.1\"", &format!("api = \"{api}\""));
+        let has_v04 = api != "0.3.1";
+        let script = format!(
+            r#"
+function on_init()
+    assert(type(input.control_state) == "function")
+    assert(type(input.set_control_blocked) == "function")
+    assert((type(nvf.hud_overlay.prompt) == "function") == {has_v04})
 end
 "#
         );

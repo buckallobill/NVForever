@@ -144,14 +144,23 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
         is_critical: false,
         is_headshot: false,
         hit_pos: Some([10.0, 20.0, 30.0]),
+        blast_center: None,
+        source_pos: None,
+        victim_pos: None,
     };
     let head_event = PreDamageEvent {
         is_headshot: true,
         is_critical: true,
+        blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]),
+        victim_pos: Some([7.0, 8.0, 9.0]),
         ..body_event.clone()
     };
     let body_decision = h.run_pre_damage(None, &body_event).expect("subscribed");
     let head_decision = h.run_pre_damage(None, &head_event).expect("subscribed");
+
+    let data = h.mods[0].gameplay.as_mut().unwrap().store.data_mut();
+    assert!(super::v02::combat_pipeline::Host::get_damage_origins(data).is_none());
 
     // Verify full retirement on unload.
     assert!(h.unload(ID).unwrap());
@@ -165,6 +174,38 @@ fn run_parity_guest(guest: Guest) -> (Vec<Phase2b1Command>, FoldedDamageDecision
     assert_eq!(h.with_scope(|s| s.handles().len()), 0);
 
     (commands, body_decision, head_decision)
+}
+
+#[test]
+fn pre_damage_keeps_blast_center_separate_from_contact_positions() {
+    let event = PreDamageEvent {
+        attacker: Some(10),
+        target: 20,
+        base_damage: 50.0,
+        weapon: None,
+        damage_kind: DamageKind::Explosion,
+        is_critical: false,
+        is_headshot: false,
+        hit_pos: None,
+        blast_center: Some([1.0, 2.0, 3.0]),
+        source_pos: Some([4.0, 5.0, 6.0]),
+        victim_pos: Some([7.0, 8.0, 9.0]),
+    };
+    let wit = super::v02::to_wit_pre_damage_event(&event);
+    assert!(wit.hit_pos.is_none());
+    let origins = super::v02::to_wit_damage_origins(&event);
+    assert_eq!(
+        origins.blast_center.map(super::v02::from_wit_vec3),
+        event.blast_center
+    );
+    assert_eq!(
+        origins.source_pos.map(super::v02::from_wit_vec3),
+        event.source_pos
+    );
+    assert_eq!(
+        origins.victim_pos.map(super::v02::from_wit_vec3),
+        event.victim_pos
+    );
 }
 
 #[test]
@@ -757,4 +798,302 @@ end
         seen("water-height-denied", r#""events", "save""#),
         ["denied", "denied"]
     );
+}
+
+#[test]
+fn prompt_is_gated_and_invalid_specs_never_reach_the_engine() {
+    use crate::phase2b::{Phase2bCommand, Phase2bHost, RecordingPhase2bHost};
+    const SRC: &str = r#"
+function on_init()
+    events.subscribe("tick")
+end
+function on_event()
+    local ok, err = nvf.hud_overlay.prompt({
+        action = "Take", name = "Pump", form = 0x100, weight = 1.5, value = 7,
+        note = "Spare", grey = true, lines = {{action = "Fly", hold = true}},
+    })
+    if not ok then storage.set("seen", err.code) return end
+    for _, spec in ipairs({
+        {}, {action = ""}, {action = string.rep("x", 65)},
+        {action = "A", name = string.rep("x", 97)}, {action = "A", note = string.rep("x", 65)},
+        {action = "A\n"}, {action = "A", note = "\u{85}"}, {action = "A", key = "bad key"},
+        {action = "A", weight = 0/0}, {action = "A", value = math.huge},
+        {action = "A", form = 1.5}, {action = "A", form = 0},
+        {action = "A", grey = 1}, {action = "A", lines = {{action = ""}}},
+        {action = "A", lines = {{action = "Fly", key = "a\t"}}},
+        {action = "A", lines = {[2] = {action = "Skip"}}},
+        {action = "A", lines = {{}, {}, {}, {}, {}}},
+    }) do
+        local yes, why = nvf.hud_overlay.prompt(spec)
+        assert(yes == nil and why.code == "invalid-arg")
+    end
+    storage.set("seen", "ok")
+end
+"#;
+    for (id, perms, expected) in [
+        ("prompt-ok", r#""ui.overlay", "events", "save""#, "ok"),
+        ("prompt-denied", r#""events", "save""#, "denied"),
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = script_pkg(tmp.path(), id, "0.4", "luau", "luau", perms, SRC);
+        let bridge = Arc::new(RecordingPhase2bHost::default());
+        let mut h = host();
+        h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn Phase2bHost>)
+            .unwrap();
+        let world = WorldFixture::combat();
+        let mut game = world.game();
+        h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+            .unwrap();
+        h.gameplay_stage(&mut game, Some(0.016));
+        assert_eq!(
+            h.snapshot()[id].storage["seen"].as_slice(),
+            expected.as_bytes()
+        );
+        let commands = bridge.commands();
+        if expected == "ok" {
+            let [Phase2bCommand::Prompt { spec, .. }] = commands.as_slice() else {
+                panic!("{commands:?}")
+            };
+            assert!(spec.grey && spec.lines[0].hold);
+            assert_eq!(spec.form, Some(0x100));
+        } else {
+            assert!(commands.is_empty());
+        }
+    }
+}
+
+#[test]
+fn audio_callbacks_cannot_queue_a_prompt_for_the_next_frame() {
+    use crate::phase2b::RecordingPhase2bHost;
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "audio-prompt",
+        "0.4",
+        "luau",
+        "luau",
+        r#""audio.control", "ui.overlay", "save""#,
+        r#"
+function on_audio_tick()
+    local ok, err = hud_overlay.prompt({action = "Late"})
+    storage.set("result", ok and "accepted" or err.code)
+end
+"#,
+    );
+    let bridge = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.disable_audio_epoch_limit();
+    h.set_phase2b_host(bridge.clone()).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    let _ = h.run_audio_decide(0.016, vec![], vec![]);
+    assert_eq!(h.snapshot()["audio-prompt"].storage["result"].as_slice(), b"wrong-stage");
+    assert!(bridge.commands().is_empty());
+}
+
+#[test]
+fn a_gameplay_event_after_hud_collection_returns_wrong_stage() {
+    struct ClosedHud;
+    impl crate::phase2b::Phase2bHost for ClosedHud {
+        fn accepts_prompts(&self) -> bool {
+            false
+        }
+        fn apply_action(&self, action: crate::phase2b::Phase2bAction) {
+            assert!(!matches!(action, crate::phase2b::Phase2bAction::Command(
+                crate::phase2b::Phase2bCommand::Prompt { .. }
+            )));
+        }
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "closed-hud",
+        "0.4",
+        "luau",
+        "luau",
+        r#""events", "ui.overlay", "save""#,
+        r#"
+function on_init() events.subscribe("tick") end
+function on_event()
+    local ok, err = hud_overlay.prompt({action = "Late"})
+    storage.set("result", ok and "accepted" or err.code)
+end
+"#,
+    );
+    let mut h = host();
+    h.set_phase2b_host(Arc::new(ClosedHud)).unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game).unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert_eq!(h.snapshot()["closed-hud"].storage["result"].as_slice(), b"wrong-stage");
+}
+
+#[test]
+fn a_failed_prompt_callback_leaves_no_row_and_can_retry() {
+    use crate::phase2b::{Phase2bCommand, Phase2bHost, RecordingPhase2bHost};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "retry-prompt",
+        "0.4",
+        "luau",
+        "luau",
+        r#""events", "ui.overlay""#,
+        r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    assert(hud_overlay.prompt({action = "Inspect"}))
+    if first then first = false error("cancel") end
+end
+"#,
+    );
+    let bridge = Arc::new(RecordingPhase2bHost::default());
+    let mut h = host();
+    h.set_phase2b_host(Arc::clone(&bridge) as Arc<dyn Phase2bHost>)
+        .unwrap();
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(bridge.commands().is_empty());
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(matches!(
+        bridge.commands().as_slice(),
+        [Phase2bCommand::Prompt { .. }]
+    ));
+}
+
+#[test]
+fn spatial_radio_rolls_back_errors_and_counts_pending_sources() {
+    use crate::phase4b::{Phase4bCommand, RecordingPhase4bHost};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "source-test",
+        "0.4",
+        "luau",
+        "luau",
+        r#""events", "audio.radio""#,
+        r#"
+local first = true
+function on_init() events.subscribe("tick") end
+function on_event()
+    assert(nvf.radio_audio == radio_audio)
+    assert(#radio_audio.stations() == 0)
+    assert(radio_audio.source_line("speaker") == nil)
+    local s = {station=1, pos={x=1, y=2, z=3}, range=90, volume=0.5}
+    assert(radio_audio.set_source("", nil) == nil)
+    for i = 1,8 do assert(radio_audio.set_source("slot"..i, s)) end
+    assert(radio_audio.set_source("extra", s) == nil)
+    assert(radio_audio.set_source("slot2", nil))
+    assert(radio_audio.set_source("extra", s))
+    if first then first = false error("cancel") end
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase4bHost::default());
+    h.set_phase4b_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    h.gameplay_stage(&mut game, Some(0.016));
+    assert!(rec.commands().is_empty());
+    h.gameplay_stage(&mut game, Some(0.016));
+    let commands = rec.commands();
+    assert_eq!(commands.len(), 10);
+    assert!(
+        matches!(&commands[8], Phase4bCommand::SetRadioSource { key, spec: None, .. } if key == "slot2")
+    );
+    assert!(
+        matches!(&commands[9], Phase4bCommand::SetRadioSource { key, spec: Some(spec), .. }
+        if key == "extra" && spec.pos == [1.0, 2.0, 3.0])
+    );
+}
+
+#[test]
+fn spatial_radio_waits_for_the_registered_return_type_before_commit() {
+    use crate::phase4b::{Phase4bCommand, RecordingPhase4bHost};
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "radio-function",
+        "0.4",
+        "luau",
+        "luau",
+        r#""script.functions", "audio.radio""#,
+        r#"
+local first = true
+function on_init()
+    script.register_function("P2b1T_Play", {}, "int")
+end
+function on_call()
+    local s = {station=1, pos={x=1, y=2, z=3}, range=90, volume=0.5}
+    assert(radio_audio.set_source("speaker", s))
+    if first then
+        first = false
+        return "text"
+    end
+    return 1
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    let mut h = host();
+    let rec = Arc::new(RecordingPhase4bHost::default());
+    h.set_phase4b_host(rec.clone()).unwrap();
+    h.load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
+    let ctx = Ctx {
+        unit: "radio".into(),
+        opcode: 0,
+        on: None,
+        self_ref: None,
+        action_ref: None,
+        quest: None,
+        inst: None,
+        in_condition: false,
+    };
+    let mut call = || h.call_function(&mut game, "P2b1T_Play", &ctx, vec![]);
+    assert_eq!(call().unwrap_err().code, ErrorCode::WrongType);
+    assert!(rec.commands().is_empty());
+    assert_eq!(call().unwrap(), XVal::Num(1.0));
+    assert!(matches!(
+        rec.commands().as_slice(),
+        [Phase4bCommand::SetRadioSource { key, spec: Some(_), .. }] if key == "speaker"
+    ));
+}
+
+#[test]
+fn radio_reads_and_stops_require_audio_radio() {
+    let tmp = tempfile::tempdir().unwrap();
+    let pkg = script_pkg(
+        tmp.path(),
+        "source-denied",
+        "0.4",
+        "luau",
+        "luau",
+        "",
+        r#"
+function on_init()
+    local list, e = radio_audio.stations()
+    assert(not list and e.code == "denied")
+    local ok, why = radio_audio.set_source("speaker", nil)
+    assert(not ok and why.code == "denied")
+    local line, err = radio_audio.source_line("speaker")
+    assert(not line and err.code == "denied")
+end
+"#,
+    );
+    let world = WorldFixture::combat();
+    let mut game = world.game();
+    host()
+        .load_package_in_game(&pkg, tmp.path(), None, &mut game)
+        .unwrap();
 }
