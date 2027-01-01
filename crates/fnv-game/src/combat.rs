@@ -61,6 +61,47 @@ use std::collections::BTreeSet;
 
 pub use crate::actor_values::{HEALTH, LIMB_CONDITIONS};
 
+/// Where a reference stood when a script had it fire (`FireWeapon`). The engine fires the
+/// shot a frame later, and the script may have moved the reference on by then: B42
+/// Quickthrow puts a hidden creature at the player's hand, has it fire, and in the same
+/// run drops it far below, then sends it to a cell of its own [observed: the game log of a
+/// throw, the shot leaving from under the floor] (#9801, #5655).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub struct Stand {
+    pub pos: [f32; 3],
+    pub rot: [f32; 3],
+    pub cell: Option<FormId>,
+    /// How far its centre is above `pos`; `None` for a creature whose record gives no
+    /// bounds, whose drawn body tells the engine.
+    pub middle: Option<f32>,
+}
+
+/// A person's centre above its feet: half of 128 units [hypothesis].
+const PERSON_MIDDLE: f32 = 64.0;
+
+impl Stand {
+    /// Where `r` stands now.
+    pub fn of(g: &Game, r: FormId) -> Option<Stand> {
+        // A reference nothing has moved yet (a rigged shotgun) stands where it was placed.
+        let (pos, rot) = match g.world.peek(r) {
+            Some(s) => (s.pos, s.rot),
+            None => g.world.placed.get(r).map(|p| (p.pos, p.rot))?,
+        };
+        let base = base_of(g, r);
+        let middle = match base.and_then(|b| g.data.sig(b)).as_ref() {
+            _ if r == FormId::PLAYER_REF => Some(PERSON_MIDDLE),
+            Some(b"NPC_") => Some(PERSON_MIDDLE),
+            // The middle of the record's bounds [hypothesis].
+            Some(b"CREA") => base
+                .and_then(|b| g.data.object_bounds.get(&b))
+                .filter(|o| o.iter().any(|v| *v != 0))
+                .map(|o| (f32::from(o[2]) + f32::from(o[5])) / 2.0 * crate::functions::objects::scale_of(g, r) as f32),
+            _ => Some(0.0),
+        };
+        Some(Stand { pos, rot, cell: g.cell_of(r), middle })
+    }
+}
+
 /// What scripts ask of the engine's combat.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub enum CombatRequest {
@@ -68,8 +109,9 @@ pub enum CombatRequest {
     /// (`DetonatePlacedExplosives`).
     Detonate(FormId),
     /// `from` fires one shot of `weapon` from its centre, straight ahead (`FireWeapon`);
-    /// from `muzzle` when given, and along `aim` (a unit vector) when given.
-    Fire { from: FormId, weapon: FormId, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]> },
+    /// from `muzzle` when given, and along `aim` (a unit vector) when given. `stand`: where
+    /// `from` stood when the script asked; `None` for a reference that is nowhere.
+    Fire { from: FormId, weapon: FormId, stand: Option<Stand>, muzzle: Option<[f32; 3]>, aim: Option<[f32; 3]> },
     /// Dismember the part at `location` (GetHitLocation's numbering) of a dead actor:
     /// KillActor's limb argument. The engine knows the actor's body parts
     /// (docs/spec-notes/dismemberment.md §5). `dressing`: asked by a reference's own OnLoad

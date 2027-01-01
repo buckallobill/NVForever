@@ -1235,6 +1235,12 @@ impl<'a> World<'a> {
         self.open_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id, self.refs.len());
     }
 
+    /// A door that opens in its place (no teleport) and stands open.
+    pub fn stands_open(&self, target: FormId) -> bool {
+        self.peek(target).is_some_and(|s| s.open && matches!(self.forms.get(s.base).as_deref().map(|b| &b.data), Some(BaseData::Door(_))))
+            && self.placed.get(target).is_none_or(|p| p.teleport.is_none())
+    }
+
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
     /// or its placed XLOC at `World::lock_read_level`, without materialising it.
     pub fn lock_of(&self, id: FormId) -> Option<LockState> {
@@ -1246,7 +1252,7 @@ impl<'a> World<'a> {
     /// keys, [`World::set_player_ignores_keys`], carries none). Read from the state `actor`
     /// has: one never read yet carries nothing.
     pub fn locked_against(&self, actor: FormId, target: FormId) -> bool {
-        let Some(l) = self.lock_of(target).filter(|l| l.locked) else { return false };
+        let Some(l) = self.lock_of(target).filter(|l| l.locked && !self.stands_open(target)) else { return false };
         let skip_key = actor == FormId::PLAYER_REF && self.player_ignores_keys;
         let carried = |k| self.peek(actor).and_then(|s| s.inventory.as_ref()).is_some_and(|inv| inv.count(k) > 0);
         !l.key.is_some_and(|k| !skip_key && carried(k))
@@ -3892,6 +3898,12 @@ impl<'a> World<'a> {
         // 2026-10-08, for a container; doors per the GECK wiki's description of keys;
         // lockpicking is Layer 6]
         let mut unlocked_with = None;
+        // A door standing open in its place is not held by its lock: whoever opened it has
+        // unlocked it (doors.md §3.1). One open and locked comes from an older save or a
+        // script; closing it takes the lock off, so nobody is shut in by it [design, #11173].
+        if self.stands_open(target) && self.lock_of(target).is_some_and(|l| l.locked) {
+            self.unlock(target)?;
+        }
         if matches!(base.data, BaseData::Door(_) | BaseData::Container(_)) {
             if let Some(l) = self.lock_of(target).filter(|l| l.locked) {
                 let skip_key = actor == FormId::PLAYER_REF && self.player_ignores_keys;

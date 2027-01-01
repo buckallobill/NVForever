@@ -13,6 +13,15 @@ fn is_item(g: &Game, base: FormId) -> bool {
         || g.clones.get(&base).and_then(|&original| g.world.forms.sig(original)).is_some_and(|sig| &sig == b"MISC")
 }
 
+/// Give `r` the face donor its base's definition has now, if any.
+fn take_codemod_face(g: &mut Game, r: FormId, base: FormId) {
+    if let Some(donor) = g.data.runtime_face_donor(base) {
+        // Resolve leveled templates with this reference's picks, like the renderer.
+        g.pin_actor_picks_at(donor, g.pick_seed(r), g.leveled_at(r));
+        g.extra.entry(r).or_default().codemod_face = Some(donor);
+    }
+}
+
 /// Record a reference created at run time: traced, and its script (if any) runs from
 /// the next frame like a placed one; in a loaded cell its OnLoad runs at the start of
 /// the next frame, as after Enable [hypothesis].
@@ -22,6 +31,7 @@ pub fn note_created(g: &mut Game, r: FormId) {
         None => return,
     };
     g.pin_actor_picks_at(base, g.pick_seed(r), g.leveled_at(r));
+    take_codemod_face(g, r, base);
     // An actor whose base stands for another's carried items (a leveled actor list, a
     // template's Inventory source) carries that actor's, as a placed one does
     // (`GameData::inventory_sources`): the pick follows the reference as the engine draws it.
@@ -41,6 +51,22 @@ pub fn note_created(g: &mut Game, r: FormId) {
 }
 
 impl Game<'_> {
+    /// Give the created references of `base` that have no face donor the one its definition
+    /// has, in every cell. For the first definition after a load: a save keeps no donor
+    /// (`RefExtra::codemod_face`), and the renderer draws these references from that
+    /// definition too. Later definitions must leave existing references alone.
+    pub fn restore_codemod_faces(&mut self, base: FormId) {
+        let refs: Vec<FormId> = self
+            .world
+            .created()
+            .filter(|(r, s)| s.base == base && !s.deleted() && self.extra.get(r).is_none_or(|e| e.codemod_face.is_none()))
+            .map(|(r, _)| r)
+            .collect();
+        for r in refs {
+            take_codemod_face(self, r, base);
+        }
+    }
+
     /// Explicit preview admission for a direct non-actor scene clone. Preserve its
     /// alias identity and pre-placement model for both drawing and collision.
     fn place_scene_base(&mut self, base: FormId, cell: Option<FormId>, pos: [f32; 3], rot: [f32; 3], count: i32) -> Result<FormId, String> {

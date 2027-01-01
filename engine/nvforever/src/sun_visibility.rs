@@ -1795,7 +1795,7 @@ pub(crate) mod tests {
     /// on a device without binding arrays; StandardMaterial's 8 with `pbr_specular_textures`, the
     /// NIF material's 12, the folded terrain's 28 with #3322's and #3846's height maps, drawn where it is bindless
     /// only (its textures are in binding arrays then), and 10
-    /// for the largest material that stays non-bindless when the rest are (the sky's 8 + 2).
+    /// for the largest material that stays non-bindless when the rest are (a bound: the sky's was 8 + 2).
     #[test]
     fn cloud_volume_room_decides_the_layout() {
         assert_eq!(CLOUD_VOLUME_ROOM_MARGIN, 4);
@@ -1932,7 +1932,8 @@ pub(crate) mod tests {
     /// default Graphics' main view (depth and motion prepasses, fog, transmission, sun visibility,
     /// ambient occlusion: shadows 3, 4, 6, 7, transmission 25, sun visibility 42) plus the sky's
     /// 8 + 3 came to 17, and `create_pipeline_layout` refused every sky pipeline. The glare texture
-    /// reads with the sun texture's sampler, so the sky has 8 + 2 and that view fits.
+    /// was then read with the sun texture's sampler; since #7096 the sky has no sampler of its own (8 in
+    /// all), so the view with the reflection cube's fits too.
     #[test]
     fn sky_pipeline_fits_sixteen_fragment_samplers() {
         use bevy::render::renderer::RenderAdapter;
@@ -1955,7 +1956,7 @@ pub(crate) mod tests {
         let layouts = world.resource::<MeshPipelineViewLayouts>();
         let (sky, bindless) = material_counts::<crate::sky::SkyMaterial>(&device);
         assert!(!bindless, "a bindless sky would keep its samplers in binding arrays: this test can go");
-        assert_eq!(sky.samplers, 10, "StandardMaterial's 8, the sun's and the atmosphere LUT's");
+        assert_eq!(sky.samplers, 8, "StandardMaterial's 8: the sky reads its own textures with a view sampler");
         let default_view = K::from(
             MeshPipelineKey::DEPTH_PREPASS
                 | MeshPipelineKey::MOTION_VECTOR_PREPASS
@@ -1967,6 +1968,9 @@ pub(crate) mod tests {
         let view = view_counts(layouts, default_view);
         assert_eq!(view.samplers, 6);
         assert!(view.samplers + sky.samplers <= 16, "{} + {}", view.samplers, sky.samplers);
+        // With a PBR pack's reflections the cube's sampler joins (it quit the game at 17 on Metal, #7096).
+        let reflecting = view_counts(layouts, default_view | K::ENVIRONMENT_MAP);
+        assert!(reflecting.samplers + sky.samplers <= 16, "{} + {}", reflecting.samplers, sky.samplers);
     }
 
     /// The automatic source's gate when the volumetric sky is shown.

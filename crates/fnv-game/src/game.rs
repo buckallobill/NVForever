@@ -574,6 +574,11 @@ pub struct RefExtra {
     /// In no save.
     #[serde(skip)]
     pub codemod_held: bool,
+    /// Visual base selected at creation by a code mod's explicit face request.
+    /// Keep it separate from AgeRace and SexChange overrides. In no save: the mod's first
+    /// definition after a load sets it again ([`Game::restore_codemod_faces`]).
+    #[serde(skip)]
+    pub codemod_face: Option<FormId>,
     /// Its own OnLoad block set `unconscious` (SetUnconscious 1), until it is cleared: an
     /// actor whose package is a Sleep on furniture beside it then lies on that furniture
     /// (`fnv_ai`, docs/spec-notes/unconscious.md §5.2 rule 6a, #9541).
@@ -663,6 +668,10 @@ pub struct RefExtra {
     /// after a load a finished script package goes at the next choice.
     #[serde(skip)]
     pub package_goal_met_at: Option<f64>,
+    /// [`Game::time`] when the "at location" door flags of a package last applied
+    /// (`Game::package_location_doors`); not saved, as the time above.
+    #[serde(skip)]
+    pub location_doors_at: Option<f64>,
     /// The AI finished an invalidated errand. If reevaluation selects the same package,
     /// take it up afresh.
     #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -2988,10 +2997,11 @@ pub struct Game<'a> {
     /// the engine to take.
     pub combat_requests: Vec<crate::combat::CombatRequest>,
     /// FireWeapon shots of references whose model's nodes the engine has not published
-    /// yet (the first ask publishes them): (from, weapon, frames left to wait). Each
+    /// yet (the first ask publishes them): (from, weapon, where it stood when asked,
+    /// frames left to wait). Each
     /// leaves from the ProjectileNode once it is known, or from the centre when the wait
     /// is over (`functions::fighting::fire_weapon`, #9035); not saved.
-    pub fire_waiting: Vec<(FormId, FormId, u8)>,
+    pub fire_waiting: Vec<(FormId, FormId, Option<crate::combat::Stand>, u8)>,
     /// Vetoed KillActor attempts awaiting the host's dismemberment decision. Not saved.
     pub pending_scripted_kills: Vec<crate::combat::PendingScriptedKill>,
     /// Destruction stage changes made by scripts (`DamageObject`), with their
@@ -3367,6 +3377,15 @@ pub struct Game<'a> {
     /// The load order's placed triggers every player sets off, found once
     /// ([`Game::coop_shared_triggers`]).
     pub(crate) coop_shared_triggers: std::sync::OnceLock<BTreeSet<FormId>>,
+    /// The load order's arenas ([`Game::arenas`]).
+    pub(crate) arenas: std::sync::OnceLock<Vec<crate::coop_bout::Arena>>,
+    /// A co-op host's: the arena fight a guest signed up for (`crate::coop_bout`).
+    pub bout: Option<crate::coop_bout::Bout>,
+    /// Who "the player" is in the script run under way, when it is not this game's own
+    /// (`Game::bout_stands_in`).
+    pub(crate) player_is: Option<FormId>,
+    /// The script run under way is an arena's in a co-op game (`Game::bout_moves_alone`).
+    pub(crate) moves_alone: bool,
     /// A co-op host's connected guests with their characters and join choice
     /// (`crate::coop_joint`), by actor. Not saved: the link refills it.
     pub coop_joint_guests: BTreeMap<FormId, crate::coop_joint::JointGuest>,
@@ -3468,8 +3487,9 @@ pub struct Game<'a> {
     /// going (a doctor's, `crate::coop_services`), with the seconds left that it runs
     /// here, as a world reference's script otherwise does not on a guest.
     pub guest_own_refs: BTreeMap<FormId, f32>,
-    /// A co-op guest's: inside a script of its own dialogue line or of a reference in
-    /// [`Game::guest_own_refs`], whose changes to the player are the guest's own, not the
+    /// A co-op guest's: inside a script of its own dialogue line, of a reference in
+    /// [`Game::guest_own_refs`] or of a quest that makes an item it holds work
+    /// (`crate::coop_quest_tools`), whose changes to the player are the guest's own, not the
     /// host's story (`crate::coop_story`).
     pub guest_service: u32,
     /// The doctors of the load order, found once (`crate::coop_services`).
@@ -4220,6 +4240,10 @@ pub struct GameSnapshot {
     /// saves, whose triggers already disabled stay disabled.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub perk_triggers_spent: Vec<FormId>,
+    /// A guest's arena fight that was on (`Game::bout`): a load without that guest calls it
+    /// off, so the arena does not stay locked. Absent when none was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bout: Option<crate::coop_bout::Bout>,
     /// Saved by a build that runs template-scripted actors' OnLoad when their cell loads
     /// (#3228 on), so their OnLoad has run. Absent in older saves, whose living
     /// placeholders may never have run it: a load of one queues them all
@@ -5514,6 +5538,10 @@ impl<'a> Game<'a> {
             coop_encounters: std::sync::OnceLock::new(),
             coop_perk_triggers: std::sync::OnceLock::new(),
             coop_shared_triggers: std::sync::OnceLock::new(),
+            arenas: std::sync::OnceLock::new(),
+            bout: None,
+            player_is: None,
+            moves_alone: false,
             coop_story_wait: None,
             coop_story_down: BTreeMap::new(),
             coop_away: BTreeSet::new(),
@@ -5738,7 +5766,11 @@ impl<'a> Game<'a> {
         }
         if self.code_mod_events.is_some() {
             use crate::code_mod::Event as ModEvent;
+            // The host is borrowing a guest's inventory. A code mod must
+            // never see those temporary changes as the host player's.
+            let borrowed = self.party.terminal_unit.is_some() || self.party.terminal_staging;
             let event = match kind {
+                EventKind::ItemAdded { to: FormId::PLAYER_REF, .. } | EventKind::ItemRemoved { from: FormId::PLAYER_REF, .. } if borrowed => None,
                 EventKind::ItemAdded { to, item, count, .. } if count > 0 =>
                     Some(ModEvent::Item { holder: to, item, count, from: None }),
                 EventKind::ItemRemoved { from, item, count, .. } if count > 0 =>
@@ -5761,11 +5793,17 @@ impl<'a> Game<'a> {
             EventKind::StageSet { quest, stage, .. } => self.coop_rewards.quest_moved(quest, Some(stage)),
             // A co-op host's failed quest, for its guests.
             EventKind::QuestFailed { quest, .. } if self.coop_rewards.on && !self.scripted_teardown(quest) => self.coop_rewards.ended.push((quest, true)),
+            // A co-op guest's own terminal choice ended it: its line shows here already.
+            EventKind::QuestFailed { quest, .. } if !self.coop_rewards.on => self.coop_rewards.choice.quest_ended(self.frame, quest, true),
+            EventKind::QuestCompleted { quest, .. } => self.coop_rewards.choice.quest_ended(self.frame, quest, false),
             _ => {}
         }
         // Caps for the player: part of a completed quest's reward for co-op guests.
         match acquired {
-            Some((crate::coop_rewards::CAPS, count)) => self.coop_rewards.gain(self.frame, 0.0, count),
+            Some((crate::coop_rewards::CAPS, count)) => {
+                self.coop_rewards.gain(self.frame, 0.0, count);
+                self.coop_choice_caps(count);
+            }
             // Anything else a result script hands the player goes to the guests too,
             // quest items included (`crate::coop_rewards`) [design].
             Some((item, count)) if self.coop_rewards.on => self.coop_rewards.hand_out(item, count),
@@ -5808,7 +5846,8 @@ impl<'a> Game<'a> {
         }
         self.events.push(Event { frame: self.frame, kind });
         // Items coming to the player count towards the acquire challenges (`crate::challenges`).
-        if let Some((item, count)) = acquired {
+        // (not from a stage a guest's terminal choice set: those items are not the host's).
+        if let Some((item, count)) = acquired.filter(|_| !self.party.terminal_staging) {
             self.challenge_acquired(item, count);
         }
         if let Some((ev, keys, args)) = jg8 {
@@ -6040,6 +6079,7 @@ impl<'a> Game<'a> {
         }
         let qst = self.quest(q);
         let repeated = !qst.stages_done.insert(stage);
+        let already_done = repeated || qst.completed;
         let running = qst.running;
         if let Some(cur) = qst.current_stage {
             if stage >= qst.stages_done.iter().next_back().copied().unwrap_or(stage) {
@@ -6054,6 +6094,8 @@ impl<'a> Game<'a> {
         {
             self.coop_replay_hold.insert(q);
         }
+        // Record a shared local run even when no entry passes its conditions.
+        self.coop_rewards.choice.start_stage((q, stage), already_done);
         // Joint progression: the guests here claim it (`crate::coop_joint`).
         self.coop_joint_stage(q, stage);
         self.party_line_set_stage();
@@ -6551,8 +6593,14 @@ impl<'a> Game<'a> {
         self.cover_result(|| c.key());
         // What it gives the player is its quest's co-op reward (`crate::coop_rewards`).
         let before = self.coop_rewards.paying(ctx.quest);
-        let money_before = if self.coop_rewards.on { self.coop_money() } else { Vec::new() };
+        let guest_stage = self.coop_rewards.choice.unit.is_some() && self.coop_rewards.stage.is_some() && before.is_none();
+        let grants = self.coop_story.terminal_grants.len();
+        let money_before = if self.coop_rewards.on || guest_stage { self.coop_money() } else { Vec::new() };
         self.exec_at(c, &c.program.top, Locals::Temp(BTreeMap::new()), ctx, None);
+        if guest_stage && self.coop_paid(&money_before) {
+            // A purchase is not a hand-out. Undo both sides of the exchange.
+            self.coop_story.terminal_grants.truncate(grants);
+        }
         if self.coop_rewards.on && before.is_none() {
             let bought = self.coop_paid(&money_before);
             self.coop_rewards.handed_out(bought);
@@ -8555,8 +8603,11 @@ impl<'a> Game<'a> {
         if self.scripted_death.is_some() {
             self.scripted_death_dispatch(key, script, event);
         }
+        let stands_in = self.bout_stands_in(script, subject);
+        let alone = !quest_key(key) && self.bout_moves_alone(script);
+        let outer_player = (std::mem::replace(&mut self.player_is, stands_in), std::mem::replace(&mut self.moves_alone, alone));
         let outer_quest_pass = self.guest_quest_pass;
-        let quest = matches!(key, InstKey::Quest { .. });
+        let quest = quest_key(key);
         self.guest_quest_pass |= self.coop_guest && quest && matches!(event, event::GAME_MODE | event::MENU_MODE);
         let mut ran = false;
         let message_mode = event == event::MENU_MODE
@@ -8616,6 +8667,7 @@ impl<'a> Game<'a> {
             }
         }
         self.guest_quest_pass = outer_quest_pass;
+        (self.player_is, self.moves_alone) = outer_player;
         ran
     }
 
@@ -8701,10 +8753,20 @@ impl<'a> Game<'a> {
         let perk_trigger = trigger_event && self.coop_perk_trigger(r);
         let volume_event = trigger_event || event == crate::game::event::ON_TRIGGER_LEAVE;
         let shared_trigger = volume_event && self.coop_shared_trigger(r);
-        let for_guest = perk_trigger || shared_trigger;
+        // An arena's trigger is the fighter's, and the player there is its actor already
+        // (`crate::coop_bout`): nothing is put in the host's name.
+        let who = subject.and_then(|v| v.as_form()).map(FormId);
+        if volume_event && who.is_some_and(|w| self.bout_shuts_out(r, w)) {
+            return false;
+        }
+        let fighter = who.filter(|&w| self.is_coop_actor(w) && self.ref_script(r).is_some_and(|s| self.bout_player(s) == Some(w)));
+        let seal = volume_event && !shared_trigger && fighter.is_none() && who.is_some_and(|w| self.bout_admits(r, w));
+        let for_guest = perk_trigger || shared_trigger || seal;
         let mut acting = None;
         // In Party mode a guest's hit or kill counts as the player's on any world actor.
-        if (self.coop_encounter(r) && !volume_event) || for_guest || self.party_hit_counts(event) {
+        if fighter.is_some() {
+            acting = fighter.filter(|_| volume_event);
+        } else if (self.coop_encounter(r) && !volume_event) || for_guest || self.party_hit_counts(event) {
             if let Some(Value::Ref(a)) = subject {
                 if self.is_coop_actor(FormId(a)) {
                     if for_guest {
@@ -8903,6 +8965,7 @@ impl<'a> Game<'a> {
         self.frame += 1;
         // A death from a hit whose dismemberment roll did not come in its frame.
         self.run_held_deaths();
+        self.tick_bout();
         crate::functions::fire_waiting(self);
         // OnDeath of the actors whose dying is over (#7372).
         self.tick_dying(self.cfg.frame_seconds);
@@ -9127,13 +9190,14 @@ impl<'a> Game<'a> {
         // ToggleScripts: no per-frame block runs (`functions::toggles`).
         let scripts = !self.toggles.scripts_off;
         // A replication guest leaves the story's quests to the host (`Game::story_plugins`),
-        // except those its own scripts started (`Game::guest_own_quests`).
+        // except those its own scripts started (`Game::guest_own_quests`) and those that only
+        // make an item its player holds work (`crate::coop_quest_tools`).
         let story: &[u8] = if self.world_logic_off { &self.story_plugins } else { &[] };
         let due: Vec<(FormId, FormId)> = self
             .quests
             .iter_mut()
             .filter(|(_, s)| scripts && s.running)
-            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q) || data.quest_tools().item_quests.contains(q))
             .filter_map(|(q, s)| {
                 let def = data.quests.get(q)?;
                 let script = def.script.filter(|s| data.enabled_script(*s).is_some())?;
@@ -9163,7 +9227,11 @@ impl<'a> Game<'a> {
             if !in_menu {
                 self.mark_run(key, Some(script));
             }
+            // A used-up item is the guest's own loss, not the host's story.
+            let own = self.guest_item_quest(q);
+            self.guest_service += u32::from(own);
             self.run_event(key, script, ev, subject, RunCtx { quest: Some(q), ..Default::default() });
+            self.guest_service -= u32::from(own);
         }
         let mut active = if scripts && world_logic { self.active_refs() } else { Vec::new() };
         // A guest's doctor runs here while it sees to the guest (`crate::coop_services`).
@@ -9312,7 +9380,7 @@ impl<'a> Game<'a> {
             .quests
             .iter()
             .filter(|(_, s)| s.running)
-            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q))
+            .filter(|(q, _)| !story.contains(&((q.0 >> 24) as u8)) || self.guest_own_quests.contains(q) || data.quest_tools().item_quests.contains(q))
             .filter_map(|(q, _)| Some((*q, data.quests.get(q)?.script?)))
             .filter(|(_, s)| data.enabled_script(*s).is_some_and(|u| u.has_block(event::GAME_MODE)))
             .collect();
@@ -9326,7 +9394,10 @@ impl<'a> Game<'a> {
             // GetSecondsPassed reads `run_last - run_prev` while `run_last` is now.
             inst.run_prev = inst.run_last.map(|_| now - seconds);
             inst.run_last = Some(now);
+            let own = self.guest_item_quest(q);
+            self.guest_service += u32::from(own);
             self.run_event(key, script, event::GAME_MODE, None, RunCtx { quest: Some(q), ..Default::default() });
+            self.guest_service -= u32::from(own);
         }
     }
 
@@ -13203,6 +13274,9 @@ impl<'a> Game<'a> {
 
     /// Trace each call and return this invocation's own result to its caller.
     pub(crate) fn dispatch_function(&mut self, ctx: &Ctx, args: &[ArgValue], seconds: Option<f64>) -> Result<Value, String> {
+        if self.terminal_users_own(ctx, args) {
+            return Ok(Value::ZERO);
+        }
         let data = self.data;
         let name = || data.table.get(ctx.opcode).map(|f| f.name.clone()).unwrap_or_else(|| format!("0x{:04X}", ctx.opcode));
         // A console function (a number of ours, no opcode of the game's) by the function's catalogue name.
@@ -13406,6 +13480,7 @@ impl<'a> Game<'a> {
             pending_onload: self.pending_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
             restored_onload: self.restored_onload.iter().copied().filter(|&id| !self.world.is_transient_reference(id)).collect(),
             perk_triggers_spent: self.coop_trigger_spent.iter().filter(|(_, p)| *p == FormId::PLAYER_REF).map(|(t, _)| *t).collect(),
+            bout: self.bout.clone(),
             template_onloads_run: true,
             rng_word_pos: self.rng.get_word_pos().to_string(),
             forms,
@@ -13582,6 +13657,7 @@ impl<'a> Game<'a> {
         g.pending_onload = s.pending_onload.clone();
         g.restored_onload = s.restored_onload.clone();
         g.coop_trigger_spent = s.perk_triggers_spent.iter().map(|t| (*t, FormId::PLAYER_REF)).collect();
+        g.bout = s.bout.clone();
         g.forms = s.forms.clone();
         g.names_changed();
         g.refresh_actor_inventory_sources(true);
@@ -14024,6 +14100,10 @@ enum LineRef {
     On(FormId),
     /// A call came between that nobody has measured there.
     Unknown,
+}
+
+fn quest_key(key: InstKey) -> bool {
+    matches!(key, InstKey::Quest { .. })
 }
 
 /// The host the VM runs against for one script run.
@@ -14500,6 +14580,8 @@ impl Host for Exec<'_, '_> {
 
     fn ref_value(&mut self, r: RefIndex) -> Result<Value, String> {
         match self.unit.unit.slot(r) {
+            // A guest's arena fight: that guest is the player there (`crate::coop_bout`).
+            Some(RefSlot::Form(f)) if f == FormId::PLAYER_REF.0 => Ok(Value::Ref(self.game.player_is.unwrap_or(FormId::PLAYER_REF).0)),
             Some(RefSlot::Form(f)) => Ok(Value::Ref(f)),
             Some(RefSlot::Local(i)) => {
                 let v = VarRef { on: None, var: VarSlot::Local { index: i as u16, letter: fnv_script::ir::VarLetter::Float } };

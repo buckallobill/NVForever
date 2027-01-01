@@ -488,7 +488,7 @@ fn next_runtime_id() -> u64 {
 pub struct Runtime {
     pub game: Game<'static>,
     /// Monotonic identifier unique to this `Runtime` instance [design].
-    pub(crate) runtime_id: u64,
+    pub runtime_id: u64,
     pub codemods: Option<Box<dyn crate::codemod_hooks::CodemodSession>>,
     /// The cell last handed to `Game::player_entered`.
     player_cell: Option<FormId>,
@@ -4844,7 +4844,7 @@ mod restore_tests {
             rt.game.world.get(MARKER).unwrap().pos = SAVED_AT;
             rt.game.snapshot()
         });
-        s.fade_moves.insert(ACTOR, fnv_game::functions::misc::FadeMove { marker: MARKER, offset: [1.0, 0.0, 0.0], at: s.time + 1.0 });
+        s.fade_moves.insert(ACTOR, fnv_game::functions::misc::FadeMove { marker: MARKER, offset: [1.0, 0.0, 0.0], at: s.time + 1.0, ended: None });
         sim.world = plugins();
         (rt, sim, s)
     }

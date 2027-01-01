@@ -180,6 +180,14 @@ pub struct Grudge {
     pub since: f64,
 }
 
+/// Why an actor fought a player who is down ([`Provocations::downed`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Waiting {
+    pub grudge: Option<Grudge>,
+    /// A script ordered it (`StartCombat`).
+    pub ordered: bool,
+}
+
 /// The game settings of friendly fire and yielding [documented: GECK wiki Friendly Fire
 /// and Yielding, with the wiki's defaults; FalloutNV.esm sets iFriendHitCombatAllowed to
 /// 4, observed 2026-10-12].
@@ -301,6 +309,9 @@ pub struct Provocations {
     /// (actor, foe) pairs whose combat alarm was held back while the actor's allies stayed
     /// out of its scripted fight: it goes out once they no longer do (`Game::raise_alarms`).
     pub held_alarms: std::collections::BTreeSet<(FormId, FormId)>,
+    /// (actor, downed player) → why it fought: the fight waits while the player is down and
+    /// is on again once it is up (`Game::settle_awareness`) [design]. Not saved.
+    pub downed: BTreeMap<(FormId, FormId), Waiting>,
 }
 
 impl Provocations {

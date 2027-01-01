@@ -104,6 +104,10 @@ impl Data {
         call: impl FnOnce(&mut Game<'_>) -> GuestResult<T> + Send + 'static,
     ) -> GuestResult<T> {
         self.permit(permission)?;
+        // Audio runs on the gameplay store, but without a driver for game requests.
+        if self.in_audio_decide {
+            return Err(error(ErrorCode::WrongStage, "no game access during audio callbacks"));
+        }
         self.bridge
             .request(move |_, game| {
                 let game = game

@@ -469,11 +469,15 @@ modifier; each is taken once every button is up. A stick direction is taken at o
   Goodbye hint, the pause menu's Delete and Yes/No and its pages' Back ("Back  B)" [observed, #1893]; Defaults has none, its Y in the original being the rail key here, #1953), the tutorial menu's Next, Previous
   and Close ("Close E)", with a controller "Close B)" [observed, #1904]). The help texts' control strings
   (`&sUActnCrouch;` …, `lockpick::help::expand_keys`) name the control's button. Menus
-  drawn with a view kept for change detection redraw when the device changes; the others
-  (the container, barter and Pip-Boy pages) take the new names at their next redraw.
+  drawn with a view kept for change detection redraw when the device changes, and the
+  container and barter pages drawn from the menu files write their names anew then
+  (#11231); the others (the hand-built container and barter pages, the Pip-Boy's) take the
+  new names at their next redraw.
   Not followed: the hint words the tiled Wait/Sleep, tutorial and message menus take
   from their files' `_PCButtonText` (opt-in `[UI] TileMenus`), and the original's own
-  button pictures (NVForever draws its own glyphs in their place, §3a).
+  button pictures (NVForever draws its own glyphs in their place, §3a); the first is #11277. Where the code
+  writes `_PCButtonText`, the tile with it shows with a controller connected too
+  (`tiles/key_hints.rs`, #11231; docs/spec-notes/pipboy.md §5.1.3).
 - **The mouse pointer sleeps with the controller** [design, #2310; whether the original
   hides its pointer with a controller is a hypothesis not checked]. With Input Device =
   Controller the window's pointer is hidden in every menu, box and conversation

@@ -2,7 +2,9 @@
 //! [`LoadingPlugin`] and the sound output without a device.
 
 use super::*;
-use crate::loading::{CoverRequest, Loading, LoadingPlugin, TravelRequest, Uncover};
+use crate::loading::{Loading, LoadingPlugin, TravelRequest};
+#[cfg(test)]
+use crate::loading::{CoverRequest, Uncover};
 use crate::sfx::PcmSound;
 use crate::{PlayData, PlaySet, Travel};
 use bevy::time::TimeUpdateStrategy;
@@ -194,6 +196,7 @@ fn travel(app: &mut App, interior: Option<u32>) {
     assert_eq!(state(app), PlayState::Loading);
 }
 
+#[cfg(test)]
 fn screen_down(app: &mut App) {
     app.world_mut().resource_mut::<Loading>().render_busy = false;
     for _ in 0..30 {
@@ -203,6 +206,313 @@ fn screen_down(app: &mut App) {
         }
     }
     panic!("the screen never came down");
+}
+
+#[cfg(feature = "test-support")]
+pub mod codemod_test_support {
+    use super::*;
+    use crate::codemod_hooks::{CodemodCombatHooks, RadioSourceLineView};
+    use crate::coop_audio::SharedAudio;
+
+    /// Drive a single receiver through the real host in nvf-codemods.
+    pub trait RadioFixture {
+        fn hooks(&self) -> CodemodCombatHooks;
+        fn set(
+            &self,
+            station: u32,
+            pos: [f32; 3],
+            range: f32,
+            volume: f32,
+            listener_inside: bool,
+            line: Option<RadioSourceLineView>,
+        );
+        fn stop(&self);
+        fn current_line(&self) -> Option<RadioSourceLineView>;
+        fn has_stations(&self) -> bool;
+    }
+
+    pub fn check_heard_receiver(bridge: &impl RadioFixture) {
+        let (mut app, _files) = app();
+        app.insert_resource(bridge.hooks()).init_resource::<SharedAudio>();
+        app.world_mut().resource_mut::<RadioPlaces>().receivers.clear();
+        app.world_mut().resource_mut::<Radio>().programmes.remove(&OTHER.0);
+        let set = |pos, volume| bridge.set(OTHER.0, pos, 100.0, volume, false, None);
+        let near = [0.0, 0.0, 64.0];
+        let started = |app: &App| app.world().resource::<Radio>().programmes.contains_key(&OTHER.0);
+        for (pos, volume) in [(MAST, 1.0), (near, 0.0)] {
+            set(pos, volume);
+            step(&mut app, 0.1, 1);
+            assert!(!started(&app));
+        }
+        // A waiting guest must not seed a local programme for after disconnect.
+        app.world_mut().resource_mut::<SharedAudio>().on = true;
+        set(near, 1.0);
+        step(&mut app, 0.1, 1);
+        assert!(!started(&app));
+        // A host quiet snapshot needs no dialogue programme or clock.
+        app.world_mut().resource_mut::<RadioPlaces>().forms.stations.get_mut(&OTHER.0).unwrap().looping = Some(7);
+        app.world_mut().resource_mut::<Sfx>().forms.sounds.insert(FormId(7), Sound {
+            file: Some("other.wav".into()), ..default()
+        });
+        app.world_mut().resource_mut::<SharedAudio>().quiet.insert(OTHER.0);
+        let key = app.world().resource::<Radio>().mod_sources[0].want_key();
+        until(&mut app, "host loop", |w| w.resource::<Radio>().playing.contains_key(&key));
+        assert!(matches!(app.world().resource::<Radio>().playing[&key].track, Track::Loop(_)));
+        assert!(!started(&app));
+        set(MAST, 1.0);
+        app.insert_resource(SharedAudio::default());
+        step(&mut app, 0.1, 1);
+        assert!(!started(&app));
+
+        set(near, 1.0);
+        step(&mut app, 0.1, 1);
+        assert!(started(&app));
+        set(MAST, 1.0);
+        step(&mut app, 0.1, 1);
+        assert!(started(&app));
+    }
+
+    pub fn check_injected_track(bridge: &impl RadioFixture) {
+        let (mut app, _files) = app();
+        app.insert_resource(bridge.hooks());
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.other.itr.radio_play_now =
+            Some("other.wav".into());
+        step(&mut app, 0.1, 1);
+        assert!(app.world().resource::<Radio>().playing[&PIPBOY].injected);
+
+        bridge.set(OURS.0, MAST, 100.0, 1.0, true, None);
+        step(&mut app, 0.1, 1);
+        let radio = app.world().resource::<Radio>();
+        let key = radio.mod_sources[0].want_key();
+        assert!(entity(&app, PIPBOY).is_none());
+        assert_eq!(radio.playing[&key].file, r"sound\one.wav");
+        assert!(!radio.playing[&key].injected);
+
+        bridge.stop();
+        step(&mut app, 0.1, 1);
+        assert!(app.world().resource::<Radio>().playing[&PIPBOY].injected);
+    }
+
+    /// The pause menu only pauses a source heard from inside it, so the music stays down
+    /// under the menu, as for the Pip-Boy. Without the source, or on a travel, it comes back.
+    pub fn check_music_under_the_menu(bridge: &impl RadioFixture) {
+        let (mut app, _files) = app();
+        app.insert_resource(bridge.hooks());
+        let holds = |w: &World| w.resource::<Radio>().pipboy_playing;
+        // The Pip-Boy is off: the source alone holds the music.
+        app.world_mut().resource_mut::<ScriptState>().rt.as_mut().unwrap().game.radio.pipboy.on = false;
+        step(&mut app, 0.1, 1);
+        assert!(!holds(app.world()));
+        for travels in [false, true] {
+            bridge.set(OTHER.0, MAST, 100.0, 1.0, true, None);
+            until(&mut app, "the source holds the music", holds);
+            let key = app.world().resource::<Radio>().mod_sources[0].want_key();
+            app.insert_resource(Paused(true));
+            for _ in 0..100 {
+                step(&mut app, 0.1, 1);
+                assert!(holds(app.world()), "the music stays down under the menu");
+            }
+            assert_eq!(paused(app.world(), key), Some(true));
+            if travels {
+                app.insert_resource(Paused(false));
+                step(&mut app, 0.1, 1);
+                assert!(holds(app.world()), "and after it");
+                assert_eq!(paused(app.world(), key), Some(false));
+                travel(&mut app, None);
+            } else {
+                bridge.stop();
+                step(&mut app, 0.1, 1);
+            }
+            assert!(!holds(app.world()));
+            app.insert_resource(Paused(false));
+        }
+    }
+
+    pub fn check_guest_receiver(bridge: &impl RadioFixture) {
+        let (mut app, _files) = app();
+        app.insert_resource(bridge.hooks());
+        app.init_resource::<SharedAudio>();
+        app.world_mut().resource_mut::<SharedAudio>().on = true;
+        let set = |line, listener_inside| bridge.set(OTHER.0, MAST, 100.0, 1.0, listener_inside, line);
+        app.insert_resource(crate::coop_mates::SocialMates {
+            mates: vec![crate::coop_mates::Mate { id: 1, here: true, ..default() }],
+            ..default()
+        });
+        app.world_mut().resource_mut::<SharedAudio>().set_pipboy(1, Some(OURS.0));
+        // An ordinary receiver still requests the same station.
+        set(None, true);
+        step(&mut app, 0.1, 1);
+        assert!(app.world().resource::<SharedAudio>().heard.contains(&OTHER.0));
+        let key = app.world().resource::<Radio>().mod_sources[0].want_key();
+        assert!(entity(&app, PIPBOY).is_none());
+        assert!(app.world().resource::<SharedAudio>().pipboy.is_none());
+        assert!(entity(&app, MATE_PIPBOY - 1).is_some());
+        assert!(entity(&app, key).is_none());
+        assert!(bridge.current_line().is_none());
+        app.world_mut().resource_mut::<RadioPlaces>().receivers.clear();
+        step(&mut app, 0.1, 1);
+        assert!(!app.world().resource::<SharedAudio>().heard.contains(&OTHER.0));
+        // A line without a clock still cannot authorize the old solo song.
+        let now = app.world().resource::<Time<Real>>().elapsed_secs_f64();
+        app.world_mut().resource_mut::<SharedAudio>().lines.insert(OTHER.0, crate::coop_audio::HostLine {
+            topic: 9, info: 2, part: 0, started: now + 10.0 - 5.0,
+        });
+        step(&mut app, 0.0, 1);
+        assert!(entity(&app, key).is_none());
+        assert!(bridge.current_line().is_none());
+
+        // Confirm the same INFO at a different point. Inside plays its stereo file.
+        {
+            let mut r = app.world_mut().resource_mut::<Radio>();
+            r.programmes.get_mut(&OTHER.0).unwrap().on_air.as_mut().unwrap().parts[0].stereo =
+                Some(r"sound\two.wav".into());
+        }
+        app.world_mut().resource_mut::<SharedAudio>().set_guest_clock(10.0);
+        until(&mut app, "host line", |w| w.resource::<Radio>().playing.contains_key(&key));
+        assert!((bridge.current_line().unwrap().into - 5.0).abs() < 0.01);
+        assert!(!app.world().resource::<SharedAudio>().heard.contains(&OTHER.0));
+        assert_eq!(app.world().resource::<Radio>().playing[&key].file, r"sound\two.wav");
+        set(None, false);
+        step(&mut app, 0.1, 1);
+        assert!(!app.world().resource::<SharedAudio>().heard.contains(&OTHER.0));
+        assert_eq!(app.world().resource::<SharedAudio>().pipboy, Some(OURS.0));
+        assert!(entity(&app, PIPBOY).is_some());
+        assert!(entity(&app, MATE_PIPBOY - 1).is_none());
+        assert!(entity(&app, key).is_none());
+        let line = bridge.current_line().unwrap();
+        assert!(line.song);
+        app.insert_resource(crate::music::MusicSettings {
+            play: false,
+            volume: 1.0,
+        });
+        set(Some(line), true);
+        until(&mut app, "supplied song", |w| {
+            w.resource::<Radio>().playing.contains_key(&key)
+        });
+        let playing = &app.world().resource::<Radio>().playing[&key];
+        assert!(playing.song);
+        assert_eq!(f32::from_bits(playing.level.load(Ordering::Relaxed)), 0.0);
+        assert!(!app.world().resource::<Radio>().pipboy_playing);
+        // The supplied copy has its own clock.
+        let supplied = playing.entity;
+        let before = into(&app, OTHER.0);
+        app.world_mut().resource_mut::<SharedAudio>().set_guest_clock(12.0);
+        step(&mut app, 0.0, 1);
+        assert!((into(&app, OTHER.0) - before - 2.0).abs() < 0.01);
+        assert_eq!(entity(&app, key), Some(supplied));
+        app.insert_resource(SharedAudio::default());
+        step(&mut app, 0.0, 1);
+        assert!(!app.world().resource::<Radio>().programmes.contains_key(&OTHER.0));
+        assert_eq!(entity(&app, key), Some(supplied));
+        assert!(bridge.current_line().is_some());
+        let mut radio = app.world_mut().resource_mut::<Radio>();
+        radio.mod_sources[0].started = radio.clock - 86_401.0;
+        step(&mut app, 0.1, 1);
+        assert!(bridge.current_line().is_none());
+    }
+
+    pub fn check_supplied_files(bridge: &impl RadioFixture) {
+        use crate::sound_cover::SoundCover;
+
+        let (mut app, files) = app();
+        app.insert_resource(bridge.hooks()).init_resource::<SoundCover>();
+        app.world_mut().resource_mut::<RadioPlaces>().receivers.clear();
+        let set = |file: Option<&str>| {
+            if let Some(path) = file {
+                bridge.set(
+                    OTHER.0,
+                    [100.0, 0.0, 64.0],
+                    10000.0,
+                    1.0,
+                    false,
+                    Some(RadioSourceLineView {
+                        file: path.into(),
+                        flat_file: path.into(),
+                        song: false,
+                        into: 0.0,
+                    }),
+                );
+            } else {
+                bridge.stop();
+            }
+        };
+        let song = r"sound\other.wav";
+        set(Some(song));
+        until(&mut app, "supplied line", |w| {
+            let r = w.resource::<Radio>();
+            r.mod_sources.first().is_some_and(|s| r.playing.contains_key(&s.want_key()))
+        });
+        let key = app.world().resource::<Radio>().mod_sources[0].want_key();
+        let original = entity(&app, key).unwrap();
+        let start = app.world().resource::<Radio>().mod_sources[0].started;
+        step(&mut app, 0.1, 10);
+        set(Some(song));
+        step(&mut app, 0.1, 1);
+        assert_eq!(entity(&app, key), Some(original));
+        assert_eq!(app.world().resource::<Radio>().mod_sources[0].started, start);
+        set(None);
+        set(Some(song));
+        step(&mut app, 0.1, 1);
+        assert_ne!(entity(&app, key).unwrap(), original);
+        assert!(app.world().resource::<Radio>().mod_sources[0].started > clock(&app) - 0.2);
+
+        // Extend the unused second WAV into a valid, oversized PCM file.
+        let large = r"sound\two.wav";
+        let n = crate::codemod_hooks::consts::MAX_PHASE4B_ASSET_BYTES as u32;
+        let mut wav = minute();
+        wav[4..8].copy_from_slice(&(36 + n).to_le_bytes());
+        wav[40..44].copy_from_slice(&n.to_le_bytes());
+        let path = files.0.join("sound").join("two.wav");
+        std::fs::write(&path, wav).unwrap();
+        std::fs::File::options().write(true).open(path).unwrap().set_len(u64::from(n) + 44).unwrap();
+        set(Some(large));
+        until(&mut app, "bounded read", |w| w.resource::<Radio>().given_files.peek(large).is_some());
+        assert!(matches!(app.world().resource::<Radio>().given_files.peek(large), Some(None)));
+        assert!(entity(&app, key).is_none());
+
+        let missing = r"sound\missing.wav";
+        set(Some(missing));
+        until(&mut app, "missing file", |w| {
+            w.resource::<Radio>().given_files.peek(missing) == Some(None)
+        });
+        assert_eq!(app.world_mut().resource_mut::<SoundCover>().loudest(std::time::Instant::now()), 0.0);
+        let broken = r"sound\broken.wav";
+        app.world_mut().resource_mut::<Radio>().given_files
+            .get_or_read(broken, || Some(Arc::from(&[0u8; 8][..])));
+        set(Some(broken));
+        step(&mut app, 0.1, 1);
+        let radio = app.world().resource::<Radio>();
+        assert_eq!(radio.given_files.peek(broken), Some(None));
+        assert!(!radio.reported.contains(broken));
+        let next = r"sound\next.wav";
+        set(Some(next));
+        step(&mut app, 0.1, 1);
+        let radio = app.world().resource::<Radio>();
+        assert!(radio.files.peek(missing).is_none());
+        assert!(radio.given_files.peek(missing).is_none());
+        assert!(radio.given_files.peek(broken).is_none());
+        assert!(radio.given_files.pending(next));
+        set(None);
+        step(&mut app, 0.1, 1);
+        let radio = app.world().resource::<Radio>();
+        assert!(!radio.given_files.pending(next));
+        assert!(radio.given_files.peek(next).is_none());
+    }
+
+    pub fn check_station_snapshots(bridge: &impl RadioFixture) {
+        let (mut app, _files) = app();
+        app.insert_resource(bridge.hooks());
+        assert!(!bridge.has_stations());
+        step(&mut app, 0.1, 1);
+        assert!(bridge.has_stations());
+        app.insert_resource(SimState::over_placed([]));
+        step(&mut app, 0.1, 1);
+        assert!(!bridge.has_stations());
+        step(&mut app, 0.1, 1);
+        assert!(bridge.has_stations());
+        travel(&mut app, None);
+        assert!(!bridge.has_stations());
+    }
 }
 
 /// Out of the room: the very sound that played goes on, in every frame, and the clock with

@@ -292,7 +292,8 @@ pub(super) fn get_armor_rating_upper_body(g: &mut Game, ctx: &Ctx, _a: &Args) ->
 /// ProjectileNode is 70 units up at the wheels [observed: Traps\PitchingMachine01.NIF])
 /// [hypothesis: the original starts the shot there, as the node's name says].
 /// The shot is the engine's: the request waits in `Game::combat_requests`
-/// (`CombatRequest::Fire`). Not done [engineering choice, noted]: the node's aim, the
+/// (`CombatRequest::Fire`), and leaves from where the reference stood at the call, in the
+/// cell it was in then (`combat::Stand`). Not done [engineering choice, noted]: the node's aim, the
 /// player's ammunition and spread; the fired weapon's enchantments and on-hit blocks do
 /// not take effect [documented], and none run here.
 pub fn fire_weapon(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
@@ -301,15 +302,16 @@ pub fn fire_weapon(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = from == FormId::PLAYER_REF || matches!(super::base_of(g, from).and_then(|b| g.data.sig(b)).as_ref(), Some(b"NPC_") | Some(b"CREA"));
     let node = if actor { None } else { crate::nif_blocks::node_place(g, from, PROJECTILE_NODE, true) };
     let (muzzle, aim) = muzzle_and_aim(node);
+    let stand = crate::combat::Stand::of(g, from);
     // The model's nodes not published yet (this ask is the first): the shot waits for
     // them a few frames rather than leave from the floor (#9035: TTW's pitching machine's
     // first ball left its origin, inside a gas cloud's volume, and set the gas off at
     // once) [design].
     if !actor && muzzle.is_none() && crate::nif_blocks::model_of(g, from).is_some() && !g.scene_has_tree(from) {
-        g.fire_waiting.push((from, weapon, FIRE_WAIT_FRAMES));
+        g.fire_waiting.push((from, weapon, stand, FIRE_WAIT_FRAMES));
         return none();
     }
-    g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, muzzle, aim });
+    g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, stand, muzzle, aim });
     none()
 }
 
@@ -340,12 +342,12 @@ pub(crate) fn fire_waiting(g: &mut Game) {
     if g.fire_waiting.is_empty() {
         return;
     }
-    for (from, weapon, left) in std::mem::take(&mut g.fire_waiting) {
+    for (from, weapon, stand, left) in std::mem::take(&mut g.fire_waiting) {
         let (muzzle, aim) = muzzle_and_aim(crate::nif_blocks::node_place(g, from, PROJECTILE_NODE, true));
         if muzzle.is_some() || g.scene_has_tree(from) || left == 0 {
-            g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, muzzle, aim });
+            g.combat_requests.push(crate::combat::CombatRequest::Fire { from, weapon, stand, muzzle, aim });
         } else {
-            g.fire_waiting.push((from, weapon, left - 1));
+            g.fire_waiting.push((from, weapon, stand, left - 1));
         }
     }
 }

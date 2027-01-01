@@ -94,7 +94,7 @@ fn read_roulette(blob: &[u8]) -> Option<(Ask, bool)> {
     let ask = match i {
         Intent::Arrive { .. } => Ask::Arrive,
         Intent::Leave => Ask::Leave,
-        Intent::Bets(_) | Intent::Spin => Ask::Act,
+        Intent::Bets(..) | Intent::Spin(_) => Ask::Act,
     };
     Some((ask, i.in_bounds()))
 }
@@ -121,7 +121,7 @@ fn read_poker(blob: &[u8]) -> Option<(Ask, bool)> {
     let i = Intent::decode(blob)?;
     let ask = match i {
         Intent::Arrive { .. } => Ask::Arrive,
-        Intent::Leave => Ask::Leave,
+        Intent::Leave(_) => Ask::Leave,
         Intent::Act(_) => Ask::Act,
     };
     Some((ask, i.in_bounds()))
@@ -175,7 +175,7 @@ mod tests {
         }
 
         fn arrive() -> Intent {
-            Intent::Arrive { casino: 7, min: 1, max: 100 }
+            Intent::Arrive { visit: 1, casino: 7, min: 1, max: 100 }
         }
 
         const NOT_AT: Verdict = Verdict::Drop(Reason::Rule("roulette: not at that wheel"));
@@ -184,12 +184,12 @@ mod tests {
         fn a_guest_acts_only_at_the_wheel_it_walked_up_to() {
             let acts = rules();
             let now = Instant::now();
-            let bets = Intent::Bets(vec![(1, 5)]);
+            let bets = Intent::Bets(0, vec![(1, 5)]);
             assert_eq!(go(&acts, 1, T, bets.clone(), now), NOT_AT, "before walking up");
-            assert_eq!(go(&acts, 1, T, Intent::Spin, now), NOT_AT);
+            assert_eq!(go(&acts, 1, T, Intent::Spin(0), now), NOT_AT);
             assert_eq!(go(&acts, 1, T, arrive(), now), Verdict::Accept);
             assert_eq!(go(&acts, 1, T, bets.clone(), now), Verdict::Accept);
-            assert_eq!(go(&acts, 1, T, Intent::Spin, now), Verdict::Accept);
+            assert_eq!(go(&acts, 1, T, Intent::Spin(0), now), Verdict::Accept);
             assert_eq!(go(&acts, 2, T, bets.clone(), now), NOT_AT, "another guest has not");
             assert_eq!(go(&acts, 1, 0x9999, bets.clone(), now), NOT_AT, "another wheel");
             assert_eq!(go(&acts, 1, 0x9999, arrive(), now), Verdict::Accept, "walking up elsewhere moves it");
@@ -205,23 +205,23 @@ mod tests {
             let acts = rules();
             let now = Instant::now();
             let bounds = Verdict::Drop(Reason::Bounds);
-            assert_eq!(go(&acts, 1, T, Intent::Arrive { casino: 7, min: 0, max: 5 }, now), bounds);
-            assert_eq!(go(&acts, 1, T, Intent::Arrive { casino: 7, min: 5, max: 1 }, now), bounds);
-            assert_eq!(go(&acts, 1, T, Intent::Arrive { casino: 7, min: 1, max: u32::MAX }, now), bounds);
+            assert_eq!(go(&acts, 1, T, Intent::Arrive { visit: 1, casino: 7, min: 0, max: 5 }, now), bounds);
+            assert_eq!(go(&acts, 1, T, Intent::Arrive { visit: 1, casino: 7, min: 5, max: 1 }, now), bounds);
+            assert_eq!(go(&acts, 1, T, Intent::Arrive { visit: 1, casino: 7, min: 1, max: u32::MAX }, now), bounds);
             assert_eq!(go(&acts, 1, T, arrive(), now), Verdict::Accept);
-            assert_eq!(go(&acts, 1, T, Intent::Bets(vec![(200, 5)]), now), bounds, "no such point");
-            assert_eq!(go(&acts, 1, T, Intent::Bets(vec![(1, 0)]), now), bounds, "a stake of nothing");
-            assert_eq!(go(&acts, 1, T, Intent::Bets(vec![(1, u32::MAX)]), now), bounds);
-            assert_eq!(go(&acts, 1, T, Intent::Bets(vec![(1, 5), (1, 5)]), now), bounds, "a point twice");
+            assert_eq!(go(&acts, 1, T, Intent::Bets(0, vec![(200, 5)]), now), bounds, "no such point");
+            assert_eq!(go(&acts, 1, T, Intent::Bets(0, vec![(1, 0)]), now), bounds, "a stake of nothing");
+            assert_eq!(go(&acts, 1, T, Intent::Bets(0, vec![(1, u32::MAX)]), now), bounds);
+            assert_eq!(go(&acts, 1, T, Intent::Bets(0, vec![(1, 5), (1, 5)]), now), bounds, "a point twice");
             let unread = Verdict::Drop(Reason::Rule("roulette: not a guest's ask"));
-            assert_eq!(go(&acts, 1, T, Intent::Bets((0..30).map(|p| (p, 1)).collect()), now), unread, "more bets than a player may show do not even parse");
+            assert_eq!(go(&acts, 1, T, Intent::Bets(0, (0..30).map(|p| (p, 1)).collect()), now), unread, "more bets than a player may show do not even parse");
             let acts = rules();
             let r = |b: Vec<u8>, now| check(&acts, game::ROULETTE, 1, T, b, now);
             assert_eq!(r(vec![], now), unread);
             assert_eq!(r(vec![9, 9], now), unread);
-            let told = Tell::Refused { player: 1, why: Why::Full }.encode().unwrap();
+            let told = Tell::Refused { player: 1, visit: 1, why: Why::Full }.encode().unwrap();
             assert_eq!(r(told, now), unread, "the host's words are the host's");
-            assert_eq!(r([Intent::Spin.encode(), vec![0]].concat(), now), unread, "trailing bytes");
+            assert_eq!(r([Intent::Spin(0).encode(), vec![0]].concat(), now), unread, "trailing bytes");
         }
 
         #[test]
@@ -231,12 +231,12 @@ mod tests {
             assert_eq!(go(&acts, 1, T, arrive(), now), Verdict::Accept);
             let mut taken = 0;
             for _ in 0..60 {
-                if go(&acts, 1, T, Intent::Bets(vec![(1, 5)]), now) == Verdict::Accept {
+                if go(&acts, 1, T, Intent::Bets(0, vec![(1, 5)]), now) == Verdict::Accept {
                     taken += 1;
                 }
             }
             assert!((14..=17).contains(&taken), "a burst of sixteen, then none: {taken}");
-            assert_eq!(go(&acts, 1, T, Intent::Spin, now + Duration::from_secs(1)), Verdict::Accept, "refilled");
+            assert_eq!(go(&acts, 1, T, Intent::Spin(0), now + Duration::from_secs(1)), Verdict::Accept, "refilled");
             assert_eq!(go(&acts, 2, T, arrive(), now), Verdict::Accept, "each guest has its own");
             let not_guest = Verdict::Drop(Reason::Rule("roulette: not a guest"));
             assert_eq!(go(&acts, 0, T, arrive(), now), not_guest, "the host asks of itself, not over the wire");
@@ -343,7 +343,7 @@ mod tests {
             assert_eq!(go(&acts, 1, 0x5555, call, now), NOT_AT, "another table");
             assert_eq!(go(&acts, 1, 0x5555, walk_up(), now), Verdict::Accept, "walking up elsewhere moves it");
             assert_eq!(go(&acts, 1, T, call, now), NOT_AT);
-            assert_eq!(go(&acts, 1, 0x5555, Intent::Leave, now), Verdict::Accept);
+            assert_eq!(go(&acts, 1, 0x5555, Intent::Leave(1), now), Verdict::Accept);
             assert_eq!(go(&acts, 1, 0x5555, call, now), NOT_AT);
         }
 
@@ -364,6 +364,7 @@ mod tests {
             let told = Tell::State(View { round: 1, casino: 0, start: None::<Start>, log: vec![], waiting: vec![] }).encode().unwrap();
             assert_eq!(check(&acts, game::POKER, 1, T, told, now), unread, "the deal is the host's to tell");
             assert_eq!(check(&acts, game::POKER, 1, T, Tell::Refused { player: 1, why: Why::Full }.encode().unwrap(), now), unread);
+            assert_eq!(check(&acts, game::POKER, 1, T, Tell::Left { player: 1, request: 1 }.encode().unwrap(), now), unread);
             let acts = rules();
             assert_eq!(go(&acts, 1, T, walk_up(), now), Verdict::Accept);
             let mut taken = 0;

@@ -1,10 +1,10 @@
 [[scenario]]
 name = "dust-whirlwind-cover"
-source = "docs/design/frame-rate-audit.md §16 (issue #9463): the dust devil 0010707A west of Goodsprings (dust-whirlwind-close's) from 300 units south of it, where its puffs fill the picture; the profile's line counts the layers they lay over it"
+source = "docs/design/frame-rate-audit.md §16 (issue #9463): the dust devil 0010707A west of Goodsprings (dust-whirlwind-close's) from about 70 units south of it, where its puffs fill the picture; the profile's line counts the layers they lay over it"
 areas = ["particles", "effects", "profiling"]
 paths = ["engine/nvforever/src/particles.rs", "engine/nvforever/src/profile.rs"]
-env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PROFILE = "2", NVF_PLAY_TEST_SHOTS = "5:whirl_cover_0.png,7:whirl_cover_1.png,9:whirl_cover_2.png,11:whirl_cover_3.png" }
-args = ["--play", "--world", "WastelandNV", "--pos=-70560,3900,8650", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
+env = { NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_PROFILE = "2", NVF_PLAY_TEST_PAUSE = "0.5:2.5", NVF_PLAY_TEST_SHOTS = "5:whirl_cover_0.png,7:whirl_cover_1.png,9:whirl_cover_2.png,11:whirl_cover_3.png" }
+args = ["--play", "--world", "WastelandNV", "--pos=-70560,4130,8650", "--heading", "0", "--hour", "12", "--no-voice", "--no-messages"]
 run_seconds = 16
 manual = "whirl_cover_*.png: the brown dust passes close by as soft puffs"
 expect = [

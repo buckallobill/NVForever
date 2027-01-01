@@ -614,6 +614,44 @@ fn load_door_lock_queries_picking_and_script_unlock_agree() {
     assert_eq!(g.world.lock_status(b).unwrap(), 0);
 }
 
+/// Lock shuts a door that stands open in place; a door that leads somewhere has no such
+/// state to change [observed, #11173].
+#[test]
+fn a_door_locked_while_it_stands_open_shuts() {
+    use fnv_sim::refs::Teleport;
+    let mut f = fixture();
+    let (swings, leads) = (FormId(REF_PLAIN), FormId(REF_LETS));
+    f.refs.refs.get_mut(&leads).unwrap().teleport = Some(Teleport { door: swings, pos: [1.0, 2.0, 3.0], rot: [0.0; 3], no_alarm: false });
+    let mut g = game(&f);
+    for d in [swings, leads] {
+        g.world.get(d).unwrap().open = true;
+    }
+    g.run_source("DoorPlainREF.Lock 50", Default::default()).unwrap();
+    g.run_source("DoorLetsREF.Lock 50", Default::default()).unwrap();
+    let state = |g: &Game, d: FormId| (g.world.peek(d).unwrap().open, g.world.own_lock(d).unwrap().locked);
+    assert_eq!(state(&g, swings), (false, true));
+    assert_eq!(state(&g, leads), (true, true));
+}
+
+/// A door open with its lock on (an older save's, #11173): the player closes it, and the lock
+/// is off after that, so it opens again from either side.
+#[test]
+fn a_door_standing_open_is_not_held_by_its_lock() {
+    use fnv_sim::world::Outcome;
+    let f = fixture();
+    let (door, me) = (FormId(REF_PLAIN), FormId::PLAYER_REF);
+    let mut g = game(&f);
+    g.run_source("DoorPlainREF.Lock 50", Default::default()).unwrap();
+    assert!(g.world.locked_against(me, door));
+    assert_eq!(g.world.activate(me, door).unwrap().outcome, Outcome::Locked { level: 50 }, "shut, it is");
+    g.world.get(door).unwrap().open = true;
+    assert!(g.world.stands_open(door) && !g.world.locked_against(me, door));
+    for open in [false, true] {
+        assert_eq!(g.world.activate(me, door).unwrap().outcome, Outcome::DoorToggled { open });
+    }
+    assert!(!g.world.own_lock(door).unwrap().locked);
+}
+
 /// [design, #2538] Script key changes keep the inherited lock's access and level.
 #[test]
 fn load_door_lock_set_open_key_preserves_inherited_state_and_updates_serial() {
@@ -823,6 +861,10 @@ fn unlock_doors_at_location_headless_applies_only_in_the_locations_cell() {
 }
 
 fn location_list_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
+    location_list_game_of(f, Default::default(), flag, locked)
+}
+
+fn location_list_game_of(f: &mut Fixture, ty: fnv_game::package::PackageType, flag: u32, locked: bool) -> Game<'_> {
     f.data.actors.get_mut(&FormId(NPC)).unwrap().packages = vec![FormId(LOCATION_PACK)];
     use fnv_game::package::{Location, LocationKind, PackageDef};
     use fnv_sim::refs::Lock;
@@ -834,7 +876,7 @@ fn location_list_game(f: &mut Fixture, flag: u32, locked: bool) -> Game<'_> {
     f.refs.by_cell.entry(FormId(LOCATION_CELL)).or_default().push(there);
     f.refs.refs.get_mut(&there).unwrap().cell = Some(FormId(LOCATION_CELL));
     let location = Some(Location { kind: LocationKind::InCell(Some(FormId(LOCATION_CELL))), radius: 0 });
-    f.data.package_defs.insert(FormId(LOCATION_PACK), PackageDef { flags: flag, location, ..Default::default() });
+    f.data.package_defs.insert(FormId(LOCATION_PACK), PackageDef { ty, flags: flag, location, ..Default::default() });
     let world = World::new(&f.forms, &f.refs, SimConfig::default());
     let mut g = fnv_extender::new_game(&f.data, world, GameConfig { strict: true, package_interval: Some(10.0), ..GameConfig::default() });
     g.new_game();
@@ -857,6 +899,28 @@ fn reset_ai(g: &mut Game, actor: FormId) {
     use fnv_game::functions::Ctx;
     let ctx = Ctx { unit: "test".into(), opcode: 0x11FA, on: Some(actor), self_ref: None, action_ref: None, quest: None, inst: None, in_condition: false };
     g.call_function(&ctx, &[]);
+}
+
+/// The looks five times a second at the end of a Must Reach travel (#11069) leave the "at
+/// location" doors to the ordinary turn: a lock the player picks there is not back at once
+/// [design].
+#[test]
+fn a_finished_must_reach_travel_locks_its_doors_again_at_its_turn_only() {
+    use fnv_game::package::{flags, PackageType};
+    let mut f = fixture();
+    let mut g = location_list_game_of(&mut f, PackageType::Travel, flags::MUST_REACH_LOCATION | flags::LOCK_DOORS_AT_LOCATION, false);
+    let npc = FormId(NPC_REF);
+    g.frames(30);
+    g.world.get(npc).unwrap().cell = Some(FormId(LOCATION_CELL));
+    g.package_goal_met(npc);
+    assert!(locked(&g, REF_PLAIN), "on arrival");
+    let turns = g.package_stats.turns;
+    set_door_locked(&mut g, FormId(REF_PLAIN), false);
+    g.frames(60 * 8);
+    assert!(g.package_stats.turns - turns > 20, "it looks for a package all the time");
+    assert!(!locked(&g, REF_PLAIN), "the picked lock stays open until its turn");
+    g.frames(60 * 3);
+    assert!(locked(&g, REF_PLAIN), "its turn of 10 s here");
 }
 
 /// #7858: restarting the same package (invalidated-errand reevaluation, `ResetAI`, or

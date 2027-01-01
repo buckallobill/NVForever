@@ -1,8 +1,8 @@
 # NVForever Luau Script Host (`luau_host.wasm`)
 
 Standalone `wasm32-wasip2` component implementing NVForever's unified Luau script
-host for both `api = "0.1"` and `api = "0.2"` code mods (`runtime = "luau"` and
-`runtime = "script-host"` with `.lua`/`.luau` scripts).
+host for `.lua` and `.luau` code mods (`runtime = "luau"` or `runtime = "script-host"`).
+The manifest API version selects the bindings, including the 0.3.1 extensions.
 
 The compiled, stripped release artifact is checked in at
 `crates/fnv-codemod/assets/luau_host.wasm` so regular NVForever builds and tests
@@ -33,9 +33,13 @@ $env:CXXSTDLIB_wasm32_wasip2 = "c++"
 $env:CXXSTDLIB = "c++"
 $env:LUAU_CXXFLAGS = "-fno-strict-float-cast-overflow -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefixMap"
 $env:CFLAGS_wasm32_wasip2 = "-fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefixMap"
-$env:CXXFLAGS_wasm32_wasip2 = "-fno-strict-float-cast-overflow -fexceptions -fwasm-exceptions -mllvm -wasm-use-legacy-eh=false $prefixMap"
+$env:CXXFLAGS_wasm32_wasip2 = $env:LUAU_CXXFLAGS
 $env:RUSTFLAGS = "--remap-path-prefix=$cargoSrc=/cargo-registry --remap-path-prefix=$repo=/nvf-src -L native=$wasi\share\wasi-sysroot\lib\wasm32-wasip2\eh -L native=$wasi\share\wasi-sysroot\lib\wasm32-wasip2 -l static=c++abi -l static=unwind"
 
 cargo build --manifest-path crates/fnv-codemod/luau-host/Cargo.toml --target wasm32-wasip2 --release --locked
 Copy-Item crates/fnv-codemod/luau-host/target/wasm32-wasip2/release/nvforever_luau_host.wasm crates/fnv-codemod/assets/luau_host.wasm -Force
 ```
+
+Keep `-fno-strict-float-cast-overflow` in both C++ flag sets. Luau uses a cast and
+comparison to recognize integer table keys. Assuming the cast always fits can
+make lookups miss keys such as `0xFF000000`.
