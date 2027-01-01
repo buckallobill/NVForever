@@ -762,6 +762,51 @@ fn a_guest_that_loads_inside_the_add_on_has_its_gear_once() {
     }
 }
 
+/// The way out's stage is done some way before the trigger that gives the player's things back.
+/// A leave or a solo load in between ends the hold as that trigger does: the collar and any
+/// loan go, and the gear the guest earned stays.
+#[test]
+fn a_hold_ended_after_the_finale_keeps_the_gear_the_guest_earned() {
+    let mut f = add_on();
+    f.data.edids.insert("nvdlc01explosivecollar".into(), LENT_COLLAR);
+    let claim = |g: &mut Game, quest, stage| g.player.claims.stages.entry(quest).or_default().push(ClaimedStage { stage, line: None });
+    for (earned, solo, claimed) in [(true, false, true), (true, true, true), (true, true, false), (false, false, true), (false, true, true)] {
+        let mut g = stripped_unsynced(&f);
+        if earned {
+            g.player.quest_sync.on = Some(true);
+            claim(&mut g, ADD_ON_QUEST, STAGE);
+            let (gifts, gear) = add_on_stage(&f);
+            assert_eq!(take(&mut g, &gifts), [1, 1, TEST_STACK]);
+            g.coop_wear_hand_outs(&gear);
+        } else {
+            lend(&mut g, &f);
+        }
+        g.world.remove_item(ME, LENT_CELLS, 5).unwrap();
+        if claimed {
+            claim(&mut g, WAY_OUT_QUEST, 100);
+        }
+        if solo {
+            g = reloaded(&f, &g);
+            g.coop_guest = false;
+            if !claimed {
+                // Its own game played the finale, with the strip kept until then.
+                g.quest(WAY_OUT_QUEST).stages_done.insert(100);
+            }
+            assert!(!g.coop_strip_kept_on_solo_load());
+            assert_eq!(g.coop_check_out_on_solo_load(false), 1);
+        } else {
+            assert_eq!(g.coop_check_out_on_leave(), (1, false));
+        }
+        let left = if earned { (2, 0, TEST_STACK - 5) } else { (1, 0, 0) };
+        assert_eq!(gear_counts(&mut g), left, "earned: {earned}, solo: {solo}, claimed: {claimed}");
+        assert_eq!(g.world.equip_lock(ME, LENT_COLLAR), None);
+        assert!(g.coop_checked.is_empty() && g.coop_checkpoint_gear.is_empty());
+        let s = saved(&g);
+        let kept = s.sim.refs[&ME].inventory.as_ref().map_or((0, 0, 0), |i| (i.count(LENT_SUIT), i.count(LENT_COLLAR), i.count(LENT_CELLS)));
+        assert_eq!(kept, left);
+    }
+}
+
 /// Leave after sharing the bunker, then join with the strip still in the guest's save.
 fn join_with_own_strip(f: &Fixture) -> Game<'_> {
     let mut g = stripped_unsynced(f);
