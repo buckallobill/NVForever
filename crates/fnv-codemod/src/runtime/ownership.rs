@@ -1959,15 +1959,25 @@ impl ScopeState {
         owner: &OwnerScope,
         command: Phase2dCommand,
     ) {
+        let _ = self.try_record_phase2d_command(owner, command);
+    }
+
+    pub(super) fn try_record_phase2d_command(
+        &mut self,
+        owner: &OwnerScope,
+        command: Phase2dCommand,
+    ) -> Result<(), &'static str> {
         match self.open.get_mut(owner) {
-            Some(transaction) => Self::push_bounded_action(
+            Some(transaction) => Self::try_push_bounded_action(
                 owner,
                 transaction,
                 ScopeAction::Phase2d {
                     owner: owner.clone(),
                     command,
                 },
-            ),
+            )
+            .then_some(())
+            .ok_or("per-call command queue is full"),
             None => {
                 if let Some(phase2d) = &self.phase2d {
                     phase2d.apply_actions(&[Phase2dAction::Command {
@@ -1975,6 +1985,7 @@ impl ScopeState {
                         command,
                     }]);
                 }
+                Ok(())
             }
         }
     }

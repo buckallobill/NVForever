@@ -1198,6 +1198,26 @@ interface vehicles {
     }
 
     define-vehicle: func(spec: vehicle-spec) -> result<_, error>;
+    enum model-forward { pos-x, neg-x, pos-z, neg-z }
+    /// Set before spawning. Without a call, placement stays unchanged. For
+    /// omitted fields, measure from `wheel_rl` to `wheel_fl` in model space.
+    /// Use pos-x if the X displacement exceeds the absolute Z displacement,
+    /// otherwise neg-z. Use scale 70 if the larger absolute X or Z displacement
+    /// is strictly between 0.2 and 15, otherwise 1. If either node is missing,
+    /// the defaults are neg-z and 1. `model-scale` is game units per model unit
+    /// (70 for metres), 0.001..=1000.
+    record model-transform {
+        model-scale: option<f32>,
+        model-forward: option<model-forward>,
+    }
+    set-model-transform: func(vehicle-key: string, transform: model-transform) -> result<_, error>;
+    variant use-prompt { default, none, label(string) }
+    set-use-prompt: func(handle: owned-handle, prompt: use-prompt) -> result<_, error>;
+    set-pass-through: func(handle: owned-handle, refs: list<ref-id>) -> result<_, error>;
+    set-power-limit: func(handle: owned-handle, limit: f32) -> result<_, error>;
+    get-power-limit: func(handle: owned-handle) -> result<f32, error>;
+    /// Dominant ground and each wheel's ground in vehicle-state order.
+    get-vehicle-surfaces: func(handle: owned-handle) -> result<tuple<string, list<string>>, error>;
     spawn-vehicle: func(vehicle-key: string, pos: vec3, rot: quat) -> result<owned-handle, error>;
     set-controls: func(handle: owned-handle, controls: vehicle-controls) -> result<_, error>;
     apply-force: func(handle: owned-handle, force: vec3, local-point: vec3) -> result<_, error>;

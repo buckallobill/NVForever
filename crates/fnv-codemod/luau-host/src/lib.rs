@@ -108,6 +108,7 @@ mod bindings {
             "nvforever:api/physical-rig@0.4.0": nvforever_codemod::v04::physical_rig,
             "nvforever:api/motion-debug@0.4.0": nvforever_codemod::v04::motion_debug,
             "nvforever:api/radio-audio@0.4.0": nvforever_codemod::v04::radio_audio,
+            "nvforever:api/vehicle-motion@0.4.0": nvforever_codemod::v04::vehicle_motion,
             "nvforever:api/combat-vats@0.4.0": nvforever_codemod::v04::combat_vats,
             "nvforever:api/camera-cinematic@0.4.0": nvforever_codemod::v04::camera_cinematic,
             "nvforever:api/world-destruct@0.4.0": nvforever_codemod::v04::world_destruct,

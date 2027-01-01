@@ -507,7 +507,7 @@ impl Data {
         ))
     }
 
-    fn check_handle(
+    pub(super) fn check_handle(
         &self,
         handle: modifier_types::OwnedHandle,
         expected: owned_handles::HandleKind,
@@ -4463,6 +4463,141 @@ impl vehicles::Host for Data {
             crate::phase2d::Phase2dCommand::OpenVehicleTrunk { token },
         );
         Ok(())
+    }
+
+    fn set_model_transform(
+        &mut self,
+        vehicle_key: String,
+        transform: vehicles::ModelTransform,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        crate::phase2d::validate_key(&vehicle_key, "vehicle-key").map_err(invalid_arg)?;
+        let transform = crate::phase2d::ModelTransform {
+            scale: transform.model_scale,
+            forward: transform.model_forward.map(|f| match f {
+                vehicles::ModelForward::PosX => crate::phase2d::ModelForward::PosX,
+                vehicles::ModelForward::NegX => crate::phase2d::ModelForward::NegX,
+                vehicles::ModelForward::PosZ => crate::phase2d::ModelForward::PosZ,
+                vehicles::ModelForward::NegZ => crate::phase2d::ModelForward::NegZ,
+            }),
+        };
+        crate::phase2d::validate_model_transform(&transform).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetModelTransform {
+                    vehicle_key,
+                    transform,
+                },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_use_prompt(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        prompt: vehicles::UsePrompt,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", true)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let prompt = match prompt {
+            vehicles::UsePrompt::Default => crate::phase2d::VehicleUsePrompt::Default,
+            vehicles::UsePrompt::None => crate::phase2d::VehicleUsePrompt::None,
+            vehicles::UsePrompt::Label(text) => crate::phase2d::VehicleUsePrompt::Label(text),
+        };
+        crate::phase2d::validate_use_prompt(&prompt).map_err(invalid_arg)?;
+        let owner = self.scope.owner.clone();
+        self.scope
+            .state()
+            .try_record_phase2d_command(
+                &owner,
+                crate::phase2d::Phase2dCommand::SetUsePrompt { token, prompt },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_pass_through(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        refs: Vec<u32>,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if refs.len() > 64 {
+            return Err(invalid_arg(
+                "a vehicle drives through at most 64 references".into(),
+            ));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "only the host says what a vehicle drives through",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPassThrough { token, refs },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn set_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+        limit: f32,
+    ) -> Result<(), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        if !(0.0..=1.0).contains(&limit) {
+            return Err(invalid_arg("power limit must be in 0..1".into()));
+        }
+        let mut state = self.scope.state();
+        if state.phase3a().is_some_and(|h| !h.is_authoritative_host()) {
+            return Err(gameplay::error(
+                ErrorCode::Denied,
+                "send a power request to the host",
+            ));
+        }
+        state
+            .try_record_phase2d_command(
+                &self.scope.owner,
+                crate::phase2d::Phase2dCommand::SetPowerLimit { token, limit },
+            )
+            .map_err(|msg| gameplay::error(ErrorCode::Failed, msg))
+    }
+
+    fn get_power_limit(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<f32, types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        self.scope
+            .state()
+            .phase2d()
+            .ok_or_else(|| invalid_arg("vehicles unavailable".into()))?
+            .power_limit(&self.scope.owner, token)
+            .map_err(p2b_host_err)
+    }
+
+    fn get_vehicle_surfaces(
+        &mut self,
+        handle: modifier_types::OwnedHandle,
+    ) -> Result<(String, Vec<String>), types::Error> {
+        self.v02_stage("vehicles", "vehicles.control", false)?;
+        let token = self.check_handle(handle, owned_handles::HandleKind::Vehicle)?;
+        let owner = self.scope.owner.clone();
+        let state = match self.scope.state().phase2d() {
+            Some(host) => host
+                .get_vehicle_state(&owner, token)
+                .map_err(p2b_host_err)?,
+            None => crate::phase2d::VehicleState::default(),
+        };
+        Ok(state.surfaces())
     }
 
     fn get_vehicle_state(
