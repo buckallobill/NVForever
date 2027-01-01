@@ -141,6 +141,29 @@ pub(crate) fn add_owed_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, 
     story_items(g, ctx, |g| add_item_now(g, ctx, a, true))
 }
 
+// Only the host pays direct stage caps. For ordinary grants either game
+// can be first. Match units already received, once per occurrence,
+// even if the player has since spent them or the script gives more later.
+fn stage_grant(g: &mut Game, ctx: &Ctx, to: FormId, item: FormId, count: i32) -> (i32, Option<crate::coop_story::HandOut>) {
+    use crate::coop_story::{HandOut, HandOutKind};
+    let Some((q, stage)) = g.coop_rewards.stage else { return (count, None) };
+    if to != FormId::PLAYER_REF || count <= 0 || g.coop_rewards.choice.unit.is_none() {
+        return (count, None);
+    }
+    if item == crate::coop_rewards::CAPS {
+        return (0, None);
+    }
+    if ctx.quest != Some(q) || g.coop_rewards.choice.transferring || !g.story_counts(ctx)
+        || g.world.forms.leveled(item).is_some()
+        || g.world.forms.item(item).is_some_and(|f| matches!(f.kind, ItemKind::Note | ItemKind::CaravanCard))
+        || g.data.caravan_cards.contains_key(&item)
+    {
+        return (count, None);
+    }
+    let count = g.coop_rewards.choice.local_count((q, stage), item, count);
+    (count, Some(HandOut { item, count, kind: HandOutKind::Item, quest: Some(q), stage: Some(stage) }))
+}
+
 fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args, owed: bool) -> Result<Value, String> {
     let to = ctx.subject()?;
     let count = a.int(1)?;
@@ -152,13 +175,26 @@ fn add_item_now(g: &mut Game, ctx: &Ctx, a: &Args, owed: bool) -> Result<Value, 
         if owed && item == crate::coop_rewards::CAPS {
             continue;
         }
+        let (count, grant) = stage_grant(g, ctx, to, item, count);
+        if count == 0 {
+            // A received gift emitted the inventory change but never ran OnAdd.
+            if grant.is_some() {
+                g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+            }
+            continue;
+        }
         // A weapon or armour given by AddItem comes at 99.9% of its health [observed: the
         // peer's jip-fifth rows, a 10mm pistol 79.92 of 80, leather armour 149.85 of 150].
-        let added = match g.data.sig(item) {
-            Some(s) if &s == b"WEAP" || &s == b"ARMO" => g.world.add_item_at_condition(to, item, count, Some(ADDED_CONDITION)),
-            _ => g.world.add_item(to, item, count),
+        let condition = g.data.sig(item).filter(|s| s == b"WEAP" || s == b"ARMO").map(|_| ADDED_CONDITION);
+        let added = match condition {
+            Some(c) => g.world.add_item_at_condition(to, item, count, Some(c)),
+            None => g.world.add_item(to, item, count),
         }
         .map_err(|e| e.to_string())?;
+        if let Some(h) = grant {
+            g.coop_rewards.choice.granted(&h);
+            g.coop_story.terminal_grants.push((h, Extra { condition, ..Extra::default() }));
+        }
         for (i, n) in added {
             g.emit(EventKind::ItemAdded { to, item: i, count: n, silent });
             g.item_event(to, i, event::ON_ADD, Some(Value::Ref(to.0)));
@@ -232,10 +268,19 @@ fn remove_item_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
         return none();
     }
     let silent = hide_flag(a, 2);
+    let player = from == FormId::PLAYER_REF;
     for item in items(g, a.form(0)?) {
+        // Given back already as a co-op guest, when a claimed stage replays (`crate::coop_loans`).
+        let count = if player && g.coop_replaying && count > 0 { count - g.coop_given_back_live(item, count, ctx.quest) } else { count };
+        if count == 0 {
+            continue;
+        }
         let n = g.world.remove_item(from, item, count).map_err(|e| e.to_string())?;
         if n > 0 {
             g.emit(EventKind::ItemRemoved { from, item, count: n, silent });
+        }
+        if player {
+            g.coop_item_taken(item, count, n);
         }
     }
     mark_item_menu_refresh(g);
@@ -312,11 +357,14 @@ fn guest_story_strip(g: &mut Game, ctx: &Ctx, a: &Args) -> bool {
 /// [design].
 fn no_hand_out(g: &mut Game, to_player: bool, f: impl FnOnce(&mut Game) -> Result<Value, String>) -> Result<Value, String> {
     let on = g.coop_rewards.on;
+    let transferring = g.coop_rewards.choice.transferring;
     if to_player {
         g.coop_rewards.on = false;
+        g.coop_rewards.choice.transferring = true;
     }
     let r = f(g);
     g.coop_rewards.on = on;
+    g.coop_rewards.choice.transferring = transferring;
     r
 }
 
@@ -331,7 +379,7 @@ fn guest_checkpoint_return(g: &mut Game, ctx: &Ctx, from: FormId) -> bool {
     if g.coop_checked.contains_key(&from) {
         let n = g.coop_check_out_at_way_out(from);
         if n > 0 {
-            tracing::info!("co-op: the door script out gives this player's own back from the checkpoint {from}: {n} item(s)");
+            tracing::info!("co-op: the checkpoint {from} gives this player's own back by its own script: {n} item(s)");
         }
         return true;
     }
@@ -482,6 +530,17 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     {
         return none();
     }
+    take_off(g, actor, item)?;
+    if hide_flag(a, 1) {
+        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
+    }
+    g.sync_actor_effects(actor);
+    none()
+}
+
+/// `actor` takes `item` off, locked on or not, with its events (UnequipItem; a co-op loan
+/// taken back, `crate::coop_loans`). The caller syncs the actor's effects.
+pub(crate) fn take_off(g: &mut Game, actor: FormId, item: FormId) -> Result<(), String> {
     if g.world.equip_lock(actor, item) == Some(EquipLock::NoUnequip) {
         g.world.lock_equip(actor, item, None).map_err(|e| e.to_string())?;
     }
@@ -499,11 +558,7 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
     if actor == FormId::PLAYER_REF {
         g.script_worn.remove(&item);
     }
-    if hide_flag(a, 1) {
-        g.world.lock_equip(actor, item, Some(EquipLock::NoEquip)).map_err(|e| e.to_string())?;
-    }
-    g.sync_actor_effects(actor);
-    none()
+    Ok(())
 }
 
 /// `actor.GetEquipped item`: 1 when the actor has the item equipped; for a form list,
@@ -511,7 +566,17 @@ pub fn unequip_item(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> 
 /// and weapon equipped once it has been loaded (`fnv_sim::World::outfit`).
 pub fn get_equipped(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let actor = ctx.subject()?;
-    let wanted = items(g, a.form(0)?);
+    let mut wanted = items(g, a.form(0)?);
+    if let Some(hit) = g.coop_perk_hit.filter(|h| ctx.in_condition && h.actor == actor) {
+        if wanted.contains(&hit.weapon) {
+            return yes(true);
+        }
+        // A mixed list can still match armour, but never a different stand-in weapon.
+        wanted.retain(|&i| g.world.resolve_item(i).is_none_or(|f| f.kind != ItemKind::Weapon));
+        if wanted.is_empty() {
+            return yes(false);
+        }
+    }
     // A co-op guest's shot, run as the player's: the weapon it was fired with
     // is what the player has equipped as far as weapons go.
     if let Some(w) = g.shot_for_player.filter(|_| actor == FormId::PLAYER_REF) {
@@ -581,6 +646,9 @@ impl Game<'_> {
 
 /// The weapon an actor has equipped, if any (including `TempCloneForm` weapons).
 pub fn equipped_weapon(g: &mut Game, actor: FormId) -> Option<FormId> {
+    if let Some(hit) = g.coop_perk_hit.filter(|h| h.actor == actor) {
+        return Some(hit.weapon);
+    }
     let forms = g.world.forms;
     let clones = &g.clones;
     let s = g.world.get(actor).ok()?;
@@ -804,8 +872,11 @@ pub fn add_item_health_percent(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
 fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Value, String> {
     let to = ctx.subject()?;
     let item = a.form(0)?;
-    let count = a.int(1)?;
+    let (count, grant) = stage_grant(g, ctx, to, item, a.int(1)?);
     if count == 0 {
+        if grant.is_some() {
+            g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
+        }
         return none();
     }
     let health = a.num(2)?.clamp(0.0, 1.0) as f32;
@@ -822,6 +893,10 @@ fn add_item_health_percent_now(g: &mut Game, ctx: &Ctx, a: &Args) -> Result<Valu
     }
     let extra = Extra { condition: (health < 1.0).then_some(health), ..Extra::default() };
     g.world.add_item_extra(to, item, count, extra).map_err(|e| e.to_string())?;
+    if let Some(h) = grant {
+        g.coop_rewards.choice.granted(&h);
+        g.coop_story.terminal_grants.push((h, extra));
+    }
     g.emit(EventKind::ItemAdded { to, item, count, silent: hide_flag(a, 3) });
     g.item_event(to, item, event::ON_ADD, Some(Value::Ref(to.0)));
     review_equipment(g, to);

@@ -605,15 +605,18 @@ def ammo_dt(w, dt):
     return dt * value if op == "multiply" else max(dt - value, 0.0)
 
 
-def rule_damage(w, critical, dt, dr):
+def rule_damage(w, critical, dt, dr, dt_first=False):
     """What docs/spec-notes/damage-armour.md's rule makes of one hit before the body
-    part's multiplier; `dt` is after the ammunition's DT Mod, `dr` in percent."""
+    part's multiplier; `dt` is after the ammunition's DT Mod, `dr` in percent. DR comes off
+    before DT, as in the game without JIP LN's patches; `dt_first` is for rows recorded
+    with them (JIP LN's defaults) and for those of 2026-11-21."""
     f = w["figures"]
     before = f["damage"] + (f["crit"] if critical else 0.0)
-    return max((before * f.get("ammo_damage", 1.0) - dt) * (1.0 - dr / 100.0), 0.2 * before)
+    hit, share = before * f.get("ammo_damage", 1.0), 1.0 - dr / 100.0
+    return max((hit - dt) * share if dt_first else hit * share - dt, 0.2 * before)
 
 
-def rule_check(m, doc):
+def rule_check(m, doc, dt_first=False):
     """Every row of one side against the rule: whether its damage is the rule's figure for
     its own DT and DR times one of PART_MULTS, and which multiplier each body part showed.
     The original's rows carry the target's DT before the ammunition; NVForever's the hit's
@@ -629,11 +632,11 @@ def rule_check(m, doc):
             continue
         dt, dr = r.get("dt") or 0.0, r.get("dr") or 0.0
         if nvf:
-            low = rule_damage(w, r["critical"], dt + NVF_DT_ROUND, dr)
-            high = rule_damage(w, r["critical"], max(dt - NVF_DT_ROUND, 0.0), dr)
+            low = rule_damage(w, r["critical"], dt + NVF_DT_ROUND, dr, dt_first)
+            high = rule_damage(w, r["critical"], max(dt - NVF_DT_ROUND, 0.0), dr, dt_first)
             tol = NVF_DAMAGE_ROUND + RULE_TOL
         else:
-            low = high = rule_damage(w, r["critical"], ammo_dt(w, dt), dr)
+            low = high = rule_damage(w, r["critical"], ammo_dt(w, dt), dr, dt_first)
             tol = RULE_TOL
         found = next((k for k in PART_MULTS if low * k - tol - 0.0005 * high * k <= r["damage"] <= high * k + tol + 0.0005 * high * k), None)
         if found is None:
@@ -697,6 +700,8 @@ def main(argv=None):
     q.add_argument("-o", "--out")
     q.add_argument("--text", action="store_true")
     q.add_argument("--fail-on-misfit", action="store_true")
+    q.add_argument("--dt-first", action="store_true",
+                   help="DT off before DR: for rows recorded with JIP LN's default patches, and those of 2026-11-21")
     a = p.parse_args(argv)
     try:
         m = load_matrix(a.matrix)
@@ -713,7 +718,7 @@ def main(argv=None):
         elif a.cmd == "nvforever":
             write(nvforever_rows(m, a.folder), a.out)
         elif a.cmd == "rule":
-            doc = rule_check(m, read_json(a.rows))
+            doc = rule_check(m, read_json(a.rows), a.dt_first)
             if a.out:
                 write(doc, a.out)
             if a.text or not a.out:

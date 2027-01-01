@@ -253,7 +253,25 @@ for models placed in cells (§5: fires, steam, smoke). Code:
   length share a system and a material of their own (`AddonEmitter::puff`). Shots that raise
   dust on one spot faster than it settles lie deeper than that. Only impacts say how long
   they stay; muzzle flashes and explosions are blended as emitters that go on.
+  A model without an animation of its own (the Ripper's on flesh, 0.06 s) counts as well,
+  by the record's duration; until #10479 it was blended as an emitter that goes on.
+- **The splat of the blood impacts** (open; #10479). `mpsbloodsplat01.nif`, the blood of the
+  Ripper's impact, has three systems: `pBloodSpraySmall` (small drops), `pBloodMist` (the red
+  cloud) and `pBloodSplat01`, squares that grow to a radius of 22 in 0.17 s, blended ONE / ZERO
+  with an alpha test above 2 [observed: `fnvtool nif decode`]. Read literally the last is drawn
+  solid. Tried in NVForever, that gives flat, hard-edged shards as large as a head. The
+  original held against a person shows small round drops and the red cloud only, in 100
+  pictures at a tenth of the speed and in 60 from behind the player [observed: p164c]. So
+  something keeps the splat from being seen there, and what is not known. NVForever blends it
+  as an ordinary particle, which leaves it hardly visible.
 
+- **A held blade's effect** (#10479). The Ripper held against a person hits on every frame,
+  but its blood and dust come in short bursts: new drops about once a second, and the dust
+  darkens the sky by 20 % at most, 0.1 s after the first hit, and falls to nothing by 1.3 s
+  while the hits go on until 0.9 s; in a contact of 3.5 s the sky is clear of it from about
+  2.9 s [observed: p164c]. An effect left on for the whole contact does not fit: tried here,
+  its dust darkened the sky by up to 60 % and hid the blood. So a held blade shows its impact
+  once a blow, one a second, as before.
 - **An impact's duration does not decide how much dust it raises** [observed:
   p84a_sword_impact_dust_10052]. The sword's and the 10mm pistol's dirt impacts name one model,
   and the sword's lasts about a quarter as long. The pistol fired with either, three shots each
@@ -724,6 +742,14 @@ so with more barrel fires loaded than that (38 in `OVNorthSewers01`) the ones bu
 were any ten. Now the emitters nearest the camera are served first [hypothesis: which
 emitters the game serves when there are more is not known; nearest-first keeps the fires
 in view burning]. The particles of the system stay shared (its vertex count).
+
+- The systems of a master are drawn in the place their emitters stand in now. A seamless
+  door swaps the two places' roots, and the shared system stayed with the one it was made
+  in, on layers the place entered does not draw: Coyote Mine's fire pits, entered from a
+  Mojave with the same fire loaded, sounded and lit the room with no flame (player report
+  #10966; ours, not the original's). Now a system moves to the root it is next served in,
+  without the particles of the place left (`particles::Live::follow`); the particles of an
+  effect shader that plays on through the door do the same [design].
 
 ### 7.3 Spherical colliders (14 references; built)
 

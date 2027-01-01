@@ -147,14 +147,14 @@ Engine: `alpha_mode` `nif_spawn.rs:400-412`, `adds_whole` :418, `blend_cut` :450
 | 4845 | SRC_ALPHA / INV, test | 727 / 27,148 | creosotebushsm (2,892) | Mask if threshold ≥ 64 else Blend (+`blend_cut`) | [hypothesis, nif.md §6] |
 | 4609 | ONE / ONE, test | 3 / 3 | archivesdisplaycases (1) | Add; test ignored | partly (test dropped) |
 | 4621 | SRC_ALPHA / ONE, test | 129 / 816 | fxlightdustparticleswide02 (161) | Add; test ignored | partly: texels under the threshold still add [hypothesis: small visible effect] |
-| 4641 | ONE / ZERO, blend, test | 7 / 0 (impact effects) | impactballisticblood01 | threshold ≥ 64 → Mask; else **Blend** | wrong below 64: ONE/ZERO is opaque replace, should be Mask/Opaque |
+| 4641 | ONE / ZERO, blend, test | 7 / 0 (impact effects) | impactballisticblood01 | threshold ≥ 64 → Mask; else **Blend** | open below 64: by the file ONE/ZERO replaces what is behind, but drawn so its sprites are large flat shards, not seen in the original for the Ripper on a person [observed: p164c]; the others are not checked; particles.md §2 "The splat of the blood impacts" |
 | 4129 | ONE / ZERO, blend | 2 / 0 | testmultiboundno (test file) | Blend | wrong (should be opaque); test file only |
 | 4131 | ZERO / ZERO | 1 / 0 | dlc05spacewindowcover01 | Multiply | wrong (draws nothing/black); DLC05 only |
 | 4133 | SRC_COLOR / ZERO | 1 / 0 | dlc05spacedomecore01 | Blend | wrong (src²); DLC05 only |
 | 4173 | SRC_ALPHA / SRC_COLOR | 1 / 0 | dlc05mzdoorsmfieldeffect01 | Blend | wrong (rare factor pair) |
 | 4323 | ZERO / INV_SRC_ALPHA | 2 / 0 | dlcanchgaussscope01 (HUD scope) | Multiply (by colour) | wrong: should darken by alpha (dst × (1−a)) |
 
-Fix location for the wrong rows: `alpha_mode` in `nif_spawn.rs` (or a custom blend state in `nif_material.rs` specialize). Only 4641 (impact blood) can show in base-game play.
+Fix location for the wrong rows: `alpha_mode` in `nif_spawn.rs` (or a custom blend state in `nif_material.rs` specialize). Only 4641 (impact blood) can show in base-game play; drawing it as Mask alone was tried and taken back (#10748).
 
 
 ## 3. Animation and controllers (placed models, effects, actors, player)
@@ -517,7 +517,7 @@ that is a [hypothesis] and wants a game frame or capture before the engine chang
 | 16 | Gas-trap phantoms (layer 24) kept as volumes, then the trap's ignition (spec first) | 2 files / 124 refs | H |
 | 17 | `BSOrderedNode`: children drawn in stored order | 78 files / 182 refs (klaxon 174) | S |
 | 18 | TBC quaternion keys as a spline, not slerp | 137 files / 83 refs (vault doors 24, bighorner clips) | K |
-| 19 | Alpha 4621 / 4609 keep their test; 4641 (ONE/ZERO + test) cuts instead of blending; the DLC05 factor pairs | 132 files / 819 refs (dust motes 161); impact blood | M |
+| 19 | Alpha 4621 / 4609 keep their test; 4641 (ONE/ZERO + test) is an open question, cutting was tried and taken back (particles.md §2 "The splat of the blood impacts"); the DLC05 factor pairs | 132 files / 819 refs (dust motes 161); impact blood | M |
 | 20 | `no_fade` (shader flags 2 bit 3): never faded by distance (check first) | 72 files / 2,231 refs (decals) | S |
 | 21 | Spawn on collide: drips burst on the floor (planar collider + spawn modifier) | 9 files / 24 refs (sewage and blood drips) | P |
 | 22 | Specular colour: NiMaterialProperty `specular_color` and NiMaterialColorController target 2 tracks | 15 files / 472 refs (pinto, prickly pear); 18 `.kf` | M |

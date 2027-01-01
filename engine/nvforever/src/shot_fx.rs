@@ -326,9 +326,16 @@ fn local(a: &Affine3A) -> Transform {
     Transform::from_matrix(Mat4::from(*a))
 }
 
+/// The emitter of add-on node `index`: a puff's when the model says how many seconds it
+/// stays (`lasts`: an impact), so its squares are blended as deep as so short a puff lies
+/// (particles.md §2 "A puff's depth"), else one that goes on.
+fn addon_emitter(index: i32, lasts: Option<f32>) -> crate::particles::AddonEmitter {
+    lasts.map_or_else(|| crate::particles::AddonEmitter::new(index), |s| crate::particles::AddonEmitter::puff(index, s))
+}
+
 /// Spawn `pm` under `parent` at `place` as its node tree, so that its billboards can
 /// turn; returns the entity above it.
-pub(crate) fn spawn_model(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform) -> Entity {
+pub(crate) fn spawn_model(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform, lasts: Option<f32>) -> Entity {
     let holder = commands.spawn((place, Visibility::Inherited, ChildOf(parent))).id();
     let nodes: Vec<Entity> = pm
         .nodes
@@ -340,7 +347,7 @@ pub(crate) fn spawn_model(commands: &mut Commands, parent: Entity, pm: &Prepared
                 e.insert(Billboard { mode, bind: t.rotation });
             }
             if let Some(index) = n.addon {
-                e.insert(crate::particles::AddonEmitter::new(index));
+                e.insert(addon_emitter(index, lasts));
             }
             e.id()
         })
@@ -389,7 +396,7 @@ fn first_person_model(pm: &PreparedModel, materials: &mut Assets<NifMaterial>) -
 #[allow(clippy::too_many_arguments)]
 fn spawn_effect(commands: &mut Commands, fx: &mut ShotFx, parent: Entity, pm: &PreparedModel, place: Transform, source: &str, beam: bool, lasts: Option<f32>) -> (Entity, f32) {
     let Some((rig, clip)) = pm.rig.as_ref().and_then(|r| Some((r, r.effect.as_ref()?))) else {
-        return (spawn_model(commands, parent, pm, place), 0.0);
+        return (spawn_model(commands, parent, pm, place, lasts), 0.0);
     };
     let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, lasts);
     if beam {
@@ -427,7 +434,7 @@ fn spawn_rig(commands: &mut Commands, parent: Entity, pm: &PreparedModel, rig: &
         // Its billboards come with the rig (`Rig::spawn_playing`).
         let Some(&e) = n.name.as_ref().and_then(|k| by_name.get(k)) else { continue };
         if let Some(index) = n.addon {
-            commands.entity(e).insert(lasts.map_or_else(|| crate::particles::AddonEmitter::new(index), |s| crate::particles::AddonEmitter::puff(index, s)));
+            commands.entity(e).insert(addon_emitter(index, lasts));
         }
     }
     (holder, root, drawn)
@@ -440,7 +447,7 @@ fn spawn_rig(commands: &mut Commands, parent: Entity, pm: &PreparedModel, rig: &
 /// no rig, or its clip drives its own alpha).
 pub(crate) fn spawn_attached(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform, source: &str) -> (Entity, Option<Entity>) {
     let Some((rig, clip)) = pm.rig.as_ref().and_then(|r| Some((r, r.effect.as_ref()?))) else {
-        return (spawn_model(commands, parent, pm, place), None);
+        return (spawn_model(commands, parent, pm, place, None), None);
     };
     let (holder, root, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, None);
     if clip.materials.iter().any(|t| t.target == MaterialTarget::Alpha) {
@@ -459,7 +466,7 @@ pub(crate) fn spawn_attached(commands: &mut Commands, parent: Entity, pm: &Prepa
 /// ([`spawn_model`]). Returns the entity above it and the entities that carry meshes.
 pub(crate) fn spawn_playing_itself(commands: &mut Commands, parent: Entity, pm: &PreparedModel, place: Transform, source: &str) -> (Entity, Vec<Entity>) {
     let Some((rig, clip)) = pm.rig.as_ref().and_then(|r| Some((r, r.idle.as_ref()?))) else {
-        let holder = spawn_model(commands, parent, pm, place);
+        let holder = spawn_model(commands, parent, pm, place, None);
         return (holder, Vec::new());
     };
     let (holder, _, drawn) = spawn_rig(commands, parent, pm, rig, clip, place, source, None);
@@ -682,7 +689,7 @@ fn spawn_still(commands: &mut Commands, parent: Entity, pm: &Arc<PreparedModel>,
     let pm = without_addons(pm);
     match pm.rig.as_ref().and_then(|r| Some((r, r.effect.as_ref()?))) {
         Some((rig, clip)) => spawn_rig(commands, parent, &pm, rig, clip, place, source, None).0,
-        None => spawn_model(commands, parent, &pm, place),
+        None => spawn_model(commands, parent, &pm, place, None),
     }
 }
 
@@ -969,7 +976,7 @@ fn casings(
         };
         // It tumbles about an axis across its flight [design].
         let spin = velocity.cross(Vec3::Z).normalize_or(Vec3::X) * 12.0;
-        let holder = spawn_model(&mut commands, world_root, &pm, Transform::from_translation(point));
+        let holder = spawn_model(&mut commands, world_root, &pm, Transform::from_translation(point), None);
         let sound = sfx.forms.sounds.iter().find(|(_, s)| s.edid.as_deref() == Some(casing_sound(model))).map(|(&id, _)| id);
         commands.entity(holder).insert(Casing { velocity, spin, left: c.life.max(0.5), resting: false, sound, knocks: 0 });
         fx.casings += 1;

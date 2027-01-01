@@ -184,6 +184,42 @@ jobs:
             ':(exclude)crates/nvf-launcher/skins/riveted/text_box_frame.webp' \
             ':(exclude)crates/nvf-launcher/skins/riveted/top_bar.webp' \
             ':(exclude)crates/nvf-launcher/skins/riveted/warning_plate.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/bottom_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/card_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/content_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/heading_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_benchmark.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_benchmark_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_code_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_code_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_coop.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_coop_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_game.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_game_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_github.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_home.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_home_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_introduction.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_introduction_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_mods.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_mods_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_settings.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_settings_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/icon_website.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/main_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/message_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/page_button.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/page_button_open.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/page_scene.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/page_scene_light.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/section_ornament.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/selected_marker.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/side_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/text_box_frame.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/top_bar.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/top_bar_readout.webp' \
+            ':(exclude)crates/nvf-launcher/skins/roman/warning_plate.webp' \
             ':(exclude)docs/images/launcher-heading-font-home.png' \
             ':(exclude)docs/images/launcher-heading-font-editor.png' \
             ':(exclude)engine/vendor/*')

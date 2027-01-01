@@ -48,6 +48,17 @@ impl Game<'_> {
         out
     }
 
+    /// `text` as the screen shows it: [`Game::expand_codes`]'s codes, then the key codes
+    /// (`&sUActnVats;`) by the keys bound now, where the engine gave its words
+    /// (`ScriptInput::key_words`).
+    pub fn expand_shown_codes(&self, text: &str) -> String {
+        let text = self.expand_codes(text);
+        match &self.input.key_words {
+            Some(words) if text.contains('&') => words.expand(&text),
+            _ => text,
+        }
+    }
+
     fn code_text(&self, name: &str) -> Option<String> {
         let p = FormId::PLAYER_REF;
         let female = self.actor_female(p);

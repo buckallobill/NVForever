@@ -25,8 +25,8 @@
 //! - **Keys** [design]: Up/Down (W/S) select in a list, the arrows choose CND, RAD, EFF
 //!   (S is the Stimpak's key there, E the Doctor's Bag's; 1-6 choose the head, torso,
 //!   left arm, right arm, left leg or right leg for the Stimpak, the same key again the
-//!   whole body; X cycles through the limbs and body; the pointer on a limb's bar
-//!   chooses it while there; with a controller X goes into the limbs instead, where the left
+//!   whole body; the pointer on a limb's bar
+//!   chooses it while there; with a controller, and only then (#11160), X goes into the limbs, where the left
 //!   stick moves from part to part and B goes back to the body, [`StatsView::limb_mode`],
 //!   #10068), Page Up/Down
 //!   scroll the description, the wheel
@@ -108,8 +108,8 @@ fn on_controller() -> bool {
 }
 
 /// The limb hint's words: "Limbs" and in the mode "Body" on a controller [observed: #10068, the
-/// reporter's video of the original], a load order's own `sSwitchLimbs` before the first; with the
-/// keyboard, which cycles, that setting or NVForever's label.
+/// reporter's video of the original], a load order's own `sSwitchLimbs` before the first. The
+/// keyboard's hint is not shown (#11160); a menu file that shows it has that setting or our label.
 pub(crate) fn limb_word(switch_limbs: &str, mode: bool, controller: bool) -> String {
     if mode {
         return tr("Body").to_string();
@@ -286,9 +286,9 @@ pub struct StatsView {
     /// The pointer when the page was drawn: a row under a pointer that has not moved
     /// since does not take the selection.
     drawn_at: Option<Vec2>,
-    /// X changed `limb` since the last draw; the next draw turns it into `keep_limb`.
+    /// A key changed `limb` under the pointer since the last draw; the next draw turns it into `keep_limb`.
     cycled: bool,
-    /// [design] This draw followed X changing `limb`: a limb's bar drawn under the
+    /// [design] This draw followed a key changing `limb`: a limb's bar drawn under the
     /// unmoved pointer does not take the choice back (#1898). Other draws leave limb
     /// bars hovered under an unmoved pointer, as before.
     keep_limb: bool,
@@ -418,28 +418,15 @@ impl StatsView {
         self.status = self.status.min(self.status_pages - 1);
     }
 
-    /// [design] Body, then the six limbs in model order, then body again.
-    pub fn cycle_limb(&mut self) {
-        self.limb = match self.aimed() {
-            None => Some(0),
-            Some(i) if i + 1 < model::LIMB_NAMES.len() => Some(i + 1),
-            _ => None,
-        };
-        self.hover = None;
-        self.cycled = true;
-    }
-
     /// Whether the controller's limb mode is on (#10068).
     pub fn choosing_limb(&self) -> bool {
         self.limb_mode && self.status == 0
     }
 
     /// X: into the limb mode on a controller, from the head on if none is chosen [hypothesis:
-    /// where the original begins]; the keyboard goes on to the next limb.
+    /// where the original begins]. Nothing with the keyboard and mouse, as in the original (#11160).
     fn press_limbs(&mut self, controller: bool) {
-        if !controller {
-            self.cycle_limb();
-        } else if !self.choosing_limb() {
+        if controller && !self.choosing_limb() {
             self.limb = Some(self.aimed().unwrap_or(0));
             self.hover = None;
             self.limb_mode = true;
@@ -840,14 +827,16 @@ pub fn draw(
     screen: Option<Res<PipBoyScreen>>,
     prepared: Res<Prepared>,
     mut d: Drawing,
-    mut last: Local<Option<Snapshot>>,
+    mut last: Local<Option<(Snapshot, crate::pad::Labels)>>,
 ) {
     let Some(mut view) = view else { return };
     let Some((body, b)) = bodies.iter().find(|(_, b)| b.page == Page::Stats) else { return };
     let Some(snap) = prepared.snap.as_ref() else { return };
     let tab = b.tab;
     let new = added.get(body).is_ok();
-    if !new && !view.is_changed() && last.as_ref() == Some(snap) {
+    // The hints name the device's keys, and the limbs' is only a controller's.
+    let labels = crate::pad::labels();
+    if !new && !view.is_changed() && last.as_ref().is_some_and(|(s, l)| s == snap && *l == labels) {
         return;
     }
     let mut c = Ctx::new(&mut d.kit, d.data.as_deref(), &mut d.images, d.formats.as_deref(), &d.glyphs);
@@ -869,7 +858,7 @@ pub fn draw(
             t => listed(p, &mut c, v, snap, t),
         }
     });
-    *last = Some(snap.clone());
+    *last = Some((snap.clone(), labels));
 }
 
 /// A heading card's figures, as every view of the page writes them: current/maximum, "--"
@@ -992,7 +981,7 @@ fn on_over(over: On<PointerOver>, spots: Query<&Spot>, view: Option<ResMut<Stats
     let (Ok(&spot), Some(mut view)) = (spots.get(over.entity), view) else { return };
     let tab = pip.tab();
     // A row drawn under a pointer that has not moved keeps the selection; [design] so
-    // does the limb X just chose, against a limb's bar redrawn under it (`keep_limb`).
+    // does the limb a key just chose, against a limb's bar redrawn under it (`keep_limb`).
     let at = screen.as_ref().and_then(|s| s.pointer);
     let kept = match spot {
         Spot::Row(_) => true,
@@ -1067,8 +1056,12 @@ fn box_text_top(c: &Ctx, top: f32, h: f32) -> f32 {
     top + (h - c.line_height(2)) / 2.0 + BOX_TEXT_DROP
 }
 
-fn status_hints(status: usize) -> &'static [(usize, usize)] {
+/// The page's hints and their slots. Without a controller the limbs' slot stays empty and the
+/// Doctor's Bag keeps its place [observed: the original's CND with the keyboard and mouse,
+/// `tools/capture/menu_words`, 2026-12-31].
+fn status_hints(status: usize, controller: bool) -> &'static [(usize, usize)] {
     match status {
+        0 if !controller => &[(0, 0), (1, 2)],
         0 => &[(0, 0), (SWITCH_LIMBS, 1), (1, 2)],
         1 => &[(2, 0), (3, 1)],
         _ => &[],
@@ -1094,7 +1087,7 @@ fn status(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Snap
         spots.push((r, Spot::Sub(i)));
     }
     // Keep the existing slots: Stimpak, limb switch, Doctor's Bag; or RadAway, Rad-X.
-    for &(i, slot) in status_hints(v.status) {
+    for &(i, slot) in status_hints(v.status, on_controller()) {
         let limbs = i == SWITCH_LIMBS;
         let text = &if limbs { limb_word(&s.switch_limbs, choosing, on_controller()) } else { s.hints.texts[i].clone() };
         let size = text_box(c, text, HINT_HORBUF, HINT_VERBUF);
@@ -1184,7 +1177,7 @@ fn condition(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &StatsView, s: &Snaps
         spots.push((r, Spot::Limb(i)));
         if crippled(i) {
             // The bracket gives way to the word [documented: the text shows when the bar
-            // does not; hypothesis: the word, `sStatsCrippled` is not in the masters].
+            // does not; the word: observed, screen-strings-observed.md, `screens`].
             c.text(p, 2, built_in_label("sStatsCrippled"), b.x + text_x, b.y + if text_down { BAR_Y } else { 0.0 }, Align::Left, ink(i));
             continue;
         }
@@ -1286,8 +1279,8 @@ fn effects(p: &mut ChildSpawnerCommands, c: &mut Ctx, v: &mut StatsView, s: &Sna
     let first = v.top[0].min(s.effects.len());
     let th = c.line_height(2);
     if s.effects.is_empty() {
-        // [hypothesis: the words; `sStatsNoEffects` is not in the masters.]
-        c.text(p, 2, word("sStatsNoEffects", "No Effects"), STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
+        // [observed: screen-strings-observed.md, `screens2` noeff]
+        c.text(p, 2, built_in_label("sStatsNoEffects"), STATUS.min.x + STATUS.width() / 2.0, STATUS.min.y + (STATUS.height() - th) / 2.0, Align::Centre, c.bright());
         return;
     }
     // The list is as high as its lines [hypothesis: fitted to the owner's screenshot,

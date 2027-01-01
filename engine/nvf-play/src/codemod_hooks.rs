@@ -375,6 +375,11 @@ pub trait WorldHooks: Send + Sync {
     fn revive_item_claim(&self) -> Option<FormId>;
 
     // Phase 3B (portals & interior shells)
+    /// Other world hooks can be installed without a portal or interaction provider.
+    fn has_interaction_provider(&self) -> bool {
+        false
+    }
+
     fn find_targeted_portal(
         &self,
         cur_interior: Option<u32>,

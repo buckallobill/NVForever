@@ -33,7 +33,8 @@
 //!   stays in it until it chooses again [design, as a Dialogue package that has
 //!   talked]; a list package aimed at an object (a practice target), chosen again, then
 //!   begins afresh and fires another round ([`Game::use_weapon_fires_again`], #5449)
-//!   [hypothesis]. A package's use waits while the actor is in combat, as other package
+//!   [hypothesis], and one that is to kill an actor who still lives fires on without
+//!   beginning afresh ([`Game::use_weapon_kill_unfinished`], #10965). A package's use waits while the actor is in combat, as other package
 //!   doings do [design]; with the package flag Continue During Combat its other doings
 //!   go on in combat (`Game::continues_during_combat`), and so does its fire, at the
 //!   package's own target from its stand ("Actor will continue to fire and stand at the
@@ -350,6 +351,46 @@ impl Game<'_> {
         let Some(target) = self.package_weapon_use(actor, package).map(|w| w.target) else { return false };
         let actor_target = target == FormId::PLAYER_REF || crate::functions::base_of(self, target).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b));
         !actor_target && self.present(target)
+    }
+
+    /// Whether `package`, `actor`'s current Use Weapon package from its list, chosen again
+    /// once its volleys are spent, is a scripted kill that has not killed yet: Always Hit,
+    /// not Do No Damage, aimed at an actor other than the player who is there, alive and can
+    /// die: not essential, no ghost, no child and not invulnerable, whom it would be shooting
+    /// at without end. It is given its volleys again ([`Game::set_package`]); its goal stays met, so
+    /// neither its begin nor its end script runs a second time, the reason
+    /// [`Game::use_weapon_fires_again`] leaves such a package done.
+    ///
+    /// [hypothesis, #10965, from the data: 42 of the 49 finite packages of the masters with
+    /// these flags aim at a placed actor, and none is there only to wound: 30 are named for
+    /// the kill, the target of four is killed by its own OnHit script, two are ended by
+    /// their own end script, one goes over into a fight, and five no actor has. Honest Hearts'
+    /// opening waits on five in a row for GetDead of the target, `NVDLC02IntroWLHStageEightKillJed`
+    /// with one volley of 1 to 6 shots, and has no other way on. When its volley left Jed
+    /// alive the White Leg stood there a ghost for good (player report R-C4QGBT8G). What the
+    /// original does once the volleys are spent is not observed.] The player is left out
+    /// [design: two such packages aim at them, for actors who fight them anyway].
+    pub fn use_weapon_kill_unfinished(&self, actor: FormId, package: FormId) -> bool {
+        let Some(e) = self.extra.get(&actor) else { return false };
+        if e.current_package != Some(package) || !e.package_goal_met || e.script_package == Some(package) {
+            return false;
+        }
+        if self.package_def(&package).is_none_or(|d| d.ty != PackageType::UseWeapon || d.has(flags::ONCE_PER_DAY)) {
+            return false;
+        }
+        let Some(w) = self.weapon_uses.get(&actor).filter(|w| w.source == Source::Package(package) && w.done && w.always_hit && !w.no_damage) else { return false };
+        let t = w.target;
+        let person = t != FormId::PLAYER_REF && crate::functions::base_of(self, t).is_some_and(|b| crate::ai::is_actor_base(self.world.forms, b));
+        person && self.present(t) && !self.is_dead(t) && !self.is_immune(t) && !crate::functions::actor::essential(self, t)
+    }
+
+    /// The volleys of `actor`'s package `package` once more, from where it stands
+    /// ([`Game::use_weapon_kill_unfinished`]).
+    pub(crate) fn fire_on(&mut self, actor: FormId, package: FormId) {
+        let in_place = self.weapon_uses.get(&actor).is_some_and(|w| w.in_place);
+        if let Some(w) = self.package_weapon_use(actor, package) {
+            self.give_weapon_use(actor, WeaponUse { in_place, ..w });
+        }
     }
 
     /// An actor's weapon use, while it has one.

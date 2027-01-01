@@ -27,10 +27,24 @@ const NAMED: usize = 5;
 /// weapons a log line named or counted already.
 pub(super) fn sync(script: Option<Res<ScriptState>>, mut combat: ResMut<Combat>, mut anim: ResMut<WeaponAnim>, mut reported: Local<BTreeSet<FormId>>) {
     let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { return };
-    if combat.forms.script_weapons_key() == Some(key(&rt.game)) {
+    let game = &rt.game;
+    let lists = (game.form_list_revision(), game.clones_revision());
+    let lists_changed = combat.forms.script_form_lists_key() != Some(lists);
+    let weapons_changed = combat.forms.script_weapons_key() != Some(key(game));
+    if !lists_changed && !weapons_changed {
         return;
     }
-    let changed = apply(&rt.game, &mut combat.forms);
+    if lists_changed {
+        // [design] Resolve cloned lists before SetWeaponAmmo validates its target.
+        let forms = &mut combat.forms;
+        forms.begin_script_form_lists(lists);
+        let mut ids = game.form_list_changes();
+        ids.extend(game.clones().keys().copied().filter(|&c| forms.form_lists.contains_key(&game.unclone(c))));
+        for id in ids {
+            forms.set_script_form_list(id, game.form_list_members(id));
+        }
+    }
+    let changed = if weapons_changed { apply(game, &mut combat.forms) } else { Vec::new() };
     refresh_held(&mut combat, &mut anim);
     let fresh: Vec<_> = changed.into_iter().filter(|(id, _)| reported.insert(*id)).collect();
     if !fresh.is_empty() {

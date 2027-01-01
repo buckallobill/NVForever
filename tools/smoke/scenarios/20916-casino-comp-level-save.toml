@@ -1,0 +1,14 @@
+[[scenario]]
+name = "casino-comp-level-save"
+source = "#10997 and #7219, docs/spec-notes/blackjack.md §4: the level the quest was last started for goes through a save; the first half: level 1 won and its comp given, then saved"
+areas = ["casino", "quests", "save"]
+paths = ["crates/fnv-game/src/casino.rs"]
+env = { NVFOREVER_HOME = "casino-comp-level-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "4:PrimmVikkiVanceCasinoEnabler.disable;4.2:setcasinowinnings VikkiVanceCasinoData 700;4.4:close;56:save nvf-comp;57:close", NVF_PLAY_TEST_SLOTS = "8:chips:50:00144C41,10:open:00144C41,11:help,11.5:bet:1,12:reels:6-6-6,12.5:spin,24:exit" }
+args = ["--cell", "VikkiAndVance", "--pos=1733,3340,7275", "--play", "--hour", "21", "--no-voice", "--no-messages"]
+run_seconds = 62
+order = [[
+  { text = "its winnings quest vCasinoCompsVikkiAndVance starts", label = "the first round won at level 1 starts the quest" },
+  { text = "VikkiAndVanceFloorManagerREF ended line 0x00163183", label = "the comp line stops it" },
+  { re = 'save: wrote .*nvf-comp\.nvfsave', label = "saved after it" },
+]]
+forbid = [{ text = "panicked", label = "a panic" }]

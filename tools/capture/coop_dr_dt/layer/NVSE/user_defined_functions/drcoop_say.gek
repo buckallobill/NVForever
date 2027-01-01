@@ -1,0 +1,6 @@
+Begin Function { }
+  float dr = Player.GetAV DamageResist
+  float hp = Player.GetAV Health
+  int worn = Player.GetEquipped ArmorLeather
+  PrintToConsole "DRCOOP check: resist %.0f health %.0f worn %.0f" dr hp worn
+End

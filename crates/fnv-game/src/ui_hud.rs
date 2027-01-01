@@ -79,9 +79,10 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
     let Some(root) = ui.find_tile("HUDMainMenu") else { return };
     // Most HUD traits are written each frame (`set_trait`), so a script's SetUIFloat lasts
     // until the next frame's write [hypothesis: menu-xml.md §6, ui-tile-tree.md §4.2;
-    // original overwrite frequency unobserved]. `Info`, `InfoWrap`, and `ReticleCenter`
-    // `x`/`y` are seeded at build time and written only on change (`write_changed`,
-    // hud.md §14.3) so script relocations persist across steady frames [design].
+    // original overwrite frequency unobserved]. The pieces' `x`/`y` are written only on
+    // change (`write_changed`, hud.md §14.3), so a place a script gives one stays across
+    // steady frames [design]; `Info`, `InfoWrap`, `ReticleCenter` and `Messages` are also
+    // seeded at build time, for a script that runs before the first write.
     // Root shown 1 [observed: hud.md §14], hidden 0 [hypothesis].
     ui.set_trait(root, "visible", Value::Num(f64::from(shown.root)));
     // Leave root code values alone pending hud.md §14 "Open" captures [design].
@@ -128,22 +129,15 @@ pub fn write(ui: &mut Ui, shown: Shown, texts: &Texts) {
             ("CNDArrows", right - 253.0, 886.0, 1.0),
         ] {
             if let Some(tile) = ui.find_child_path(root, name) {
-                // `Info` and `ReticleCenter` coordinates only rewrite when the computed
-                // screen-anchored position changes (resolution or UI scale change) so
-                // one-shot mod overrides such as `SetUIFloatMultiple "HUDMainMenu/Info"
-                // "x" -5000` or centered-mode crosshair hiding persist across frames
-                // [design: matches `HardcoreMode` `write_changed` below].
-                // `Messages` too: a mod that shows the messages itself moves it off the
-                // screen once, at the game's load [hypothesis: Smooth Notifications writes
-                // its `y` -2000 in its script's last lines, in the Forever-Sunset author's
-                // modlist files, 2026-12-13; exact mod version, file, and reader tool not recorded here]; written each frame the original's came back over the mod's.
-                if matches!(name, "Info" | "ReticleCenter" | "Messages") {
-                    ui.write_changed(tile, "x", Value::Num(x));
-                    ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
-                } else {
-                    ui.set_trait(tile, "x", Value::Num(x));
-                    ui.set_trait(tile, "y", Value::Num(y + down(anchor)));
-                }
+                // Written only when the computed place changes (another resolution or UI
+                // scale), so a place a mod gives a piece once stays [design: as the
+                // `HardcoreMode` words' `write_changed` below]. Mods count on it: one that
+                // hides the prompt or the crosshair moves `Info` or `ReticleCenter` away,
+                // one with messages or a radiation read-out of its own `Messages` or
+                // `RadiationMeter`, once at the game's load (hud.md §14.3); written each
+                // frame, the original's came back over the mod's.
+                ui.write_changed(tile, "x", Value::Num(x));
+                ui.write_changed(tile, "y", Value::Num(y + down(anchor)));
             }
         }
         if let Some(tile) = ui.find_child_path(root, "Subtitles") {
@@ -511,6 +505,7 @@ pub fn write_text_widths(ui: &mut Ui, measure: &dyn Fn(f64, &str) -> f64) {
         let t = ui.tile(tile);
         let Some(string) = t.get("string").map(Value::text) else { continue };
         let font = t.get("font").map_or(0.0, Value::num);
-        ui.set_trait(tile, "width", Value::Num(measure(font, &string)));
+        let width = measure(font, &string) * ui.text_zoom_scale(tile);
+        ui.set_trait(tile, "width", Value::Num(width));
     }
 }

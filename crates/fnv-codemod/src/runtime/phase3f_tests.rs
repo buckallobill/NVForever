@@ -320,6 +320,83 @@ end
 }
 
 #[test]
+fn live_preview_checks_permissions_and_vehicle_ownership_before_queuing() {
+    for (perms, code) in [
+        (r#""ui.menus""#, "denied"),
+        (r#""ui.menus", "vehicles.control""#, "denied"),
+        (r#""ui.menus", "input.bind""#, "denied"),
+        (r#""ui.menus", "input.bind", "vehicles.control""#, "not-found"),
+    ] {
+        let tmp = tempdir().unwrap();
+        let owner_pkg = write_p6_package(tmp.path(), "vehicle-owner", "0.3", r#""vehicles.control""#,
+            GuestKind::Luau, Some("function on_init() end"));
+        let (mut host, rec, fixture) = run_pkg(tmp.path(), owner_pkg);
+        let foreign = host.scope_insert_handle(
+            "vehicle-owner", crate::modifiers::TierKind::Gameplay,
+            crate::owned_handles::OwnedResource::new(crate::owned_handles::HandleKind::Vehicle, 0),
+            Default::default(),
+        ).unwrap();
+        let script = r#"
+function on_init()
+    local p = assert(ui_menus.create_panel({
+        panel_key = "garage", x = 0.1, y = 0.1, w = 0.5, h = 0.5, modal = true,
+    }))
+    local function preview(path)
+        return ui_menus.upsert_widget(p, { widget_id = "view", kind = "preview-3d", asset_path = path })
+    end
+    assert(preview("assets/car.glb?focus_node=hood"))
+    local ok, err = preview("assets/car.glb?vehicle=FOREIGN")
+    assert(ok == nil and err.code == "EXPECTED")
+    -- This panel never resolves a vehicle or touches the game camera.
+    local isolated = assert(ui_menus.create_panel({
+        panel_key = "model", x = 0, y = 0, w = 0.5, h = 0.5, modal = false,
+    }))
+    assert(ui_menus.upsert_widget(isolated, {
+        widget_id = "view", kind = "preview-3d", asset_path = "assets/car.glb?vehicle=FOREIGN",
+    }))
+end
+"#.replace("EXPECTED", code).replace("FOREIGN", &foreign.get().to_string());
+        let pkg = write_p6_package(tmp.path(), "preview-cap", "0.3", perms, GuestKind::Luau, Some(&script));
+        host.load_package_in_game(&pkg, tmp.path(), None, &mut fixture.game()).unwrap();
+        assert!(is_alive(&host, "preview-cap"));
+        assert_eq!(rec.commands().len(), 4, "only the two panels and their isolated previews");
+    }
+}
+
+#[test]
+fn live_preview_accepts_a_new_vehicle_but_rejects_it_after_release() {
+    let tmp = tempdir().unwrap();
+    let script = r#"
+function on_init()
+    local panel = assert(ui_menus.create_panel({
+        panel_key = "garage", x = 0, y = 0, w = 1, h = 1, modal = true,
+    }))
+    assert(vehicles.define_vehicle({
+        vehicle_key = "box", name = "Box", asset = "procedural:box",
+        half_extents = { x = 16, y = 16, z = 16 },
+        seats = { { role = "driver", local_pos = { x = 0, y = 0, z = 5 },
+            exit_offset = { x = 60, y = 0, z = 0 } } },
+    }))
+    local car = assert(vehicles.spawn_vehicle("box",
+        { x = 0, y = 0, z = 40 }, { x = 0, y = 0, z = 0, w = 1 }))
+    local view = { widget_id = "view", kind = "preview-3d",
+        asset_path = "assets/car.glb?vehicle=" .. tostring(mod_scope.token(car)) }
+    assert(ui_menus.upsert_widget(panel, view))
+    assert(mod_scope.release_handle(car))
+    local ok, err = ui_menus.upsert_widget(panel, view)
+    assert(ok == nil and err.code == "not-found")
+end
+"#;
+    let pkg = write_p6_package(
+        tmp.path(), "preview-life", "0.3", r#""ui.menus", "input.bind", "vehicles.control""#,
+        GuestKind::Luau, Some(script),
+    );
+    let (host, rec, _) = run_pkg(tmp.path(), pkg);
+    assert!(is_alive(&host, "preview-life"));
+    assert_eq!(rec.commands().len(), 2);
+}
+
+#[test]
 fn ui_menu_events_route_strictly_to_owner_and_respect_mask() {
     let tmp = tempdir().unwrap();
     let owner_pkg = write_p6_package(

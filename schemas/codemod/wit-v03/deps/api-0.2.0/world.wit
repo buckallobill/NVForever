@@ -348,6 +348,8 @@ interface spatial-query {
         material: option<string>,
     }
 
+    record placed-ref { reference: ref-id, base: u32, pos: vec3 }
+    find-refs: func(base-ids: list<u32>, center: vec3, radius: f32, max-count: u32) -> result<list<placed-ref>, error>;
     actors-in-radius: func(pos: vec3, radius: f32, max-count: u32) -> result<list<ref-id>, error>;
     refs-in-radius: func(pos: vec3, radius: f32, form-types: list<string>, max-count: u32) -> result<list<ref-id>, error>;
     find-navmesh-path: func(%from: vec3, to: vec3) -> result<list<vec3>, error>;

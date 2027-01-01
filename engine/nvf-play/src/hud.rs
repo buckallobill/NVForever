@@ -563,6 +563,10 @@ pub(crate) fn label_places(font: &Font) -> [(f32, f32); 4] {
 
 // ---- reading the game ------------------------------------------------------------------
 
+/// A visible modal carousel or split work panel requests a clear view.
+#[derive(Resource, Default, PartialEq, Eq)]
+pub struct MenuHidesHud(pub bool);
+
 /// Read what the HUD shows. Health and action points come from the script runtime's
 /// actor values; until it runs they read full.
 #[allow(clippy::too_many_arguments)]
@@ -580,7 +584,9 @@ fn gather(
     kill_cam: Option<Res<crate::camera_hooks::KillCamState>>,
     tweaks: Option<Res<crate::tweaks::TweakSettings>>,
     minigames: Option<Res<crate::minigame_hooks::MinigameState>>,
+    menus: Option<Res<MenuHidesHud>>,
 ) {
+    let modal = menus.is_some_and(|m| m.0);
     // [documented: GECK wiki DisablePlayerControls, the movement flag: "HUD is partially
     // disabled: Action Points, Health, Crosshair".]
     let held = locks.is_some_and(|l| l.movement);
@@ -619,6 +625,8 @@ fn gather(
         Some("the weapon wheel is open")
     } else if killcam {
         Some("a kill camera or VATS playback has the view")
+    } else if modal {
+        Some("a modal code-mod panel is open")
     } else if wrestling {
         Some("an arm-wrestling bout's own HUD is up")
     } else {
@@ -631,7 +639,7 @@ fn gather(
     let mut sneak_who: Option<String> = None;
     // [design, #2659] Only the classic enemy piece survives playback, including its
     // attack camera, but not a kill camera. All other HUD visibility rules keep using `shown`.
-    now.enemy_shown = *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open
+    now.enemy_shown = !modal && *state.get() == PlayState::Playing && !held && !creating && !posed && !wheel_open
         && (!killcam || (!kill_playing && vats.as_ref().is_some_and(|v| v.style() == crate::vats_classic::VatsStyle::Classic && v.active())));
     if let Some(p) = &player {
         // Where the camera looks, not where the character faces (third person).
@@ -934,6 +942,12 @@ pub struct HudHidden {
 }
 
 impl HudHidden {
+    /// Whether a part is hidden: with none chosen the key, or Hidden After Loading, hides
+    /// nothing, and Quick Loot goes on showing (#11172).
+    pub fn hides_a_part(&self) -> bool {
+        self.on && (self.compass || self.ammo || self.needs || self.sneak)
+    }
+
     /// The bottom-left and bottom-right pieces' visibility, which nothing else sets but
     /// the tiles' hiding (after this).
     fn corner(&self, part: bool) -> Visibility {

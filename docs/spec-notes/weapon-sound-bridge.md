@@ -69,3 +69,19 @@ stops the old idle loop and starts the new one on the next frame; `combat::fire`
 `c.looping` on the next shot or lets `LOOP_SOUND_HOLD` expire when cleared;
 `nvforever::own_sounds::idles` updates or stops its `SoundSource` on the next tick). Exact
 mid-burst transition timing in the original game has not been captured.
+
+## 4. Shell casing models
+
+[design] Include the session revision of `MOD2/` in the weapon FX stamp only.
+For a loaded `WEAP`, apply `SetWeaponShellCasingModel` independently of sound
+slots and impact data. Trim the path as for authored `MOD2`. An empty result
+suppresses ejection. Removing the override restores the authored value.
+A temporary weapon uses its own override (including an explicit clear), then
+its authored origin's current override. Ignore other record types.
+
+[design] Combat checks the synchronized model before emitting a casing event.
+The renderer resolves the event's weapon in the same table. No model path is
+copied into the event.
+
+[hypothesis] Live inheritance and the timing of edits between firing and
+rendering have not been measured in the original game.

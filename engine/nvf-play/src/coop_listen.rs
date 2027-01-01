@@ -581,15 +581,15 @@ impl Plugin for CoopListenPlugin {
 }
 
 /// A choice of the speaker's conversation as its listeners get it.
-fn remote_choice(g: &fnv_game::Game, ch: &fnv_game::dialogue::Choice) -> RemoteChoice {
-    let short = ch.challenge.as_ref().is_some_and(|t| matches!((t.needed, t.have), (Some(n), Some(h)) if h < n));
+pub(crate) fn remote_choice(g: &fnv_game::Game, ch: &fnv_game::dialogue::Choice) -> RemoteChoice {
+    let (tag, short) = crate::dialogue::choice_check(g, ch);
     let mut flags = 0;
     for (on, f) in [(ch.darkened, flag::DARKENED), (short, flag::SHORT), (ch.dumb, flag::DUMB), (ch.goodbye, flag::GOODBYE)] {
         if on {
             flags |= f;
         }
     }
-    RemoteChoice { topic: ch.topic.0, info: ch.info.0, flags, tag: crate::dialogue::choice_tag(g, ch).unwrap_or_default() }
+    RemoteChoice { topic: ch.topic.0, info: ch.info.0, flags, tag: tag.unwrap_or_default() }
 }
 
 /// The speaker's view of its conversation now.

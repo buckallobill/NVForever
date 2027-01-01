@@ -38,10 +38,22 @@ highlighted. Code: `crates/fnv-extender/src/nvse_jip3.rs` (the functions),
 - A pick counts only while its menu is open (`Game::menu_open`); GetSelectedItemRef
   reads the menu on top (`Game::top_menu`: the menu given, else the one under it, else
   the conversation).
+- When the keys move the selection, the highlighted row is reported again just before the
+  highlight's handlers run (SetOnMouseoverChangeEventHandler, SetOnKBCTrlUIDeltaHandler), so
+  GetSelectedItemRef in one names the row it is told of: the container and barter menus
+  (`tiles::item_menu`, #6788) and the Pip-Boy's ITEMS page
+  (`tiles::inventory_menu::sync_keyboard_focus`) [design, from §1's "currently highlighted"; the
+  order inside the original's frame is not known]. Open: when the pointer comes onto a row, the
+  handlers of all three menus run in the input step (`fnv_game::ui_input::step`), before the menu
+  takes that row, and so still read the row before.
 - GetMenuTargetRef 1009 is the conversation's speaker, as before.
+- GetMenuTargetRef 1027 and 1084 are the perk and the trait whose row is selected: the
+  pointer selects the row it is on, and the keys' selection counts too [design]. 0 on the
+  level-up menu's skills page.
+- GetMenuTargetRef 1075 is the companion whose wheel is open (`Game::wheel_companion`), and
+  1083 the Caravan opponent, told before the menu opens so an OnMenuOpen handler reads it.
 - Not built [hypothesis: nothing keeps them yet]: the DATA and STATS pages' base forms,
-  1014, 1016, 1023, 1027/1084, 1055-1058, 1075, 1077, 1083 and the VATS target; they read
-  0.
+  1014, 1016, 1023, 1055-1058, 1077 and the VATS target; they read 0.
 
 ## 3. RefreshItemsList
 

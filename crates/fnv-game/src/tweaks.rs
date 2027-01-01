@@ -10,6 +10,39 @@
 //! A field's name is the plugin's INI key it stands for, in snake case, so the catalogue
 //! in docs/design/tweaks.md can be followed both ways.
 
+/// What a dialogue choice shows of the skill or perk check it is [design: the Tweaks tab's
+/// Skill Check Tags; `Full` is the original's].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum SkillTags {
+    /// The skill and its numbers, "[Speech 35/50]", and the red frame of a check the player
+    /// falls short of.
+    #[default]
+    Full,
+    /// The skill alone, "[Speech]": the player sees that it is a check, not whether it passes.
+    NameOnly,
+    /// No tag.
+    Hidden,
+}
+
+impl SkillTags {
+    /// In the settings page's order.
+    pub const ALL: [SkillTags; 3] = [SkillTags::Full, SkillTags::NameOnly, SkillTags::Hidden];
+
+    /// The choice's name on the page and in the INI.
+    pub fn name(self) -> &'static str {
+        match self {
+            SkillTags::Full => "Skill and number",
+            SkillTags::NameOnly => "Skill only",
+            SkillTags::Hidden => "Hidden",
+        }
+    }
+
+    /// The on/off switch the row was before (`bNoSkillTags`): on hides the tags.
+    pub fn from_switch(on: bool) -> SkillTags {
+        if on { SkillTags::Hidden } else { SkillTags::Full }
+    }
+}
+
 /// Every tweak's value. `Default` is the original's behaviour: every switch off, every
 /// number at the value that changes nothing.
 #[derive(Debug, Clone, PartialEq)]
@@ -189,8 +222,9 @@ pub struct Tweaks {
     pub grabbing_is_theft_min_value: f32,
     /// `bLockNeedsKeyShowName`: "requires a key" names the key.
     pub lock_needs_key_name: bool,
-    /// `bNoSkillTags`: dialogue topics show no [Speech 50]-style tag.
-    pub no_skill_tags: bool,
+    /// What a dialogue choice shows of its skill or perk check (`bNoSkillTags`:
+    /// [`SkillTags::Hidden`]).
+    pub skill_tags: SkillTags,
     /// `bPreventNPCAddiction`: only the player becomes addicted.
     pub no_npc_addiction: bool,
     /// `bPickpocketFleeingActors`: a fleeing actor can be pickpocketed.
@@ -966,7 +1000,7 @@ impl Default for Tweaks {
             grabbing_is_theft: false,
             grabbing_is_theft_min_value: 0.0,
             lock_needs_key_name: false,
-            no_skill_tags: false,
+            skill_tags: SkillTags::Full,
             no_npc_addiction: false,
             pickpocket_fleeing: false,
             full_reload_swaps_ammo: false,

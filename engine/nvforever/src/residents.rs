@@ -4176,6 +4176,9 @@ impl Core {
     /// (`nvf_play::player::Lunge::knock`) nor an actor that is not a resident.
     fn begin_knock(&mut self, k: nvf_play::combat::Knockback, phys: Option<&PhysState>) {
         let Some(a) = self.ai.agents.get(&FormId(k.form_id)) else { return };
+        if knock_run::renew(&mut self.knocks, &k) {
+            return;
+        }
         let feet = phys.and_then(|p| p.npcs.get(&k.form_id)).map_or(a.walker.feet, |b| b.ch.feet);
         if let Some(old) = knock_run::begin(&mut self.knocks, k, feet, phys.map_or(0, |p| p.world.steps())) {
             if old.over() {
@@ -6622,6 +6625,11 @@ pub(crate) mod tests {
         let mut residents = Residents::build(world, &[], Clock { hour: Some(12.0), days_passed: Some(1.0), rate: 0.0 }, 100.0, true).unwrap();
         residents.core.ai.add(game, actor).unwrap();
         residents
+    }
+
+    /// The share of its speed `actor`'s walker moves at.
+    pub(crate) fn pace(residents: &super::Residents, actor: FormId) -> f32 {
+        residents.core.ai.agents[&actor].walker.pace
     }
 
     pub(crate) fn with_undrawn_walker(world: &crate::world::WorldData, game: &fnv_game::Game<'_>, actor: FormId) -> super::Residents {

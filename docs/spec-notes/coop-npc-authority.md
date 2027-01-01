@@ -12,6 +12,33 @@ from the host's world, including placed actors. The guest ignores a pose until
 it has the actor's Look/Anim (`Slow`); because Look is forced on entry in the
 same tick, this only delays the first frame.
 
+[design] Outdoors, sharing a worldspace can still put the players many cells
+apart. Once the guest has heard nearby host actors for three seconds, it also
+checks within 3,000 units of its own feet. A living actor drawn here but missing
+from that stream for another three seconds is hidden. An undrawn corpse can
+have no walker to send, so this check leaves the dead alone. The check around
+the settled host still includes the dead, even where the two areas overlap.
+A quiet area alone gives no evidence of a guest-side copy (#9773).
+
+[design] Near the edge of the host's drawn cells the host also simulates
+undrawn cells within the guest's hide radius. Silence does not override a
+private actor, a companion the guest leads, a local clone or an enable parent.
+A fresh, live pose can undo the guest's hide. A reliable enable can do so
+without a pose for a placed actor. For a hidden created actor, the guest
+waits for a Look on this stream that names the same base. Another world's
+actor can have the same number. A hit alone cannot identify it either.
+A disable, deletion or stream restart cancels the waiting enable.
+Showing the actor refreshes its enable children too.
+
+[design] Disconnect clears the old lobby's replication state even if the
+stream restarted and no new NPC tracks have arrived.
+
+[design] After a reliable stream restart, discard old tracks and both
+absence waits. The host radius needs three seconds in the same place on
+the current stream, even if the host never moved. The guest radius needs
+nearby samples in the current space again. Only then can a missing actor's
+three seconds begin. The restart does not delay placement of fresh poses.
+
 [design] Within one exterior worldspace, a guest brings a placed actor without
 a walker from an unloaded cell to the host's position only if the grid maps
 that position to a loaded cell. It reports the move so the resident system can
@@ -22,6 +49,54 @@ newest sample has already crossed into a loaded cell.
 `NVF_COOP_NPC_TRACE` takes comma-separated hex reference IDs. It also logs the
 host's sent pose and the guest's horizontal drift from its newest host sample,
 with the sample's age. Each new line is limited to once per second per reference.
+
+## Limb damage on a relayed hit
+
+[design] For a guest's direct hit on an NPC, use the host's posed body data
+when available. For an undrawn target, resolve leveled lists and the
+Model/Animation template as for the drawn creature. Look up that form's
+body data before falling back to the human skeleton. Players use human body data.
+Require a matching location and limb condition, use the host's pool and cap
+the share by the hit and the weapon's limb multiplier. For a matched shot,
+divide health damage by the part's positive damage multiplier before applying
+the weapon cap, as in `Damage::through_armour` (`crates/fnv-combat/src/damage.rs`).
+For blows and missing or nonpositive multipliers use health damage as received.
+
+[design] If the host has no body record for an NPC, keep the reported
+whole pool percentage and require a limb condition. In either case require
+a known weapon (or known fists) and keep both the receipt and weapon caps.
+A mismatch in a known body record drops the share. Reduce
+the share by damage stopped here. Drop raw points and direct limbs on
+blasts in all cases. The host calculates blast shares separately.
+
+[design] A leg crippled this way slows the NPC and makes it limp on every
+guest's screen whether the host draws it or not
+([co-op animation](../design/coop-anim-sync.md)).
+[observed: two-player run, 2026-12-31] Before that rule, a leg crippled far from
+the host counted there and the NPC did not limp on the guest's screen.
+
+[design] For [direct NPC hits](coop-npc-hits.md) the guest applies DR,
+subtracts DT, enforces the damage floor and then applies the part multiplier,
+as in `fnv-combat` `damage::hit`. Respect the weapon's armour bypass and
+apply named resistance after the floor. Account for DR and DT the round
+already applied on the bare stand-in, undoing the DT first. Reverse damage modifiers for the
+floor when possible, otherwise estimate it from the amount received.
+Armour wear uses the amount before the part multiplier. Melee wears body
+armour even when the head supplied localized protection. The host sends
+blows without the multiplier. The guest applies its melee setting once,
+to health only. A torso share distinguishes location zero from a hit
+with no part.
+
+[design] For a blow from another guest use the defending guest's reported
+guard, including its facing and the recovery time after a power attack.
+A successful block counts once for that guest. Only a blast confirmed by
+the host bypasses the guard. Keep recovery while the player lowers the
+guard and forget it when the stand-in leaves.
+
+[design] Each receiver scales a direct limb share only by the fraction of
+damage left here. On a friendly hit passed through a stand-in the host can
+block the blow and the receiving player can absorb more with armour. The
+second calculation starts from the damage that survived the first.
 
 ## Companion defense while a leader is down
 
@@ -39,3 +114,10 @@ even while the enemy still has it in its combat targets.
 [Party membership](../../crates/fnv-game/src/companion_wheel.rs),
 [world presence](../../crates/fnv-game/src/game.rs),
 [loading case](../../crates/fnv-game/tests/coop_companion_downed_leader.rs).
+
+[design] Who fights a downed player lets go of it, but why it fought (it was provoked, or a
+script ordered it) is kept while the player is down (`Provocations::downed`, not saved) and
+holds again once the player is up, if the actor is still there and alive: after a revive, and
+after a respawn too. A guest who leaves takes it along. StopCombat or an
+essential actor's knockout ends it for good, and so does restraining the actor or switching its
+combat off, even if that is undone before the revive. The original has no revive.

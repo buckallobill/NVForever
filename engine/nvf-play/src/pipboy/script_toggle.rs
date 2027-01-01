@@ -12,6 +12,10 @@
 //! conversation after it waited behind it, its first line held and no dialogue menu shown
 //! [observed: player report R-9ZZLN647's log].
 //!
+//! A script's tap of Tab (TapControl 14, TapKey 15) asked for with the Pip-Boy down means to
+//! open it. The tap is pressed the frame after ([`ScriptTab`]); when the player's own Tab has
+//! begun to raise the Pip-Boy by then, that press does not close it again (issue #10998).
+//!
 //! Log: `pipboy: a script (<script> of <plugin>) raises the Pip-Boy on menu <code>` /
 //! `… lowers the Pip-Boy`, and `pipboy: menu <code> is open for the scripts with no
 //! Pip-Boy on screen for <s> s: closed`.
@@ -32,6 +36,45 @@ pub fn page_of(code: u16) -> Page {
         menus::STATS => Page::Stats,
         menus::MAP => Page::Data,
         _ => Page::Items,
+    }
+}
+
+/// The scan code of Tab, as TapKey takes it and TapControl resolves its control to.
+const TAB_CODE: u16 = 15;
+
+/// A script's tap of Tab asked for while the Pip-Boy was down (#10998).
+#[derive(Resource, Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScriptTab {
+    /// Asked for this frame; the engine presses it in the next (`crate::script_input`).
+    asked: bool,
+    /// This frame's Tab press is that tap.
+    now: bool,
+}
+
+impl ScriptTab {
+    /// Whether this frame's Tab was tapped by a script to open the Pip-Boy, so it does not
+    /// close one that came up in between.
+    pub fn opens(&self) -> bool {
+        self.now
+    }
+}
+
+/// First runs: last frame's asked tap is pressed in this one.
+pub(crate) fn turn_script_tab(mut tab: ResMut<ScriptTab>) {
+    if *tab != ScriptTab::default() {
+        *tab = ScriptTab { asked: false, now: tab.asked };
+    }
+}
+
+/// Notes a script's tap of Tab with the Pip-Boy down. A mod that opens the Pip-Boy itself on
+/// the release of the player's Tab asks for the tap in the very frame in which our own key
+/// opens it; its press a frame later closed the Pip-Boy at once [observed: the log of player
+/// report #10998, closed within a tenth of a second of opening; hypothesis, the mod not being
+/// at hand: that its tap is what closed it].
+pub(crate) fn note_script_tab(script: Option<Res<crate::script::ScriptState>>, pip: Res<PipBoy>, mut tab: ResMut<ScriptTab>) {
+    let Some(rt) = script.as_deref().and_then(|s| s.rt.as_ref()) else { return };
+    if pip.phase == Phase::Down && !pip.live && rt.game.input.taps.contains(&TAB_CODE) {
+        tab.asked = true;
     }
 }
 
@@ -125,6 +168,57 @@ mod tests {
         assert_eq!(world.resource::<Messages<OpenInventory>>().len(), 1, "the Pip-Boy is asked for as Tab asks");
         assert_eq!(world.resource::<PipBoy>().open_at.map(|(p, _)| p), Some(Page::Stats));
         assert!(world.resource::<crate::script::ScriptState>().rt.as_ref().unwrap().game.pipboy_requests.is_empty());
+    }
+
+    #[test]
+    fn a_scripts_tab_asked_for_with_the_pipboy_down_does_not_close_it() {
+        // #10998: the mod's TapControl 14 in the frame of the player's own opening Tab.
+        let mut app = App::new();
+        app.insert_resource(crate::script::ScriptState::over_no_plugins())
+            .insert_resource(PipBoy::default())
+            .init_resource::<ScriptTab>()
+            .init_resource::<ButtonInput<KeyCode>>()
+            .init_resource::<crate::menu::PromptKeys>()
+            .init_resource::<crate::menu::ActiveMenu>()
+            .init_resource::<super::super::repair::PipRepair>()
+            .init_resource::<super::super::item_mod::PipItemMod>()
+            .init_resource::<super::super::KeysTaken>()
+            .add_message::<MenuInput>()
+            .add_systems(First, turn_script_tab)
+            .add_systems(Update, (note_script_tab, super::super::close_keys.run_if(|pip: Res<PipBoy>| pip.opening())).chain());
+        let tap = |app: &mut App| run(app.world_mut(), "TapKey 15");
+        // The engine's part of the next frame: the tap pressed (`crate::script_input`).
+        let press = |app: &mut App| {
+            let taps = std::mem::take(&mut app.world_mut().resource_mut::<crate::script::ScriptState>().rt.as_mut().unwrap().game.input.taps);
+            assert_eq!(taps, [TAB_CODE]);
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.reset_all();
+            keys.press(KeyCode::Tab);
+        };
+        let closes = |app: &mut App| app.world_mut().resource_mut::<Messages<MenuInput>>().drain().count();
+
+        tap(&mut app);
+        app.update();
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Raising;
+        press(&mut app);
+        app.update();
+        assert_eq!(closes(&mut app), 0, "asked for with the Pip-Boy down: it was to open it");
+
+        // The player's own Tab in the frame after closes it.
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.reset_all();
+        keys.press(KeyCode::Tab);
+        app.update();
+        assert_eq!(closes(&mut app), 1);
+
+        // So does a script's tap asked for with the Pip-Boy up.
+        app.world_mut().resource_mut::<PipBoy>().phase = Phase::Up;
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        tap(&mut app);
+        app.update();
+        press(&mut app);
+        app.update();
+        assert_eq!(closes(&mut app), 1);
     }
 
     #[test]

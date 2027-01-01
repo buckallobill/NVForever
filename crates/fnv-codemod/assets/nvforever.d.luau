@@ -122,6 +122,10 @@ declare config: {
 declare script: {
     register_function: (name: string, params: { ScriptParam }, returns: ParamKind) -> number,
     -- API 0.2 and newer. Calling gameplay functions requires game.write.
+    -- Local player: GetDebugModeState (mode 0), IsAiming, GetIsActivationPromptShown,
+    -- GetControl (control, optional device), GetKeyName (code), IsControlPressed (0..27).
+    -- Actor: GetIsRagdolled, StopIdle. Host only: IsToldToWait, GetCoopLeader.
+    -- Weapon: GetAttackDamage and GetWeaponNumProjectiles take { { form = weapon } }.
     call: (name: string, on_ref: FormId?, args: { ScriptValue }?) -> ScriptValue,
 }
 
@@ -221,6 +225,10 @@ declare forms: {
     resolve: (plugin: string, local_id: number) -> FormId,
     by_editor_id: (name: string) -> FormId?,
     value: (id: FormId) -> { form: FormId },
+    --- API 0.3+, game.read.
+    weight: (id: FormId) -> number?,
+    -- "Quest Item", "Non-Playable", "Power Armor", "Weapon", "Armor"
+    keywords_or_flags: (id: FormId) -> { string },
     --- API 0.4. The form's displayed name.
     name: (id: FormId) -> string?,
     --- API 0.4.
@@ -577,12 +585,16 @@ declare physics: {
 declare input: {
     set_input_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
     set_bind_consumed: (name: string, consumed: boolean) -> (boolean?, HostError?),
+    -- input.bind: Escape and Esc both name the Escape key.
     -- input.bind. "control:Activate" follows keyboard and mouse remaps. Bind pads separately.
     register_action: (name: string, default_bind: string) -> (OwnedHandle?, HostError?),
     is_pressed: (name: string) -> boolean,
     just_pressed: (name: string) -> boolean,
     just_released: (name: string) -> boolean,
     axis: (kind: AxisKind) -> number,
+    -- input.bind: "prompt" hides this frame's prompt without taking Activate.
+    -- "pause" holds the next frame's pause key (Escape or controller Start).
+    -- The third press gets through when each gap is at most three real seconds.
     consume_control: (control_name: string) -> (boolean?, HostError?),
     -- api 0.3.1 (`game-controls`): a game control by its INI name ("Activate", "Use"),
     -- through the player's own bindings. All false outside play.
@@ -659,6 +671,10 @@ declare spatial: {
     get_biome: (pos: Vec3) -> string?,
     raycast: (from: Vec3, to: Vec3) -> (SweepHit?, HostError?),
     raycast_batch: (rays: { RaySegment }, filter: RayFilter?) -> ({ SweepHit? }?, HostError?),
+    -- The height of the surface of the water a point is in or over, nil where there is none
+    -- (api 0.4, game.read). Dry ground in a cell that has water gets an answer too: compare it
+    -- with the ground. Rays go through water.
+    water_height: (pos: Vec3) -> (number?, HostError?),
 }
 
 declare events_v02: {
@@ -797,6 +813,11 @@ declare dialogue_audio: {
 }
 declare dialogue: typeof(dialogue_audio)
 
+-- API 0.2, game.read.
+declare world: {
+    find_refs: (spec: { base_ids: { FormId }, center: Vec3, radius: number, max: number? }) -> ({ { ref: FormId, base: FormId, pos: Vec3 } }?, HostError?),
+}
+
 declare quests_world: {
     -- content.define. New active objectives and completions use the game's quest notices.
     -- Stage or text changes alone are silent. Restoring a save does not replay notices.
@@ -929,6 +950,8 @@ type ReplicatedEntityState = {
 }
 
 declare coop_net: {
+    -- API 0.4, net.sync.
+    friendly_fire: (() -> (boolean?, HostError?))?,
     get_lobby_status: () -> LobbyStatus,
     send_to_peer: (peer_id: number, channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
     send_to_host: (channel: string, payload: string, reliable: boolean) -> (boolean?, HostError?),
@@ -1228,6 +1251,9 @@ type ActiveRagdollSpec = {
 }
 
 declare anim_ik: {
+    -- API 0.3, anim.rig.
+    -- Last propagated actor bone in game space. Poll to renew the sample.
+    actor_bone: (actor: FormId, name: string) -> ({ pos: Vec3, rot: Quat }?, HostError?),
     move_rig_to: (rig: AnimIkOwnedHandle, destination: Vec3, speed: number, ground: boolean?) -> (number?, HostError?),
     motion_status: (ticket: number) -> (("moving" | "arrived" | "cancelled" | "blocked" | "no-support")?, HostError?),
     cancel_motion: (ticket: number) -> (boolean?, HostError?),
@@ -1265,6 +1291,7 @@ type UiMenuEventKind =
 
 type UiPanelSpec = {
     panel_key: string,
+    -- Optional prefixes "layout:carousel|" and "layout:split_work|" select menu layouts.
     title: string?,
     x: number,
     y: number,
@@ -1323,6 +1350,10 @@ type UiWidgetSpec = {
     cols: number?,
     rows: number?,
     slots: { UiGridSlot }?,
+    -- preview-3d accepts a framing query, e.g. "assets/car.glb?focus_node=hood&distance=2".
+    -- Modal live shots require input.bind and vehicles.control. Append "&vehicle=" .. tostring(mod_scope.token(car)).
+    -- Without distance or focus_node a live shot fits the whole vehicle in the preview's space; zoom divides that distance.
+    -- Non-modal panels ignore the vehicle token and load the model from the base path.
     asset_path: string?,
     width_px: number?,
     height_px: number?,

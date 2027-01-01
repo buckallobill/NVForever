@@ -1,0 +1,16 @@
+[[scenario]]
+name = "honest-hearts-intro-ambush-missed"
+source = "#10965 (player report): the last White Leg's one volley at Jed left him alive, and the White Leg stood there a ghost, not to be shot or marked in V.A.T.S., and the ambush went no further"
+note = "as honest-hearts-intro-ambush, but Jed is a ghost from 30 s until the volley is spent (it comes at about 50 s): no shot hurts him. His package NVDLC02IntroWLHStageEightKillJed holds one volley; chosen again with Jed alive it fires on (Game::use_weapon_kill_unfinished)"
+areas = ["ai", "combat", "quests"]
+paths = ["crates/fnv-game/src/use_weapon.rs", "engine/nvforever/src/use_weapon.rs"]
+env = { NVFOREVER_HOME = "hh-ambush-missed-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "5:setstage NVDLC02MQ00 100;5.5:close;30:01009E7C.setghost 1;30.4:close;62:01009E7C.setghost 0;62.4:close;100:01010148.getisghost;100.5:close", NVF_PLAY_TEST_SCRIPT = "14.5:moveto:NVDLC02ZionArrivalBox:player:0:0:0,16:var:NVDLC02ZionArrivalBox:iState:4" }
+args = ["--world", "NVDLC02ZionCanyon", "--pos=-14410,-41470,7700", "--play", "--hour", "12", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm", "HonestHearts.esm"]
+run_seconds = 104
+order = [[
+  { re = 'NVDLC02WhiteLegsTribalMQ01HREF 0x01010148 has fired its \d shots at NVDLC02JedREF', label = "his volley is spent" },
+  { re = 'NVDLC02WhiteLegsTribalMQ01HREF 0x01010148 fires on in NVDLC02IntroWLHStageEightKillJed', label = "Jed lives: he fires on" },
+  { text = "combat: 0x01009E7C died", label = "and kills him" },
+  { text = "script: NVDLC02WhiteLegsTribalMQ01EREF enabled", label = "the last White Legs come" },
+  { re = 'console: GetIsGhost on NVDLC02WhiteLegsTribalMQ01HREF >> 0\.00', label = "and he is no ghost any more" },
+]]

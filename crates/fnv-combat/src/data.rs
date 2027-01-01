@@ -812,6 +812,18 @@ struct ScriptWeapons {
 }
 
 #[derive(Default)]
+struct ScriptFormLists {
+    originals: BTreeMap<FormId, Option<Vec<FormId>>>,
+    key: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
+struct ScriptAmmo {
+    originals: BTreeMap<FormId, Option<AmmoStats>>,
+    key: Option<(u64, u64)>,
+}
+
+#[derive(Default)]
 pub struct CombatForms {
     pub weapons: BTreeMap<FormId, WeaponStats>,
     pub ammo: HashMap<FormId, AmmoStats>,
@@ -837,6 +849,8 @@ pub struct CombatForms {
     pub issues: Issues,
     runtime_originals: CombatRuntimeOriginals,
     script_weapons: ScriptWeapons,
+    script_form_lists: ScriptFormLists,
+    script_ammo: ScriptAmmo,
 }
 
 /// IPDS is only registered (its signature), so references to it can be checked.
@@ -982,6 +996,29 @@ impl CombatForms {
         }
     }
 
+    /// [design] Last applied list and clone revisions.
+    pub fn script_form_lists_key(&self) -> Option<(u64, u64)> {
+        self.script_form_lists.key
+    }
+
+    /// [design] Undo the prior projection, including session-only lists.
+    pub fn begin_script_form_lists(&mut self, key: (u64, u64)) {
+        for (id, original) in std::mem::take(&mut self.script_form_lists.originals) {
+            if let Some(members) = original {
+                self.form_lists.insert(id, members);
+            } else {
+                self.form_lists.remove(&id);
+            }
+        }
+        self.script_form_lists.key = Some(key);
+    }
+
+    /// [design] Retain the first pre-script value even across repeated writes.
+    pub fn set_script_form_list(&mut self, id: FormId, members: Vec<FormId>) {
+        let before = self.form_lists.insert(id, members);
+        self.script_form_lists.originals.entry(id).or_insert(before);
+    }
+
     /// The key of the last [`Self::begin_script_weapons`]; `None` when there was none or a
     /// Code Mod changed a weapon since, so the script changes must be laid on again.
     pub fn script_weapons_key(&self) -> Option<(u64, u64)> {
@@ -1022,6 +1059,47 @@ impl CombatForms {
         }
     }
 
+    pub fn unscripted_ammo(&self, id: FormId) -> Option<&AmmoStats> {
+        match self.script_ammo.originals.get(&id) {
+            Some(orig) => orig.as_ref(),
+            None => self.ammo.get(&id),
+        }
+    }
+
+    pub fn script_ammo_key(&self) -> Option<(u64, u64)> {
+        self.script_ammo.key
+    }
+
+    pub fn begin_script_ammo(&mut self, key: (u64, u64)) {
+        for (id, orig) in std::mem::take(&mut self.script_ammo.originals) {
+            self.put_ammo(id, orig);
+        }
+        self.script_ammo.key = Some(key);
+    }
+
+    pub fn set_script_ammo(&mut self, id: FormId, stats: AmmoStats) {
+        let before = self.ammo.insert(id, stats);
+        self.script_ammo.originals.entry(id).or_insert(before);
+    }
+
+    fn unscript_ammo(&mut self, id: FormId) {
+        if let Some(orig) = self.script_ammo.originals.remove(&id) {
+            self.put_ammo(id, orig);
+        }
+        self.script_ammo.key = None;
+    }
+
+    fn put_ammo(&mut self, id: FormId, stats: Option<AmmoStats>) {
+        match stats {
+            Some(a) => {
+                self.ammo.insert(id, a);
+            }
+            None => {
+                self.ammo.remove(&id);
+            }
+        }
+    }
+
     /// Return the unpatched original vanilla armor stats (bypassing any active runtime/layered patch).
     pub fn original_armor(&self, id: FormId) -> Option<&ArmorStats> {
         match self.runtime_originals.armor.get(&id) {
@@ -1034,7 +1112,7 @@ impl CombatForms {
     pub fn original_ammo(&self, id: FormId) -> Option<&AmmoStats> {
         match self.runtime_originals.ammo.get(&id) {
             Some(orig) => orig.as_ref(),
-            None => self.ammo.get(&id),
+            None => self.unscripted_ammo(id),
         }
     }
 
@@ -1055,6 +1133,7 @@ impl CombatForms {
 
     /// Insert or patch ammo in place, snapshotting any original vanilla entry on first write.
     pub fn upsert_runtime_ammo(&mut self, id: FormId, stats: AmmoStats) {
+        self.unscript_ammo(id);
         self.runtime_originals
             .ammo
             .entry(id)
@@ -1092,14 +1171,8 @@ impl CombatForms {
             self.put_weapon(id, orig);
         }
         if let Some(orig) = self.runtime_originals.ammo.remove(&id) {
-            match orig {
-                Some(a) => {
-                    self.ammo.insert(id, a);
-                }
-                None => {
-                    self.ammo.remove(&id);
-                }
-            }
+            self.unscript_ammo(id);
+            self.put_ammo(id, orig);
         }
         if let Some(orig) = self.runtime_originals.armor.remove(&id) {
             self.unscript_armor(id);

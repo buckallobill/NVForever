@@ -1059,6 +1059,16 @@ The [Android settings supplement](settings-reference-android.md) covers the mobi
   (`docs/spec-notes/location-load-screens.md`, #3844).
 - Registered in `engine/nvf-play/src/loading.rs`
 
+### `native-mcm`: Native MCM
+
+- On the page: On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.
+- In full: Default Off (`0`, vanilla unchanged). Persisted in `NVForever.ini` under `[UI] NativeMCM`
+  (not `[Settings]`) so existing `.ini` files keep working seamlessly; `true`/`yes`/`on` and
+  `false`/`no`/`off` are accepted too. The environment variable `NVF_PLAY_NATIVE_MCM` overrides
+  this key for a single run. Unifies legacy MCM mods, MCM Extender `Data/MCM/*.json` configs, and
+  Code Mod settings in one pause-menu screen (`docs/spec-notes/mcm.md` §7).
+- Registered in `engine/nvf-play/src/pause.rs`
+
 ### `ui-scale`: HUD scale
 
 - On the page: Size of the in-game HUD, independent of menu scale. Takes effect at the next start.
@@ -1963,6 +1973,22 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - Kept in the INI by name (`cloud-height=Higher`); no command-line switch.
 - More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
 - Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/cloud_height.rs)
+
+### `near-dust`: Dust and smoke near the camera
+
+- On the page: High: the game's. Medium and Low: dust and smoke close to the camera are drawn
+  smaller, which may help a slow graphics card.
+- In full: [design, #9463] A list: High (default, the picture as it is without the row), Medium
+  or Low. What a cloud of dust costs near the camera is the picture its puffs cover, one over
+  another. At Medium a puff's half size is at most 0.35 of its distance from the camera and at
+  Low 0.2, so that it stops growing as it comes near; farther off nothing changes, and no puff
+  is left out. It counts for the particle puffs blended over the picture: dust devils, blowing
+  dust, the dust and smoke of shots and explosions, chimneys and barrels. Fire, sparks and
+  others that add light, solid debris and ribbons stay as they are. It acts at once. In split screen both halves go by the first player's camera.
+  How much faster it makes a slow graphics card has not been measured. Not in the original.
+- Kept in the INI by name (`near-dust=Medium`); no command-line switch.
+- More: docs/design/frame-rate-audit.md §16
+- Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/particles.rs)
 
 ### `light-shafts`: Sun shafts
 
@@ -3193,8 +3219,8 @@ Gameplay, Progression and Social tabs (the pause menu's Lobby entry, between Co-
 
 ### `quick-loot`: Enabled
 
-- On the page: On: a container, body or (sneaking) pocket under the crosshair lists its items
-  without pausing. Activate takes, Ready Item takes all, Wait opens the menu.
+- On the page: Look at a container, body or (sneaking) pocket to list its items. Activate takes,
+  Ready Item takes all, Wait opens the menu. Off while Hide HUD hides a part.
 - In full: a Fallout 4 style list beside the crosshair for whatever the crosshair is on that
   holds items. Activate (E by default) takes the selected stack, Ready Item (R) takes everything
   (not from a pocket), Wait (T) opens the usual container or pickpocket menu, the mouse wheel
@@ -3600,11 +3626,11 @@ when the embedded IPv4 is non-public, IPv4-translated `::ffff:0:0:0/96`, 6to4
 
 ## [UI]
 
-INI-only keys under `[UI]` in `NVForever.ini` have no row on the settings page and are not
-part of the `KNOWN` registry.
+INI keys under `[UI]` in `NVForever.ini`:
 
 - **`NativeMCM`**: `1` (or `true`, `yes`, `on`) turns on the opt-in native Bevy Mods page
   ([`docs/spec-notes/mcm.md`](spec-notes/mcm.md) §7), unifying legacy MCM mods, MCM Extender
   `Data/MCM/*.json` configs, and Code Mod settings in one pause-menu screen. Off by default
-  (`0`): MCM's own XML files and scripts run as before. The environment variable
-  `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.
+  (`0`): MCM's own XML files and scripts run as before. Exposed in both the in-game settings menu
+  and the launcher as `native-mcm` under **Display › Interface** (persisted here rather than in
+  `[Settings]`). The environment variable `NVF_PLAY_NATIVE_MCM` overrides this key for a single run.

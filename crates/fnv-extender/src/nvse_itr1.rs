@@ -675,6 +675,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             if num(args, 1, 0.0) != 0.0 {
                 g.player.casino_earnings.insert(c, max);
                 let before = g.player.casino_levels.insert(c, 4).unwrap_or(0);
+                fnv_game::casino::note_level(g, c);
                 if before < 4 && max > 0 {
                     g.itr_queue_casino_ban(c);
                 }
@@ -682,8 +683,8 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
                 *e = max - 1;
                 let l = g.player.casino_levels.entry(c).or_insert(0);
                 *l = (*l).min(3);
+                fnv_game::casino::note_level(g, c);
             }
-            fnv_game::casino::start_winnings_quest(g, c);
             one
         }
         // ---- challenges ----

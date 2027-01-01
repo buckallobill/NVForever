@@ -1312,6 +1312,35 @@ fn install_anim(lua: &Lua) -> Result<()> {
 }
 
 fn install_spatial(lua: &Lua) -> Result<()> {
+    let world = lua.create_table()?;
+    world.set(
+        "find_refs",
+        lua.create_function(|lua, t: Table| {
+            let bases = t
+                .get::<Table>("base_ids")?
+                .sequence_values::<Value>()
+                .take(65)
+                .map(|v| crate::api_v03::checked_u32(&v?, "base_ids"))
+                .collect::<Result<Vec<_>>>()?;
+            let center = parse_vec3_value(&t.get("center")?, "center")?;
+            let max = opt_u32(&t, "max")?.unwrap_or(64);
+            match spatial_query::find_refs(&bases, center, req_f32(&t, "radius")?, max) {
+                Ok(rows) => {
+                    let out = lua.create_table()?;
+                    for row in rows {
+                        let hit = lua.create_table()?;
+                        hit.set("ref", row.reference)?;
+                        hit.set("base", row.base)?;
+                        hit.set("pos", vec3_table(lua, row.pos)?)?;
+                        out.push(hit)?;
+                    }
+                    Ok(MultiValue::from_iter([Value::Table(out)]))
+                }
+                Err(e) => multi_err(lua, e),
+            }
+        })?,
+    )?;
+    lua.globals().set("world", world)?;
     let lib = lua.create_table()?;
     lib.set(
         "actors_in_radius",

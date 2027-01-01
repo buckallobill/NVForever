@@ -482,9 +482,10 @@ engine if needed, and delete the item here.
     ([animation §9.8](../spec-notes/animation.md), [ragdoll §4](../spec-notes/ragdoll.md),
     [physics §4.3.1, §6.8, §6.10–§6.11](../spec-notes/physics.md))
 18. **NPC odds and ends.**
-    - Doors stay open behind NPCs.
+    - Doors stay open behind NPCs. (Answered: they do, doors.md §3.1.)
     - No ledge links.
-    - Locked doors are closed to NPCs unless they carry the key.
+    - Locked doors are closed to NPCs unless they carry the key. (Answered: or own the door;
+      they unlock it for good, doors.md §3.1.)
     - Idle conditions ignored for PlayIdle.
     - Sitting is instant for the player and holsters the weapon.
     - Followers arrive 160 units to your left (captured) and every teammate follows

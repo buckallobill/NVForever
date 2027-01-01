@@ -2648,6 +2648,16 @@ Textures2.bsa`, `Fallout - Misc.bsa`, DLC archives]:
   the colour, or ignoring LIGH targets all score within 0.03 SSIM of each other; ignoring
   them gives a lower mean colour error (0.008-0.028 against 0.033-0.049), but the near
   walls of the entry frame are warm in game, as with scaling [observed].
+- **An emissive colour animated below zero gives no light, and takes none away** (#11077). The
+  large panel of the Sunset Sarsaparilla machine (`ssvendingmachine.nif`, `ScreenLarge:0`)
+  flickers by a colour track that goes below zero in its dark half [observed: `fnvtool nif
+  decode`]. In the original the panel only gets dimmer then, and its picture stays whole
+  [observed: machine 0x000CD7DE in NCRPrisonAdministration, 70 screenshots over the flicker from
+  one place, 2026-12-31]. Subtracted, it left black patches where the glow map is bright.
+  `Look::take` in `material_anim.rs` holds the colour at 0 or above; that the original
+  does the same, and not something that looks alike, is a [hypothesis]. In the dark half the
+  original's panel is still a little darker than NVForever's, against its lit half: about 0.7
+  of the lit red against 0.8; why is not known.
 - **Interior XCLW is not water** (issues #1546, #1078, 2026-11-06). The Tops' 13th floor
   (`2ETopsBennysFloor`, 0x0010E429) and presidential suite (`2ETopsPresidentialSuite`,
   0x0010E19B) set CELL DATA "Has water" with XCLW 14,095.9, while every reference in them

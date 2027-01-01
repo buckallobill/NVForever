@@ -581,7 +581,8 @@ RemoveAllItemsShowOff.
   text, its icon path, its sound path and its seconds [hypothesis: the parameters Smooth
   Notifications' handler declares].
 - Sent for every corner message, NVForever's own too (challenges, "Game saved"), inside the
-  queueing call (§7). A message without an icon gives the default one's
+  queueing call (§7), its text with the codes replaced (ext-format.md §6) [design, #11134].
+  A message without an icon gives the default one's
   path, the sound path is empty [hypothesis, both].
 - Such a mod draws the messages itself and moves the original's `HUDMainMenu/Messages` off the
   screen once, when the game loads [hypothesis: the same script], so its `x` and `y` are written

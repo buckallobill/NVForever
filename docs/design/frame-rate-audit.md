@@ -1899,7 +1899,8 @@ suspected the processor, from one reading of the frame rate counter (processor 1
 [hypothesis] So what the two have in common is the pixels they cover, on a GPU with little
 to spare. Only a run on such a GPU shows it.
 
-**Measured** [observed: smoke `dust-whirlwind-cover`, 2026-12-28]: as the dust devil
+**Measured** [observed: smoke `dust-whirlwind-cover`, then 300 units south of
+it, 2026-12-28]: as the dust devil
 passes the camera, all the particle squares in view cover the picture 5.2 and 5.3 times over in
 the busiest two seconds of two runs, and 4 times or less in the others. `NVF_PLAY_TEST_PROFILE` prints it (`profile
 particle cover:`). Nothing here makes dust cheaper, and no frame times were taken.
@@ -1915,9 +1916,23 @@ border would leave out about a tenth of the square [computed, not built]. In the
 scenes the textures that did leave something out were mostly those of sparks, debris, blood and
 faint dust specks, not of the large puffs that fill the picture.
 
-**Left** [design proposals]: the overlapping layers themselves are the cost. Fewer or smaller
-puffs near the camera change the look, so they need the maintainer's yes, as an option that is
-off by default; half-resolution drawing is #8537.
+**A row for it** [design: owner 2027-01-01]: *Dust and smoke near the camera* (`near-dust`,
+Graphics › Lighting and Effects; `particles.rs` `NearDust`), High by default, which is the picture
+as before. At Medium a blended puff's half size is at most 0.35 of its distance from the camera,
+at Low 0.2, so that it stops growing in the picture as it comes near. By distance alone: no puff
+pops in or out, and turning the view changes nothing. Systems that add light (fire, sparks),
+debris and ribbons are left as they are. The made-up puffs of the table above, in layers
+[computed: the same test]:
+
+  | Distance | 2,000 | 800 | 300 | 150 |
+  |---|---|---|---|---|
+  | High | 0.37 | 2.31 | 11.13 | 17.54 |
+  | Medium | 0.37 | 2.31 | 5.50 | 3.49 |
+  | Low | 0.37 | 2.20 | 1.97 | 1.04 |
+
+The puffs are still built and drawn, only over fewer pixels, so the processor's part stays.
+**The gain is not measured**: no frame times were taken on a weak graphics card, with or without
+it. Half-resolution drawing is #8537.
 
 ## 17. A large actor's shadows on the staggered schedule (#10714, 2026-12-29)
 

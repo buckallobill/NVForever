@@ -35,6 +35,9 @@ pub const STOPS_MAX: u16 = 255;
 /// turn for 4.4 s; a guest asking faster is not at a machine's pace, and a second ask sent while
 /// the first is slow to come back is not rolled].
 pub const SPIN_GAP: f32 = 5.0;
+/// The host can silently ignore a retry. Bound both the requests and the
+/// results waiting for the menu, independently of the number of machines.
+const MAX_PENDING: usize = 64;
 
 /// What a game asks of the host's machine. The player is the sender (the host stamps it).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -213,6 +216,8 @@ fn seed(table: u32) -> u64 {
 #[derive(Default)]
 pub struct SlotsHost {
     machines: BTreeMap<u32, Machine>,
+    /// Session members who have already been sent the occupied machines.
+    viewers: Vec<u8>,
 }
 
 impl SlotsHost {
@@ -250,12 +255,22 @@ impl SlotsHost {
                     );
                 }
                 let m = self.machines.get_mut(&table)?;
-                if m.player != Some(from) {
+                // A reset can lose Leave. Only an unchanged seat resumes its count.
+                if m.player != Some(from) || m.casino != id || m.min != min || m.max != max {
+                    // Keep the machine's spin gap, but use this visit's script and casino.
+                    if m.casino != id {
+                        let Some(reel) = casino(id).filter(|r| (1..STOPS_MAX as usize).contains(&r.len())) else { return Some(Why::Closed) };
+                        m.casino = id;
+                        m.reel = reel;
+                        m.stops = [0; REELS];
+                    }
+                    m.min = min;
+                    m.max = max;
                     m.player = Some(from);
                     m.spins = 0;
                     m.bet = 0;
                 }
-                // A reopened menu needs a baseline even if it kept its old seat.
+                // Repeat the baseline even on an unchanged reconnect.
                 m.dirty = true;
                 None
             }
@@ -319,6 +334,15 @@ pub struct SlotsNet {
     pub at: Option<u32>,
     /// That machine as the host last told it.
     pub view: Option<View>,
+    /// Last seat command, for rejoining a stream without repeating a spin.
+    seat: Option<(u32, Intent)>,
+    /// The last seat confirmed at zero, even if its Leave was lost on a stream reset.
+    confirmed: Option<(u32, Intent)>,
+    /// None until the host reports zero for a fresh visit. Survives a stream reset.
+    pub(crate) counter: Option<u32>,
+    requested: std::collections::VecDeque<u32>,
+    /// Only matched rolls, in delivery order. A new baseline never discards them.
+    pub(crate) pending: std::collections::VecDeque<View>,
     /// Every machine in use as last told, this game's own included: a machine told free is
     /// dropped. At most [`MAX_MACHINES`].
     pub seen: BTreeMap<u32, View>,
@@ -335,13 +359,24 @@ impl SlotsNet {
     pub fn arrive(&mut self, table: u32, casino: u32, min: u32, max: u32) {
         self.at = Some(table);
         self.view = None;
+        self.counter = None;
+        self.requested.clear();
+        self.pending.clear();
         self.refused = None;
-        self.out.push((table, Intent::Arrive { casino, min: min.clamp(1, BET_MAX), max: max.clamp(min.clamp(1, BET_MAX), BET_MAX) }));
+        let intent = Intent::Arrive { casino, min: min.clamp(1, BET_MAX), max: max.clamp(min.clamp(1, BET_MAX), BET_MAX) };
+        self.seat = Some((table, intent));
+        self.out.push((table, intent));
     }
 
     /// The menu asks the host for something at its machine.
     pub fn ask(&mut self, intent: Intent) {
         if let Some(t) = self.at {
+            if let Intent::Spin { bet, .. } = intent {
+                if self.requested.len() == MAX_PENDING {
+                    self.requested.pop_front();
+                }
+                self.requested.push_back(bet);
+            }
             self.out.push((t, intent));
         }
     }
@@ -353,18 +388,52 @@ impl SlotsNet {
             // nothing more to send for this table.
             let unsent = self.out.iter().any(|(tb, i)| *tb == t && matches!(i, Intent::Arrive { .. }));
             if unsent {
+                self.seat = None;
                 self.out.retain(|(tb, _)| *tb != t);
             } else {
+                self.seat = Some((t, Intent::Leave));
                 self.out.push((t, Intent::Leave));
             }
         }
         self.view = None;
+        self.counter = None;
+        self.requested.clear();
+        self.pending.clear();
         self.refused = None;
     }
 
     /// Whether another player (not `me`) is at the machine, as last told.
     pub fn busy(&self, table: u32, me: u8) -> bool {
         self.seen.get(&table).is_some_and(|v| v.player.is_some_and(|p| p != me))
+    }
+
+    fn hear_own(&mut self, v: &View) {
+        let Some((_, Intent::Arrive { casino, .. })) = self.seat else { return };
+        if v.casino != casino {
+            return;
+        }
+        if v.spins == 0 {
+            self.confirmed = self.seat;
+            self.counter = Some(0);
+            return;
+        }
+        // A replay and a delayed roll can both belong to the previous visit.
+        // Only an already seated menu can resume from a nonzero count.
+        let Some(last) = self.counter else { return };
+        if v.spins <= last || self.pending.len() >= MAX_PENDING {
+            return;
+        }
+        if self.requested.is_empty() {
+            // Remember a snapshot seen before a pull so a later replay cannot pay it.
+            self.counter = Some(v.spins);
+            return;
+        }
+        // Replies are ordered. Earlier unmatched requests were skipped by the host.
+        if let Some(i) = self.requested.iter().position(|&bet| bet == v.bet) {
+            self.requested.drain(..=i);
+            self.counter = Some(v.spins);
+            self.pending.push_back(v.clone());
+        }
     }
 
     fn hear(&mut self, table: u32, tell: Tell, me: u8) {
@@ -376,6 +445,9 @@ impl SlotsNet {
                     self.seen.insert(table, v.clone());
                 }
                 if self.at == Some(table) {
+                    if v.player == Some(me) {
+                        self.hear_own(&v);
+                    }
                     self.view = Some(v);
                 }
             }
@@ -395,7 +467,7 @@ fn reel_of(script: Option<&ScriptState>, id: u32) -> Option<Vec<u8>> {
 pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResMut<SlotsNet>, script: Option<Res<ScriptState>>) {
     let Some(mut tables) = tables else { return };
     if !tables.on {
-        if net.at.is_some() || !net.seen.is_empty() || !net.host.is_empty() || !net.out.is_empty() {
+        if net.at.is_some() || net.seat.is_some() || net.confirmed.is_some() || !net.seen.is_empty() || !net.host.is_empty() || !net.out.is_empty() {
             let force = net.force;
             *net = SlotsNet { force, ..Default::default() };
         }
@@ -404,13 +476,43 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     let now = real.elapsed_secs();
     let me = tables.me.unwrap_or(0);
     let host = tables.host;
+    let refresh = std::mem::take(&mut tables.slot_refresh);
+    if refresh && !host {
+        net.seen.clear();
+        if let Some((table, intent)) = net.seat.filter(|_| net.refused.is_none()) {
+            // On an identical reopen a lost Leave would make the host replay the
+            // old count forever. An open menu keeps its counter and its seat.
+            if net.counter.is_none() && net.confirmed == net.seat && !net.out.contains(&(table, Intent::Leave)) {
+                tables.send(table, game::SLOTS, Intent::Leave.encode());
+            }
+            if !net.out.contains(&(table, intent)) {
+                tables.send(table, game::SLOTS, intent.encode());
+            }
+        }
+    }
+    if host && !tables.slot_resets.is_empty() {
+        let reset = std::mem::take(&mut tables.slot_resets);
+        net.host.gone(|p| !reset.contains(&p));
+        net.host.viewers.retain(|p| !reset.contains(p));
+    }
     let lookup = |id: u32| reel_of(script.as_deref(), id);
     for (from, table, blob) in tables.take_actions(game::SLOTS) {
         if host {
             if from != me && tables.names.contains_key(&from) {
                 if let Some(intent) = Intent::decode(&blob) {
+                    // Preserve the zero count if Arrive and Spin came together.
+                    let baseline = if matches!(intent, Intent::Spin { .. }) {
+                        net.host.machines.get(&table).filter(|m| m.player == Some(from) && m.dirty && m.spins == 0).map(Machine::view)
+                    } else {
+                        None
+                    };
                     if let Some(why) = net.host.handle(now, from, table, &intent, &lookup, None) {
                         tables.send(table, game::SLOTS, Tell::Refused { player: from, why }.encode().unwrap_or_default());
+                    }
+                    // A rejected spin leaves the zero dirty for the normal broadcast
+                    // and the host's own view. Only send it separately if overwritten.
+                    if let Some(v) = baseline.filter(|_| net.host.machines.get(&table).is_some_and(|m| m.spins != 0)) {
+                        tables.send(table, game::SLOTS, Tell::State(v).encode().unwrap_or_default());
                     }
                 }
             }
@@ -436,6 +538,14 @@ pub fn pump(real: Res<Time<Real>>, tables: Option<ResMut<Tables>>, mut net: ResM
     }
     let names: Vec<u8> = tables.names.keys().copied().collect();
     net.host.gone(|p| names.contains(&p));
+    // A guest joining the session missed the last roll, even at a machine still in use.
+    // Send the same stops once, without asking for another spin.
+    if refresh || names.iter().any(|p| !net.host.viewers.contains(p)) {
+        for machine in net.host.machines.values_mut() {
+            machine.dirty = true;
+        }
+    }
+    net.host.viewers = names;
     for (table, view) in net.host.tells() {
         match Tell::State(view.clone()).encode() {
             Some(blob) => tables.send(table, game::SLOTS, blob),
@@ -640,6 +750,247 @@ mod tests {
             n.hear(1000 + i, Tell::State(v(Some(3), 1)), 0);
         }
         assert!(n.seen.len() <= MAX_MACHINES);
+    }
+
+    #[test]
+    fn a_replacement_uses_its_own_limits_and_a_known_casino() {
+        let mut h = SlotsHost::default();
+        h.handle(0.0, 1, T, &arrive(), &reel, None);
+        h.handle(0.0, 1, T, &Intent::Spin { bet: 5, chips: 100 }, &reel, Some([13; REELS]));
+        h.gone(|_| false);
+        let sit = |casino| Intent::Arrive { casino, min: 80, max: 90 };
+        assert_eq!(h.handle(1.0, 2, T, &sit(8), &reel, None), Some(Why::Closed));
+        assert_eq!(h.handle(1.0, 2, T, &sit(7), &reel, None), None);
+        let pull = |bet| Intent::Spin { bet, chips: 100 };
+        h.handle(2.0, 2, T, &pull(85), &reel, None);
+        assert_eq!(h.view(T).unwrap().spins, 0, "the gap belongs to the machine");
+        h.handle(6.0, 2, T, &pull(5), &reel, None);
+        assert_eq!(h.view(T).unwrap().spins, 0);
+        h.handle(6.0, 2, T, &pull(85), &reel, Some([13; REELS]));
+        assert_eq!(h.view(T).unwrap().bet, 85);
+        h.handle(7.0, 2, T, &Intent::Leave, &reel, None);
+        let short = |id| (id == 8).then(|| vec![0; 2]);
+        assert_eq!(h.handle(7.0, 1, T, &sit(8), &short, None), None);
+        let v = h.view(T).unwrap();
+        assert_eq!((v.casino, v.stops, v.bet), (8, [0; REELS], 0));
+        assert_eq!(h.machines[&T].reel, [0; 2]);
+    }
+
+    #[test]
+    fn a_new_stream_forgets_a_missed_vacancy_before_the_replay() {
+        let mut tables = Tables { on: true, me: Some(2), slot_refresh: true, ..Default::default() };
+        let v = View { casino: 7, player: Some(1), spins: 1, stops: [1; REELS], bet: 5 };
+        let mut net = SlotsNet::default();
+        net.arrive(T + 2, 7, 1, 75);
+        net.out.clear(); // the old stream lost the Arrive
+        net.hear(T, Tell::State(v.clone()), 2);
+        tables.actions_in.push((0, T + 1, game::SLOTS, Tell::State(v).encode().unwrap()));
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        app.update();
+        let net = app.world().resource::<SlotsNet>();
+        assert_eq!(app.world().resource::<Tables>().actions_out, [(T + 2, game::SLOTS, arrive().encode())]);
+        assert!(!net.busy(T, 2));
+        assert!(net.busy(T + 1, 2));
+    }
+
+    #[test]
+    fn a_reset_repeats_only_the_last_seat_command() {
+        let tables = Tables { on: true, me: Some(2), ..Default::default() };
+        let mut net = SlotsNet::default();
+        net.arrive(T, 7, 1, 75);
+        net.ask(Intent::Spin { bet: 5, chips: 50 });
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        let reset = |app: &mut App| {
+            {
+                let mut tables = app.world_mut().resource_mut::<Tables>();
+                tables.actions_out.clear();
+                tables.slot_refresh = true;
+            }
+            app.update();
+            std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out)
+        };
+        app.update();
+        assert_eq!(reset(&mut app), [(T, game::SLOTS, arrive().encode())]);
+        for (spins, bet) in [(0, 0), (1, 5)] {
+            let v = View { casino: 7, player: Some(2), spins, stops: [1; REELS], bet };
+            app.world_mut().resource_mut::<SlotsNet>().hear(T, Tell::State(v), 2);
+        }
+        assert_eq!(reset(&mut app), [(T, game::SLOTS, arrive().encode())], "an open menu keeps its seat");
+        assert_eq!(app.world().resource::<SlotsNet>().counter, Some(1));
+        app.world_mut().resource_mut::<SlotsNet>().leave();
+        app.update();
+        assert_eq!(reset(&mut app), [(T, game::SLOTS, Intent::Leave.encode())]);
+        app.world_mut().resource_mut::<SlotsNet>().arrive(T + 1, 7, 1, 75);
+        assert_eq!(reset(&mut app), [(T + 1, game::SLOTS, arrive().encode())]);
+    }
+
+    #[test]
+    fn a_reset_after_a_lost_leave_uses_the_reopened_machines_settings() {
+        let lookup = |id| if id == 8 { Some(vec![0; 2]) } else { reel(id) };
+        let pull = |bet| Intent::Spin { bet, chips: 100 };
+        for (casino, min, max, bet) in [(8, 1, 75, 5), (7, 10, 75, 10), (7, 1, 90, 85), (7, 1, 75, 5)] {
+            let mut host = SlotsHost::default();
+            let mut guest = SlotsNet::default();
+            guest.arrive(T, 7, 1, 75);
+            guest.out.clear();
+            host.handle(0.0, 1, T, &arrive(), &lookup, None);
+            guest.hear(T, Tell::State(host.view(T).unwrap()), 1);
+            host.handle(0.0, 1, T, &pull(5), &lookup, Some([13; REELS]));
+            guest.hear(T, Tell::State(host.view(T).unwrap()), 1);
+
+            guest.leave();
+            guest.arrive(T, casino, min, max);
+            guest.out.clear(); // The old stream lost both commands. The host still seats player 1.
+            let tables = Tables { on: true, me: Some(1), slot_refresh: true, ..Default::default() };
+            let mut app = App::new();
+            app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(guest).add_systems(Update, pump);
+            app.update();
+            let sent = &app.world().resource::<Tables>().actions_out;
+            let same = Intent::Arrive { casino, min, max } == arrive();
+            assert_eq!(sent.len(), if same { 2 } else { 1 });
+            for (table, _, blob) in sent {
+                let intent = Intent::decode(blob).unwrap();
+                assert_eq!(host.handle(1.0, 1, *table, &intent, &lookup, None), None);
+            }
+            let v = host.view(T).unwrap();
+            assert_eq!((v.player, v.casino, v.spins, v.bet), (Some(1), casino, 0, 0));
+            if casino == 8 {
+                assert_eq!((host.machines[&T].reel.len(), v.stops), (2, [0; REELS]));
+            }
+            host.handle(1.0, 1, T, &pull(bet), &lookup, None);
+            assert_eq!(host.view(T).unwrap().spins, 0, "the old spin gap still applies");
+            if min > 1 {
+                host.handle(SPIN_GAP, 1, T, &pull(5), &lookup, None);
+                assert_eq!(host.view(T).unwrap().spins, 0, "the old minimum no longer applies");
+            }
+            host.handle(SPIN_GAP, 1, T, &pull(bet), &lookup, None);
+            assert_eq!(host.view(T).unwrap().bet, bet);
+        }
+    }
+
+    #[test]
+    fn an_unknown_casino_cannot_replace_the_same_players_seat() {
+        let mut h = SlotsHost::default();
+        h.handle(0.0, 1, T, &arrive(), &reel, None);
+        h.handle(1.0, 1, T, &Intent::Spin { bet: 5, chips: 10 }, &reel, None);
+        let before = h.view(T);
+        let invalid = Intent::Arrive { casino: 99, min: 80, max: 90 };
+        assert_eq!(h.handle(2.0, 1, T, &invalid, &reel, None), Some(Why::Closed));
+        assert_eq!(h.view(T), before);
+        assert_eq!((h.machines[&T].min, h.machines[&T].max), (1, 75));
+    }
+
+    #[test]
+    fn a_new_seat_and_a_pull_together_still_tell_the_zero_count() {
+        let mut net = SlotsNet::default();
+        net.host.handle(0.0, 1, T, &arrive(), &reel, None);
+        net.host.handle(1.0, 1, T, &Intent::Spin { bet: 5, chips: 50 }, &reel, None);
+        net.host.tells();
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        tables.names.insert(1, String::new());
+        tables.slot_resets.insert(1);
+        for i in [arrive(), Intent::Spin { bet: 10, chips: 50 }] {
+            tables.actions_in.push((1, T, game::SLOTS, i.encode()));
+        }
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.world_mut().resource_mut::<Time<Real>>().advance_by(std::time::Duration::from_secs(7));
+        app.update();
+        let counts: Vec<_> = app.world().resource::<Tables>().actions_out.iter().map(|(_, _, blob)| {
+            let Some(Tell::State(v)) = Tell::decode(blob) else { panic!() };
+            (v.spins, v.bet)
+        }).collect();
+        assert_eq!(counts, [(0, 0), (1, 10)]);
+    }
+
+    #[test]
+    fn a_too_early_pull_does_not_hide_the_new_seat_from_the_host() {
+        let mut net = SlotsNet::default();
+        let pull = Intent::Spin { bet: 5, chips: 50 };
+        net.host.handle(0.0, 1, T, &arrive(), &reel, None);
+        net.host.handle(0.0, 1, T, &pull, &reel, None);
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        tables.names.insert(1, String::new());
+        tables.names.insert(2, String::new());
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        {
+            let mut t = app.world_mut().resource_mut::<Tables>();
+            t.actions_out.clear();
+            for (id, i) in [(1, Intent::Leave), (2, arrive()), (2, pull)] {
+                t.actions_in.push((id, T, game::SLOTS, i.encode()));
+            }
+        }
+        app.update();
+        let n = app.world().resource::<SlotsNet>();
+        assert_eq!((n.seen[&T].player, n.seen[&T].spins), (Some(2), 0));
+        assert_eq!(app.world().resource::<Tables>().actions_out.len(), 1);
+    }
+
+    #[test]
+    fn a_guest_joining_after_a_spin_hears_the_occupied_machine_once() {
+        let mut app = App::new();
+        let mut tables = Tables { on: true, host: true, me: Some(0), ..Default::default() };
+        tables.names.insert(0, String::new());
+        tables.names.insert(1, String::new());
+        let mut net = SlotsNet::default();
+        net.host.handle(0.0, 1, T, &arrive(), &reel, None);
+        net.host.handle(1.0, 1, T, &Intent::Spin { bet: 5, chips: 50 }, &reel, Some([2, 4, 6]));
+        app.init_resource::<Time<Real>>().insert_resource(tables).insert_resource(net).add_systems(Update, pump);
+        app.update();
+        let sent = |app: &mut App| std::mem::take(&mut app.world_mut().resource_mut::<Tables>().actions_out);
+        let first = sent(&mut app);
+        assert_eq!(first.len(), 1);
+        app.update();
+        assert!(sent(&mut app).is_empty());
+        app.world_mut().resource_mut::<Tables>().names.insert(2, String::new());
+        app.update();
+        let replay = sent(&mut app);
+        assert_eq!(replay, first);
+        let mut guest = SlotsNet::default();
+        guest.hear(T, Tell::decode(&replay[0].2).unwrap(), 2);
+        assert!(guest.busy(T, 2));
+        assert_eq!((guest.seen[&T].spins, guest.seen[&T].stops), (1, [2, 4, 6]));
+        assert!(guest.view.is_none(), "the watcher has no spin to pay");
+        app.update();
+        assert!(sent(&mut app).is_empty());
+    }
+
+    #[test]
+    fn only_requested_bets_queue_and_a_new_zero_keeps_delivered_rolls() {
+        let mut n = SlotsNet::default();
+        n.arrive(T, 7, 1, 75);
+        let state = |spins, bet| Tell::State(View { casino: 7, player: Some(1), spins, stops: [1; REELS], bet });
+        n.hear(T, state(0, 0), 1);
+        n.hear(T, state(1, 5), 1);
+        assert!(n.pending.is_empty());
+        n.ask(Intent::Spin { bet: 5, chips: 100 });
+        n.hear(T, state(1, 5), 1);
+        assert!(n.pending.is_empty(), "the replay predates this request");
+        n.hear(T, state(8, 10), 1);
+        n.hear(T, state(2, 5), 1);
+        n.hear(T, state(2, 5), 1);
+        n.hear(T, state(3, 5), 1);
+        n.hear(T, state(0, 0), 1);
+        assert_eq!(n.counter, Some(0));
+        assert_eq!(n.pending.iter().map(|v| v.spins).collect::<Vec<_>>(), [2]);
+        n.leave();
+        n.arrive(T, 7, 1, 75);
+        n.hear(T, state(0, 0), 1);
+        for _ in 0..2 * MAX_PENDING {
+            n.ask(Intent::Spin { bet: 5, chips: 100 });
+        }
+        assert_eq!(n.requested.len(), MAX_PENDING);
+        for i in 1..1000 {
+            n.hear(T, state(i, 5), 1);
+        }
+        assert_eq!(n.pending.len(), MAX_PENDING);
+        n.leave();
+        assert!(n.pending.is_empty() && n.requested.is_empty() && n.counter.is_none());
     }
 
     #[test]

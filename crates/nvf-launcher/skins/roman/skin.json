@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "author": "Certified Unlucky",
+  "metrics": {"top_bar_height": 72, "content_margin": 16, "card_margin": 14, "side_bar_margin": 12, "bottom_bar_height": 56, "bottom_bar_padding": 4, "warning_padding": 6, "theme_box_end": 276},
+  "blend": {"paper": "#E2CFAE", "accent": "#8E2318", "play": {"light": 0.36}, "shade": [10, 10], "ink": {"text": "#F6E2BC", "weak": "#E2CDA4", "accent": "#FFD59F", "good": "#B7D98A", "bad": "#FFA98A", "plate": "#260E0A"}},
+  "top_bar": {"file": "top_bar.webp", "insets": [441, 40, 218, 14], "edge": "repeat", "text": [14, 14, 835, 10]},
+  "top_bar_readout": {"file": "top_bar_readout.webp", "insets": [37, 14, 37, 14], "text": [36, 11, 36, 11]},
+  "side_bar": {"file": "side_bar.webp", "insets": [40, 300, 40, 124], "edge": "repeat"},
+  "bottom_bar": {"file": "bottom_bar.webp", "insets": [34, 20, 34, 12], "edge": "repeat", "text": [14, 19, 14, 10]},
+  "page_scene": {"file": "page_scene.webp", "insets": [12, 644, 860, 20], "text": [0, 0, 0, 0], "density": 2, "light": {"file": "page_scene_light.webp", "insets": [12, 644, 860, 20], "text": [0, 0, 0, 0], "density": 2}},
+  "content_frame": {"file": "content_frame.webp", "insets": [28, 46, 58, 46], "face": [2, 2, 21, 2], "text": [6, 6, 26, 6]},
+  "card_frame": {"file": "card_frame.webp", "insets": [21, 21, 21, 21], "edge": "tile"},
+  "text_box_frame": {"file": "text_box_frame.webp", "insets": [8, 8, 8, 8]},
+  "heading_ornament": {"file": "heading_ornament.webp", "density": 2},
+  "section_ornament": {"file": "section_ornament.webp", "insets": [224, 0, 28, 0]},
+  "warning_plate": {"file": "warning_plate.webp", "insets": [20, 11, 20, 11], "text": [18, 11, 18, 11]},
+  "message_frame": {"file": "message_frame.webp", "insets": [13, 13, 13, 13], "text": [13, 8, 13, 8]},
+  "button": {"normal": {"file": "button.webp", "insets": [12, 10, 12, 10], "face": [4, 4, 4, 4], "text": [8, 10, 8, 10]}},
+  "page_button": {"normal": {"file": "page_button.webp", "insets": [14, 12, 14, 12], "face": [5, 5, 5, 5], "text": [13, 8, 13, 8]}, "selected": {"file": "page_button_open.webp", "insets": [26, 12, 26, 12], "face": [6, 6, 6, 6], "text": [14, 9, 14, 9]}},
+  "selected_marker": {"file": "selected_marker.webp", "insets": [40, 0, 116, 0], "text": [14, 0, 14, 0], "density": 2},
+  "main_button": {"normal": {"file": "main_button.webp", "insets": [22, 14, 22, 14], "face": [14, 6, 14, 6], "text": [18, 10, 18, 7], "mark": true}},
+  "icons": {"home": {"file": "icon_home.webp", "density": 2, "selected": {"file": "icon_home_open.webp", "density": 2}}, "settings": {"file": "icon_settings.webp", "density": 2, "selected": {"file": "icon_settings_open.webp", "density": 2}}, "mods": {"file": "icon_mods.webp", "density": 2, "selected": {"file": "icon_mods_open.webp", "density": 2}}, "coop": {"file": "icon_coop.webp", "density": 2, "selected": {"file": "icon_coop_open.webp", "density": 2}}, "benchmark": {"file": "icon_benchmark.webp", "density": 2, "selected": {"file": "icon_benchmark_open.webp", "density": 2}}, "website": {"file": "icon_website.webp", "density": 2}, "github": {"file": "icon_github.webp", "density": 2}, "game": {"file": "icon_game.webp", "density": 2, "selected": {"file": "icon_game_open.webp", "density": 2}}, "code_mods": {"file": "icon_code_mods.webp", "density": 2, "selected": {"file": "icon_code_mods_open.webp", "density": 2}}, "introduction": {"file": "icon_introduction.webp", "density": 2, "selected": {"file": "icon_introduction_open.webp", "density": 2}}}
+}

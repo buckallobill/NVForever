@@ -73,6 +73,12 @@ fn rests(worn: bool, show: bool) -> bool {
     worn && !show
 }
 
+/// Only the style being painted can offer animation, even while a replacement is loading.
+fn style_animations(skins: &skin::Skins, editor_show: bool, ini: &str) -> Option<bool> {
+    let animated = skins.worn().is_some_and(|w| w.has_animations());
+    rests(animated, editor_show).then(|| crate::skin_anim::animations_enabled(ini))
+}
+
 impl App {
     /// The style the INI names.
     pub(super) fn style_named(&self) -> Option<&'static str> {
@@ -205,6 +211,64 @@ impl App {
         if let Some(ed) = self.themes.editor.as_mut() {
             ed.font_files = files;
         }
+    }
+
+    pub(super) fn style_animations(&self) -> Option<bool> {
+        style_animations(&self.skins, self.themes.editor.as_ref().is_some_and(|e| e.show), &self.ini_text)
+    }
+
+    /// Writes `[Launcher] Animations=0|1` and resets the session governor when turned on.
+    pub(super) fn set_animations(&mut self, on: bool) {
+        self.save_theme_key(crate::skin_anim::ANIMATIONS_KEY, if on { "1" } else { "0" });
+        if on {
+            self.anim_gov.re_enable();
+        }
+    }
+
+    /// Updates the Phase 6a frame clock and schedules at most one capped repaint when eligible.
+    pub(super) fn tick_animations(&mut self, ctx: &egui::Context, running: bool) {
+        let animations = self.style_animations();
+        let has_animated_parts = animations.is_some();
+        let editor_show = self.themes.editor.as_ref().is_some_and(|e| e.show);
+        let enabled = animations.unwrap_or(false);
+        let shot = self.shot.is_some();
+        if shot && enabled && has_animated_parts && !editor_show {
+            crate::skin_anim::set_frame_time(Some(0.0));
+            self.anim_ticking = false;
+            self.anim_gov.reset_window();
+            return;
+        }
+        let gates = crate::skin_anim::Gates {
+            enabled,
+            running,
+            focused: ctx.input(|i| i.focused),
+            minimized: ctx.input(|i| i.viewport().minimized.unwrap_or(false)),
+            shot,
+            editor_show,
+            has_animated_parts,
+        };
+        if crate::skin_anim::can_animate(gates) {
+            if let Some(step) = self.anim_gov.step() {
+                let epoch = *self.anim_epoch.get_or_insert_with(std::time::Instant::now);
+                crate::skin_anim::set_frame_time(Some(epoch.elapsed().as_secs_f32()));
+                ctx.request_repaint_after(step);
+                self.anim_ticking = true;
+                return;
+            }
+        }
+        crate::skin_anim::set_frame_time(None);
+        self.anim_ticking = false;
+        self.anim_gov.reset_window();
+    }
+
+    /// Feeds one UI-pass timing sample to the session-only governor while animating.
+    pub(super) fn record_animation_frame(&mut self, started: std::time::Instant) {
+        if !self.anim_ticking {
+            return;
+        }
+        let now = std::time::Instant::now();
+        let frame_ms = now.saturating_duration_since(started).as_secs_f32() * 1000.0;
+        self.anim_gov.observe(now, crate::skin_anim::process_cpu_time(), frame_ms);
     }
 
     /// The closed dropdown's words about the style in use.
@@ -400,16 +464,19 @@ impl ThemeFonts {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::themes::{dropdown, theme_box, Dropdown};
+    use crate::app::themes::{dropdown, theme_box, AnimationControls, Dropdown};
+    use crate::skin_anim::GovernorState;
 
     static TWO: [BuiltIn; 2] = [
         BuiltIn { id: "riveted", name: "Riveted Metal", made_for: "mojave", json: r#"{"format":1,"author":"Certified Unlucky"}"#, pictures: &[], fonts: &[] },
         BuiltIn { id: "atomic", name: "Atomic Radio", made_for: "mojave", json: r#"{"format":1,"author":"Certified Unlucky"}"#, pictures: &[], fonts: &[] },
     ];
-    static THREE: [BuiltIn; 3] = [
+    /// As many as there are built in ([`STYLES`]).
+    static FOUR: [BuiltIn; 4] = [
         BuiltIn { id: "a", name: "Riveted Metal", made_for: "mojave", json: "{}", pictures: &[], fonts: &[] },
         BuiltIn { id: "b", name: "Atomic Radio", made_for: "mojave", json: "{}", pictures: &[], fonts: &[] },
         BuiltIn { id: "c", name: "Desert Dusk", made_for: "mojave", json: "{}", pictures: &[], fonts: &[] },
+        BuiltIn { id: "d", name: "Roman Crimson", made_for: "mojave", json: "{}", pictures: &[], fonts: &[] },
     ];
 
     /// What a frame drew: its words with their places, and how many ticks.
@@ -517,21 +584,71 @@ mod tests {
         assert!(!rests(true, true), "Show draws the draft as it is");
     }
 
+    #[test]
+    fn animation_preference_follows_the_rendered_style() {
+        use crate::skin::tests::{framed, styles};
+        let moving = r#"{"format":1,"author":"A","bottom_bar_strip":{"file":"a.png","keep":true,"anim":{"kind":"frames","files":["a.png","b.png"],"hz":1.0}}}"#;
+        let pics = [("a.png", framed(32, 16, 0, 20)), ("b.png", framed(32, 16, 0, 240))];
+        let mut skins = skin::Skins::new(styles(&[("moving", moving, &pics), ("still", TWO[0].json, &[]), ("broken", "{}", &[])]));
+        let ctx = egui::Context::default();
+        let ini = "[Launcher]\nAnimations=1\n";
+        for id in [Some("moving"), Some("still"), None, Some("broken"), Some("moving")] {
+            skins.want(id, &theme::active(), None, false, &ctx);
+            assert_eq!(style_animations(&skins, false, ini), None);
+            let start = std::time::Instant::now();
+            while skins.loading() {
+                assert!(start.elapsed().as_secs() < 20);
+                skins.poll(&ctx);
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            assert_eq!(skins.trouble().is_some(), id == Some("broken"));
+            assert_eq!(style_animations(&skins, true, ini), None);
+            assert_eq!(style_animations(&skins, false, ini), (id == Some("moving")).then_some(true));
+            assert_eq!(style_animations(&skins, false, ""), (id == Some("moving")).then_some(false));
+        }
+    }
+
+    #[test]
+    fn animation_row_requires_a_moving_style_and_resume_requires_opt_in() {
+        use GovernorState::{Paused, Stepped};
+        for (animations_on, state) in [(None, Paused), (Some(false), Paused), (Some(true), Stepped), (Some(true), Paused)] {
+            let ctx = egui::Context::default();
+            let view = Dropdown {
+                styles: STYLES, style: Some("atomic"), trouble: None, editing: false, in_use: "mojave",
+                customs: &[], editable: None,
+            };
+            let animation = animations_on.map(|enabled| AnimationControls { enabled, state });
+            let (_, drawn) = frame(&ctx, Vec::new(), |ui| dropdown(ui, &view, &mut theme::Scanlines::Strong, animation));
+            let shows = |label: &str| drawn.words.iter().any(|(w, _)| w == label);
+            assert_eq!(shows("Animations"), animations_on.is_some());
+            assert_eq!(shows("Re-enable"), animations_on == Some(true) && state == Paused);
+        }
+    }
+
+    fn dropdown_cases() -> impl Iterator<Item = (&'static theme::Theme, Option<AnimationControls>)> {
+        let controls = [
+            None,
+            Some(AnimationControls { enabled: false, state: GovernorState::Full }),
+            Some(AnimationControls { enabled: true, state: GovernorState::Paused }),
+        ];
+        theme::THEMES.iter().flat_map(move |t| controls.map(|animation| (t, animation)))
+    }
+
     /// All of the open dropdown fits under the tallest top bar at the smallest window there is
     /// (src/main.rs), however many themes the player has.
     #[test]
     fn the_dropdown_fits_the_smallest_window() {
         let customs: Vec<(String, String, String)> = (0..40).map(|i| (format!("custom:{i}"), format!("Theme {i}"), String::new())).collect();
-        for t in theme::THEMES {
+        for (t, animation) in dropdown_cases() {
             let height = theme::scoped(&egui::Context::default(), t.palette, || {
                 let ctx = egui::Context::default();
                 theme::apply(&ctx);
-                let view = Dropdown { styles: &THREE, style: Some("a"), trouble: None, editing: false, in_use: "custom:1", customs: &customs, editable: Some(("Theme 1", t)) };
+                let view = Dropdown { styles: &FOUR, style: Some("a"), trouble: None, editing: false, in_use: "custom:1", customs: &customs, editable: Some(("Theme 1", t)) };
                 let draw = |ui: &mut egui::Ui| {
                     ui.scope(|ui| {
                         ui.set_max_width(160.0);
                         let mut lines = theme::Scanlines::Strong;
-                        dropdown(ui, &view, &mut lines);
+                        dropdown(ui, &view, &mut lines, animation);
                     })
                     .response
                     .rect
@@ -548,14 +665,14 @@ mod tests {
     #[test]
     fn the_opened_dropdown_shows_its_last_line() {
         let customs: Vec<(String, String, String)> = (0..5).map(|i| (format!("custom:{i}"), format!("Theme {i}"), String::new())).collect();
-        for t in theme::THEMES {
+        for (t, animation) in dropdown_cases() {
             let drawn = theme::scoped(&egui::Context::default(), t.palette, || {
                 let ctx = egui::Context::default();
                 theme::apply(&ctx);
-                let view = Dropdown { styles: &THREE, style: None, trouble: None, editing: false, in_use: "custom:1", customs: &customs, editable: Some(("Theme 1", t)) };
+                let view = Dropdown { styles: &FOUR, style: None, trouble: None, editing: false, in_use: "custom:1", customs: &customs, editable: Some(("Theme 1", t)) };
                 let draw = |ui: &mut egui::Ui| {
                     let mut lines = theme::Scanlines::Strong;
-                    theme_box("Theme 1", 130.0).show_ui(ui, |ui| dropdown(ui, &view, &mut lines)).response.rect.center()
+                    theme_box("Theme 1", 130.0).show_ui(ui, |ui| dropdown(ui, &view, &mut lines, animation)).response.rect.center()
                 };
                 let at = frame(&ctx, Vec::new(), draw).0;
                 let press = |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };

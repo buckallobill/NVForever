@@ -58,7 +58,7 @@ use nvf_play::space;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-mod saved;
+pub(crate) mod saved;
 
 /// A corpse with a body of its trunk this far under the terrain at that body's own x, y has
 /// fallen through it, game units; it is put back this far above it, at most [`MAX_LIFTS`]

@@ -232,6 +232,15 @@ impl Shared {
         self.advance();
     }
 
+    /// A new game can reuse this number. No menu will collect the old hand now.
+    pub fn forget(&mut self, player: u8, now: f32) {
+        self.leave(player, now);
+        self.seats.retain(|s| s.player != player);
+        for v in &mut self.settlements {
+            v.seats.retain(|s| s.player != player);
+        }
+    }
+
     /// `player` sits for the next hand with `bet` (`chips` carried): between hands only.
     pub fn seat(&mut self, player: u8, bet: u32, chips: u32) -> Result<(), Refusal> {
         if self.phase == Phase::Playing {

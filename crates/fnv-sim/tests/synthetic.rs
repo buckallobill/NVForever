@@ -2073,6 +2073,22 @@ fn merchant_restock_days_are_0_and_3_modulo_7() {
 }
 
 #[test]
+fn guest_sees_a_merchant_refill_only_at_the_restock_midnight() {
+    let f = fixture();
+    let mut w = World::new(&f.forms, &f.refs, SimConfig::default());
+    let safe = id(SAFE_REF);
+    w.guest_refills(true);
+    w.unlock(safe).unwrap();
+    w.transfer_all(safe, FormId::PLAYER_REF).unwrap();
+    w.advance_hours(47.0).unwrap();
+    assert!(w.guest_refills(true).is_empty());
+    w.advance_hours(1.0).unwrap();
+    assert_eq!(w.item_count(safe, id(CAPS)).unwrap(), 3);
+    assert_eq!(w.guest_refills(true).len(), 1);
+    assert!(w.guest_refills(true).is_empty());
+}
+
+#[test]
 fn merchant_containers_restock_on_restock_days() {
     // CHAIR_REF names SAFE_REF in XMRC: the safe is a merchant container, and its base
     // has the Respawns flag. The fixture's clock starts at GameDaysPassed 5.0; restock

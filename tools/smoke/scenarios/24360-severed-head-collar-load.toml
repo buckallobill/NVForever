@@ -1,0 +1,14 @@
+[[scenario]]
+name = "severed-head-collar-load"
+source = "#10964 (player report): the second half of severed-head-collar-save: loaded with the head lying apart, the stump was taken to reach to where it lay and the collar stretched there"
+note = "docs/spec-notes/dismemberment.md §5: a part severed before the run takes the skeleton's bind pose"
+areas = ["combat", "save"]
+paths = ["engine/nvforever/src/dismember.rs", "engine/nvf-assets/src/actor.rs"]
+env = { NVFOREVER_HOME = "severed-collar-home", NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.05", NVF_PLAY_TEST_SHOTS = "9:collar_loaded.png" }
+args = ["--play", "--load", "nvf-severed-collar", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
+run_seconds = 12
+expect = [
+  { re = 'load: restored .*nvf-severed-collar\.nvfsave', label = "the save is loaded" },
+  { re = 'dismember: 0013BF5B cut apart for severed \[1\]: 8 shapes, .*the stump reaches (?P<n>\d+) units past the cut', range = [1, 40], label = "loaded, the stump ends where the head stood on the neck, not where it lies" },
+]
+manual = "collar_loaded.png: as collar_carried.png, nothing stretches from the body"

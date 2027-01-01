@@ -90,7 +90,9 @@ Fallout 3's `VendorMerchantContainerScript` fills a vendor trunk only once its l
 so the full menu opens it, lid first. A perk's activate choices on a body (Cannibal and the like) are
 not offered by E or R; T's full menu path offers them as before. Not under the weapon wheel, VATS, the character
 creator, a kill camera, an idle that holds the camera, or a script's DisablePlayerControls
-(movement or rollover text). Not while the HUD is hidden (its keys then do what they always do).
+(movement or rollover text). Not while the Hide HUD key hides a part of the HUD (its keys then do what they always do); with
+none of the key's four parts chosen it hides nothing and the list shows, after a load under
+Hidden After Loading too (#11172).
 Not while a scripted HUD quick-loot mod is active (`quick_loot::mod_quick_loot_active` [design]):
 for Just Assorted Mods' Just Loot Menu (`JustAssortedMods.esp` / `menus/prefabs/JLM/JLM.xml`,
 injected into `HUDMainMenu/JLM`; no DLL or source consulted), NVForever suppresses its own list

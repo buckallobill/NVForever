@@ -249,6 +249,16 @@ gives one [documented], else the masters' value [observed].
   above their formulas. Before this, the skill was a guess from the attribute.
 - Hits on an actor: its Agility for knockdown and knockback (creatures now have one),
   and its own Damage Threshold and Damage Resistance on top of its armour.
+- `ActorValueToString` and `ActorValueToStringC` give a value's display name, its AVIF
+  record's FULL [documented: ActorValueToString]. The record is found by the code: the
+  masters' AVIF FormIDs run in code order (`fnv_game::item_text::avif_form`) [observed:
+  FalloutNV.esm AVIF]. The Editor ID is not always `AV` and the value's name: codes 14, 18,
+  19, 20, 51, 54 and 75 are `AVCritChance`, `AVDamageResist`, `AVPoisonResist`,
+  `AVRadResist`, `AVDetectLifeRange`, `AVRadiationRads` and `AVSleepDeprevation` [observed:
+  FalloutNV.esm AVIF EDID, 0x44E, 0x452, 0x453, 0x454, 0x5E1, 0x5E4 and 0x5F9, read
+  with a script; `fnvtool esm decode --edid` shows a record]. A load order without the
+  record at that FormID is asked for the Editor ID [design]. `ActorValueToStringC`'s
+  second argument is not read.
 - Not yet: NPC attacks, Action Points, poison and
   radiation.
 

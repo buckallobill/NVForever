@@ -1,0 +1,140 @@
+heard1
+  ftimer: 0 x5, 4.999 x5, 9.999 x4
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 0 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 1 x14
+  pip rO: 0 x14
+  playing: 1 x14
+heard2
+  ftimer: 0 x2, 4.994 x5, 9.988 x6, 14.99
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 0 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 1 x14
+  pip rO: 0 x14
+  playing: 1 x14
+tuned_3s_in
+  ftimer: 0 x2, 5.004
+  bgreetingplayed: 1 x3
+  igolf: 2 x3
+  iracket: 0 x3
+  imonorail: 0 x3
+  iforlorn: 0 x3
+  ifiends: 0 x3
+  ilastgeneral01: 0 x3
+  ilastgeneral02: 0 x3
+  ilastgeneral03: 0 x3
+  pip rStation: 0 x3
+  pip rO: 0 x3
+  playing: 0 x3
+tuned_3s_in_after
+  ftimer: 5.004 x5, 10 x6, 14.99 x3
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 0 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 1 x14
+  pip rO: 0 x14
+  playing: 1 x14
+unheard
+  ftimer: 5 x6, 10 x6, 15.01 x2
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 1 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 0 x14
+  pip rO: 0 x14
+  playing: 0 x14
+world_radio1
+  ftimer: 0 x2, 4.995 x6, 9.999 x5, 15
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 2 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 0 x14
+  pip rO: 0 x14
+  playing: 1 x9, 0 x5
+world_radio2
+  ftimer: 0 x4, 4.994 x6, 9.993 x4
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 2 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 0 x14
+  pip rO: 0 x14
+  playing: 1 x6, 0 x8
+world_radio_disabled
+  ftimer: 0, 5.01 x2
+  bgreetingplayed: 1 x3
+  igolf: 2 x3
+  iracket: 0 x3
+  imonorail: 0 x3
+  iforlorn: 2 x3
+  ifiends: 0 x3
+  ilastgeneral01: 0 x3
+  ilastgeneral02: 0 x3
+  ilastgeneral03: 0 x3
+  pip rStation: 0 x3
+  pip rO: 0 x3
+  playing: 1 x3
+world_radio_disabled_after
+  ftimer: 5.01 x3, 9.998 x6, 15 x3
+  bgreetingplayed: 1 x12
+  igolf: 2 x12
+  iracket: 0 x12
+  imonorail: 0 x12
+  iforlorn: 2 x12
+  ifiends: 0 x12
+  ilastgeneral01: 0 x12
+  ilastgeneral02: 0 x12
+  ilastgeneral03: 0 x12
+  pip rStation: 0 x12
+  pip rO: 0 x12
+  playing: 0 x12
+world_radio_left
+  ftimer: 0, 5.005 x6, 10.01 x5, 15.01 x2
+  bgreetingplayed: 1 x14
+  igolf: 2 x14
+  iracket: 0 x14
+  imonorail: 0 x14
+  iforlorn: 2 x14
+  ifiends: 0 x14
+  ilastgeneral01: 0 x14
+  ilastgeneral02: 0 x14
+  ilastgeneral03: 0 x14
+  pip rStation: 0 x14
+  pip rO: 0 x14
+  playing: 0 x14

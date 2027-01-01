@@ -93,8 +93,22 @@ HUD_TILES = "\n".join([
     "<filename>Interface\\Shared\\solid.dds</filename><brightness><mul>0.8</mul></brightness><alpha><mul>0.4</mul></alpha></image>",
     '<rect name="NVFP_Rect"><brightness><add>40</add></brightness><alpha><add>40</add></alpha></rect>',
     *[_text(f"NVFP_Own{str(z).replace('.', '_')}", 380 + 60 * i, f"<zoom>{z}</zoom>") for i, z in enumerate(ZOOMS)],
+    _text("NVFP_Zero", 60, "<zoom>0</zoom>", 900),
+    _text("NVFP_Minus", 100, "<zoom>-1</zoom>", 900),
+    _text("NVFP_Scale", 140, "<zoom>&scale;</zoom>", 900),
+    _text("NVFP_One", 180, "<zoom>1</zoom>", 900),
+    _text("NVFP_Ten", 220, "<zoom>10</zoom>", 900),
+    _text("NVFP_Left50", 260, "<zoom>50</zoom><justify>&left;</justify>", 900),
+    _text("NVFP_Center50", 300, "<zoom>50</zoom><justify>&center;</justify>", 900),
+    _text("NVFP_Right50", 340, "<zoom>50</zoom><justify>&right;</justify>", 900),
+    _text("NVFP_Mark", 380, "", 900),
+    _text("NVFP_wrapped in three lines", 420, "<wrapwidth>120</wrapwidth>", 900).replace("NVFP_wrapped in three lines", "NVFP_Wrap"),
+    _text("NVFP_wrapped in three lines", 560, "<wrapwidth>120</wrapwidth><zoom>50</zoom>", 900).replace("NVFP_wrapped in three lines", "NVFP_Wrap50"),
     _text("NVFP_Target50", 440, "", 500),
     _text("NVFP_Target0_1", 500, "", 500),
+    # A script writes the zoom of these two (lk_set).
+    _text("NVFP_Set50", 320, "", 500),
+    _text("NVFP_Over50", 380, "<zoom>100</zoom>", 500),
     ""])
 # UIO's side: a zoom added to two texts of the menu's own file, and a text the included file makes.
 UIO_FILES = {"menus/prefabs/nvfprobe/zoom50.xml": "<zoom>50</zoom>", "menus/prefabs/nvfprobe/zoom0_1.xml": "<zoom>0.1</zoom>",
@@ -106,6 +120,10 @@ SHADES = [("NVFP_" + n, t) for n in ("Plain", "Dim", "Dim40", "Dim40Copy", "Sub"
 HUD_READS = SHADES + [("NVFP_Other", t) for t in ("_mul", "_add", "_nest")]
 ZOOM_READS = [(n, t) for n in [*(f"NVFP_Own{str(z).replace('.', '_')}" for z in ZOOMS), "NVFP_Target50", "NVFP_Target0_1", "NVFP_Made50"]
               for t in ("zoom", "width", "height")]
+ZOOM_READS += [("NVFP_" + n, t) for n in ("Zero", "Minus", "Scale", "One", "Ten", "Left50", "Center50", "Right50", "Wrap", "Wrap50") for t in ("zoom", "x", "width", "height")]
+ZOOM_READS += [("NVFP_" + n, t) for n in ("Set50", "Over50") for t in ("zoom", "width", "height")]
+# The HUD's needs words, whose zoom the game writes.
+ZOOM_READS += [("HardcoreMode/" + n, t) for n in ("Dehydration", "Hunger") for t in ("zoom", "x", "width", "height")]
 
 
 # --- the files of a job
@@ -218,7 +236,8 @@ def scripts(job):
             "if st == 0", *ind("  ", say("LOOP|%.3f", "t")), "endif",
             "if ph > 1", "  return", "endif",
             "if ph == 0", "  if mm == 1013", "    if (st % 600) == 45", "      CenterOnCell GSDocMitchellHouse", "    endif",
-            f"  elseif {play}", "    SetInChargen 0", "    EnablePlayerControls 1 1 1 1 1 1 1", f"    {s('ph', 1)}", f"    {s('t0', '(t + 6)')}",
+            f"  elseif {play}", "    SetInChargen 0", "    EnablePlayerControls 1 1 1 1 1 1 1", f"    {s('ph', 1)}", "    SetHardcore 1", f"    {s('t0', '(t + 6)')}",
+            *([] if job == "mod" else call("lk_set", "    ")),
             *ind("    ", say(f"RUN|%.3f|{job}|%g|%g", "t", "(GetNVSEVersionFull)", '(GetPluginVersion "JIP LN NVSE")')),
             "  elseif (st % 30) == 0", *ind("    ", away), "  endif", "  return", "endif",
             # A help or tutorial box of the game's own is closed, and the wait begins again.
@@ -234,6 +253,7 @@ def scripts(job):
             f"  if (b + 1) >= {len(BOXES)}", *ind("    ", say("DONE|%.3f", "t")), f"    {s('ph', 2)}", "    con_QuitGame", "  endif",
             "endif", "sv_Destruct sOut"]
     udfs = {"lk_loop": loop, "lk_hud": reads("HUDMainMenu", HUD_READS), "lk_zoom": reads("HUDMainMenu", ZOOM_READS),
+            "lk_set": [f'SetUIFloat "HUDMainMenu/NVFP_{n}/zoom" 50' for n in ("Set50", "Over50")],
             "lk_box": reads(BOX, [("MM_Title", t) for t in BOX_TRAITS] + [("MM_MessageText", t) for t in BOX_TRAITS] + [("", "width")]),
             **{f"lk_show{i}": lines for i, (_, lines) in enumerate(BOXES)}}
     begin = "\r\n".join([*(s(k, 0) for k in ("st", "ph", "b", "s", "t0")), 'SetGameMainLoopCallback (CompileScript "lk_loop.gek") 1 1 3', ""])

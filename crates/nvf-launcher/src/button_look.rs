@@ -3,6 +3,7 @@
 //! how it is drawn: the picture, then a hover or pressed picture (or a tint), then a plate in
 //! the button's theme colour behind the label, only as solid as 4.5:1 needs.
 
+use crate::motion::Motion;
 use crate::skin_geometry::{nine_slice, Slice};
 use crate::theme::{self, Kind};
 use crate::theme_picture::Range;
@@ -83,8 +84,8 @@ pub const HOVER_LIGHT: u8 = 64;
 pub const PRESSED_GREY: u8 = 255 - PRESSED_TINT.1;
 /// The contrast the label keeps over the picture.
 pub const TEXT_RATIO: f32 = 4.5;
-/// The contrast the plate over a cut picture is made for: [`TEXT_RATIO`] and what rounding to 8 bits,
-/// of the plate's colour and of the screen's, can take from it (one step of a colour, under 0.1).
+/// The contrast the plate over a cut picture, and over any on its way, is made for: [`TEXT_RATIO`] and what
+/// rounding to 8 bits, of the plate's colour and of the screen's, can take from it (one step of a colour, under 0.1).
 pub const CUT_RATIO: f32 = TEXT_RATIO + 0.1;
 /// [`VEIL`] in the theme in use: nothing in a light one, whose backing is a pale box on a dark picture
 /// however thin it is.
@@ -166,6 +167,21 @@ fn at_strength(range: Range, strength: u32) -> Range {
     Range { lo: range.lo.map(|v| of(v, 0)), hi: range.hi.map(|v| of(v, 254)), ..range }
 }
 
+/// The colours of a picture once `share` (0 to 1) of `top`, drawn at `strength`, is laid over it.
+fn laid(under: Range, top: Range, strength: u32, share: f32) -> Range {
+    let light = strength as f32 / 255.0;
+    let mix = |u: u8, t: u8, covers: u8, light: f32| f32::from(u) * (1.0 - share * f32::from(covers) / 255.0) + f32::from(t) * light * share;
+    let least = |u: u8, t: u8, light: f32| mix(u, t, top.alpha_hi, light).floor() as u8;
+    let most = |u: u8, t: u8, light: f32| mix(u, t, top.alpha_lo, light).ceil().min(255.0) as u8;
+    Range {
+        lo: [0, 1, 2].map(|i| least(under.lo[i], top.lo[i], light)),
+        hi: [0, 1, 2].map(|i| most(under.hi[i], top.hi[i], light)),
+        // Light has no alpha.
+        alpha_lo: least(under.alpha_lo, top.alpha_lo, 1.0),
+        alpha_hi: most(under.alpha_hi, top.alpha_hi, 1.0),
+    }
+}
+
 /// The least alpha of a `plate` over a picture showing `dark` to `light` that keeps `ink`
 /// at 4.5:1 on every colour of the picture and on the same side of the text's luminance as the
 /// plate itself (so no colour between the two dips under the ratio). 0: the picture is already
@@ -244,49 +260,108 @@ fn strength_of(show: State) -> u32 {
     }
 }
 
+/// `pic` over `rect`, its colours multiplied by `tint`.
+fn picture(pic: &Pic, rect: Rect, tint: Color32, pixels_per_point: f32) -> Shape {
+    let Some(slice) = &pic.slice else {
+        return Shape::image(pic.id, rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), tint);
+    };
+    let mut mesh = egui::Mesh::with_texture(pic.id);
+    for q in nine_slice(rect, slice, pixels_per_point) {
+        mesh.add_rect_with_uv(q.rect, q.uv, tint);
+    }
+    Shape::mesh(mesh)
+}
+
+/// Draws `pic` over `rect` in `strength` (out of 255) of its own light, `share` (0 to 1) of it.
+fn draw(out: &mut Vec<Shape>, pic: &Pic, rect: Rect, strength: u32, share: f32, pixels_per_point: f32) {
+    let mut lay = |tint| out.push(picture(pic, rect, tint, pixels_per_point));
+    lay(Color32::from_gray(strength.min(255) as u8).gamma_multiply(share));
+    if strength > 255 {
+        // No alpha: the picture's own colours are added to what is there.
+        let more = ((strength - 255) as f32 * share).round() as u8;
+        lay(Color32::from_rgba_premultiplied(more, more, more, 0));
+    }
+}
+
+/// What is laid over a whole picture.
+fn veiled(rect: Rect, (c, alpha): (Color32, u8)) -> Shape {
+    Shape::rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), alpha))
+}
+
+/// The plate behind the label of a button that wears `pic` in `rect`, if it needs one.
+fn label_plate(pic: &Pic, rect: Rect, plate: Color32, alpha: u8) -> Option<Shape> {
+    let place = match &pic.slice {
+        None => rect.shrink(LABEL_EDGE),
+        // All of the face, so that it has one tone; a rim wider than the label's place gives way.
+        Some(slice) => label_in(slice, rect).union((rect - slice.rim()).intersect(rect)),
+    };
+    let opaque = Color32::from_rgb(plate.r(), plate.g(), plate.b());
+    (alpha > 0).then(|| Shape::rect_filled(place, CornerRadius::same(theme::p().radius(4)), opaque.gamma_multiply_u8(alpha)))
+}
+
 /// The shapes of a button picture in `rect`: the picture, what shows its state when it has no
 /// picture for that, then the label plate.
 pub fn shapes(look: &Look, state: State, rect: Rect, plate: Color32, ink: Color32, pixels_per_point: f32) -> Vec<Shape> {
     let (pic, show) = choose(look, state);
-    // Not faded for `Disabled`: egui's painter of a greyed-out button does that to all of it.
-    let white = Color32::WHITE;
     let mut out = Vec::with_capacity(3);
-    let label = match pic.slice {
-        None => {
-            out.push(Shape::image(pic.id, rect, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), white));
-            if let Some((c, a)) = tint_of(show) {
-                out.push(Shape::rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)));
-            }
-            rect.shrink(LABEL_EDGE)
-        }
-        Some(slice) => {
-            let quads = nine_slice(rect, &slice, pixels_per_point);
-            let mut draw = |colour: Color32| {
-                let mut mesh = egui::Mesh::with_texture(pic.id);
-                for q in &quads {
-                    mesh.add_rect_with_uv(q.rect, q.uv, colour);
-                }
-                out.push(Shape::mesh(mesh));
-            };
-            match show {
-                State::Hover => {
-                    draw(white);
-                    // No alpha: the picture's own colours are added to what is there.
-                    draw(Color32::from_rgba_premultiplied(HOVER_LIGHT, HOVER_LIGHT, HOVER_LIGHT, 0));
-                }
-                State::Pressed => draw(Color32::from_gray(PRESSED_GREY)),
-                _ => draw(white),
-            }
-            // All of the face, so that it has one tone; a rim wider than the label's place gives way.
-            label_in(&slice, rect).union((rect - slice.rim()).intersect(rect))
-        }
-    };
-    let alpha = backing(look, state, plate, ink);
-    if alpha > 0 {
-        let radius = CornerRadius::same(theme::p().radius(4));
-        let opaque = Color32::from_rgb(plate.r(), plate.g(), plate.b());
-        out.push(Shape::rect_filled(label, radius, opaque.gamma_multiply_u8(alpha)));
+    // Not faded for `Disabled`: egui's painter of a greyed-out button does that to all of it.
+    draw(&mut out, &pic, rect, if pic.slice.is_some() { strength_of(show) } else { 255 }, 1.0, pixels_per_point);
+    if pic.slice.is_none() {
+        out.extend(tint_of(show).map(|tint| veiled(rect, tint)));
     }
+    out.extend(label_plate(&pic, rect, plate, backing(look, state, plate, ink)));
+    out
+}
+
+/// The state a button has arrived in. `None`: it is on its way, or on and under the mouse as well.
+fn arrived(m: Motion) -> Option<State> {
+    if m.on == 0.0 && m.sunk == 1.0 {
+        Some(State::Pressed)
+    } else if m.on == 0.0 && m.sunk == 0.0 && m.lit == 1.0 {
+        Some(State::Hover)
+    } else if !m.rests() {
+        None
+    } else {
+        Some(if m.on == 1.0 { State::Selected } else { State::Normal })
+    }
+}
+
+/// [`shapes`] for a button on its way between its states ([`crate::motion`]); where it has arrived it is drawn as there.
+/// On the way each picture of its own for a state lies over the one at rest as far as `m` says, and where the
+/// theme gave none the light and the shade for it come and go. The plate is as solid as the label needs on the way too.
+pub fn moving(look: &Look, enabled: bool, m: Motion, rect: Rect, plate: Color32, ink: Color32, pixels_per_point: f32) -> Vec<Shape> {
+    let there = if enabled { arrived(m) } else { Some(State::Disabled) };
+    if let Some(state) = there {
+        return shapes(look, state, rect, plate, ink, pixels_per_point);
+    }
+    let mut pics = vec![(look.normal, 1.0)];
+    let mut own = |pic: Option<Pic>, share: f32| pic.map(|pic| pics.push((pic, share))).is_some();
+    // The light of the mouse goes out as the button is pressed.
+    let lit = m.lit * (1.0 - m.sunk);
+    let lit = if own(look.hover, lit) { 0.0 } else { lit };
+    let dark = if own(look.pressed, m.sunk) { 0.0 } else { m.sunk };
+    // One that is on looks pressed where it has no picture for that.
+    let dark = if own(look.selected.or(look.pressed), m.on) { dark } else { dark.max(m.on) };
+    let strength = egui::lerp(255.0 + f32::from(HOVER_LIGHT) * lit..=f32::from(PRESSED_GREY), dark).round() as u32;
+    // What lies under one that shows whole is not seen.
+    let first = pics.iter().rposition(|(_, share)| *share >= 1.0).unwrap_or(0);
+    let mut out = Vec::new();
+    let (mut top, mut range) = (look.normal, None);
+    for (pic, share) in pics.into_iter().skip(first).filter(|(_, share)| *share > 0.0) {
+        let strength = if pic.slice.is_some() { strength } else { 255 };
+        draw(&mut out, &pic, rect, strength, share, pixels_per_point);
+        range = Some(range.map_or_else(|| at_strength(pic.range, strength), |under| laid(under, pic.range, strength, share)));
+        top = pic;
+    }
+    let (mut darkest, mut brightest) = bounds(range.unwrap_or(look.normal.range));
+    if top.slice.is_none() {
+        let tints = [(HOVER_TINT, lit * (1.0 - dark)), (PRESSED_TINT, dark)].map(|((c, a), share)| (c, (f32::from(a) * share).round() as u8));
+        for (c, a) in tints.into_iter().filter(|(_, a)| *a > 0) {
+            out.push(veiled(rect, (c, a)));
+            (darkest, brightest) = (crate::readable::over(darkest, c, a), crate::readable::over(brightest, c, a));
+        }
+    }
+    out.extend(label_plate(&top, rect, plate, cut_alpha(darkest, brightest, plate, ink)));
     out
 }
 
@@ -511,12 +586,17 @@ mod tests {
     /// What a spot of a button shows: `shapes` laid over `back` in turn as the graphics card
     /// blends them (premultiplied alpha), where the picture has the colour `texel`.
     fn painted(shapes: &[Shape], texel: Color32, back: Color32) -> Color32 {
+        painted_with(shapes, |_| texel, back)
+    }
+
+    /// The same with more than one picture, whose colours there `texel` says.
+    fn painted_with(shapes: &[Shape], texel: impl Fn(TextureId) -> Color32, back: Color32) -> Color32 {
         let part = |c: Color32| c.to_array().map(|v| v as f32 / 255.0);
         let mut out = part(back);
         for shape in shapes {
             let top = match shape {
                 Shape::Mesh(m) => {
-                    let (t, v) = (part(texel), part(m.vertices[0].color));
+                    let (t, v) = (part(texel(m.texture_id)), part(m.vertices[0].color));
                     [0, 1, 2, 3].map(|i| t[i] * v[i])
                 }
                 Shape::Rect(r) => part(r.fill),
@@ -552,6 +632,74 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Every way between the states in steps, the ends with it.
+    fn ways() -> impl Iterator<Item = Motion> {
+        const STEPS: [f32; 4] = [0.0, 0.3, 0.7, 1.0];
+        STEPS.into_iter().flat_map(|lit| STEPS.into_iter().flat_map(move |sunk| STEPS.into_iter().map(move |on| Motion { lit, sunk, on })))
+    }
+
+    /// Looks with pictures of their own for some states, and for none: the one at rest is 7, the others are 8.
+    fn looks(make: fn(u64, Range) -> Pic, rest: Range, other: Range) -> [Look; 4] {
+        let (plain, own) = (only(make(7, rest)), Some(make(8, other)));
+        [plain, Look { hover: own, ..plain }, Look { selected: own, ..plain }, Look { hover: own, pressed: own, selected: own, ..plain }]
+    }
+
+    #[test]
+    fn labels_keep_4_5_on_the_way_between_two_states() {
+        let grey = |v, a| Color32::from_rgba_premultiplied(v, v, v, a);
+        let (dark, bright) = ((range(0, 60), [grey(0, 255), grey(60, 255)]), (range(170, 255), [grey(170, 255), grey(255, 255)]));
+        let soft = (Range { lo: [0; 3], hi: [120; 3], alpha_lo: 120, alpha_hi: 255 }, [grey(0, 255), grey(120, 120)]);
+        for ((rest, ours), (other, theirs)) in [(dark, bright), (bright, dark), (soft, bright), (dark, soft)] {
+            for (t, make) in THEMES.iter().flat_map(|t| [(t, cut as fn(u64, Range) -> Pic), (t, whole)]) {
+                theme::set_palette(t.palette);
+                // Only a pair that reads on its own button can be kept readable by a plate.
+                for (plate, ink) in pairs(&t.palette).into_iter().filter(|(plate, ink)| theme::contrast(*ink, *plate) >= TEXT_RATIO) {
+                    for (look, m) in looks(make, rest, other).iter().flat_map(|look| ways().map(move |m| (look, m))) {
+                        let shapes = moving(look, true, m, RECT, plate, ink, 1.0);
+                        for (a, b, back) in ours.iter().flat_map(|a| theirs.iter().map(move |b| (a, b))).flat_map(|(a, b)| [(a, b, t.palette.bg), (a, b, t.palette.card)]) {
+                            let seen = painted_with(&shapes, |id| if id == TextureId::Managed(7) { *a } else { *b }, back);
+                            let ratio = theme::contrast(ink, seen);
+                            assert!(ratio >= TEXT_RATIO, "{} {m:?}: {ratio} for {ink:?} on {seen:?}", t.id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_button_arrives_without_a_jump() {
+        let p = theme::builtin("mojave").palette;
+        theme::set_palette(p);
+        let at = |lit, sunk, on| Motion { lit, sunk, on };
+        // The end of a way, and a step before it.
+        let ways = [(at(0.0, 0.0, 0.0), at(0.02, 0.0, 0.0)), (at(1.0, 0.0, 0.0), at(0.98, 0.0, 0.0)), (at(1.0, 1.0, 0.0), at(1.0, 0.98, 0.0)), (at(0.0, 0.0, 1.0), at(0.0, 0.0, 0.98)), (at(0.0, 0.0, 0.0), at(0.0, 0.0, 0.02))];
+        for make in [cut as fn(u64, Range) -> Pic, whole] {
+            for (look, (end, before)) in looks(make, range(90, 90), range(140, 140)).iter().flat_map(|look| ways.map(|w| (look, w))) {
+                let seen = [end, before].map(|m| {
+                    let texel = |id| if id == TextureId::Managed(7) { Color32::from_gray(90) } else { Color32::from_gray(140) };
+                    painted_with(&moving(look, true, m, RECT, p.button, p.text, 1.0), texel, p.bg)
+                });
+                let apart = (0..3).map(|i| seen[0].to_array()[i].abs_diff(seen[1].to_array()[i])).max();
+                assert!(apart <= Some(6), "{before:?} shows {seen:?}");
+            }
+        }
+        // Greyed out it is one picture, whatever it was on its way to.
+        let look = looks(cut, range(20, 20), range(40, 40))[3];
+        assert_eq!(moving(&look, false, at(0.5, 0.5, 0.5), RECT, p.button, p.text, 1.0), shapes(&look, State::Disabled, RECT, p.button, p.text, 1.0));
+    }
+
+    #[test]
+    fn a_choice_that_is_made_is_lit_by_its_own_picture() {
+        let look = Look { selected: Some(cut(8, range(20, 20))), ..only(cut(7, range(20, 20))) };
+        let p = theme::builtin("classic").palette;
+        theme::set_palette(p);
+        let drawn = moving(&look, true, Motion { lit: 1.0, sunk: 0.0, on: 1.0 }, RECT, p.button, p.text, 1.0);
+        assert!(drawn.len() == 2 && meshes(&drawn).iter().all(|m| m.texture_id == TextureId::Managed(8)), "{drawn:?}");
+        assert_eq!(drawn[0], shapes(&look, State::Selected, RECT, p.button, p.text, 1.0)[0]);
+        assert!(meshes(&drawn)[1].vertices.iter().all(|v| v.color.a() == 0 && v.color.r() == HOVER_LIGHT));
     }
 
     #[test]

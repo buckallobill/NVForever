@@ -19,10 +19,18 @@ use fnv_install::ini_get;
 use fnv_util::words::{tr, trf};
 use std::path::{Path, PathBuf};
 
-/// INI section/key and environment variable for opting into Native MCM [design].
+/// INI section/key, settings row key, and environment variable for opting into Native MCM [design].
 pub const INI_SECTION: &str = "UI";
 pub const INI_KEY: &str = "NativeMCM";
+pub const SETTING_KEY: &str = "native-mcm";
 pub const ENV_OVERRIDE: &str = "NVF_PLAY_NATIVE_MCM";
+
+/// Persisted preference shown by the Settings page row (defaults to `false`; read from and
+/// written to `[UI] NativeMCM`). Separate from [`NativeMcmConfig::enabled`] so toggling in
+/// Settings takes effect at the next start without mid-session desync between
+/// `GameConfig::native_mcm` and the UI systems [design].
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NativeMcmSetting(pub bool);
 
 /// Maximum rows displayed at once in the mod rail and right-hand option pane [design].
 pub const MAX_VISIBLE_ROWS: usize = 14;
@@ -58,11 +66,7 @@ pub struct NativeMcmConfig {
 }
 
 fn parse_bool_flag(raw: &str) -> Option<bool> {
-    match raw.trim().to_ascii_lowercase().as_str() {
-        "1" | "true" | "yes" | "on" => Some(true),
-        "0" | "false" | "no" | "off" => Some(false),
-        _ => None,
-    }
+    nvf_settings_layout::parse_switch(raw)
 }
 
 impl NativeMcmConfig {
@@ -7375,5 +7379,76 @@ mod tests {
             Some(0.0),
             "leaving all option rows with pointer must clear _optionID to 0"
         );
+    }
+
+    #[test]
+    fn native_mcm_settings_row_persists_to_ui_section_and_keeps_live_config_until_restart() {
+        let dir = std::env::temp_dir().join(format!("nvf-native-mcm-setting-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ini_path = dir.join("NVForever.ini");
+
+        let mut app = App::new();
+        app.insert_resource(SettingsFile(Some(ini_path.clone())))
+            .insert_resource(NativeMcmConfig::default())
+            .init_resource::<NativeMcmSetting>();
+        crate::settings::add_setting(
+            &mut app,
+            crate::settings::Setting {
+                key: SETTING_KEY,
+                group: super::GROUP_MENUS,
+                label: "Native MCM",
+                note: "On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.",
+                switches: "",
+                get: |w| w.resource::<NativeMcmSetting>().0,
+                set: |w, on| w.resource_mut::<NativeMcmSetting>().0 = on,
+                slider: None,
+            },
+        );
+        crate::settings::set_applies_at_start(&mut app, SETTING_KEY);
+
+        assert!(!app.world().resource::<NativeMcmSetting>().0);
+        assert!(!app.world().resource::<NativeMcmConfig>().enabled);
+        let idx = app.world().resource::<crate::settings::Settings>().index(SETTING_KEY).unwrap();
+        assert!(app.world().resource::<crate::settings::Settings>().applies_at_start(SETTING_KEY));
+
+        // Flip ON: writes [UI] NativeMCM=1, never [Settings] native-mcm, and leaves live config off.
+        assert_eq!(crate::settings::flip(app.world_mut(), idx), Some(true));
+        assert!(app.world().resource::<NativeMcmSetting>().0);
+        assert!(!app.world().resource::<NativeMcmConfig>().enabled);
+        let ini = std::fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini, INI_SECTION, INI_KEY).as_deref(), Some("1"), "{ini}");
+        assert_eq!(fnv_install::ini_get(&ini, crate::settings::SECTION, SETTING_KEY), None, "{ini}");
+        assert!(NativeMcmConfig::from_run(None, &SettingsFile(Some(ini_path.clone()))).enabled);
+
+        // Reload in a fresh app: apply_stored restores NativeMcmSetting from [UI] NativeMCM.
+        let mut reloaded = App::new();
+        reloaded
+            .insert_resource(SettingsFile(Some(ini_path.clone())))
+            .init_resource::<NativeMcmSetting>();
+        crate::settings::add_setting(
+            &mut reloaded,
+            crate::settings::Setting {
+                key: SETTING_KEY,
+                group: super::GROUP_MENUS,
+                label: "Native MCM",
+                note: "On: NVForever's own Mods page for MCM, JSON and code mod settings. Off: MCM's menu and scripts. Takes effect at the next start.",
+                switches: "",
+                get: |w| w.resource::<NativeMcmSetting>().0,
+                set: |w, on| w.resource_mut::<NativeMcmSetting>().0 = on,
+                slider: None,
+            },
+        );
+        crate::settings::apply_stored(reloaded.world_mut());
+        assert!(reloaded.world().resource::<NativeMcmSetting>().0);
+
+        // Flip OFF: writes [UI] NativeMCM=0.
+        let idx2 = reloaded.world().resource::<crate::settings::Settings>().index(SETTING_KEY).unwrap();
+        assert_eq!(crate::settings::flip(reloaded.world_mut(), idx2), Some(false));
+        let ini_off = std::fs::read_to_string(&ini_path).unwrap();
+        assert_eq!(fnv_install::ini_get(&ini_off, INI_SECTION, INI_KEY).as_deref(), Some("0"), "{ini_off}");
+        assert!(!NativeMcmConfig::from_run(None, &SettingsFile(Some(ini_path))).enabled);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

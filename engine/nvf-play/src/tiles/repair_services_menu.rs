@@ -208,7 +208,7 @@ impl Snapshot {
             selected: chosen.map(|_| v.selected),
             pointer_pick,
             navigated,
-            skill: labelled(&w.skill, v.skill),
+            skill: v.skill_label(labelled(&w.skill, v.skill)),
             caps: labelled(&w.caps, v.caps),
             icon: chosen.and_then(|r| r.icon.clone()),
             figures: chosen.map(|r| figures(r, w)),
@@ -431,6 +431,7 @@ fn write(ui: &mut Ui, s: &Snapshot, st: &mut RepairServicesTiles) {
     set(ui, DONE, "visible", on(true));
     set(ui, DONE, "target", on(true));
     for (button, hint) in [REPAIR_ALL, DONE].into_iter().zip(&s.hints) {
+        super::key_hints::show_key_at(ui, button);
         set(ui, button, "_PCButtonText", Value::Str(hint.clone()));
     }
     // [observed: private job run07_repair_services, 1280x720, 193.8 read here too, the file's 32
@@ -664,7 +665,7 @@ pub(crate) mod tests {
         second.count = 3;
         second.label = "Item 2 (3)".into();
         let third = row(3, 0.9, Quote::Beyond, false);
-        View { rows: vec![first, second, third], selected: 0, first: 0, skill: 60, caps: 90, total: 61, all_ready: true, confirming: false, labels: crate::pad::Labels::Keys }
+        View { notice: None, rows: vec![first, second, third], selected: 0, first: 0, skill: 60, caps: 90, total: 61, all_ready: true, confirming: false, labels: crate::pad::Labels::Keys }
     }
 
     fn frame(ui: &mut Ui, s: Snapshot, st: &mut RepairServicesTiles) {
@@ -1077,6 +1078,19 @@ pub(crate) mod tests {
         assert_eq!(ui.tile(img0).get("filename").map(Value::text).as_deref(), Some("icons\\pistol.dds"));
         assert_eq!(ui.tile(img1).get("filename").map(Value::text).as_deref(), Some("icons\\blank.dds"));
         assert_eq!(st.clicked(&ui, img0), Some(RepairServicesTile::Row(0)));
+    }
+
+    /// #11231.
+    #[test]
+    fn the_keys_follow_the_device_whatever_is_connected() {
+        let (mut ui, mut st) = (fixture(|x| super::super::key_hints::with_keys(&x)), RepairServicesTiles::default());
+        for (i, button) in [REPAIR_ALL, DONE].into_iter().enumerate() {
+            super::super::key_hints::assert_follows(&mut ui, |ui| ui.find_tile(button).unwrap(), ["[A]", "[Y]"], |ui, device| {
+                let mut s = snapshot(&view());
+                s.hints[i] = ["[A]", "[Y]"][device].into();
+                frame(ui, s, &mut st);
+            });
+        }
     }
 }
 

@@ -32,9 +32,13 @@ from pathlib import Path
 
 # (workflow file name, job) pairs that may hold `contents: write`.
 WRITERS = {("release.yml", "publish")}
-# (workflow file name, job, permission) triples that may write something else: the alarm
-# for a red main opens, comments on and closes its issue (#7891).
-OTHER_WRITERS = {("main-red.yml", "alarm", "issues")}
+# (workflow file name, job, permission) triples that may write something else: the alarms
+# for a red main (#7891) or daily release-tests failure (#10939) open, comment on and close
+# their issues.
+OTHER_WRITERS = {
+    ("main-red.yml", "alarm", "issues"),
+    ("release-tests-red.yml", "alarm", "issues"),
+}
 # Owners whose actions may stay on a tag (GitHub's own).
 FIRST_PARTY = {"actions"}
 

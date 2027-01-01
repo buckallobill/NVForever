@@ -103,15 +103,16 @@ unmaintained, which comes only through winit's Linux window decorations in Bevy 
 `.github/workflows/ci.yml` (read 2026-11-12): one Linux job, so branch protection has a
 single check to require. It runs on every pull request, on pushes to main that change more
 than docs (`docs/` and `*.md`), and by hand. In order: `cargo deny` (licences, advisories,
-bans, sources) for the root workspace; the root workspace's tests and clippy (`--release
---locked`, `-D warnings`); the Python self-tests of the parity lab, the capture tools, the
+bans, sources) for the root workspace; the root workspace's tests and clippy (`--profile
+ci-test --locked`, `-D warnings`); the Python self-tests of the parity lab, the capture tools, the
 smoke runner, the stress tool and the profile campaign; the engine workspace's tests and
-clippy. A pull request that changes only docs skips those steps and passes at once; a newer
+clippy (`--profile ci-test --locked`, keeping local check lists and shipping builds on `--release`,
+with `.github/workflows/release-tests.yml` running the full Rust test suite daily at `--release`). A pull request that changes only docs skips those steps and passes at once; a newer
 push to the same branch or pull request cancels the run still in progress. The repository
 is public, so runner minutes are free. Since #3143 (2026-11-21) one Windows job,
 `windows-clippy`, lints both workspaces, so the `cfg(windows)` code is compiled and
 checked on every pull request. Since #7904 a second, `windows-play-tests`, runs the
-nvf-play library tests that reach Windows-only code, since #9646 on pushes to main and not
+`nvf-play` and `nvf-codemods` library tests that reach Windows-only code in one feature-unified build, since #9646 on pushes to main and not
 on pull requests (the rest of the tests on Windows and
 all of macOS are not run in CI: the local checks in CLAUDE.md cover them before each push). (The "one Linux job" above
 has been several parallel jobs with one `ci` result since #1956.) The parity job that needs game data

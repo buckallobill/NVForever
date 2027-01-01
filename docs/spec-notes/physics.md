@@ -757,7 +757,8 @@ display case, and a resting dropped item not woken by `SetPos` (§4.3, `pc_drop_
   (`globe01.nif`) and the gory spine pieces (`gorycorpseparts.nif`, `…02`). Held, TTW's
   Jury Street bucket (0x0A0CC329, `zJuryStreetGrocer`, stacked on a pot on a milk crate)
   stayed in the air once the pot was gone and the trap's balls could not knock it over
-  (player report). Moveable statics of three or more (skeletons, gore) stay held below
+  (player report). Moveable statics of three or more (gore) stay held below, and the clutter
+  skeletons lie loose by their joints (dead-on-spawn.md §5.1, #9288)
   [observed: `fnvtool collide objects` over `Fallout - Meshes.bsa` and
   `Fallout3 - Meshes.bsa`, matched with every placed MSTT of FalloutNV.esm and of TTW's
   interiors whose model is only dynamic bodies, 2026-12-20].
@@ -1525,7 +1526,7 @@ means someone at the game.
 | max fall speed | none | none: a 2,500-unit fall reached 1,841 units/s still accelerating (fit g = 686.0, RMS 0.09) [observed: `mv_values`] |
 | walk / run speed | `nvf-play` uses 86.8 / 344 | **[observed]**, §6.3 |
 | eye height | 112 (`nvf-play`) | about 123 above the feet if the crosshair pick is a sphere of `fActivatePickSphereRadius` 16 cast from above the feet (both distances agree); a plain ray fits only with the camera 10.6 units behind the feet (110 above them) [observed: `mv_values`, §6.3; the model is hypothesis]; not changed yet |
-| activation reach | 150 (`nvf-play` `pick::REACH`) | `iActivatePickLength` reads 150, `fActivatePickSphereRadius` 16; at 30° down the crosshair found the fence up to a feet-to-face distance of 120 and not from 123 [observed: `mv_values`]: 122–126 along the view with the sphere model, 139–142 for a plain ray; not changed yet |
+| activation reach | 150 (`nvf-play` `pick::REACH`) | `iActivatePickLength` reads 150, `fActivatePickSphereRadius` 16; at 30° down the crosshair found the fence up to a feet-to-face distance of 120 and not from 123 [observed: `mv_values`]: 122–126 along the view with the sphere model, 139–142 for a plain ray; at 45° down a bear trap kept its prompt to 196 from the eye to its origin and a bottle to 166 [observed: 2026-12-31, #11018]; one rule for both angles is not known (observer check `11018-reach-by-angle`); not changed yet |
 | push mass | 80 | **[observed agreement, capture `pc_push`, 2026-10-09]** see "Pushing clutter" below: unchanged |
 | layers the player passes through | §4 list | B11 job `mv_b11_drops` and scenario `L4.phys.drops.b11_goodsprings`, ready (§4.2) |
 | CollisionMarker bounds | half extents | three CollisionMarker tops in `mv_b11_drops`: read as full extents they would be 6.5, 65 and 34.5 units lower (§4.2) |
@@ -1638,6 +1639,15 @@ Goodsprings' 3×3 that gives 839
 references with collision against `fnvtool phys cell`'s 849 [observed: `nvforever --play`
 debug log: 18 references not in the world, the 8 that `fnvtool` also counts as Initially
 Disabled and 10 that the simulation disables through their enable parents].
+
+A placed reference a script moved (MoveTo, SetPos) belongs to the cell the simulation has it
+in, not to the one its plugin lists it under (#10949): moved into a loaded cell from one that
+is not, it gets its collision there and is drawn there (`PhysState::admit_moved`,
+`script_draw.rs`), now and each time that cell loads; moved out, it leaves the collision of
+the cell that lists it. Before, such an item was neither solid nor seen [observed:
+NVForever, a skull moved into Doc Mitchell's house, 2026-12-30]. Not covered: a light moved in
+shows its model without its light, and one moved away while its own cell stays loaded is
+still drawn by that cell, at the place it was moved to [design].
 
 While a cell is loaded the same rule is applied again to every reference a change names
 (`RefChanged` → `PhysState::sync_ref`): a script's Enable or Disable of a reference names

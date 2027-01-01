@@ -65,6 +65,7 @@ command runs those too.
 | `crates/fnv-game/tests/coop_guest_story_xp_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_guest_story_xp_data::` |
 | `crates/fnv-game/tests/coop_guest_trade_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_guest_trade_data::` |
 | `crates/fnv-game/tests/coop_lent_perks_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_lent_perks_data::` |
+| `crates/fnv-game/tests/coop_loans_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_loans_data::` |
 | `crates/fnv-game/tests/coop_prereqs_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_prereqs_data::` |
 | `crates/fnv-game/tests/coop_quest_items_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_quest_items_data::` |
 | `crates/fnv-game/tests/coop_quest_tools_data.rs` | `cargo test --release --locked -p fnv-game --test integration coop_quest_tools_data::` |

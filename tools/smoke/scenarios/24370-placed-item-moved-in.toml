@@ -1,0 +1,16 @@
+[[scenario]]
+name = "placed-item-moved-in"
+source = "#10949: a placed item a script moved in from a cell that is not loaded (MoveTo) had no collision and was not drawn"
+note = "the skull 0x00104C10 lies in another cell of Goodsprings; the player stands in Doc Mitchell's house, where it is put 40 units over the bear trap 0x00165274 (it does not set it off: its model is on the props layer, docs/spec-notes/traps.md)"
+areas = ["physics", "scripts"]
+paths = ["engine/nvf-play/src/phys.rs", "engine/nvf-play/src/script_draw.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "7:player.moveto 00165268 -600 120 10;8:close;16:00104C10.moveto 00165274 0 0 40;16.3:close" }
+args = ["--cell", "GSDocMitchellHouse", "--play", "--no-voice", "--no-messages", "--plugins", "FalloutNV.esm"]
+run_seconds = 24
+order = [[
+  { re = 'collision of 0x00104C10 .*moved it from another cell', label = "it gets its collision" },
+  { re = 'placed 00104C10 moved by physics: (1\d|2\d|3\d)\.\d units', label = "and falls onto the bear trap under it" },
+]]
+expect = [
+  { re = 'reference 0x00104C10 drawn \(moved here from another cell\)', label = "and is drawn" },
+]

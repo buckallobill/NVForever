@@ -1,0 +1,21 @@
+[[scenario]]
+name = "vikki-vance-winnings-quest-again"
+source = "issues #10997 and #7219, docs/spec-notes/blackjack.md §4 \"The winnings quest\": measured in the original (1.4.0.525, jobs p395, p398 and p402, 2026-12-31, Vikki & Vance and the Atomic Wrangler), a casino's winnings quest starts with the first round won at each winnings level; setting the winnings, a lost round, no round and another win at the same level start nothing (fnv_game::casino::add_earnings)"
+note = "the base game's own scripts: the casino is open (its enable marker 0x00161FD0 disabled) and SetCasinoWinnings 700 of 2500 is level 1. A slot machine's menu is opened by the test aid with the casino's chips; its first spin loses, its second wins, both with one chip; after the comp it is opened again for a second win at level 1"
+areas = ["casino", "dialogue", "quests", "scripts"]
+paths = ["crates/fnv-game/src/casino.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "4:PrimmVikkiVanceCasinoEnabler.disable;4.2:setcasinowinnings VikkiVanceCasinoData 700;4.4:close", NVF_PLAY_TEST_SLOTS = "8:chips:50:00144C41,10:open:00144C41,11:help,11.5:bet:1,12:reels:1-2-3,12.5:spin,22:reels:6-6-6,22.5:spin,34:exit,60:open:00144C41,61:bet:1,61.5:reels:6-6-6,62:spin,74:exit" }
+args = ["--cell", "VikkiAndVance", "--pos=1733,3340,7275", "--play", "--hour", "21", "--no-voice", "--no-messages"]
+run_seconds = 85
+order = [[
+  { re = 'slots: the reels stop on .*: nothing, net -1; .*\(level 1\)', label = "a round is lost at level 1" },
+  { re = 'casino: VikkiVanceCasinoData at winnings level 1: its winnings quest vCasinoCompsVikkiAndVance starts', label = "the quest starts with the round won, not before" },
+  { re = 'slots: the reels stop on .* pays .*\(level 1\)', label = "a round is won at level 1" },
+  { text = "VikkiAndVanceFloorManagerREF says 0x00163183", label = "the floor manager comes with the Small Fry comp" },
+  { text = "VikkiAndVanceFloorManagerREF ended line 0x00163183", label = "his line ends and stops the quest" },
+  { re = 'slots: the reels stop on .* pays .*\(level 1\)', label = "another round is won at level 1" },
+]]
+expect = [
+  { text = "its winnings quest vCasinoCompsVikkiAndVance starts", count = 1, label = "and the quest stays stopped" },
+]
+forbid = [{ text = "panicked", label = "a panic" }]

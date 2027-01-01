@@ -16,7 +16,7 @@ order = [[
   { text = 'script: NVDLC04MQ01a objective 25 completed true', label = "the terminal's OnHit block unlocks it" },
   { re = 'companion wheel: stay_follow \(Wait Here\): NVDLC04EDEREF says \S+ \(FollowersWait\)', label = "Wait on the wheel" },
   { re = 'ai \[.*\] NVDLC04EDEREF: package NVDLC04EDEFollowPlayerWAIT', label = "ED-E waits" },
-  { re = 'companion wheel: stay_follow \(Follow\): NVDLC04EDEREF says \S+ \(FollowersLetsGo\)', label = "Follow on the wheel" },
+  { re = 'companion wheel: stay_follow \(Follow Me\): NVDLC04EDEREF says \S+ \(FollowersLetsGo\)', label = "Follow on the wheel" },
   { re = 'ai \[.*\] NVDLC04EDEREF: package NVDLC04EDEFollowPlayerDEFAULT', label = "ED-E follows again" },
 ]]
 expect = [

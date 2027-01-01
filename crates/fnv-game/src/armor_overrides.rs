@@ -118,7 +118,9 @@ impl Game<'_> {
             let next = if playable { cur & !bmdt::NON_PLAYABLE } else { cur | bmdt::NON_PLAYABLE };
             self.set_armo_general_flags(f, next);
         } else {
-            self.playable_overrides.insert(f, playable);
+            if self.playable_overrides.insert(f, playable) != Some(playable) {
+                self.note_ammo_change(f);
+            }
             self.world.mutate_item_override(f, |ov| {
                 ov.non_playable = Some(!playable);
             });

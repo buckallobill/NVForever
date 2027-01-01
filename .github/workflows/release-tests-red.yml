@@ -1,0 +1,50 @@
+name: release-tests-red
+
+# Alarm for the daily full `--release` test sweep (`release-tests.yml`, #10939): after
+# every scheduled or manual `release-tests` run on `main`, opens one issue
+# ("CI: daily release-tests failed …") on failure, comments while it stays red, and closes
+# it on the next green run. Unlike `main-red.yml`, this does not freeze normal merges or
+# nightlies; it ensures a failing daily `--release` run is noticed before the next stable
+# release.
+#
+# `workflow_run` runs this file as it is on `main`, with `main`'s token, so it acts only on
+# `release-tests` runs on `main` (never a pull request), checks out `main` itself, and runs
+# nothing but `main_red.py`. Its token writes issues and nothing else.
+on:
+  workflow_run:
+    workflows: [release-tests]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-tests-red
+  cancel-in-progress: false
+
+jobs:
+  alarm:
+    if: >-
+      contains(fromJSON('["LootJunkieAzza/NVForever", "Forever-Engine/NVForever"]'), github.repository) &&
+      (github.event_name == 'workflow_dispatch' ||
+       ((github.event.workflow_run.event == 'schedule' || github.event.workflow_run.event == 'workflow_dispatch') &&
+        github.event.workflow_run.conclusion != 'cancelled'))
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          # The first-parent history since the last green run, without file contents.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+      - name: Alarm
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 tools/release/main_red.py alarm --workflow release-tests --repo "$GITHUB_REPOSITORY"

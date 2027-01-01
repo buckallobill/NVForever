@@ -11,7 +11,7 @@ use bevy::prelude::*;
 use bevy::input::mouse::MouseWheel;
 use bevy::window::PrimaryWindow;
 use fnv_sim::FormId;
-use fnv_game::script_input::MOUSE_BASE;
+use fnv_game::script_input::{KeyCodeWords, MOUSE_BASE};
 
 pub struct ScriptInputPlugin;
 
@@ -143,9 +143,70 @@ pub fn admitted_virtual_controls(input: &ControlInput) -> std::collections::BTre
     GAME_CONTROLS[..GAME_INI_CONTROLS].iter().enumerate().filter_map(|(i,(c,_,_))|
         (matches!(c,Control::Forward|Control::Back|Control::SlideLeft|Control::SlideRight) && input.touch_movement_pressed(*c)).then_some(i as u8)).collect()
 }
-fn publish_virtual_controls(input: ControlInput, mut script: Option<ResMut<crate::script::ScriptState>>) {
-    if let Some(rt)=script.as_deref_mut().and_then(|s|s.rt.as_mut()) {
-        rt.game.input.virtual_controls=admitted_virtual_controls(&input);
+fn publish_virtual_controls(
+    input: ControlInput,
+    play: Option<Res<State<crate::PlayState>>>,
+    windows: Query<&Window, With<PrimaryWindow>>,
+    console: Option<Res<crate::console::Console>>,
+    switching: Option<Res<crate::pad::SwitchingInput>>,
+    mut script: Option<ResMut<crate::script::ScriptState>>,
+) {
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.input.virtual_controls = admitted_virtual_controls(&input);
+        if play.is_some_and(|s| *s.get() != crate::PlayState::Playing) {
+            // The pause screen and console can leave Game::menu empty. The first
+            // mod enabled here can already poll input in its init callback.
+            rt.game.senses.any_prompt_shown = Some(false);
+            rt.game.input.played_controls = Some(Default::default());
+            return;
+        }
+        // A continuing script hold is already in the event mask. Read the hardware
+        // buttons directly so a mod can still see a control it consumed.
+        rt.game.input.played_controls = rt.codemods.as_ref().and_then(|mods| {
+            if !mods.is_host_active() {
+                return None;
+            }
+            if input.suppressed() || windows.single().is_ok_and(|w| !w.focused) {
+                return Some(Default::default());
+            }
+            let snapshot = &rt.game.input;
+            let mut mask = fnv_game::script_input::PlayedControls {
+                pad: snapshot.pad_controls,
+                ..Default::default()
+            };
+            if let Some(blocked) = input.blocked.as_deref().filter(|b| !b.pad_latched.is_empty()) {
+                for (i, (control, ..)) in GAME_CONTROLS[..GAME_INI_CONTROLS].iter().enumerate() {
+                    if blocked.pad_latched.contains(control) {
+                        mask.pad &= !(1 << i);
+                    }
+                }
+            }
+            if input.bindings.device == crate::bindings::InputDevice::Controller
+                && !crate::bindings::keys_with_pad()
+            {
+                return Some(mask);
+            }
+            // Standalone apps without the selector have only the pre-tap snapshot.
+            let admitted = |code: u16| {
+                !snapshot.key_disabled(code)
+                    && (switching.is_some()
+                        || (snapshot.held.contains(&code) && !snapshot.script_held.contains(&code)))
+            };
+            for (i, &(key, mouse)) in snapshot.bindings.iter().enumerate() {
+                let down = key.filter(|&k| admitted(k)).and_then(|k| dik_key(k as u8));
+                let button = mouse.filter(|&m| admitted(m)).and_then(mouse_of);
+                if down.is_some_and(|k| {
+                    input.keys.physical_pressed(k)
+                        && !console.as_ref().is_some_and(|c| c.captures_key(k))
+                }) {
+                    mask.keys |= 1 << i;
+                }
+                if button.is_some_and(|m| input.mouse.physical_pressed(m)) {
+                    mask.mouse |= 1 << i;
+                }
+            }
+            Some(mask)
+        });
     }
 }
 
@@ -290,6 +351,13 @@ type MenuNow<'w, 's> = (
     Option<ResMut<'w, MenuPadButtons>>, Local<'s, Vec<Entity>>,
 );
 
+/// The words of the key codes in the texts scripts are handed (`&sUActnVats;`), those the
+/// screen shows by the same bindings (`crate::lockpick::help::expand_keys`, #11134).
+pub(crate) fn key_words(bindings: &Bindings) -> KeyCodeWords {
+    let bindings = bindings.clone();
+    KeyCodeWords::new(move |text| crate::lockpick::help::expand_keys(text, &bindings))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn script_input(
     mut script: Option<ResMut<crate::script::ScriptState>>,
@@ -364,6 +432,7 @@ fn script_input(
             let bind = b.get(*c);
             (bind.key.and_then(key_code), bind.mouse.and_then(mouse_code))
         }).collect();
+        input.key_words = Some(key_words(b));
     }
     // Before taps/holds below alter engine keys: use the published input snapshot,
     // selected device and the same controller binding reader as ControlInput.
@@ -469,6 +538,7 @@ fn tell_magazine(mut combat: Option<ResMut<crate::combat::Combat>>, mut script: 
         }
     }
     rt.game.player_magazine = combat.as_deref().and_then(|c| c.magazine_for_save()).map(|m| m.1);
+    rt.game.player_loaded = combat.as_deref().and_then(|c| c.loaded_ammo());
     if let Some(c) = combat.as_deref() {
         rt.game.sync_stored_ammo_types(c.chosen_ammo());
     }
@@ -634,6 +704,40 @@ fn character_in_air(c: &fnv_phys::Character) -> bool {
     !c.grounded && !c.swimming
 }
 
+/// How much of a character's height is under the water it is in, 0 to 1 [design: measured
+/// from the feet; `Motion::immersion`].
+fn immersion(world: &fnv_phys::PhysWorld, c: &fnv_phys::Character) -> f32 {
+    let height = c.params.height;
+    match world.water_surface_for(c.feet) {
+        Some(surface) if height > 0.0 => ((surface - c.feet[2]) / height).clamp(0.0, 1.0),
+        _ => 0.0,
+    }
+}
+
+/// Tell the scripts how deep in water the player and the actors are (IsInWater,
+/// GetWaterImmersionPerc). Runs with [`sync_motion_in_air`], every frame.
+fn sync_motion_immersion(game: &mut fnv_game::game::Game, phys: Option<&crate::phys::PhysState>) {
+    let depth = |id: FormId| {
+        phys.and_then(|p| {
+            let ch = if id == FormId::PLAYER_REF { p.player.as_ref()? } else { &p.npcs.get(&id.0)?.ch };
+            Some(immersion(&p.world, ch))
+        })
+        .unwrap_or(0.0)
+    };
+    for (&id, motion) in &mut game.senses.motion {
+        motion.immersion = depth(id);
+    }
+    let Some(p) = phys else { return };
+    // Those in water the engine has measured no movement of yet.
+    let known = |id: &FormId| game.senses.motion.contains_key(id);
+    let new: Vec<(FormId, f32)> = p.player.iter().map(|_| FormId::PLAYER_REF).chain(p.npcs.keys().map(|&id| FormId(id))).filter(|id| !known(id)).map(|id| (id, depth(id))).filter(|&(_, d)| d > 0.0).collect();
+    for (id, immersion) in new {
+        // From here on `Game::is_sneaking` reads the motion: what it answered without one.
+        let sneaking = game.sneaks(id);
+        game.set_motion(id, fnv_game::functions::senses::Motion { immersion, sneaking, ..Default::default() });
+    }
+}
+
 /// Sync `Motion::in_air` for the player and every loaded physics NPC before scripts run,
 /// preserving other `Motion` fields and clearing stale `in_air` flags when `PhysState` or
 /// an actor's character is absent [design].
@@ -658,8 +762,8 @@ fn sync_motion_in_air(game: &mut fnv_game::game::Game, phys: Option<&crate::phys
         if character_in_air(&npc.ch) {
             let fid = FormId(id);
             if !game.motion(fid).in_air {
-                let mut motion = game.motion(fid);
-                motion.in_air = true;
+                let sneaking = game.senses.motion.get(&fid).map_or_else(|| game.sneaks(fid), |m| m.sneaking);
+                let motion = fnv_game::functions::senses::Motion { in_air: true, sneaking, ..game.motion(fid) };
                 game.set_motion(fid, motion);
             }
         }
@@ -728,7 +832,7 @@ fn sync_pad_state(game: &mut fnv_game::game::Game, pads: &crate::pad::ActionPads
 /// whether the sights are up (`Combat::player_sights_up`: not while blocking with a melee
 /// weapon or while a reload holds them down), for SUP's HUD bars' aiming condition.
 #[allow(clippy::too_many_arguments)]
-fn tell_player_state(
+pub(crate) fn tell_player_state(
     control: Option<Res<crate::control::PlayerControl>>,
     combat: Option<Res<crate::combat::Combat>>,
     anim: Option<Res<crate::combat::WeaponAnim>>,
@@ -740,6 +844,7 @@ fn tell_player_state(
 ) {
     let Some(rt) = script.as_deref_mut().and_then(|s| s.rt.as_mut()) else { return };
     sync_motion_in_air(&mut rt.game, phys.as_deref());
+    sync_motion_immersion(&mut rt.game, phys.as_deref());
     let classic_vats = vats.as_deref().is_some_and(crate::vats_mode::VatsMode::classic_holds_aim);
     let told = &mut rt.game.jip2.told;
     if let Some(c) = control {
@@ -755,6 +860,7 @@ fn tell_player_state(
     // The rounds left after this frame's shots, as `tell_magazine` told them before combat.
     if let Some(c) = combat.as_deref() {
         rt.game.player_magazine = c.magazine_for_save().map(|m| m.1);
+        rt.game.player_loaded = c.loaded_ammo();
     }
 }
 
@@ -804,6 +910,10 @@ fn init_mod_file_roots_with_home(d: &nvf_assets::GameData, home: Option<&fnv_ins
     // the HUD and Pip-Boy were coloured 0 0 0, black]. (Walking the 1,665 mod folders on disk
     // instead was tried: every lookup then walked them, and the start never finished.)
     let list_vfs = d.vfs.clone();
+    // The archives' paths, for the listings that take them in (kNVSE's animation folders,
+    // `mod_files::files_under_with_archives`).
+    let paths_vfs = d.vfs.clone();
+    fnv_game::mod_files::set_archive_paths(Some(std::sync::Arc::new(move |keep: &dyn Fn(&str) -> bool| paths_vfs.paths(keep))));
     let legacy = home.map(fnv_install::EngineHome::mods);
     fnv_game::mod_files::update_roots(move |r| {
         r.legacy = legacy;
@@ -923,6 +1033,35 @@ mod kill_cam_state_tests {
         fnv_extender::nvse::call(game, &RunCtx::default(), "isinair", subject, &[])
             .expect("IsInAir handler")
             .expect("IsInAir result")
+    }
+
+    /// Bug report: a script heard of water only from a swimmer; one wading read dry.
+    #[test]
+    fn tell_player_state_tells_how_deep_in_water_an_actor_stands() {
+        let mut app = App::new();
+        app.insert_resource(ScriptState::over_no_plugins()).add_systems(Update, tell_player_state);
+        let npc = FormId(0x1234);
+        let mut phys = crate::phys::PhysState::default();
+        phys.world.set_water(fnv_phys::WaterArea::Interior, Some(0.0));
+        let params = fnv_phys::CharacterParams::default();
+        let height = params.height;
+        phys.player = Some(phys.world.add_character(FormId::PLAYER_REF.0, params, [0.0, 0.0, -height / 4.0]));
+        app.insert_resource(phys);
+        let read = |app: &mut App, name: &str, who: FormId| {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            fnv_extender::nvse::call(game, &RunCtx::default(), name, Some(who), &[]).unwrap().unwrap()
+        };
+        app.update();
+        assert_eq!(read(&mut app, "isinwater", FormId::PLAYER_REF), XVal::Num(1.0), "wading");
+        assert_eq!(read(&mut app, "getwaterimmersionperc", FormId::PLAYER_REF), XVal::Num(0.25));
+        assert_eq!(read(&mut app, "isinwater", npc), XVal::Num(0.0), "no such actor");
+        for (z, share) in [(-2.0 * height, 1.0), (1.0, 0.0)] {
+            app.world_mut().resource_mut::<crate::phys::PhysState>().player.as_mut().unwrap().feet[2] = z;
+            app.update();
+            assert_eq!(read(&mut app, "getwaterimmersionperc", FormId::PLAYER_REF), XVal::Num(share), "feet at {z}");
+            assert_eq!(read(&mut app, "isinwater", FormId::PLAYER_REF), XVal::Num(f64::from(u8::from(share > 0.0))));
+        }
     }
 
     #[test]
@@ -1134,20 +1273,17 @@ mod kill_cam_state_tests {
     }
 }
 
-#[cfg(test)]
-mod pad_trigger_event_tests {
+#[cfg(any(test, feature = "test-support"))]
+mod input_fixture {
     use super::*;
-    use crate::bindings::{Bindings, InputDevice};
     use crate::script::ScriptState;
-    use crate::tiles::mods::{self, ModsPage};
-    use fnv_game::game::{menus, RunCtx};
-    use fnv_script::vm::XVal;
+    use fnv_game::game::RunCtx;
 
     fn tick_game(mut state: ResMut<ScriptState>) {
         state.rt.as_mut().unwrap().game.tick();
     }
 
-    fn setup_app(with_switching: bool) -> App {
+    pub(super) fn setup_app(with_switching: bool) -> App {
         let mut app = App::new();
         app.init_resource::<ButtonInput<KeyCode>>()
             .init_resource::<ButtonInput<MouseButton>>()
@@ -1193,6 +1329,35 @@ mod pad_trigger_event_tests {
         }
         app
     }
+}
+
+/// Drive the gameplay input snapshot with the same script tick as the trigger tests.
+#[cfg(feature = "test-support")]
+pub fn codemod_input_app(read_hardware: bool) -> App {
+    let mut app = input_fixture::setup_app(false);
+    if read_hardware {
+        use bevy::input::keyboard::{KeyboardFocusLost, KeyboardInput};
+        use bevy::input::mouse::MouseButtonInput;
+
+        app.init_resource::<crate::pad::SwitchingInput>()
+            .add_message::<KeyboardInput>()
+            .add_message::<KeyboardFocusLost>()
+            .add_message::<MouseButtonInput>()
+            .add_systems(PreUpdate, crate::pad::device::read_keyboard.before(script_input));
+    }
+    app.add_systems(PreUpdate, publish_virtual_controls.after(script_input));
+    app
+}
+
+#[cfg(test)]
+mod pad_trigger_event_tests {
+    use super::*;
+    use super::input_fixture::setup_app;
+    use crate::bindings::{Bindings, InputDevice};
+    use crate::script::ScriptState;
+    use crate::tiles::mods::{self, ModsPage};
+    use fnv_game::game::{menus, RunCtx};
+    use fnv_script::vm::XVal;
 
     fn count(app: &App, name: &str) -> f64 {
         app.world()
@@ -1620,6 +1785,39 @@ mod pad_trigger_event_tests {
         app.world_mut().resource_mut::<Bindings>().device = InputDevice::KeyboardMouse;
         app.update();
         assert!(!aim(&mut app));
+    }
+
+    /// #11134: a corner-message handler is given the key bound now, as the corner shows it:
+    /// after a change of the player's, after a script's SetControl, and with a controller.
+    #[test]
+    fn a_corner_message_handler_is_given_the_keys_bound_now() {
+        fn heard(app: &mut App) -> Vec<String> {
+            app.update();
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            let game = &mut state.rt.as_mut().unwrap().game;
+            game.console_out.clear();
+            game.notify_corner_message("Press &sUActnVats; now", "", 2.0);
+            game.console_out.clone()
+        }
+        fn run(app: &mut App, source: &str) {
+            let mut state = app.world_mut().resource_mut::<ScriptState>();
+            state.rt.as_mut().unwrap().game.run_source(source, RunCtx::default()).unwrap();
+        }
+        let mut app = setup_app(false);
+        run(
+            &mut app,
+            r#"SetShowOffOnCornerMessageEventHandler 1 (Begin Function {string_var text, int kind, string_var icon, string_var sound, float seconds}
+PrintC "%z" text
+End)"#,
+        );
+        assert_eq!(heard(&mut app), ["Press V now"]);
+        app.world_mut().resource_mut::<Bindings>().set(Control::Vats, Binding { key: Some(KeyCode::KeyU), mouse: None });
+        assert_eq!(heard(&mut app), ["Press U now"]);
+        // V.A.T.S. is control 16, K scancode 37.
+        run(&mut app, "SetControl 16 37");
+        assert_eq!(heard(&mut app), ["Press K now"]);
+        app.world_mut().resource_mut::<Bindings>().device = InputDevice::Controller;
+        assert_eq!(heard(&mut app), ["Press RB now"]);
     }
 
     #[test]

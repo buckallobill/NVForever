@@ -58,6 +58,11 @@ fn said(id: u32, speaker: u32, text: &'static str) -> L {
 /// The plugin with the hand-over path; `scene` changes the scene's opening line for the
 /// variants, and with `lead_in` another line (`X_LEAD_IN`) names it as its follow-up.
 fn emitter_fixture(lead_in: bool, scene: impl FnOnce(&mut L)) -> Fixture {
+    emitter_fixture_with(lead_in, scene, Vec::new())
+}
+
+/// [`emitter_fixture`] with one more topic record, `extra`.
+fn emitter_fixture_with(lead_in: bool, scene: impl FnOnce(&mut L), extra: Vec<u8>) -> Fixture {
     let help = topic(T_HELP, "EmitterHelp", "Agree.", topic_type::TOPIC, 0, 50.0, vec![L {
         choices: vec![T_CLOSE],
         end: None,
@@ -76,7 +81,7 @@ fn emitter_fixture(lead_in: bool, scene: impl FnOnce(&mut L)) -> Fixture {
         L { choices: vec![T_GIVE, T_GIVE_B, T_GIVE_C], ..said(X_SCENE_LAST, KLEIN, "Choose.") },
     ]);
     let hub = topic(T_HUB, "EmitterHub", "", topic_type::TOPIC, 0, 50.0, vec![
-        L { conds: [through_klein(), vec![gate(LT, 10.0)]].concat(), ..said(X_EARLY, KLEIN, "Not yet.") },
+        L { choices: vec![T_HELP], conds: [through_klein(), vec![gate(LT, 10.0)]].concat(), ..said(X_EARLY, KLEIN, "Not yet.") },
         said(X_FALLBACK, KLEIN, "Fallback."),
     ]
     .into_iter()
@@ -97,7 +102,7 @@ fn emitter_fixture(lead_in: bool, scene: impl FnOnce(&mut L)) -> Fixture {
     let give = topic(T_GIVE, "EmitterGive", "Thanks.", topic_type::TOPIC, 0, 50.0, chain);
     let give_b = topic_sharing(T_GIVE_B, "EmitterGiveB", "Fine.", topic_type::TOPIC, 0, 50.0, &[(QA, Y_FIRST, 0)], vec![]);
     let give_c = topic_sharing(T_GIVE_C, "EmitterGiveC", "Whatever.", topic_type::TOPIC, 0, 50.0, &[(QA, Y_FIRST, 0)], vec![]);
-    let dial = [help, close, scene_topic, hub, give, give_b, give_c].concat();
+    let dial = [help, close, scene_topic, hub, give, give_b, give_c, extra].concat();
     fixture_bytes(&[plugin_bytes(), top(b"DIAL", &dial)].concat())
 }
 
@@ -198,4 +203,33 @@ fn a_goodbye_scene_line_ends_the_talk_before_the_hand_over_choices() {
     listen(&mut g);
     assert!(g.dialogue.is_none());
     assert_ne!(out(&g), GIVEN);
+}
+
+/// Refusing to help and walking out leads to one more closing choice, whose three shared
+/// lines are stored out of index order (the shape of OldWorldBlues.esm's 0x01014324, with
+/// made-up indices: the line that asks again, the scene line, the fallback). They are tried as
+/// stored (`GameData::shared_lines`, dialogue.md §1.2), so the member asks again and the
+/// player can still agree. By their indices the fallback would come first: the talk would go
+/// on as if the player had agreed, and nothing would set the gate.
+#[test]
+fn a_player_who_refused_is_asked_again_and_can_still_agree() {
+    const T_BACK: u32 = 0xC17;
+    let back = topic_sharing(
+        T_BACK, "EmitterBack", "All right.", topic_type::TOPIC, 0, 50.0,
+        &[(QA, X_EARLY, 7), (QA, X_SCENE, 8), (QA, X_FALLBACK, 3)],
+        vec![],
+    );
+    let f = emitter_fixture_with(false, |_| {}, back);
+    let tried = [X_EARLY, X_SCENE, X_FALLBACK].map(FormId);
+    assert_eq!(f.data.lines_tried(FormId(T_BACK)), tried);
+    let mut g = game(&f);
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_BACK))), Ok(FormId(X_EARLY)), "asked again");
+    listen(&mut g);
+    assert_eq!(offered(&g), vec![T_HELP]);
+    assert_eq!(pick(&mut g, T_HELP), FormId(H_HELP));
+    listen(&mut g);
+    assert_eq!(g.world.global(FormId(G_GATE)).unwrap(), 10.0, "agreeing sets the gate");
+    // Once agreed, the same choice opens the scene instead.
+    g.end_dialogue();
+    assert_eq!(g.start_dialogue(actor(), Some(FormId(T_BACK))), Ok(FormId(X_SCENE)));
 }

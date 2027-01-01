@@ -136,33 +136,59 @@ pub fn set_winnings_level(g: &mut Game, args: &[fnv_script::vm::XVal]) -> Result
     let target_earnings = level_earnings(level, max);
     g.player.casino_earnings.insert(casino, target_earnings);
     let before = g.player.casino_levels.insert(casino, level).unwrap_or(0);
+    note_level(g, casino);
     if before < 4 && level == 4 && max > 0 {
         (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
-    start_winnings_quest(g, casino);
     Ok(XVal::Num(0.0))
 }
 
-/// The casino's winnings quest (CSNO DATA `casino_winnings_quest`) is started when the
-/// player's winnings level there is 1 or more and the quest is not running (blackjack.md
-/// §4 "The winnings quest"). Its script gives the comp of each level once (its own
-/// `smallfry`, `bigwinner`, `whale` and `banned` flags), and the comp lines' end scripts
-/// stop it, so the next level's comp needs it running again [hypothesis, #7219: no script
-/// in FalloutNV.esm starts the Atomic Wrangler's and Vikki & Vance's winnings quests (not
-/// Start Game Enabled), nor starts any of them again after a comp line's StopQuest
-/// [observed: fnvtool script decompile]; the original's comps at every level are the
-/// observer check 7219-comp-quest-restart]. Returns the quest started.
-pub fn start_winnings_quest(g: &mut Game, casino: FormId) -> Option<FormId> {
+/// The casino's winnings quest (CSNO DATA `casino_winnings_quest`) is started by the first
+/// round won at each winnings level from 1 up ([`add_earnings`]). A lost round, no round, the
+/// scripts' setters and a second win at the same level start nothing [observed, #7219, #10997,
+/// jobs p395, p398, p402 and p403, levels 1 to 3: blackjack.md §4 "The winnings quest";
+/// hypothesis: level 4, and a level lowered by a script and won again starting nothing]. Its
+/// script gives the comp of each level once (its own `smallfry`, `bigwinner`, `whale` and `banned` flags), and the
+/// comp lines' end scripts stop it. Returns the quest started.
+fn start_winnings_quest(g: &mut Game, casino: FormId) -> Option<FormId> {
     let level = g.player.casino_levels.get(&casino).copied().unwrap_or(0);
-    if level < 1 {
+    if level < 1 || g.player.casino_comp_levels.get(&casino).is_some_and(|&l| l >= level) {
         return None;
     }
     let quest = g.data.casinos.get(&casino)?.quest?;
+    // Also when it still runs from the level before, or from the start of the game: its script
+    // sees this level by itself [hypothesis].
+    g.player.casino_comp_levels.insert(casino, level);
     if g.quest_state(quest).running || !g.start_quest(quest) {
         return None;
     }
     tracing::info!("casino: {} at winnings level {level}: its winnings quest {} starts", g.data.name(casino), g.data.name(quest));
     Some(quest)
+}
+
+/// A winnings level is written for the casino: from here on `PlayerState::casino_comp_levels`
+/// has an entry for it, so a level without one is an older save's.
+pub fn note_level(g: &mut Game, casino: FormId) {
+    g.player.casino_comp_levels.entry(casino).or_insert(0);
+}
+
+/// A save from before `PlayerState::casino_comp_levels`: a casino's winnings quest counts as
+/// started for the level the player has there when its script has run or the quest runs, as
+/// builds from #7299 on started it after any round from level 1 up. Started once more, it could
+/// give a reward twice: at Vikki & Vance the floor manager can hand over level 2 before the script
+/// has marked it (blackjack.md §4). Where the script never ran it has given nothing, and the
+/// next win starts it. The cost: builds up to 0.9.2 never started it, so a save of theirs at
+/// level 2 of a casino whose quest runs from the start of the game (The Tops, Gomorrah, the
+/// Ultra-Luxe) may miss that level's reward; it looks the same as one that had it [design].
+pub(crate) fn read_older_save(g: &mut Game) {
+    let older: Vec<(FormId, i32)> =
+        g.player.casino_levels.iter().filter(|(c, _)| !g.player.casino_comp_levels.contains_key(c)).map(|(&c, &l)| (c, l)).collect();
+    for (casino, level) in older {
+        let used = g.data.casinos.get(&casino).and_then(|c| c.quest).is_some_and(|quest| {
+            g.quest_state(quest).running || g.instances.get(&crate::game::InstKey::Quest { quest }).is_some_and(|i| i.run_last.is_some())
+        });
+        g.player.casino_comp_levels.insert(casino, if used { level } else { 0 });
+    }
 }
 
 /// Net winnings corresponding to `SetCasinoWinningsLevel casino level`: `level * max / 4`
@@ -182,10 +208,13 @@ pub fn add_earnings(g: &mut Game, casino: FormId, net: i64, max: u32) -> i64 {
     let l = g.player.casino_levels.entry(casino).or_insert(0);
     let crossed = *l < 4 && level == 4;
     *l = (*l).max(level);
+    note_level(g, casino);
     if crossed {
         (crate::ext_calls::EXTENDER.itr_queue_casino_ban)(g, casino);
     }
-    start_winnings_quest(g, casino);
+    if net > 0 {
+        start_winnings_quest(g, casino);
+    }
     earnings
 }
 

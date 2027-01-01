@@ -1,0 +1,82 @@
+companion.button.press         menu aggr long dflt rang mele wait icon words
+veronica                       teammate 1.0, hired variable 1.0
+veronica.aggressive.open          1    0    0    1    1    0    0    0
+veronica.aggressive.1             1    1    0    1    1    0    0    0 Be Passive
+veronica.aggressive.2             1    0    0    1    1    0    0    1 Be Aggressive
+veronica.aggressive.3             1    1    0    1    1    0    0    0 Be Passive
+veronica.aggressive.4             1    0    0    1    1    0    0    1 Be Aggressive
+veronica.aggressive.5             1    1    0    1    1    0    0    0 Be Passive
+veronica.aggressive.6             1    0    0    1    1    0    0    1 Be Aggressive
+veronica.aggressive.closed        0    0    0    1    1    0    0 -999
+veronica.near_far.open            0    0    0    1    1    0    0 -999
+veronica.near_far.1               0    0    0    1    1    0    0 -999
+veronica.near_far.2               0    0    0    1    1    0    0 -999
+veronica.near_far.3               0    0    0    1    1    0    0 -999
+veronica.near_far.4               0    0    0    1    1    0    0 -999
+veronica.near_far.closed          0    0    0    1    1    0    0 -999
+veronica.ranged_melee.open        0    0    0    1    1    0    0 -999
+veronica.ranged_melee.1           0    0    0    1    1    0    0 -999
+veronica.ranged_melee.2           0    0    0    1    1    0    0 -999
+veronica.ranged_melee.3           0    0    0    1    1    0    0 -999
+veronica.ranged_melee.4           0    0    0    1    1    0    0 -999
+veronica.ranged_melee.closed      0    0    0    1    1    0    0 -999
+veronica.stay_follow.open         0    0    0    1    1    0    0 -999
+veronica.stay_follow.1            0    0    0    1    1    0    0 -999
+veronica.stay_follow.2            0    0    0    1    1    0    0 -999
+veronica.stay_follow.3            0    0    0    1    1    0    0 -999
+veronica.stay_follow.4            0    0    0    1    1    0    0 -999
+veronica.stay_follow.closed       0    0    0    1    1    0    0 -999
+arcade                         teammate 1.0, hired variable 1.0
+arcade.aggressive.open            1    0    0    1    1    0    0    0
+arcade.aggressive.1               1    1    0    1    1    0    0    0 Be Passive
+arcade.aggressive.2               1    0    0    1    1    0    0    1 Be Aggressive
+arcade.aggressive.3               1    1    0    1    1    0    0    0 Be Passive
+arcade.aggressive.4               1    0    0    1    1    0    0    1 Be Aggressive
+arcade.aggressive.5               1    1    0    1    1    0    0    0 Be Passive
+arcade.aggressive.6               1    0    0    1    1    0    0    1 Be Aggressive
+arcade.aggressive.closed          0    0    0    1    1    0    0 -999
+arcade.near_far.open              1    0    0    1    1    0    0    0
+arcade.near_far.1                 1    0    0    1    1    0    0    0 Stay Close
+arcade.near_far.2                 1    0    0    1    1    0    0    1 Keep Distance
+arcade.near_far.3                 1    0    0    1    1    0    0    0 Stay Close
+arcade.near_far.4                 1    0    0    1    1    0    0    1 Keep Distance
+arcade.near_far.closed            0    0    0    1    1    0    0 -999
+arcade.ranged_melee.open          1    0    0    1    1    0    0    1
+arcade.ranged_melee.1             1    0    0    1    0    1    0    1 Use Ranged
+arcade.ranged_melee.2             1    0    0    1    1    0    0    0 Use Melee
+arcade.ranged_melee.3             1    0    0    1    0    1    0    1 Use Ranged
+arcade.ranged_melee.4             1    0    0    1    1    0    0    0 Use Melee
+arcade.ranged_melee.closed        0    0    0    1    1    0    0 -999
+arcade.stay_follow.open           1    0    0    1    1    0    0    0
+arcade.stay_follow.1              1    0    0    1    1    0    1    0 Follow Me
+arcade.stay_follow.2              1    0    0    1    1    0    0    1 Wait Here
+arcade.stay_follow.3              1    0    0    1    1    0    1    0 Follow Me
+arcade.stay_follow.4              1    0    0    1    1    0    0    1 Wait Here
+arcade.stay_follow.closed         0    0    0    1    1    0    0 -999
+cass                           teammate 1.0, hired variable 1.0
+cass.aggressive.open              1    0    0    1    1    0    0    0
+cass.aggressive.1                 1    1    0    1    1    0    0    0 Be Passive
+cass.aggressive.2                 1    0    0    1    1    0    0    1 Be Aggressive
+cass.aggressive.3                 1    1    0    1    1    0    0    0 Be Passive
+cass.aggressive.4                 1    0    0    1    1    0    0    1 Be Aggressive
+cass.aggressive.5                 1    1    0    1    1    0    0    0 Be Passive
+cass.aggressive.6                 1    0    0    1    1    0    0    1 Be Aggressive
+cass.aggressive.closed            0    0    0    1    1    0    0 -999
+cass.near_far.open                1    0    0    1    1    0    0    0
+cass.near_far.1                   1    0    1    0    1    0    0    0 Stay Close
+cass.near_far.2                   1    0    0    1    1    0    0    1 Keep Distance
+cass.near_far.3                   1    0    1    0    1    0    0    0 Stay Close
+cass.near_far.4                   1    0    0    1    1    0    0    1 Keep Distance
+cass.near_far.closed              0    0    0    1    1    0    0 -999
+cass.ranged_melee.open            1    0    0    1    1    0    0    1
+cass.ranged_melee.1               1    0    0    1    0    1    0    1 Use Ranged
+cass.ranged_melee.2               1    0    0    1    1    0    0    0 Use Melee
+cass.ranged_melee.3               1    0    0    1    0    1    0    1 Use Ranged
+cass.ranged_melee.4               1    0    0    1    1    0    0    0 Use Melee
+cass.ranged_melee.closed          0    0    0    1    1    0    0 -999
+cass.stay_follow.open             1    0    0    1    1    0    0    0
+cass.stay_follow.1                1    0    0    1    1    0    1    0 Follow Me
+cass.stay_follow.2                1    0    0    1    1    0    0    1 Wait Here
+cass.stay_follow.3                1    0    0    1    1    0    1    0 Follow Me
+cass.stay_follow.4                1    0    0    1    1    0    0    1 Wait Here
+cass.stay_follow.closed           0    0    0    1    1    0    0 -999

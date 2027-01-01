@@ -651,6 +651,8 @@ fn apply_skins(
         }
     }
     for (rig, limb, corpse, gone, unseen, there) in todo {
+        // Its bones are not placed yet.
+        let met_now = rig.is_added();
         let rig = rig.into_inner();
         let Some(data) = body_parts(&combat, rig, limb) else { continue };
         let exploded: BTreeSet<u16> = gone.iter().filter(|g| g.1).map(|g| g.0 as u16).collect();
@@ -678,9 +680,11 @@ fn apply_skins(
         // The bones of what blew apart within a severed part: nothing of those falls with it.
         let burst: Vec<(u16, HashSet<String>)> = within.iter().filter(|w| exploded.contains(&w.0)).map(|w| (w.1, part_names(rig, data, w.0))).collect();
         // Severed since the shapes were last drawn: their bones are still where the cut
-        // left them.
+        // left them. Not those of an actor first met without them (a loaded game, a cell come
+        // back): its corpse lies in its resting pose already, the head wherever it was carried,
+        // and an anchor taken from there drew the collar out to it (#10964).
         let before: HashSet<u16> = gore.applied.get(&rig.reference).map(|a| a.0.iter().filter(|g| !g.1).map(|g| g.0 as u16).collect()).unwrap_or_default();
-        let fresh: BTreeSet<u16> = severed.iter().copied().filter(|l| !before.contains(l)).collect();
+        let fresh: BTreeSet<u16> = severed.iter().copied().filter(|&l| !met_now && !before.contains(&l) && !gore.old.contains(&(rig.reference, l))).collect();
         if gone.is_empty() {
             gore.anchors.retain(|k, _| k.0 != rig.reference);
         }
@@ -716,6 +720,8 @@ fn apply_skins(
         let mut watched = 0;
         // Shapes cut apart, the triangles that leave, and per side those not drawn.
         let mut cut = (0, 0, vec![0; sides.len() + 1]);
+        // The farthest a gone bone's anchor lies from the bone that holds it.
+        let mut reach = 0.0f32;
         let locations: Vec<u16> = severed.iter().copied().collect();
         for (e, r, shape, mut mesh, was_cut, skin) in &mut shapes {
             if r.0 != rig.reference {
@@ -763,6 +769,7 @@ fn apply_skins(
                         let mut joints = skin.joints[..own].to_vec();
                         let mut inverse = base.clone();
                         for (j, at, rel) in slots {
+                            reach = reach.max(rel.translation.length());
                             joints.push(rig.nodes[at]);
                             inverse.push(Mat4::from(rel) * base[j]);
                         }
@@ -840,7 +847,7 @@ fn apply_skins(
         } else if cut.0 > 0 {
             let undrawn: usize = cut.2.iter().sum();
             let undrawn = if undrawn > 0 { format!(", {undrawn} triangles of shapes without partitions of a severed part not drawn") } else { String::new() };
-            info!("dismember: {:08X} cut apart for severed {:?}: {} shapes, {} triangles leave with the pieces{undrawn}", rig.reference, severed.iter().collect::<Vec<_>>(), cut.0, cut.1);
+            info!("dismember: {:08X} cut apart for severed {:?}: {} shapes, {} triangles leave with the pieces{undrawn}; the stump reaches {reach:.0} units past the cut", rig.reference, severed.iter().collect::<Vec<_>>(), cut.0, cut.1);
         }
         for ((&location, loose), _) in severed.iter().zip(loose.into_iter().skip(1)).zip(&falls[1..]).filter(|(_, f)| **f) {
             let inner = |severed_only: bool| within.iter().filter(|w| w.1 == location && (!severed_only || severed.contains(&w.0))).flat_map(|w| part_nodes(rig, data, i32::from(w.0))).collect::<HashSet<_>>();
@@ -2152,6 +2159,54 @@ mod tests {
         sever(&mut app, true);
         assert_eq!(drawn(&mut app, shapes), LEFT_OUT);
         assert_eq!(lying(&mut app).len(), 1);
+    }
+
+    /// #10964: an actor first met without its head (a loaded game, a cell come back) lies in
+    /// its resting pose, the head 1,000 units off. The place the body's shape keeps for the
+    /// head's bone is the skeleton's own, not where the head lies; cut in play it is the
+    /// pose at the cut, and drawn again later it is kept.
+    #[test]
+    fn the_collar_of_a_corpse_met_headless_does_not_reach_for_its_head() {
+        // The head's bone as its anchor on the neck has it.
+        let anchor = |app: &App, shape: Entity| {
+            let binds = &app.world().get::<SkinnedMesh>(shape).unwrap().inverse_bindposes;
+            let binds = app.world().resource::<Assets<SkinnedMeshInverseBindposes>>().get(binds).unwrap();
+            assert_eq!(binds.len(), 3, "its own two bones and the anchor");
+            binds[2].w_axis.truncate()
+        };
+        let carry = |app: &mut App, actor: Entity| {
+            let head = app.world().get::<ActorRig>(actor).unwrap().nodes[2];
+            let far = Transform::from_xyz(1000.0, 0.0, 0.0) * *app.world().get::<GlobalTransform>(head).unwrap();
+            app.world_mut().entity_mut(head).insert(far);
+        };
+        let spawn_anew = |app: &mut App, actor: Entity| {
+            let rig = app.world_mut().entity_mut(actor).take::<ActorRig>().unwrap();
+            app.world_mut().entity_mut(actor).insert(rig);
+        };
+        let (mut app, actor, shapes) = beheadable();
+        assert_eq!(drawn(&mut app, shapes), FALLS_AWAY);
+        assert!((anchor(&app, shapes[0]) - Vec3::Z * 50.0).length() < 0.01, "cut in play: where the head stood, {}", anchor(&app, shapes[0]));
+        carry(&mut app, actor);
+        spawn_anew(&mut app, actor);
+        app.world_mut().resource_mut::<Gore>().applied.clear();
+        app.update();
+        assert!((anchor(&app, shapes[0]) - Vec3::Z * 50.0).length() < 0.01, "kept, drawn again");
+        let (mut app, actor, shapes) = beheadable();
+        *app.world_mut().resource_mut::<Gore>() = Gore::default();
+        carry(&mut app, actor);
+        spawn_anew(&mut app, actor);
+        assert_eq!(drawn(&mut app, shapes), FALLS_AWAY);
+        assert!(anchor(&app, shapes[0]).length() < 0.01, "met headless: the skeleton's pose, {}", anchor(&app, shapes[0]));
+        // Its shapes given it a frame after its rig: still the skeleton's.
+        let (mut app, actor, shapes) = beheadable();
+        *app.world_mut().resource_mut::<Gore>() = Gore::default();
+        carry(&mut app, actor);
+        spawn_anew(&mut app, actor);
+        let shape = app.world_mut().entity_mut(shapes[0]).take::<LimbShape>().unwrap();
+        app.update();
+        app.world_mut().entity_mut(shapes[0]).insert(shape);
+        app.update();
+        assert!(anchor(&app, shapes[0]).length() < 0.01);
     }
 
     /// Gloves over both arms, the second arm severed with the first gone already: each has its

@@ -439,6 +439,9 @@ struct Live {
     geometry: ParticleGeometry,
     mesh: Handle<Mesh>,
     entity: Entity,
+    /// What `entity` hangs under: the world root it was last served in ([`Live::follow`]),
+    /// or its camera overlay's holder.
+    root: Entity,
     /// Emitters served this frame.
     served: usize,
     /// The part of a particle owed from earlier frames. Kept by the system, not by the
@@ -459,6 +462,19 @@ struct Live {
 }
 
 impl Live {
+    /// An emitter under `root` is about to be served: draw the system there. A seamless
+    /// crossing swaps the two world roots, and a system shared by every emitter of its kind
+    /// (an add-on node's) stayed under the one it was made in: the place left, drawn on
+    /// layers of its own, so the fires of the place entered burnt unseen (#10966). The
+    /// particles it still has are the place left's, and go.
+    fn follow(&mut self, root: Entity, commands: &mut Commands) {
+        if self.root != root {
+            self.root = root;
+            self.particles.clear();
+            commands.entity(self.entity).try_insert((ChildOf(root), crate::place_layers::Retag));
+        }
+    }
+
     /// The placed model this system is of now stands at `now`: the particles inside a
     /// spherical collider of its own go with it, place, speed and colliders, as the water
     /// in a snow globe takes its flakes along [design, #9481; hypothesis for the
@@ -561,7 +577,9 @@ impl ParticleGeometry {
         trim(&mut self.indices);
     }
 
-    fn rebuild(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3) {
+    /// `near`: the squares' largest half size per unit of distance from a place
+    /// ([`NearDust`]), and that place.
+    fn rebuild(&mut self, d: &ParticleSystemDef, particles: &[Particle], [right, up, back]: [Vec3; 3], near: Option<(f32, Vec3)>) {
         self.clear();
         let n = particles.len();
         self.positions.reserve(n * 4);
@@ -603,7 +621,7 @@ impl ParticleGeometry {
         }
         for (k, q) in particles.iter().enumerate().filter(|_| d.strip.is_none()) {
             let t = (q.age / q.life).clamp(0.0, 1.0);
-            let half = q.radius * d.scale(q.age, q.life);
+            let half = near_size(q.radius * d.scale(q.age, q.life), q.pos, near);
             let (s, c) = q.angle.sin_cos();
             let (x, y) = ((right * c + up * s) * half, (up * c - right * s) * half);
             for corner in [-x - y, x - y, x + y, -x + y] {
@@ -727,6 +745,8 @@ pub struct Particles {
     /// The main camera's right, up and backward in game space taken this frame by
     /// [`take_basis`] for [`draw`] (module notes, "When"); `None`: nothing is drawn.
     basis: Option<[Vec3; 3]>,
+    /// That camera's place in game space, taken with it ([`NearDust`]).
+    eye: Option<Vec3>,
 }
 
 impl Particles {
@@ -769,6 +789,7 @@ impl Default for Particles {
             born: 0,
             most_alive: 0,
             basis: None,
+            eye: None,
         }
     }
 }
@@ -846,6 +867,7 @@ pub(crate) fn seed_test_system(
             geometry: ParticleGeometry::default(),
             mesh,
             entity,
+            root: Entity::PLACEHOLDER,
             served: 0,
             owed: 0.0,
             camera_local: false,
@@ -926,6 +948,83 @@ pub(crate) fn set_script_value(d: &mut ParticleSystemDef, id: usize, v: f32) {
 }
 
 pub struct ParticlesPlugin;
+
+/// The `near-dust` row: dust and smoke near the camera drawn smaller (Graphics › Lighting
+/// and Effects) [design: owner 2027-01-01, #9463; not in the original]. What near puffs cost
+/// is the picture they cover, one over another (docs/design/frame-rate-audit.md §16): with
+/// the row below High a puff's half size is at most a share of its distance from the
+/// camera, so it stops growing in the picture as it comes near. By distance alone, so no
+/// puff pops out and turning the view changes nothing. Fire, sparks and the other systems
+/// that add light, opaque debris, ribbons and a code mod's screen overlays stay as they are.
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NearDust(usize);
+
+pub const NEAR_DUST_KEY: &str = "near-dust";
+const NEAR_DUST_LABEL: &str = "Dust and smoke near the camera";
+const NEAR_DUST_NOTE: &str = "High: the game's. Medium and Low: dust and smoke close to the camera are drawn smaller, which may help a slow graphics card.";
+/// The row's choices and the largest half size of a puff per unit of distance. In a view 50
+/// degrees high one puff then covers at most about a third (0.35) or a ninth (0.2) of a
+/// 16:10 picture [design].
+const NEAR_DUST: [(&str, Option<f32>); 3] = [("High", None), ("Medium", Some(0.35)), ("Low", Some(0.2))];
+
+impl NearDust {
+    fn reach(self) -> Option<f32> {
+        NEAR_DUST[self.0].1
+    }
+}
+
+fn near_dust_names() -> Vec<String> {
+    NEAR_DUST.iter().map(|(n, _)| n.to_string()).collect()
+}
+
+fn near_dust_chosen(w: &World) -> String {
+    NEAR_DUST[w.get_resource::<NearDust>().map_or(0, |n| n.0)].0.to_string()
+}
+
+fn take_near_dust(w: &mut World, text: &str) -> bool {
+    let Some(i) = NEAR_DUST.iter().position(|(n, _)| n.eq_ignore_ascii_case(text.trim())) else { return false };
+    w.insert_resource(NearDust(i));
+    info!("particles: dust and smoke near the camera: {}", NEAR_DUST[i].0);
+    true
+}
+
+/// Registers the `near-dust` row; `nvf-settings-layout` places it.
+pub fn add_near_dust_row(app: &mut App, group: &'static str) {
+    app.init_resource::<NearDust>();
+    nvf_play::settings::add_choice_list(
+        app,
+        nvf_play::settings::Setting {
+            key: NEAR_DUST_KEY,
+            group,
+            label: NEAR_DUST_LABEL,
+            note: NEAR_DUST_NOTE,
+            switches: "",
+            get: |_| false,
+            set: |_, _| {},
+            slider: None,
+        },
+        nvf_play::settings::ChoiceList {
+            names: |_| near_dust_names(),
+            chosen: near_dust_chosen,
+            pick: take_near_dust,
+            save: near_dust_chosen,
+            load: take_near_dust,
+            ask_keep: false,
+        },
+    );
+}
+
+/// Whether system `d` is of puffs the `near-dust` row makes smaller: blended over what lies
+/// behind (`ParticleSystemDef::soft`) without adding light.
+fn is_puffs(d: &ParticleSystemDef, materials: Option<&Assets<nvf_assets::NifMaterial>>) -> bool {
+    d.soft > 0.0 && materials.and_then(|m| m.get(&d.material)).is_some_and(|m| m.base.alpha_mode != AlphaMode::Add)
+}
+
+/// The half size `half` of a square at `pos`, at most `near`'s share of its distance from
+/// `near`'s place.
+fn near_size(half: f32, pos: Vec3, near: Option<(f32, Vec3)>) -> f32 {
+    near.map_or(half, |(share, eye)| half.min(share * pos.distance(eye)))
+}
 
 impl Plugin for ParticlesPlugin {
     fn build(&self, app: &mut App) {
@@ -1106,7 +1205,7 @@ fn systems_of<'a>(
                     if let Some(idle) = idle {
                         def.bind_idle(&idle.clip);
                     }
-                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
+                    Live { def, particles: Vec::new(), geometry: ParticleGeometry::default(), mesh, entity, root, served: 0, owed: 0.0, camera_local, sort_at: None, place: None }
                 })
                 .collect()
         });
@@ -1310,6 +1409,9 @@ fn emit(
         let log_first = placed.is_some_and(|r| !p.placed_emitted.contains(&r)) && *scale_radius_with_holder && (holder - 1.0).abs() > 1e-3;
         let Some(systems) = systems_of(p, key, sfx.as_deref(), &mut models, &mut commands, sr, key.instance.and_then(|e| idle_rigs.get(e).ok()), layer.as_ref(), space_root.is_some()) else { continue };
         let node = places[i];
+        for live in systems.iter_mut() {
+            live.follow(sr, &mut commands);
+        }
         if key.instance.is_some() {
             for live in systems.iter_mut() {
                 live.sort_at = Some(node.translation.into());
@@ -1595,9 +1697,12 @@ fn take_basis(
     camera: Query<&Transform, WorldCamera>,
     root: Query<&Transform, With<WorldRoot>>,
 ) {
-    p.basis = match (camera.single(), root.single()) {
-        (Ok(cam), Ok(root)) => Some(camera_basis(cam.rotation, &root.compute_affine().inverse())),
-        _ => None,
+    (p.basis, p.eye) = match (camera.single(), root.single()) {
+        (Ok(cam), Ok(root)) => {
+            let to_game = root.compute_affine().inverse();
+            (Some(camera_basis(cam.rotation, &to_game)), Some(to_game.transform_point3(cam.translation)))
+        }
+        _ => (None, None),
     };
 }
 
@@ -1611,7 +1716,11 @@ fn draw(
     views: ParticleViews,
     camera: Query<(&Camera, &GlobalTransform), WorldCamera>,
     mut counts: Option<ResMut<crate::profile::ParticleCull>>,
+    (near_dust, materials): (Option<Res<NearDust>>, Option<Res<Assets<nvf_assets::NifMaterial>>>),
 ) {
+    // Dust and smoke made smaller near the camera (the `near-dust` row), from the place the
+    // basis was taken at; `None` with the row at High.
+    let near = near_dust.and_then(|n| n.reach()).zip(p.eye.take());
     // Taken: a frame whose `take_basis` did not run draws no world systems, as before;
     // camera-local overlay systems use the camera's local game-space basis directly.
     let world_basis = p.basis.take();
@@ -1645,7 +1754,8 @@ fn draw(
         }
         let Some(mut mesh) = meshes.get_mut(&live.mesh) else { continue };
         let before = counts.is_some().then(|| (std::time::Instant::now(), live.geometry.capacity_bytes()));
-        live.geometry.rebuild(&live.def, &live.particles, right, up, back);
+        let near = near.filter(|_| !live.camera_local && is_puffs(&live.def, materials.as_deref()));
+        live.geometry.rebuild(&live.def, &live.particles, [right, up, back], near);
         if let (Some(c), Some((t, cap))) = (counts.as_deref_mut(), before) {
             // Reused buffers: only their growth allocates (#7556).
             let grew = live.geometry.capacity_bytes().saturating_sub(cap);
@@ -2179,12 +2289,12 @@ pub(crate) mod tests {
         let particles = vec![test_particle(Vec3::new(1.0, 2.0, 3.0), Vec::new()), test_particle(Vec3::new(-2.0, 1.0, 0.0), Vec::new())];
         let (right, up, back) = (Vec3::X, Vec3::Z, Vec3::Y);
         let mut actual = ParticleGeometry::default();
-        actual.rebuild(&d, &particles, right, up, back);
+        actual.rebuild(&d, &particles, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &particles, right, up, back));
         let capacities = (actual.positions.capacity(), actual.normals.capacity(), actual.uvs.capacity(), actual.colors.capacity(), actual.indices.capacity());
 
         let smaller = &particles[..1];
-        actual.rebuild(&d, smaller, right, up, back);
+        actual.rebuild(&d, smaller, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, smaller, right, up, back));
         assert!(actual.positions.capacity() >= capacities.0 && actual.normals.capacity() >= capacities.1 && actual.uvs.capacity() >= capacities.2 && actual.colors.capacity() >= capacities.3 && actual.indices.capacity() >= capacities.4);
     }
@@ -2195,16 +2305,16 @@ pub(crate) mod tests {
         let (right, up, back) = (Vec3::X, Vec3::Z, Vec3::Y);
         let mut actual = ParticleGeometry::default();
 
-        actual.rebuild(&d, &[], right, up, back);
+        actual.rebuild(&d, &[], [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &[], right, up, back));
 
         let one_point = [test_particle(Vec3::new(1.0, 0.0, 0.0), Vec::new())];
-        actual.rebuild(&d, &one_point, right, up, back);
+        actual.rebuild(&d, &one_point, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &one_point, right, up, back));
         assert!(actual.positions.is_empty() && actual.indices.is_empty());
 
         let trail = [test_particle(Vec3::new(1.0, 0.0, 0.0), vec![Vec3::ZERO])];
-        actual.rebuild(&d, &trail, right, up, back);
+        actual.rebuild(&d, &trail, [right, up, back], None);
         assert_geometry_eq(&actual, &reference_geometry(&d, &trail, right, up, back));
         assert_eq!((actual.positions.len(), actual.indices.len()), (4, 6));
     }
@@ -2252,7 +2362,7 @@ pub(crate) mod tests {
 
     impl ParticleGeometry {
         fn rebuild_and_swap(&mut self, d: &ParticleSystemDef, particles: &[Particle], right: Vec3, up: Vec3, back: Vec3, mesh: &mut Mesh) -> bool {
-            self.rebuild(d, particles, right, up, back);
+            self.rebuild(d, particles, [right, up, back], None);
             self.swap_into_mesh(mesh)
         }
     }
@@ -2267,7 +2377,7 @@ pub(crate) mod tests {
         let mut b = test_particle(Vec3::ZERO, Vec::new());
         b.angle = 0.0;
         let mut g = ParticleGeometry::default();
-        g.rebuild(&d, &[a, b], Vec3::X, Vec3::Z, Vec3::Y);
+        g.rebuild(&d, &[a, b], [Vec3::X, Vec3::Z, Vec3::Y], None);
         assert_eq!(&g.positions[..4], &[[-1.0, 2.0, 1.0], [3.0, 2.0, 1.0], [3.0, 2.0, 5.0], [-1.0, 2.0, 5.0]]);
         assert_eq!(&g.positions[4..], &[[-2.0, 0.0, -2.0], [2.0, 0.0, -2.0], [2.0, 0.0, 2.0], [-2.0, 0.0, 2.0]]);
         assert_eq!(&g.uvs[..4], &[[0.25, 0.875], [0.75, 0.875], [0.75, 0.125], [0.25, 0.125]]);
@@ -2282,7 +2392,7 @@ pub(crate) mod tests {
     fn ribbon_geometry_by_hand() {
         let d = test_def(Some(Strip { max_points: 4, step: 0.1 }));
         let mut g = ParticleGeometry::default();
-        g.rebuild(&d, &[test_particle(Vec3::X, vec![Vec3::ZERO])], Vec3::X, Vec3::Z, Vec3::Y);
+        g.rebuild(&d, &[test_particle(Vec3::X, vec![Vec3::ZERO])], [Vec3::X, Vec3::Z, Vec3::Y], None);
         assert_eq!(g.positions, [[0.0, 0.0, -2.0], [0.0, 0.0, 2.0], [1.0, 0.0, -2.0], [1.0, 0.0, 2.0]]);
         assert_eq!(g.uvs, [[0.25, 0.875], [0.75, 0.875], [0.25, 0.125], [0.75, 0.125]]);
         assert_eq!(g.indices, [0, 1, 3, 0, 3, 2]);
@@ -2354,6 +2464,37 @@ pub(crate) mod tests {
         is(screens_covered(&[square(Vec3::new(0.0, 0.0, -10.0), 5.0), square(Vec3::new(0.0, 0.0, -20.0), 5.0)].concat(), &clip), 0.25 + 0.0625);
     }
 
+    /// #9463: the `near-dust` row is a list whose default leaves the picture as it was; only
+    /// puffs near the camera get smaller, and light, sparks and debris never do.
+    #[test]
+    fn the_near_dust_row_changes_nothing_until_it_is_picked() {
+        let mut app = App::new();
+        add_near_dust_row(&mut app, "Graphics");
+        let settings = app.world().resource::<nvf_play::settings::Settings>();
+        let i = settings.index(NEAR_DUST_KEY).expect("registered");
+        assert_eq!(nvf_play::settings::note_over_budget(settings.list()[i].note), None);
+        assert_eq!((near_dust_chosen(app.world()).as_str(), app.world().resource::<NearDust>().reach()), ("High", None));
+        assert!(nvf_play::settings::pick(app.world_mut(), i, "Low"));
+        assert_eq!(app.world().resource::<NearDust>().reach(), Some(0.2));
+        assert!(!take_near_dust(app.world_mut(), "none of them"));
+        assert_eq!(near_dust_chosen(app.world()), "Low");
+
+        let at = Vec3::new(0.0, 100.0, 0.0);
+        assert_eq!(near_size(165.0, at, None), 165.0);
+        assert_eq!(near_size(165.0, at, Some((0.2, Vec3::ZERO))), 20.0);
+        assert_eq!(near_size(5.0, at, Some((0.2, Vec3::ZERO))), 5.0);
+
+        let mut materials = Assets::<nvf_assets::NifMaterial>::default();
+        let mut of = |mode: AlphaMode, soft: f32| {
+            let mut m = nvf_assets::NifMaterial::default();
+            m.base.alpha_mode = mode;
+            let material = materials.add(m);
+            (ParticleSystemDef { material, soft, ..test_def(None) }, soft)
+        };
+        let (dust, fire, debris) = (of(AlphaMode::Blend, 20.0).0, of(AlphaMode::Add, 20.0).0, of(AlphaMode::Opaque, 0.0).0);
+        assert_eq!([&dust, &fire, &debris].map(|d| is_puffs(d, Some(&materials))), [true, false, false]);
+    }
+
     /// The layers a made-up dust devil (19 soft puffs, 165 units in half size, in a column 60
     /// across and 300 high) lays over the picture from a few distances: what #9463 is about,
     /// that it is the near one that costs.
@@ -2369,13 +2510,23 @@ pub(crate) mod tests {
             })
             .collect();
         let mut g = ParticleGeometry::default();
-        g.rebuild(&d, &puffs, Vec3::X, Vec3::Z, -Vec3::Y);
+        g.rebuild(&d, &puffs, [Vec3::X, Vec3::Z, -Vec3::Y], None);
         let layers = [2000.0f32, 800.0, 300.0, 150.0].map(|away| {
             let eye = Transform::from_translation(Vec3::new(0.0, -away, 0.0)).looking_at(Vec3::ZERO, Vec3::Z);
             screens_covered(&g.positions, &view_through(50f32.to_radians(), 1.6, eye))
         });
         println!("layers at 2000, 800, 300, 150 units: {layers:.2?}");
         assert!(layers[0] < 1.0 && layers.is_sorted() && layers[3] > 8.0, "{layers:?}");
+        // The `near-dust` row: far off the picture is the same, near it covers far less.
+        let mut capped = |share: f32| [2000.0f32, 800.0, 300.0, 150.0].map(|away| {
+            let eye = Vec3::new(0.0, -away, 0.0);
+            g.rebuild(&d, &puffs, [Vec3::X, Vec3::Z, -Vec3::Y], Some((share, eye)));
+            screens_covered(&g.positions, &view_through(50f32.to_radians(), 1.6, Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::Z)))
+        });
+        let (medium, low) = (capped(0.35), capped(0.2));
+        println!("medium {medium:.2?}, low {low:.2?}");
+        assert_eq!((medium[0], low[0]), (layers[0], layers[0]));
+        assert!(medium[3] < layers[3] / 2.0 && low[3] < layers[3] / 4.0 && low[3] < medium[3], "{layers:?} {medium:?} {low:?}");
     }
 
     // --- Built only where a camera may see it (issue #1417) ---
@@ -2411,7 +2562,7 @@ pub(crate) mod tests {
                 let rot = Quat::from_euler(EulerRot::YXZ, k as f32 * 0.61, (k as f32 * 0.37).sin() * 1.5, k as f32 * 0.11);
                 let [right, up, back] = camera_basis(rot, &to_game);
                 let mut g = ParticleGeometry::default();
-                g.rebuild(&d, &particles, right, up, back);
+                g.rebuild(&d, &particles, [right, up, back], None);
                 assert!(!g.positions.is_empty());
                 for p in &g.positions {
                     let p = Vec3::from_array(*p);
@@ -2511,6 +2662,40 @@ pub(crate) mod tests {
         Quat::from_rotation_y(std::f32::consts::PI)
     }
 
+    /// #10966: a system every emitter of its kind shares, made outdoors, is drawn in the place
+    /// a seamless crossing enters once a fire burns there, without the particles of the place
+    /// left; crossing back brings it back.
+    #[test]
+    fn a_shared_system_is_drawn_in_the_place_a_crossing_enters() {
+        let mut s = Scene::emitting(None, Quat::IDENTITY);
+        let emitter = s.world.query_filtered::<Entity, With<ModelEmitter>>().single(&s.world).unwrap();
+        s.world.get_mut::<ModelEmitter>(emitter).unwrap().placed = None;
+        {
+            let mut p = s.world.resource_mut::<Particles>();
+            let (mut key, systems) = p.systems.drain().next().unwrap();
+            key.instance = None;
+            p.systems.insert(key, systems);
+        }
+        for _ in 0..5 {
+            s.frame(0.05);
+        }
+        let left = s.live().particles.len();
+        assert!(left > 3, "{left} burn in the place left");
+        let outside = s.world.query_filtered::<Entity, With<WorldRoot>>().single(&s.world).unwrap();
+        let t = crate::world::game_to_bevy();
+        let inside = s.world.spawn((crate::world::StagedRoot, t, GlobalTransform::from(t))).id();
+        s.world.spawn((ModelEmitter::new("test.nif"), Transform::from_translation(AHEAD), ChildOf(inside)));
+        for (from, to) in [(outside, inside), (inside, outside)] {
+            s.world.entity_mut(from).remove::<WorldRoot>().insert(crate::world::StagedRoot);
+            s.world.entity_mut(to).remove::<crate::world::StagedRoot>().insert(WorldRoot);
+            s.frame(0.05);
+            assert_eq!(s.world.get::<ChildOf>(s.system).map(ChildOf::parent), Some(to));
+            assert!(s.world.get::<crate::place_layers::Retag>(s.system).is_some(), "its layers are the place's");
+            let ages: Vec<f32> = s.live().particles.iter().map(|q| q.age).collect();
+            assert!(!ages.is_empty() && ages.iter().all(|a| *a < 0.075), "{ages:?}: this frame's births alone (one frame old, 0.05 s)");
+        }
+    }
+
     fn moving_particles() -> Vec<Particle> {
         (0..6)
             .map(|i| {
@@ -2529,12 +2714,12 @@ pub(crate) mod tests {
             world.init_resource::<Assets<Mesh>>();
             world.insert_resource(Time::<()>::default());
             let root_t = crate::world::game_to_bevy();
-            world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t)));
+            let root = world.spawn((WorldRoot, root_t, GlobalTransform::from(root_t))).id();
             let main = Scene::camera(&mut world, main, true, None, Role::World);
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Visibility::Hidden, Transform::IDENTITY, GlobalTransform::from(root_t))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            let live = Live { def: test_def(strip), particles, geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             Scene { world, system, mesh, main, emits: false }
@@ -2855,7 +3040,7 @@ pub(crate) mod tests {
     fn a_flake_at_the_glass_is_not_rounded_through_it() {
         use nvf_assets::particles::Collider;
         let glass = Collider { origin: Vec3::ZERO, x_axis: Vec3::X, y_axis: Vec3::Y, half_width: 0.0, half_height: 0.0, sphere: Some(8.0), bounce: 1.0, die: false };
-        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+        let mut live = Live { def: test_def(None), particles: Vec::new(), geometry: ParticleGeometry::default(), mesh: default(), entity: Entity::PLACEHOLDER, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
         live.def.colliders = vec![glass];
         let mut at = Transform::from_xyz(-62552.79, 13706.03, 10267.87);
         live.carry_to(at.compute_affine());
@@ -2999,7 +3184,7 @@ pub(crate) mod tests {
             let mesh = world.resource_mut::<Assets<Mesh>>().add(particle_mesh());
             let system = world.spawn((Mesh3d(mesh.clone()), Transform::IDENTITY, Visibility::Hidden, NotShadowCaster, NoFrustumCulling, ChildOf(root))).id();
             let mut p = Particles::default();
-            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
+            let live = Live { def: test_def(None), particles: moving_particles(), geometry: ParticleGeometry::default(), mesh: mesh.clone(), entity: system, root: Entity::PLACEHOLDER, served: 0, owed: 0.0, camera_local: false, sort_at: None, place: None };
             p.systems.insert(Key::new(Source::Model("test.nif".into()), None, 1.0), Some(vec![live]));
             world.insert_resource(p);
             let mut s = Sched { app, system, mesh, main, reflection };

@@ -42,6 +42,8 @@ mod mod_select;
 mod modlist;
 #[cfg(all(test, feature = "desktop"))]
 mod mods_bench;
+#[cfg(feature = "desktop")]
+mod motion;
 #[cfg(any(feature = "mobile", test))]
 pub mod mobile;
 pub mod news;
@@ -55,6 +57,8 @@ mod picture_loader;
 mod reports;
 #[cfg(feature = "desktop")]
 mod skin;
+#[cfg(feature = "desktop")]
+mod skin_anim;
 #[cfg(feature = "desktop")]
 pub mod skin_geometry;
 #[cfg(feature = "desktop")]

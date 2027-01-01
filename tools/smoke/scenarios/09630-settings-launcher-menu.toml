@@ -2,7 +2,9 @@
 name = "settings-launcher-menu"
 source = "owner 2026-11-16: the launcher's Settings page is the game's menu; the game writes its page (every tab, category and row with its label, note and kind) beside NVForever.ini once every row is registered, for the launcher (engine/nvf-play/src/settings_menu.rs)"
 areas = ["settings"]
-paths = ["engine/nvf-play/src/settings_menu.rs", "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/", "crates/nvf-launcher/src/catalog.rs", "crates/fnv-install/src/home_lock.rs"]
+# post_head.rs: no scenario starts the launcher, so its own tests check the news page; a change
+# of that file selects this scenario, as every launcher file does (fallback.toml).
+paths = ["engine/nvf-play/src/settings_menu.rs", "engine/nvf-play/src/settings_layout.rs", "crates/nvf-settings-layout/", "crates/nvf-launcher/src/catalog.rs", "crates/nvf-launcher/src/app/post_head.rs", "crates/fnv-install/src/home_lock.rs"]
 # Its own home: the run reads that home's INI and writes the menu file beside it, never the machine's.
 # No switch a row names (--no-voice is the Dialogue Voice row's): only a player's start writes the file.
 env = { NVFOREVER_HOME = "settings-launcher-menu-home" }

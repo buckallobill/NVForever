@@ -6,6 +6,7 @@ use fnv_script::{
     table::{FunctionTable, ParamEnc, CONSOLE_OPCODE_BASE},
     vm::{ArgValue, Value, XVal},
 };
+use fnv_sim::FormId;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
@@ -235,6 +236,84 @@ impl Game<'_> {
         let subject = ctx.on.or(ctx.self_ref);
         if let Err(error) = validate_extender_numbers(&self.data.table, &name, args) {
             return Some(Err(error));
+        }
+        let flag = |value: bool| Some(Ok(XVal::Num(f64::from(u8::from(value)))));
+        match name.as_str() {
+            "getdebugmodestate"
+            | "isaiming"
+            | "getisactivationpromptshown"
+            | "iscontrolpressed"
+            | "getcontrol"
+            | "getkeyname" => {
+                if subject.is_some_and(|id| id != FormId::PLAYER_REF) {
+                    return Some(Err(format!("{name} answers for the player only")));
+                }
+                return match (name.as_str(), args) {
+                    ("getdebugmodestate", [XVal::Num(mode)]) if *mode == 0.0 => {
+                        flag(self.toggles.god_mode)
+                    }
+                    ("isaiming", []) => flag(self.jip2.told.aiming),
+                    ("getisactivationpromptshown", []) => {
+                        let shown = self
+                            .senses
+                            .any_prompt_shown
+                            .or(self.senses.activation_prompt_shown)
+                            .unwrap_or(self.senses.crosshair_ref.is_some());
+                        flag(shown && !self.in_menu())
+                    }
+                    ("iscontrolpressed", [XVal::Num(n)])
+                        if n.fract() == 0.0
+                            && (0.0..crate::script_input::CONTROLS as f64).contains(n) =>
+                    {
+                        flag(!self.in_menu() && self.input.control_played(*n as usize))
+                    }
+                    ("getcontrol", [_] | [_, _]) | ("getkeyname", [_])
+                        if args.iter().all(|a| {
+                            matches!(a, XVal::Num(n) if n.fract() == 0.0 && (0.0..=511.0).contains(n))
+                        }) =>
+                    {
+                        crate::script_input::call(&mut self.input, &name, args).map(Ok)
+                    }
+                    _ => Some(Err(format!("invalid arguments for {name}"))),
+                };
+            }
+            "getisragdolled" | "istoldtowait" | "getcoopleader" | "stopidle" => {
+                let Some(actor) = subject.filter(|&id| super::misc::is_actor_ref(self, id)) else {
+                    return Some(Err(format!("{name} needs an actor")));
+                };
+                if !args.is_empty() {
+                    return Some(Err(format!("{name} takes no arguments")));
+                }
+                if name == "getisragdolled" {
+                    return flag(self.knockout(actor).is_some() || self.is_dead(actor));
+                }
+                if name == "stopidle" {
+                    if self.world.deleted_base(actor).is_some()
+                        || self.world.peek(actor).is_some_and(|r| r.deleted())
+                    {
+                        return Some(Err("StopIdle needs a live reference".into()));
+                    }
+                    self.clear_pending_idle_requests(actor);
+                    // The animation driver resolves these picks after consuming stops.
+                    self.idle_picks.retain(|&a| a != actor);
+                    self.activate_idles.retain(|&a| a != actor);
+                    self.gaps.idle_stops.push(actor);
+                    return Some(Ok(XVal::from_value(Value::ZERO)));
+                }
+                if self.coop_guest {
+                    return Some(Err(format!("{name} requires the host's game")));
+                }
+                if name == "istoldtowait" {
+                    return flag(self.waiting_now(actor));
+                }
+                let leader = self.follow_target(actor);
+                return Some(Ok(XVal::Num(if leader == FormId::PLAYER_REF {
+                    0.0
+                } else {
+                    f64::from(leader.0)
+                })));
+            }
+            _ => {}
         }
         // [design] Admit only the Pip-Boy toggle from this family. Its existing
         // handler updates the menu and queues the engine request together.

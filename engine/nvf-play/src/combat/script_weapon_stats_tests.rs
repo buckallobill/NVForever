@@ -23,14 +23,14 @@ fn group(sig: &[u8; 4], body: &[u8]) -> Vec<u8> {
     [&b"GRUP"[..], &((24 + body.len()) as u32).to_le_bytes(), &sig[..], &0i32.to_le_bytes(), &[0; 8], body].concat()
 }
 /// A pistol of base damage 20, a clip of 6 and the Guns skill.
-fn gun(id: FormId, name: &str) -> Vec<u8> {
+fn gun(id: FormId, name: &str, ammo: FormId) -> Vec<u8> {
     // Schema WeaponDNAM: animation type at 0, count at 42, skill at 104.
     let mut dnam = vec![0; 204];
     dnam[..4].copy_from_slice(&3u32.to_le_bytes());
     dnam[42] = 1;
     dnam[104..108].copy_from_slice(&41u32.to_le_bytes());
     let data = [0i32.to_le_bytes().to_vec(), 100i32.to_le_bytes().to_vec(), 1f32.to_le_bytes().to_vec(), 20i16.to_le_bytes().to_vec(), vec![6]].concat();
-    record(b"WEAP", 0, id.0, &[sub(b"EDID", z(name)), sub(b"DNAM", dnam), sub(b"DATA", data), sub(b"NAM0", AMMO.0.to_le_bytes().to_vec())])
+    record(b"WEAP", 0, id.0, &[sub(b"EDID", z(name)), sub(b"DNAM", dnam), sub(b"DATA", data), sub(b"NAM0", ammo.0.to_le_bytes().to_vec())])
 }
 
 struct Fixture {
@@ -39,10 +39,18 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
+    with_ammo(AMMO, LIST, "CopperRounds")
+}
+
+fn with_ammo(target: FormId, list_id: FormId, name: &str) -> Fixture {
     let header = record(b"TES4", 1, 0, &[sub(b"HEDR", [1.34f32.to_le_bytes(), 0u32.to_le_bytes(), 0x1000u32.to_le_bytes()].concat())]);
-    let weapons = [gun(GUN, "SyncGun"), gun(OTHER, "OtherGun")].concat();
+    let weapons = [gun(GUN, "SyncGun", target), gun(OTHER, "OtherGun", AMMO)].concat();
     let ammo = [record(b"AMMO", 0, AMMO.0, &[sub(b"EDID", z("SyncAmmo"))]), record(b"AMMO", 0, AMMO_B.0, &[sub(b"EDID", z("SyncAmmoB"))])].concat();
-    let body = [header, group(b"WEAP", &weapons), group(b"AMMO", &ammo)].concat();
+    let list = record(b"FLST", 0, list_id.0, &[sub(b"EDID", z(name)), sub(b"LNAM", AMMO.0.to_le_bytes().to_vec())]);
+    let spare = record(b"FLST", 0, SPARE.0, &[sub(b"EDID", z("SpareParts")), sub(b"LNAM", OTHER.0.to_le_bytes().to_vec())]);
+    let extra = |sig, id, name| group(sig, &record(sig, 0, id, &[sub(b"EDID", z(name))]));
+    let body = [header, group(b"WEAP", &weapons), group(b"AMMO", &ammo), group(b"FLST", &[list, spare].concat()),
+        extra(b"NPC_", FormId::PLAYER_BASE.0, "SyncShooter"), extra(b"PROJ", 0x914, "SyncBolt"), extra(b"AMEF", 0x915, "SyncPulse")].concat();
     let plugins = Box::leak(vec![fnv_esm::Plugin::parse(&body, "WeaponStats.esm".into()).unwrap()].into_boxed_slice());
     let state = ScriptState::over_plugins(plugins);
     let lo = fnv_esm::LoadOrder::new(plugins).unwrap();
@@ -256,3 +264,108 @@ fn the_weapon_in_hand_plays_its_new_clips() {
     refresh_held(&mut c, &mut anim);
     assert_eq!(c.equipped, None);
 }
+
+const LIST: FormId = FormId(0x916);
+const SPARE: FormId = FormId(0x917);
+
+fn live(f: Fixture) -> App {
+    let mut c = Combat::from_forms(f.forms);
+    (c.weapon, c.equipped, c.ammo) = (Some(GUN), Some(Some(GUN)), Some(AMMO));
+    let mut app = App::new();
+    app.insert_resource(f.state).insert_resource(c).init_resource::<WeaponAnim>().add_systems(Update, sync);
+    app.update();
+    app
+}
+
+fn run_live(app: &mut App, body: &str) {
+    let mut state = app.world_mut().resource_mut::<ScriptState>();
+    let game = &mut state.rt.as_mut().unwrap().game;
+    game.run_query(&format!("Begin Function {{}}\n{body}\nEnd\n"), RunCtx::default()).unwrap();
+}
+
+#[test]
+fn ammo_list_add_reaches_combat() {
+    for (id, name) in [(LIST, "CopperRounds"), (FormId(0xA76), "CartouchesBleues")] {
+        let mut app = live(with_ammo(id, id, name));
+        run_live(&mut app, &format!("ListAddForm {name} SyncAmmoB"));
+        app.update();
+        let forms = &app.world().resource::<Combat>().forms;
+        assert_eq!(forms.ammo_choices(&forms.weapons[&GUN]), [AMMO, AMMO_B]);
+        assert_eq!(forms.ammo_for(GUN, |a| a == AMMO_B), Some(AMMO_B));
+        assert_eq!(forms.next_ammo(GUN, AMMO, |_| true), Some(AMMO_B));
+        app.insert_resource(with_ammo(id, id, name).state);
+        app.update();
+        assert_eq!(app.world().resource::<Combat>().forms.form_lists[&id], [AMMO]);
+    }
+}
+
+#[test]
+fn ammo_list_saved_addition_survives_restore() {
+    let mut f = with_ammo(LIST, LIST, "CopperRounds");
+    let game = &f.state.rt.as_ref().unwrap().game;
+    assert_eq!(game.form_list_revision(), 0);
+    f.run("AddFormToFormList CopperRounds SyncAmmoB");
+    let mut app = live(f);
+    let forms = &app.world().resource::<Combat>().forms;
+    assert_eq!(forms.ammo_choices(&forms.weapons[&GUN]), [AMMO_B, AMMO]);
+    {
+        let mut state = app.world_mut().resource_mut::<ScriptState>();
+        let game = &mut state.rt.as_mut().unwrap().game;
+        let before = game.form_list_revision();
+        assert_ne!(before, 0);
+        let world = fnv_sim::World::new(game.world.forms, game.world.placed, Default::default());
+        *game = fnv_game::Game::restore(game.data, world, Default::default(), &game.snapshot()).unwrap();
+        assert_ne!(game.form_list_revision(), before);
+        assert_ne!(game.form_list_revision(), 0);
+    }
+    app.update();
+    let forms = &app.world().resource::<Combat>().forms;
+    assert_eq!(forms.ammo_choices(&forms.weapons[&GUN]), [AMMO_B, AMMO]);
+}
+
+#[test]
+fn ammo_list_removal_invalidates_only_an_incompatible_load() {
+    for remove in ["ListRemoveForm CopperRounds SyncAmmo", "ListRemoveNthForm CopperRounds 0"] {
+        let mut app = live(with_ammo(LIST, LIST, "CopperRounds"));
+        run_live(&mut app, "ListAddForm SpareParts SyncAmmoB");
+        app.update();
+        let c = app.world().resource::<Combat>();
+        assert_eq!(c.equipped, Some(Some(GUN)));
+        assert_eq!(c.forms.form_lists[&LIST], [AMMO]);
+        run_live(&mut app, "ListAddForm CopperRounds OtherGun\nListAddForm CopperRounds SyncAmmoB");
+        app.update();
+        let c = app.world().resource::<Combat>();
+        assert_eq!(c.forms.ammo_choices(&c.forms.weapons[&GUN]), [AMMO, AMMO_B]);
+        assert_eq!(c.forms.form_lists[&SPARE], [OTHER, AMMO_B]);
+        assert_eq!(c.equipped, Some(Some(GUN)));
+        app.world_mut().clear_trackers();
+        app.update();
+        assert!(!app.world().is_resource_changed::<Combat>());
+        run_live(&mut app, remove);
+        app.update();
+        let c = app.world().resource::<Combat>();
+        assert_eq!(c.forms.ammo_for(GUN, |_| true), Some(AMMO_B));
+        assert_eq!(c.equipped, None);
+    }
+}
+
+#[test]
+fn ammo_list_clone_is_available_to_weapon_setter_in_same_sync() {
+    let mut f = fixture();
+    f.run("ref rCopy = TempCloneForm CopperRounds 0\nListAddForm rCopy SyncAmmoB\nSetWeaponAmmo rCopy SyncGun");
+    let mut app = live(f);
+    let forms = &app.world().resource::<Combat>().forms;
+    let copy = forms.weapons[&GUN].ammo.unwrap();
+    assert_ne!(copy, LIST);
+    assert_eq!(forms.form_lists[&copy], [AMMO, AMMO_B]);
+    assert_eq!(forms.form_lists[&LIST], [AMMO]);
+    assert_eq!(forms.ammo_choices(&forms.weapons[&GUN]), [AMMO, AMMO_B]);
+    app.insert_resource(fixture().state);
+    app.update();
+    let forms = &app.world().resource::<Combat>().forms;
+    assert!(!forms.form_lists.contains_key(&copy));
+    assert_eq!(forms.weapons[&GUN].ammo, Some(AMMO));
+}
+
+#[path = "script_ammo_stats_tests.rs"]
+mod script_ammo_stats_tests;

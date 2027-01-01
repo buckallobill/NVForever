@@ -696,6 +696,15 @@ impl ChangedCellIndex {
     }
 }
 
+/// Changes after the last refill of a guest's container in this update.
+#[derive(Default)]
+pub struct GuestRefill {
+    /// Detach time for a timed reset. Explicit resets and restocks have none.
+    pub timed_since: Option<f32>,
+    /// Successful menu transfers since the refill, in row order.
+    pub taken: Vec<(FormId, i32)>,
+}
+
 /// Lazy incremental set of the open ones among the materialised references, so that an
 /// actor's path planning does not look through every one of them ([`World::open_refs`])
 /// [design].
@@ -770,6 +779,10 @@ pub struct World<'a> {
     time_global_ids: TimeGlobalIds,
     /// Unloaded cells and the GameDaysPassed at which they were unloaded.
     detached_cells: BTreeMap<FormId, f32>,
+    // Transient guest state, including the wait for the first lobby setting.
+    guest_kept: BTreeMap<FormId, BTreeMap<FormId, Option<f32>>>,
+    guest_refills: Option<BTreeMap<FormId, GuestRefill>>,
+    guest_loot_pending: BTreeSet<FormId>,
     /// Quest-item flags set at run time (`set_quest_object`); they replace the record's.
     quest_objects: BTreeMap<FormId, bool>,
     /// Default-open flags set at run time (`set_default_open`); they replace the placement's ONAM flag.
@@ -941,6 +954,9 @@ impl<'a> World<'a> {
             fine_clock: clock::FineClock::default(),
             time_global_ids: TimeGlobalIds { hour: forms.by_edid(clock::GAME_HOUR), days_passed: forms.by_edid(clock::GAME_DAYS_PASSED) },
             detached_cells: BTreeMap::new(),
+            guest_kept: BTreeMap::new(),
+            guest_refills: None,
+            guest_loot_pending: BTreeSet::new(),
             quest_objects: BTreeMap::new(),
             default_open: BTreeMap::new(),
             leveled_added: BTreeMap::new(),
@@ -1219,6 +1235,12 @@ impl<'a> World<'a> {
         self.open_index.get_mut().unwrap_or_else(|e| e.into_inner()).mark_dirty(id, self.refs.len());
     }
 
+    /// A door that opens in its place (no teleport) and stands open.
+    pub fn stands_open(&self, target: FormId) -> bool {
+        self.peek(target).is_some_and(|s| s.open && matches!(self.forms.get(s.base).as_deref().map(|b| &b.data), Some(BaseData::Door(_))))
+            && self.placed.get(target).is_none_or(|p| p.teleport.is_none())
+    }
+
     /// [design, #2538] The applicable lock (`World::lock_source`), from runtime state
     /// or its placed XLOC at `World::lock_read_level`, without materialising it.
     pub fn lock_of(&self, id: FormId) -> Option<LockState> {
@@ -1230,7 +1252,7 @@ impl<'a> World<'a> {
     /// keys, [`World::set_player_ignores_keys`], carries none). Read from the state `actor`
     /// has: one never read yet carries nothing.
     pub fn locked_against(&self, actor: FormId, target: FormId) -> bool {
-        let Some(l) = self.lock_of(target).filter(|l| l.locked) else { return false };
+        let Some(l) = self.lock_of(target).filter(|l| l.locked && !self.stands_open(target)) else { return false };
         let skip_key = actor == FormId::PLAYER_REF && self.player_ignores_keys;
         let carried = |k| self.peek(actor).and_then(|s| s.inventory.as_ref()).is_some_and(|inv| inv.count(k) > 0);
         !l.key.is_some_and(|k| !skip_key && carried(k))
@@ -1711,6 +1733,7 @@ impl<'a> World<'a> {
             let s = self.get(id)?;
             s.inventory = with_live(s.inventory.as_ref(), inv);
             s.last_restock = Some(day as f32);
+            self.note_guest_refill(id, None);
         }
         Ok(())
     }
@@ -2975,6 +2998,7 @@ impl<'a> World<'a> {
     /// The engine unloads `cell` (the player left it).
     pub fn detach_cell(&mut self, cell: FormId) -> Result<(), SimError> {
         let now = self.calendar()?.days_passed;
+        self.forget_guest_containers(cell);
         self.detached_cells.insert(cell, now);
         Ok(())
     }
@@ -2992,6 +3016,71 @@ impl<'a> World<'a> {
         self.detached_cells.get(&cell).copied()
     }
 
+    /// [design] Until the host's first loot setting, a returning guest must
+    /// not take the frozen solo stock before its saved remainder is applied.
+    pub fn defer_guest_loot(&mut self, sources: impl IntoIterator<Item = FormId>) {
+        self.guest_loot_pending = sources.into_iter().collect();
+    }
+
+    pub fn guest_loot_pending(&self, source: FormId) -> bool {
+        self.guest_loot_pending.contains(&source)
+    }
+
+    /// Watch actual refills so a guest can forget just those takes before the next save.
+    pub fn guest_refills(&mut self, watch: bool) -> BTreeMap<FormId, GuestRefill> {
+        if watch {
+            std::mem::take(self.guest_refills.get_or_insert_with(BTreeMap::new))
+        } else {
+            self.guest_kept.clear();
+            self.guest_loot_pending.clear();
+            self.guest_refills.take().unwrap_or_default()
+        }
+    }
+
+    fn note_guest_refill(&mut self, id: FormId, timed_since: Option<f32>) {
+        let Some(refills) = &mut self.guest_refills else { return };
+        // Only the first reset can be due solely to the frozen solo absence.
+        refills.entry(id)
+            .and_modify(|r| {
+                r.timed_since = None;
+                r.taken.clear();
+            })
+            .or_insert(GuestRefill { timed_since, taken: Vec::new() });
+        if let Some(cell) = self.placed.get(id).and_then(|p| p.cell) {
+            if let Some(kept) = self.guest_kept.get_mut(&cell) {
+                kept.remove(&id);
+            }
+        }
+    }
+
+    /// A pre-pickup callback can reset stock even between two rows of Take All.
+    /// Only a refilled container needs a separate list from the full theft receipt.
+    pub fn guest_menu_take(&mut self, id: FormId, item: FormId, n: i32) {
+        if let Some(refill) = self.guest_refills.as_mut().and_then(|m| m.get_mut(&id)) {
+            refill.taken.push((item, n));
+        }
+    }
+
+    /// A solo absence that started before this visit must not refill recent guest loot.
+    pub fn keep_guest_container(&mut self, cell: FormId, id: FormId) {
+        if self.detached_cells.contains_key(&cell) {
+            self.guest_kept.entry(cell).or_default().insert(id, None);
+        }
+    }
+
+    /// Update only an outstanding first attachment, never arm a later one.
+    pub fn date_guest_container(&mut self, id: FormId, day: Option<f32>) {
+        let Some(cell) = self.placed.get(id).and_then(|p| p.cell) else { return };
+        if let Some(date) = self.guest_kept.get_mut(&cell).and_then(|m| m.get_mut(&id)) {
+            *date = day;
+        }
+    }
+
+    /// A scripted reset wins even if a timed reset is due on the same entry.
+    pub fn forget_guest_containers(&mut self, cell: FormId) {
+        self.guest_kept.remove(&cell);
+    }
+
     /// The engine loads `cell` again. If it stayed unloaded for at least
     /// `respawn_hours`, the containers in it whose base has the Respawns flag go back
     /// to their authored state: their next use rolls new contents, and anything left in
@@ -3007,6 +3096,12 @@ impl<'a> World<'a> {
     /// caller (so `fnv-game` can include session `SetZoneFlag` and `SetCellEncounterZone`
     /// overrides alongside saved `SetZoneRespawns`).
     pub fn attach_cell_with_never_resets(&mut self, cell: FormId, never_resets: bool) -> Result<Vec<FormId>, SimError> {
+        self.attach_cell_for_entry(cell, never_resets, false)
+    }
+
+    /// A scripted reset wins even if a timed reset is also due on this entry.
+    pub fn attach_cell_for_entry(&mut self, cell: FormId, never_resets: bool, scripted: bool) -> Result<Vec<FormId>, SimError> {
+        let kept = self.guest_kept.remove(&cell).filter(|_| !scripted);
         let Some(since) = self.detached_cells.remove(&cell) else { return Ok(Vec::new()) };
         let now = self.calendar()?.days_passed;
         // GameDaysPassed is an f32 global, so an exact delay can come out a hair short
@@ -3020,13 +3115,25 @@ impl<'a> World<'a> {
         if never_resets {
             return Ok(Vec::new());
         }
-        Ok(self.reset_containers(cell))
+        let hours = f64::from(self.respawn_hours());
+        Ok(self.refill_containers(cell, (!scripted).then_some(since), |id| {
+            match kept.as_ref().and_then(|entries| entries.get(id)) {
+                None => true,
+                Some(None) => false,
+                Some(Some(day)) => (f64::from(now) - f64::from(*day)) * 24.0 + 1e-3 >= hours,
+            }
+        }))
     }
 
     /// The containers of `cell` whose base has the Respawns flag go back to their
     /// authored state now, as [`World::attach_cell`] does after the respawn delay (a
     /// script's ResetInterior). Returns the containers reset.
     pub fn reset_containers(&mut self, cell: FormId) -> Vec<FormId> {
+        self.forget_guest_containers(cell);
+        self.refill_containers(cell, None, |_| true)
+    }
+
+    fn refill_containers(&mut self, cell: FormId, timed_since: Option<f32>, refill: impl Fn(&FormId) -> bool) -> Vec<FormId> {
         let reset: Vec<FormId> = self
             .placed
             .by_cell
@@ -3034,9 +3141,10 @@ impl<'a> World<'a> {
             .into_iter()
             .flatten()
             .copied()
-            .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)))
+            .filter(|id| self.refs.get(id).is_some_and(|s| self.container_respawns(s.base)) && refill(id))
             .collect();
         for id in &reset {
+            self.note_guest_refill(*id, timed_since);
             if let Some(t) = self.touched.as_mut() {
                 t.insert(*id);
             }
@@ -3593,6 +3701,12 @@ impl<'a> World<'a> {
         let had = inv.is_some();
         if had {
             s.inventory = with_live(s.inventory.as_ref(), inv);
+            // ResetInventory can refill just one placed container without a cell reset.
+            if self.guest_refills.is_some() && self.placed.get(id).is_some()
+                && self.forms.get(base).is_some_and(|b| matches!(&b.data, BaseData::Container(_)))
+            {
+                self.note_guest_refill(id, None);
+            }
         }
         Ok(had)
     }
@@ -3744,6 +3858,9 @@ impl<'a> World<'a> {
         // another; a never-taken cap disabled with `Disable` still gave a cap and stayed
         // disabled; GetDisabled and GetParentCell do not change after a pick-up]
         if let Some(base) = base.as_ref().filter(|b| matches!(&b.data, BaseData::Item(_))) {
+            if actor == FormId::PLAYER_REF && self.guest_loot_pending(target) {
+                return Ok(done(Outcome::Disabled, None));
+            }
             // Non-playable weapons and ammo [documented: GECK wiki "Unplayable Items";
             // scripted activation is not covered there and still gives it, hypothesis]
             // and books flagged "Can't be Taken" (skill-books.md §4) [hypothesis: by
@@ -3781,6 +3898,12 @@ impl<'a> World<'a> {
         // 2026-10-08, for a container; doors per the GECK wiki's description of keys;
         // lockpicking is Layer 6]
         let mut unlocked_with = None;
+        // A door standing open in its place is not held by its lock: whoever opened it has
+        // unlocked it (doors.md §3.1). One open and locked comes from an older save or a
+        // script; closing it takes the lock off, so nobody is shut in by it [design, #11173].
+        if self.stands_open(target) && self.lock_of(target).is_some_and(|l| l.locked) {
+            self.unlock(target)?;
+        }
         if matches!(base.data, BaseData::Door(_) | BaseData::Container(_)) {
             if let Some(l) = self.lock_of(target).filter(|l| l.locked) {
                 let skip_key = actor == FormId::PLAYER_REF && self.player_ignores_keys;

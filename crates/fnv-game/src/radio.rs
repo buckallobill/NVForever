@@ -39,8 +39,9 @@
 //!   the topic, else RadioHello, along the links until a line links nowhere; a
 //!   broadcasting station is interrupted and goes on with its programme afterwards, a
 //!   silent one plays the conversation and falls silent again, and the broadcast state
-//!   is not changed [documented: GECK wiki StartRadioConversation]. The calls are kept
-//!   for the engine ([`Radios::conversations`]), which times the lines.
+//!   is not changed [documented: GECK wiki StartRadioConversation]. It goes on only while
+//!   the station is enabled and somebody listens to it [observed: radio.md §5]. The calls
+//!   are kept for the engine ([`Radios::conversations`]), which times the lines.
 //! - **The Pip-Boy radio** ([`PipBoyRadio`]): `PipBoyRadio 0` and `PipBoyRadioOff` turn it
 //!   off, `PipBoyRadio 1 [station]` on (to the station given, else the last one listened
 //!   to), `PipBoyRadio tune <station>` tunes it only while it is on [documented: GECK

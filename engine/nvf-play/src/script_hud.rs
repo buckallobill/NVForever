@@ -99,7 +99,7 @@ impl ScriptHud {
     }
 
     /// The text of the front message box (`message` is `Game::boxes[0]`) as shown, else as
-    /// the message record has it.
+    /// the message has it (`Game::message_text`).
     pub fn box_view(&self, message: FormId, script: &ScriptState) -> BoxMessage {
         if let Some(b) = self.shown.get(&message.0) {
             return b.clone();
@@ -124,7 +124,7 @@ impl ScriptHud {
         let def = rt.and_then(|rt| rt.game.data.messages.get(&message));
         BoxMessage {
             message: message.0,
-            text: def.and_then(|d| d.text.clone()).unwrap_or_else(|| format!("(message {message})")),
+            text: rt.and_then(|rt| rt.game.message_text(message)).map_or_else(|| format!("(message {message})"), std::borrow::Cow::into_owned),
             buttons: def.map(|d| d.buttons.clone()).unwrap_or_default(),
             hidden: Vec::new(),
         }

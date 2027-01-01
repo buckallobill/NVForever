@@ -47,6 +47,12 @@ On the screenshot [observed: screenshot]:
 - At the right, one above the other and right-aligned, their right ends a few pixels
   outside the box's right corner lines: "Wait E)" and "Cancel X)". "Wait E)" is at
   about 0.59 of the brightness of "Cancel X)".
+  Measured for #11152 at 1280 × 720: the closing bracket of the Wait line ends about 5 pixels to
+  the right of the box's line, the Cancel line's 3 to 4. With the game set to 1920 × 1080 it is
+  the same proportion, on a picture that came back scaled down. The sleep, container (`Take All A)`,
+  `Exit E)`), barter, repair and quantity menus end the same way [observed: private jobs
+  `menus7`, `screens` and `screens2`, 2026-12-31, tools/capture/menu_words]. So the bracket
+  outside the box with the menu font on Original is the original's look, not a fault.
 - The mouse pointer is on the screen (outside the box in this shot).
 - All of it is one colour, the amber of the interface; the slider's line measures
   (179, 140, 65).

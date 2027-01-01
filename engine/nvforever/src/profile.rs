@@ -1240,7 +1240,11 @@ fn report(
     mut last: Local<Option<Instant>>,
     loading: Option<Res<nvf_play::loading::Loading>>,
     mut pipelines_before: Local<u64>,
-    (diagnostics, mut changes): (Res<bevy::diagnostic::DiagnosticsStore>, ResMut<AssetChanges>),
+    (diagnostics, mut changes, split): (
+        Res<bevy::diagnostic::DiagnosticsStore>,
+        ResMut<AssetChanges>,
+        Option<Res<crate::perf_overlay::split::SplitClock>>,
+    ),
     (suns, visibles): (
         Query<(Entity, &bevy::camera::visibility::CascadesVisibleEntities), With<DirectionalLight>>,
         Query<(&InheritedVisibility, Has<Mesh3d>, Has<Children>)>,
@@ -1289,6 +1293,18 @@ fn report(
         Some(c) => text.replacen(" ms; ", &format!(" ms, cpu {c:.1} ms a frame; "), 1),
         None => text,
     });
+    if let Some(m) = split.as_deref().map(|s| s.0.take_profile()).filter(|m| m.main.is_some() || m.render.is_some()) {
+        let fmt = |v: Option<f32>| v.map_or_else(|| "-".to_string(), |ms| format!("{ms:.2} ms"));
+        let main_total = m.main.map(|v| v + m.extract.unwrap_or(0.0));
+        info!(
+            "profile split: main {} + extract {} (total {}), render {} (wait {})",
+            fmt(m.main),
+            fmt(m.extract),
+            fmt(main_total),
+            fmt(m.render),
+            fmt(m.wait),
+        );
+    }
     let (mut visible, mut ids, mut mats) = (0usize, std::collections::HashSet::new(), std::collections::HashSet::new());
     for (mesh, material, vis) in &meshes {
         visible += usize::from(vis.get());

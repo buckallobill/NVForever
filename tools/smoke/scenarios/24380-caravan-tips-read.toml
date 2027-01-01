@@ -1,0 +1,12 @@
+[[scenario]]
+name = "caravan-tips-read"
+source = "the second half of caravan-tips-write: the next start reads tips on from the INI, so the Tips key turns them off"
+areas = ["caravan", "settings"]
+paths = ["engine/nvf-minigames/src/caravan.rs", "engine/nvf-play/src/settings.rs"]
+env = { NVFOREVER_HOME = "caravan-tips-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CARAVAN = "1:seed:7,14:caps:200,15:cards:15D7A2,16:open:104C7D:15D7A2:0.25,18:help,19:match,20:accept,21:help,22:randomize,23:play,25:tips" }
+args = ["--cell", "GSHouseInterior02", "--play", "--no-voice", "--no-messages"]
+run_seconds = 28
+expect = [
+  { re = 'settings: \d+ of \d+ switch\(es\) read from ', label = "the INI is read at the start" },
+  "caravan: tips off",
+]

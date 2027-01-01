@@ -101,6 +101,7 @@ fn combat_snap_app(snap: BulletSnap) -> App {
         self_ammo: false,
         melee: false,
         swings: Melee::default(),
+        held_blade: held_blade::HeldBlade::default(),
         blows: 0,
         boom: Vec::new(),
         set_burning: HashMap::new(),

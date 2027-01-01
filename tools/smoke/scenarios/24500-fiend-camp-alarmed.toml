@@ -1,0 +1,12 @@
+[[scenario]]
+name = "fiend-camp-alarmed"
+source = "owner's list 2: allies alerted when one senses the enemy (GECK wiki Confidence, Alarms; docs/design/combat-ai.md §12.3); split off allies-alerted (#10942)"
+note = "allies-alerted's setup, each trooper with 1,000 Health [design]. A fighter sends no alarm about a foe that is a minimal threat (`Game::raise_alarms`: the group threat ratio, over all the foes it knows, against its alarm confidence). moveto draws the six troopers over about 0.2 s. As placed, when Cook-Cook detected the first of them before the last two were drawn, he knew one sentry (0x000FCEB1), his ratio was 2.70 against 1.50, and he alarmed nobody; when all six were drawn before that he alarmed all four Fiends [observed: 3 of 6 runs each, 2026-12-31]. With the Health he alarmed all four in 10 of 10 runs, the early detection in 3 of them. A launch of its own: the Health would change the battle the ncr-fiends scenarios read"
+areas = ["combat", "combat-groups", "alert"]
+paths = ["crates/fnv-game/src/combat_group.rs", "engine/nvforever/src/detection.rs", "engine/nvforever/src/combat_tactics.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_UNSEEN = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "1", NVF_PLAY_TEST_SCRIPT = "2:set_av:0x000F36F5:Health:1000,2:set_av:0x000F36F6:Health:1000,2:set_av:0x0015CE0A:Health:1000,2:set_av:0x0015CE08:Health:1000,2:set_av:0x000FCEB1:Health:1000,2:set_av:0x000FD572:Health:1000,3:moveto:0x000F36F5:player:-400:600:0,3:moveto:0x000F36F6:player:-200:650:0,3:moveto:0x0015CE0A:player:0:600:0,3:moveto:0x0015CE08:player:200:650:0,3:moveto:0x000FCEB1:player:400:600:0,3:moveto:0x000FD572:player:600:550:0" }
+args = ["--cell", "Goodsprings", "--pos=-43200,72000,7000", "--play", "--hour", "12", "--no-voice"]
+run_seconds = 20
+expect = [
+  { re = 'combat group: (FiendCookCookRef|LvlFiend).* alarms LvlFiend.* about ', label = "a Fiend alarms the camp" },
+]

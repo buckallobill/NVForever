@@ -1,0 +1,14 @@
+[[scenario]]
+name = "console-god-mode-write"
+source = "player report 2026-12-30: god mode came back with every load. tgm and tg, then a change of another settings row, leave god-mode and grass in NVForever.ini as they were; console-god-mode-read starts from what this run keeps"
+note = "A home an older build left with god mode saved on fails here once (tgm turns it off, and mends the INI): delete the home, or run again. hit-markers is flipped twice, so every row is written after the toggles."
+areas = ["console", "settings"]
+paths = ["engine/nvf-play/src/console.rs", "engine/nvf-play/src/settings.rs", "engine/nvforever/src/console_toggles.rs"]
+env = { NVFOREVER_HOME = "console-god-home", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_CONSOLE = "8:tgm;8.5:tg;9:close", NVF_PLAY_TEST_PAUSE = "10:14", NVF_PLAY_TEST_SETTINGS = "11:hit-markers,12:hit-markers" }
+args = ["--cell", "Goodsprings", "--play", "--no-voice", "--no-messages", "--hour", "12"]
+run_seconds = 16
+expect = [
+  "console: God mode on",
+  "console: Grass off",
+  { re = 'settings: hit-markers (on|off)', count = 2, label = "another row is changed twice, each writing every row" },
+]

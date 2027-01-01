@@ -84,3 +84,20 @@ this, a 10mm pistol set to type 5 read back 5 and still fired with `1hpattackrig
   clips. A gun turned into a melee weapon, or the other way round, is loaded anew.
 - **A stance the pack or the game has no clips for** plays none, as a record with that type
   would.
+
+## Runtime ammunition lists
+
+- [design] Before resolving scripted weapon fields, project each edited FLST and
+  temporary FLST copy into combat using the same ordered members the script
+  getters read. The winning records and scripts supply the identities and order.
+  Combat still filters out members without AMMO records. An absent list without
+  a record or clone supplies no choices.
+- [design] Track mutable access to saved additions and session replacements,
+  including restore, alongside clone changes. A mutable borrow can invalidate
+  the cache even if a command makes no edit. Restore the previous combat entries
+  before each rebuild and drop temporary entries on session replacement.
+  Unedited lists keep their record values.
+- [design] Recheck the held weapon after either table changes. Keep a valid
+  loaded round and use the existing equip path when it becomes invalid.
+  [hypothesis] The original game's precise reload timing after a scripted list
+  removal is unverified.

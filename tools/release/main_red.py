@@ -1,23 +1,24 @@
-"""Is main's `ci` red, since which merges, and the issue that says so (#7891).
+"""Is main's `ci` (or daily `release-tests`) red, since which merges, and the issue that says so (#7891).
 
-    python tools/release/main_red.py status [--repo OWNER/NVForever]
-    python tools/release/main_red.py alarm   --repo OWNER/NVForever
+    python tools/release/main_red.py status [--workflow ci|release-tests] [--repo OWNER/NVForever]
+    python tools/release/main_red.py alarm  [--workflow ci|release-tests] --repo OWNER/NVForever
 
-Main has no merge queue ([documented: GitHub Docs, "Managing a merge queue"] a queue needs
-a repository owned by an organization) and cannot require branches to be up to date (about
-114 merges a day against a 40-minute check), so two pull requests that each passed can
-break main together. This is what stands in for the queue:
+Main has a merge queue since 2026-12-31 (#9647), which tests pull requests together before
+they land. A merge around the queue, or a check that passes only sometimes, can still turn
+main red. This is what finds that:
 
 - `status`, before merging anything: prints `main: green`, `main: red` or `main: unknown`
   with the run judged, and when red the last green commit and main's first-parent commits
   since it (the merges one of which broke it). Exit code 0 green, 1 red, 3 unknown.
   **While main is red only the fix is merged** (CLAUDE.md, "Pull requests").
-- `alarm`, from `.github/workflows/main-red.yml` after each `ci` run on main: opens the
-  issue "CI: main is red …" on the first red run (one issue while it stays red; later red
-  runs add a comment) and closes it with a comment on the next green one.
+- `alarm`, from `.github/workflows/main-red.yml` after each `ci` run on main (and from
+  `.github/workflows/release-tests-red.yml` with `--workflow release-tests` after each
+  daily `--release` test run): opens an issue on the first red run (one issue while it
+  stays red; later red runs add a comment) and closes it with a comment on the next green one.
 
-What is judged: the newest *completed* `ci` run for a push to main that ended in success or
-failure. Cancelled runs say nothing (a newer push replaces a run still waiting, #7890), and
+What is judged: for `ci`, the newest *completed* `ci` run for a push to main that ended in
+success or failure; for `release-tests`, the newest completed scheduled or manual run on
+main. Cancelled runs say nothing (a newer push replaces a run still waiting, #7890), and
 a docs-only push starts none.
 
 GitHub is read through the `gh` CLI (GH_TOKEN) and the history through `git`, from the
@@ -28,16 +29,52 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from dataclasses import dataclass
 
 TITLE = "CI: main is red"
+RELEASE_TESTS_TITLE = "CI: daily release-tests failed"
+RELEASE_TESTS_MARKER = "<!-- nvf-alarm:release-tests -->"
 # A run with one of these conclusions is a verdict; anything else (cancelled, skipped,
 # neutral, stale, action_required) is not.
 RED = {"failure", "timed_out", "startup_failure"}
 GREEN = {"success"}
 MOST_COMMITS = 120
+
+
+@dataclass(frozen=True)
+class Target:
+    name: str
+    workflow_file: str
+    aggregate_job: str
+    events: tuple[str, ...]
+    title: str
+    merge_freeze: bool
+    marker: str | None = None
+
+
+TARGETS: dict[str, Target] = {
+    "ci": Target(
+        name="ci",
+        workflow_file="ci.yml",
+        aggregate_job="ci",
+        events=("push",),
+        title=TITLE,
+        merge_freeze=True,
+    ),
+    "release-tests": Target(
+        name="release-tests",
+        workflow_file="release-tests.yml",
+        aggregate_job="release-tests",
+        events=("schedule", "workflow_dispatch"),
+        title=RELEASE_TESTS_TITLE,
+        merge_freeze=False,
+        marker=RELEASE_TESTS_MARKER,
+    ),
+}
+DEFAULT_TARGET = TARGETS["ci"]
 
 
 @dataclass
@@ -49,7 +86,7 @@ class State:
 
 
 def judge(runs: list[dict]) -> State:
-    """`runs`: completed `ci` runs for pushes to main, newest first."""
+    """`runs`: completed workflow runs on main, newest first."""
     verdicts = [r for r in runs if r.get("conclusion") in RED | GREEN]
     if not verdicts:
         return State("unknown")
@@ -70,10 +107,21 @@ def short(sha: str) -> str:
     return sha[:10]
 
 
-def red_text(state: State, failed_jobs: list[str], commits: list[tuple[str, str]], repo: str) -> str:
+def filter_target_runs(runs: list[dict], target: Target = DEFAULT_TARGET) -> list[dict]:
+    """Keep only runs matching `target.events` (when `event` is present)."""
+    return [r for r in runs if r.get("event") in target.events]
+
+
+def red_text(
+    state: State,
+    failed_jobs: list[str],
+    commits: list[tuple[str, str]],
+    repo: str,
+    target: Target = DEFAULT_TARGET,
+) -> str:
     """The issue's body (and the comment on a later red run)."""
     run = state.run
-    out = [f"`ci` failed on main at `{short(run['head_sha'])}`: {run['html_url']}", ""]
+    out = [f"`{target.name}` failed on main at `{short(run['head_sha'])}`: {run['html_url']}", ""]
     if failed_jobs:
         out += ["Failed jobs: " + ", ".join(failed_jobs) + ".", ""]
     if state.last_green:
@@ -88,21 +136,38 @@ def red_text(state: State, failed_jobs: list[str], commits: list[tuple[str, str]
             out.append("")
     else:
         out += ["No green run is among the recent ones, so the range of merges is not known.", ""]
-    out += ["**While this issue is open, only the fix is merged** (CLAUDE.md, \"Pull requests\"; "
-            f"`python tools/release/main_red.py status --repo {repo}`). It closes itself on the next green run."]
+    if target.merge_freeze:
+        out += ["**While this issue is open, only the fix is merged** (CLAUDE.md, \"Pull requests\"; "
+                f"`python tools/release/main_red.py status --repo {repo}`). It closes itself on the next green run."]
+    else:
+        out += [f"This daily `--release` check does not block normal pull-request merges or nightly builds, "
+                f"but should be investigated before the next stable release "
+                f"(`python tools/release/main_red.py status --workflow {target.name} --repo {repo}`). "
+                f"It closes itself on the next green `{target.name}` run on `main`."]
+    if target.marker:
+        out += ["", target.marker]
     return "\n".join(out) + "\n"
 
 
-def status_lines(state: State, commits: list[tuple[str, str]]) -> list[str]:
+def status_lines(
+    state: State,
+    commits: list[tuple[str, str]],
+    target: Target = DEFAULT_TARGET,
+) -> list[str]:
+    prefix = "main" if target.name == "ci" else target.name
     if state.colour == "unknown":
-        return ["main: unknown (no finished ci run for a push to main among the recent ones)"]
+        kind = "for a push to main" if target.name == "ci" else "on main"
+        return [f"{prefix}: unknown (no finished {target.name} run {kind} among the recent ones)"]
     run = state.run
-    out = [f"main: {state.colour} at {short(run['head_sha'])} ({run['html_url']})"]
+    out = [f"{prefix}: {state.colour} at {short(run['head_sha'])} ({run['html_url']})"]
     if state.colour == "red":
         if state.last_green:
             out.append(f"last green: {short(state.last_green['head_sha'])}; first-parent commits since ({len(commits)}):")
             out += [f"  {short(sha)} {subject}" for sha, subject in commits[:MOST_COMMITS]]
-        out.append("merge only the fix until main is green again")
+        if target.merge_freeze:
+            out.append("merge only the fix until main is green again")
+        else:
+            out.append(f"investigate {target.name} failure before the next stable release")
     return out
 
 
@@ -125,14 +190,21 @@ def gh(*args: str) -> str:
     return p.stdout
 
 
-def recent_runs(repo: str) -> list[dict]:
-    path = f"repos/{repo}/actions/workflows/ci.yml/runs?branch=main&event=push&status=completed&per_page=100"
-    return json.loads(gh("api", path)).get("workflow_runs", [])
+def recent_runs(repo: str, target: Target = DEFAULT_TARGET) -> list[dict]:
+    """Return up to the 100 newest completed runs on `main` matching `target.events`.
+    (`release-tests.yml` defines only `schedule` and `workflow_dispatch`, so all its
+    completed `main` runs are eligible within that 100-run window.)"""
+    query = "branch=main&status=completed&per_page=100"
+    if len(target.events) == 1:
+        query = f"branch=main&event={target.events[0]}&status=completed&per_page=100"
+    path = f"repos/{repo}/actions/workflows/{target.workflow_file}/runs?{query}"
+    runs = json.loads(gh("api", path)).get("workflow_runs", [])
+    return runs if len(target.events) == 1 else filter_target_runs(runs, target)
 
 
-def failed_jobs(repo: str, run_id: int) -> list[str]:
+def failed_jobs(repo: str, run_id: int, target: Target = DEFAULT_TARGET) -> list[str]:
     jobs = json.loads(gh("api", f"repos/{repo}/actions/runs/{run_id}/jobs?per_page=100")).get("jobs", [])
-    return [j["name"] for j in jobs if j.get("conclusion") in RED and j["name"] != "ci"]
+    return [j["name"] for j in jobs if j.get("conclusion") in RED and j["name"] != target.aggregate_job]
 
 
 def commits_since(green: str, red: str) -> list[tuple[str, str]]:
@@ -145,10 +217,20 @@ def commits_since(green: str, red: str) -> list[tuple[str, str]]:
     return [tuple(line.split("\x1f", 1)) for line in p.stdout.splitlines() if "\x1f" in line]
 
 
-def open_alarm(repo: str) -> int | None:
-    found = json.loads(gh("issue", "list", "--repo", repo, "--state", "open", "--search", f'"{TITLE}" in:title',
-                          "--json", "number,title", "--limit", "20"))
-    numbers = [i["number"] for i in found if i["title"].startswith(TITLE)]
+def is_generated_alarm(issue: dict, target: Target = DEFAULT_TARGET) -> bool:
+    """Whether an open GitHub issue matches this target's generated alarm."""
+    title = issue.get("title") or ""
+    if not target.marker:
+        return title.startswith(target.title)
+    expected = re.fullmatch(rf"{re.escape(target.title)} since [0-9a-f]{{10}}", title)
+    return bool(expected) and target.marker in (issue.get("body") or "")
+
+
+def open_alarm(repo: str, target: Target = DEFAULT_TARGET) -> int | None:
+    fields = "number,title,body" if target.marker else "number,title"
+    found = json.loads(gh("issue", "list", "--repo", repo, "--state", "open", "--search", f'"{target.title}" in:title',
+                          "--json", fields, "--limit", "20"))
+    numbers = [i["number"] for i in found if is_generated_alarm(i, target)]
     return min(numbers) if numbers else None
 
 
@@ -156,8 +238,8 @@ def default_repo() -> str:
     return gh("repo", "view", "--json", "nameWithOwner", "-q", ".nameWithOwner").strip()
 
 
-def gathered(repo: str) -> tuple[State, list[tuple[str, str]]]:
-    state = judge(recent_runs(repo))
+def gathered(repo: str, target: Target = DEFAULT_TARGET) -> tuple[State, list[tuple[str, str]]]:
+    state = judge(recent_runs(repo, target))
     commits = []
     if state.colour == "red" and state.last_green:
         commits = commits_since(state.last_green["head_sha"], state.run["head_sha"])
@@ -165,20 +247,23 @@ def gathered(repo: str) -> tuple[State, list[tuple[str, str]]]:
 
 
 def cmd_status(a: argparse.Namespace) -> int:
-    state, commits = gathered(a.repo or default_repo())
-    print("\n".join(status_lines(state, commits)))
+    target = TARGETS[a.workflow]
+    state, commits = gathered(a.repo or default_repo(), target)
+    print("\n".join(status_lines(state, commits, target)))
     return {"green": 0, "red": 1, "unknown": 3}[state.colour]
 
 
 def cmd_alarm(a: argparse.Namespace) -> int:
-    state, commits = gathered(a.repo)
-    issue = open_alarm(a.repo)
+    target = TARGETS[a.workflow]
+    state, commits = gathered(a.repo, target)
+    issue = open_alarm(a.repo, target)
     plan = alarm_plan(state, issue)
-    print(f"main: {state.colour}; alarm: {plan}" + (f" (#{issue})" if issue else ""))
+    label = "main" if target.name == "ci" else target.name
+    print(f"{label}: {state.colour}; alarm: {plan}" + (f" (#{issue})" if issue else ""))
     if plan in ("open", "comment"):
-        body = red_text(state, failed_jobs(a.repo, state.run["id"]), commits, a.repo)
+        body = red_text(state, failed_jobs(a.repo, state.run["id"], target), commits, a.repo, target)
         if plan == "open":
-            title = f"{TITLE} since {short(state.first_red['head_sha'])}"
+            title = f"{target.title} since {short(state.first_red['head_sha'])}"
             print(gh("issue", "create", "--repo", a.repo, "--title", title, "--label", "github_actions",
                      "--body", body).strip())
         else:
@@ -200,9 +285,13 @@ def main(argv: list[str]) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     s = sub.add_parser("status")
     s.add_argument("--repo", help="OWNER/NAME (default: this checkout's repository)")
+    s.add_argument("--workflow", choices=tuple(TARGETS), default="ci",
+                   help="workflow to inspect (default: ci)")
     s.set_defaults(fn=cmd_status)
     s = sub.add_parser("alarm")
     s.add_argument("--repo", required=True)
+    s.add_argument("--workflow", choices=tuple(TARGETS), default="ci",
+                   help="workflow to inspect (default: ci)")
     s.set_defaults(fn=cmd_alarm)
     a = p.parse_args(argv)
     return a.fn(a)

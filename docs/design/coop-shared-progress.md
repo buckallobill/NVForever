@@ -132,6 +132,16 @@ otherwise it is taken back with the rest of the host's story, so the own save ne
 stage its own story has not reached. XP and caps are not hand-outs: they stay (experience is never
 lost on leaving) [design].
 
+**Lent items** [design]: when a quest or dialogue script takes back an item the quest lent
+(`RemoveItem` on the player), the copies of the other players go too, whoever ran the script
+(`fnv_game::coop_loans`). Each character keeps what it was lent, and the host what its world lent
+the others, both saved. Nobody gives back more than it was lent and still carries. The quest that
+lent an item may take it; another quest only a quest item, as its other removals are payments.
+Caps, money and casino chips are never lent. The host sends `Progress::Loan { id, item, count,
+quest, who, lent }` (tag 20) on the reliable stream, only to guests with the optional feature
+`features/quest-loans.wire`; a guest without it keeps its copy, as before. A guest that does not
+take the quest's progress gives nothing back.
+
 The guest is told (#9521) [design]: when one of its saves leaves such items, notes or cards out, a
 corner message names them and says that the host's story gave them, each item once per visit and
 not at every autosave. The save made on leaving tells it in the run that follows, once the player

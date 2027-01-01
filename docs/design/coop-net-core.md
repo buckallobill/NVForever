@@ -165,7 +165,9 @@ All of it is sans-IO and tested on its own:
 - Events waiting for the game are capped at `net::EVENTS_MAX`:
   - a newer state or look replaces the waiting one;
   - reliable frames are not taken while the events are full;
-  - the overflow is counted.
+  - the overflow is counted;
+  - the awards a guest did not acknowledge (`Event::Unacked`) come ahead of them, outside the
+    cap: at most what the reliable queues held.
 - Rate buckets are capped at `guard::BUCKETS_MAX`.
 - Every list on the wire has a decode bound.
 
@@ -203,6 +205,13 @@ and the No Red Crosshair on Cloaked tweak treat a cloaked player as a cloaked en
   3.5 s is over. Nothing is sent while no player is cloaked.
 - Not a bit of the player's state: an older build refuses a whole state with a bit it does not
   know. Where the lane was not agreed, the player counts as not cloaked, as before.
+
+## Hits on held weapons (#11002)
+
+[design] Optional feature 11002 revision 1 (`features/weapon-hits.wire`). It has no lane of its
+own: with it the host takes a hit whose location is `HitView::WEAPON` (coop-social.md, "A
+guest's hit on the host's world"). To a host without it a guest sends none, and that weapon
+takes no harm from the guest.
 
 ## Writes
 

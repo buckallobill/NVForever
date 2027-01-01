@@ -1,0 +1,18 @@
+[[scenario]]
+name = "radio-conversation-walked-away"
+source = "[design, #10955] docs/spec-notes/radio.md section 5: a scripted conversation that was heard goes on to its end after the last listener leaves; the script of the eighth line of Hanlon's speech moves his quest on, and his trigger asks only once"
+note = "Beside the speaker (0x0015867F) in Camp Golf that plays Hanlon's station: he is asked at 4 s, and at 9 s, in his first line, the player goes to the Prospector Saloon, where nothing plays the station. His lines go on unheard to the eighth, whose begin script moves the quest on and switches the station off"
+areas = ["radio"]
+paths = ["engine/nvf-play/src/radio.rs", "crates/fnv-game/src/radio.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_SCRIPT_MENUS = "0.3", NVF_PLAY_TEST_SCRIPT = "4:call:0x0015867C:StartRadioConversation", NVF_PLAY_TEST_CONSOLE = "9:coc GSProspectorSaloonInterior;11:close" }
+args = ["--cell", "2CCampGolfResort", "--pos=1680,1560,8048", "--play", "--no-messages"]
+run_seconds = 95
+order = [[
+  { re = 'radio: HanlonSuicideRadio says RadioHello 0x0015866F', label = "his first line, heard on the speaker" },
+  { re = 'GSProspectorSaloonInterior', label = "the player leaves in it" },
+  { re = 'radio: HanlonSuicideRadio says RadioHello 0x00158670', label = "the second line, unheard" },
+  { re = 'radio: HanlonSuicideRadio says RadioHello 0x00158676', label = "the eighth, unheard" },
+]]
+expect = [
+  { text = "radio: HanlonSuicideRadio drops its conversation: nobody listens", count = 0 },
+]

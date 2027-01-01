@@ -1,0 +1,10 @@
+tuned
+  last_line: 0 x55
+  ended: 5 x55
+  playing: 1 x55
+  pip: 1 x55
+tuned_actor
+  last_line: 0 x24, 1
+  ended: 5 x25
+  playing: 1 x24, 0
+  pip: 1 x24, 0

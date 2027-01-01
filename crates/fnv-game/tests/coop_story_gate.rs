@@ -142,7 +142,7 @@ fn plugin_bytes_starting(vendor: bool, quest: &str, starts: Option<&str>) -> Vec
 /// is said only to a player that carries chips, as the casino cashiers' is [observed:
 /// FalloutNV.esm INFO 0x00145C75].
 fn plugin_bytes_full(vendor: bool, both: bool, chips_asked: bool, quest: &str, starts: Option<&str>) -> Vec<u8> {
-    let misc = record(b"MISC", 0, CASH, &[sub(b"EDID", z("TestCash")), sub(b"DATA", [1i32.to_le_bytes(), 0f32.to_le_bytes()].concat())]);
+    let money = record(b"CMNY", 0, CASH, &[sub(b"EDID", z("TestCash")), sub(b"DATA", 1i32.to_le_bytes().to_vec())]);
     let chip = record(b"CHIP", 0, CHIP, &[sub(b"EDID", z("TestChip"))]);
     let suit = record(b"ARMO", 0, SUIT, &[sub(b"EDID", z("TestSuit")), sub(b"BMDT", [u32s(&[1 << 2]), vec![0; 4]].concat()), sub(b"DATA", [u32s(&[1, 100]), 1f32.to_le_bytes().to_vec()].concat())]);
     let qust = |id: u32, edid: &str| record(b"QUST", 0, id, &[sub(b"EDID", z(edid)), sub(b"DATA", [vec![1u8, 50, 0, 0], 0f32.to_le_bytes().to_vec()].concat())]);
@@ -176,7 +176,7 @@ fn plugin_bytes_full(vendor: bool, both: bool, chips_asked: bool, quest: &str, s
     let children = group(CELL.to_le_bytes(), 6, &group(CELL.to_le_bytes(), 9, &placed));
     [
         tes4(),
-        top(b"MISC", &misc),
+        top(b"CMNY", &money),
         top(b"CHIP", &chip),
         top(b"ARMO", &suit),
         top(b"NPC_", &npc),
@@ -709,6 +709,31 @@ fn a_party_guest_buys_and_cashes_in_chips_with_its_own_items() {
     // The guest's own game ran it all; the host was asked nothing and its player has nothing.
     assert!(guest.party.out.is_empty(), "{:?}", guest.party.out);
     assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (0, 0));
+}
+
+/// #10935: what the host buys or cashes in with faction money and chips is its own, as with
+/// caps: nothing of the exchange is handed out to the guests.
+#[test]
+fn a_hosts_exchange_at_the_cashier_hands_nothing_out() {
+    let f = fixture();
+    let mut host = game(&f, false);
+    host.coop_rewards.on = true;
+    host.world.get(FormId(CASHIER_REF)).unwrap().cell = Some(FormId(CELL));
+    host.world.add_item(FormId::PLAYER_REF, FormId(CASH), 20).unwrap();
+    host.world.add_item(FormId::PLAYER_REF, FormId(CHIP), 4).unwrap();
+    host.start_dialogue(FormId(CASHIER_REF), None).unwrap();
+    say_out(&mut host);
+    host.coop_rewards.gifts.clear();
+    pick(&mut host, I_MENU);
+    pick(&mut host, I_BUY);
+    assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (10, 14));
+    assert!(host.coop_rewards.gifts.is_empty(), "chips for money: {:?}", host.coop_rewards.gifts);
+    host.end_dialogue();
+    host.start_dialogue(FormId(CASHIER_REF), None).unwrap();
+    say_out(&mut host);
+    pick(&mut host, I_CASH_IN);
+    assert_eq!((carried(&mut host, CASH), carried(&mut host, CHIP)), (14, 10));
+    assert!(host.coop_rewards.gifts.is_empty(), "money for chips: {:?}", host.coop_rewards.gifts);
 }
 
 #[test]

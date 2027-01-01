@@ -117,6 +117,11 @@ A tap of a key or mouse button the player is holding is no press of its own: its
 ending leaves the player's hold down until the real release, and a real press during the
 tap's frame outlives the tap the same way [design, #7548; the pages say nothing of the
 overlap]. Whether the original lets go of the hold there is open (to observe).
+A tap is pressed the frame after the call. One of Tab (TapControl 14) asked for with the
+Pip-Boy down is to open it, so its press never closes a Pip-Boy that came up in between,
+as one that the player's own Tab opened in the frame of the call does (`pipboy/script_toggle.rs`)
+[design, #10998: a Pip-Boy mod that taps the control on the release of the player's Tab
+closed ours at once; the mod itself was not at hand to check].
 
 Open (to observe): whether a disabled key still reaches scripts that do not pass
 `ignoreStatus` (presumably not, given the flag); whether DisableKey/DisableControl last

@@ -6,6 +6,7 @@ areas = ["quests", "scripts", "dialogue"]
 paths = ["crates/fnv-game/walkthrough/old-world-blues-emitter-handover.actions.json", "crates/fnv-game/src/runner.rs", "crates/fnv-game/src/game.rs", "crates/fnv-game/src/dialogue.rs", "crates/fnv-game/src/data.rs"]
 commands = [["script", "run", "{data}", "FalloutNV.esm", "OldWorldBlues.esm", "--schema", "schemas/fnv", "--actions", "crates/fnv-game/walkthrough/old-world-blues-emitter-handover.actions.json"]]
 expect = [
+  { json = "observations.?label=Klein: off on foot.info", equals = "0x0101432F", label = "a choice without lines of its own says the shared line stored first (dialogue.md 1.2, observed in the original 2026-12-31)" },
   { json = "observations.?label=Klein: closing choice, the emitter scene.info", equals = "0x010153F9", label = "the closing choice says the Say Once scene line, not the plain line" },
   { json = "observations.?label=Klein: the hand-over chain.info", equals = "0x010153FD", label = "the scene's first choice starts the hand-over chain" },
   { json = "observations.?label=Sonic Emitter handed over.count", equals = 1, label = "the chain's last line gives the player the Sonic Emitter" },

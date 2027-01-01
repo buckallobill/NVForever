@@ -700,7 +700,7 @@ impl NvseJip7Own for Game<'_> {
                         ov.weight = Some(w);
                     });
                 }
-                self.other.jip7.ammo_effects.insert(clone, t.effects);
+                self.set_ammo_effects(clone, t.effects);
             }
             Some(sig) if &sig == b"AMEF" => {
                 let Some(e) = self.ammo_effect_traits(source) else { return };
@@ -883,7 +883,7 @@ pub(crate) fn call(g: &mut Game, _ctx: &RunCtx, name: &str, subject: Option<Form
             } else {
                 list.retain(|&x| x != e);
             }
-            g.other.jip7.ammo_effects.insert(a, list);
+            g.set_ammo_effects(a, list);
             yes(changed)
         }
         "setammoeffecttraitnumeric" => {

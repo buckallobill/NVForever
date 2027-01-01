@@ -722,10 +722,11 @@ is the top left 85 × 92 of `head.dds`) [observed].
     #1898] The middle hint uses `sSwitchLimbs` through `ui_loading::game_string`,
     with the repository's string table as fallback (NVForever's own label) [design:
     `crates/fnv-ui/src/strings.rs`, entry `sSwitchLimbs`]. Its labels follow the other
-    hints: keyboard X, Xbox X, PlayStation Square. Pressing it or clicking its hint
-    cycles body → head → torso → left arm → right arm → left leg → right leg → body
-    (with the keyboard and mouse; a controller has the limb mode below).
-    A pointer still on a limb is cleared when cycling so the chosen limb takes effect,
+    hints: keyboard X, Xbox X, PlayStation Square. It is a controller's only (the limb mode below): with
+    the keyboard and mouse there is no hint, the Doctor's Bag keeps its place under the gap
+    [observed: the original's CND, `tools/capture/menu_words`, 2026-12-31] and X does nothing
+    [hypothesis] (#11160).
+    A pointer still on a limb is cleared when a key chooses one, so the chosen limb takes effect,
     and a limb's bar redrawn under the unmoved pointer right after does not take it
     back; other redraws leave a limb under the unmoved pointer hovered.
     **The controller's limb mode** (#10068): the hint reads "Limbs X)"; X goes into the limbs
@@ -760,7 +761,7 @@ is the top left 85 × 92 of `head.dds`) [observed].
     placed from it as the file gives; a bracket (`vats_*_divider.dds`, 38 high) with a
     solid bar (77 × 14 at 25 or 51, 24) at each of six body parts, the bar as long as the
     part's condition (actor values 25–30, current over permanent) [documented]. A part at
-    0 shows "Crippled" in place of its bracket [documented: the text's visibility;
+    0 shows "CRIPPLED" in place of its bracket [documented: the text's visibility;
     hypothesis: the word] and its `*_broken.dds` piece [hypothesis: the name]. The face
     is `face_00.dds` always [hypothesis; when 01–04 and 10 show is not known]. Under him
     "<name> - Level <n>" centred on the area's foot [observed: "Loot - Level 1"].
@@ -806,8 +807,8 @@ is the top left 85 × 92 of `head.dds`) [observed].
     type Disease and the withdrawals of type Addiction, so they are listed; the lethal 1000
     stages (`0x00033597`, `0x0015FA20`, `0x0015FA25`, `0x0015FA2A`) are abilities without the
     flag and are not [observed: the same]. A detrimental effect (MGEF flag)
-    is written with a minus [hypothesis]. "No Effects" when there is none [hypothesis:
-    the words].
+    is written with a minus [hypothesis]. "NO STATUS EFFECTS" when there is none [observed:
+    screen-strings-observed.md, `screens2`].
 - **Lists** (S.P.E.C.I.A.L., Skills, Perks): 35, 110, 325 / 350 / 420 wide (25 / 50 more
   when a row is marked), nine rows of 51; the row 52 in (scroll bar 32 and 20), its name
   15 in and 20 down, its number right-aligned 10 before a right buffer of 20 (55 when
@@ -846,8 +847,8 @@ is the top left 85 × 92 of `head.dds`) [observed].
   The list 500 wide from 40, 100, nine rows [hypothesis: the file's height, 542 from
   100, would reach the tab line]. Reputations: those with fame or infamy [hypothesis],
   the selected one's picture (REPU ICON, zoom 150) and its title by the levels of fame
-  and infamy, in NVForever's own words (`crate::reputation::TITLES`) [design, #2982;
-  the data holds no title setting], and
+  and infamy, in the original's words as seen on its screen (`crate::reputation::TITLES`)
+  [observed: screen-strings-observed.md, #10912; the data holds no title setting], and
   "Fame n, Infamy n" [design]. Statistics: the 43 New Vegas names [documented: GECK wiki
   GetPCMiscStat] in the order of their codes [observed: the owner's screenshot of the
   original's list, 2026-10-14] with their counters (docs/spec-notes/misc-stats.md; "--"
@@ -1188,7 +1189,7 @@ settings `sKarmicTitle…`, `sStatsGeneral`, `sPCMenuHintR` or the pad's own nam
 "Reputation", the "(n)" of a rank; figures, and the "--" of §5.1.1. From the model and no data file,
 as on the hand-built page: the 43 statistics' names (`misc_stats::NAMES`) [documented: GECK wiki
 GetPCMiscStat, a script function's argument], reputation titles (`reputation::TITLES`)
-[design: NVForever's own words, #2982], the alignment's words spelled from
+[observed: the original's screen, #10912], the alignment's words spelled from
 the globals' Editor IDs (`model::karma_alignment`) [hypothesis], "(+)" and "(-)"
 (`model::modified_mark`, §5.1.1). They stay until the maintainer settles the words or a setting is
 found for them.
@@ -1231,8 +1232,20 @@ hold whole numbers, observer check 9273-meter-figure-rounding].
 | `stats_effects_container/height` | the rows' total, for the file to centre [observed: the runs, 168 at 3 rows], up to what its area holds; more are cut, not scrolled, as on the hand-built page. A file that places row 0 below the list's top (its `y` past `_y`) has that lead added and taken from the area, so a list that crops keeps row 0 [design, #8719; observer check 8719-eff-list-in-a-ui-mod] | the rows' heights |
 | `stats_no_effects/visible` | true on EFF with no rows [observed: the runs] | words the file's |
 
+**The key shows for the device in use** (#11231). The button's `PCShortcutLabel` hides itself in
+the file while the globals' `_Has360Controller` says a controller is connected, and the picture
+`xbox_button` stands for it then [observed on ITEMS,
+#4945; hypothesis on the other pages, from the vanishing letters of #11231]. NVForever writes the
+key or the controller's button to `_PCButtonText` by the device in use, whatever is connected, and
+does not draw that picture, so `tiles/key_hints.rs` reads 0 in place of that global on both tiles;
+the rest of the file's condition (a key is given at all) stays [design]. The same is done to every
+button whose `_PCButtonText` the code writes: General's switch, the limb hint, the ITEMS buttons
+(§5.2), the DATA hints (§5.3), the repair, repair services, weapon mod, container, barter and
+recipe menus, and VATS. `NVF_PLAY_TEST_TILE_KEYS=<seconds>,…` says which keys show at those times.
+
 The arrow's place is the file's from the root's two values [observed: the runs: the zero-to-full span
-over `user2`]. `stats_healing_mode` is the file's, a controller's only [documented: the file]; hidden, it
+over `user2`]. `stats_healing_mode` is a controller's only: the file shows it by its console flag, which is off on a
+PC, so the page's code writes `visible`, 1 on CND with a controller (#11160) [design]; hidden, it
 keeps a box's height over the bag's hint [observed: the runs, the bag's y 114], so with no words of its own
 its text holds a space to be measured, or `sSwitchLimbs` when present so it displays and cycles limbs
 (`StatsTile::SwitchLimbs`) when shown with a controller [design: #3431]; on a controller it says
@@ -1247,12 +1260,17 @@ none [design].
 
 **The six buttons** are the tabs' prefab, so they get `write_tabs`' marks (`mark_inner_rects`): unmarked each
 inner rect stands twice as far down, its words hidden and over the next button.
+Theirs are written again whenever the tree changes shape, for the tiles that have none yet [design]: a
+mod's script may add words under a button's inner rect after the page was first written, and unmarked they
+took the rect's `alpha`, 0, and were not drawn [documented: Pip-Boy UI Tweaks 5.2.2, Nexus Mods 85343,
+`NVSE/plugins/Scripts/ln_PipBoyUITweaks.txt`, an `InjectUIXML` into each of the four Hardcore buttons'
+`stb_text_box`; #10004. No DLL consulted; not checked in the original].
 Input: `StatsTile::Sub`, `Hint`, `SwitchLimbs`, `Limb`, and hover gives `StatsView::hover` for `aimed()`
 (an unmoved pointer on a limb does not reclaim a limb chosen by keyboard/controller, matching the hand-built
 page's `keep_limb`).
 
 **Selection box and dim hints** [design: #3431]: when a limb is hovered or chosen on CND (`StatsView::aimed`),
-the tile page frames that limb's bar (`_pct`) or `"Crippled"` word (`_crippled`) with a four-edge `Look::Box`
+the tile page frames that limb's bar (`_pct`) or `"CRIPPLED"` word (`_crippled`) with a four-edge `Look::Box`
 appended to `pieces` after `usable` (no extra tile, zero pieces added when no limb is aimed); in the
 controller's limb mode no box, the part's painted pieces fade and the tabs' and buttons' dim (#10068). **Lost behind
 the switch**, for the maintainer to accept: a dim hint gives no click, so no refusal's sound or log line from it.
@@ -1261,7 +1279,7 @@ the switch**, for the maintainer to accept: a dim hint gives no click, so no ref
 and a column per effect at high rads and on the needs' pages [observed: the runs]: the hand-built page has
 none and the model no such list. The left bracket on the needs' pages has no label or figure
 [observed: the runs]; nothing is written there. Words the hand-built page's not carried over:
-"Crippled", "RAD RESIST", "No Effects", "RADS" (the file's by setting).
+"CRIPPLED", "RAD RESIST", "NO STATUS EFFECTS", "RADS" (the file's by setting).
 
 **Words written** on Status, by source: record data (the items' FULL, the effects' names); the
 settings `sPCMenuHint*`, `sStatsLVLAbbrev`; `model::changes_text` of AVIF short names; figures and

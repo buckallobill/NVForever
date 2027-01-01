@@ -47,6 +47,7 @@ pub mod local_map_service;
 pub mod projected_ui;
 pub mod modern_minimap;
 mod item_menu;
+mod key_hints;
 pub mod dialog_menu;
 pub mod draw;
 mod global_image_metrics;
@@ -424,6 +425,7 @@ struct HudTiles<'w> {
     scope: Option<Res<'w, crate::aim_zoom::Scope>>,
     combat: Option<Res<'w, crate::combat::Combat>>,
     target: Option<Res<'w, crate::activate::Target>>,
+    consumed: Option<Res<'w, crate::codemod_hooks::ControlConsumeState>>,
     bindings: Option<Res<'w, crate::bindings::Bindings>>,
     enemy: Option<Res<'w, crate::hud_target::HudTarget>>,
     vats: Option<Res<'w, crate::vats_mode::VatsMode>>,
@@ -498,7 +500,17 @@ impl HudTiles<'_> {
         // The glance up while still playing: no crosshair (`reticle::draw`) [observed:
         // buckallobill, in game].
         let pip_up = crate::reticle::pipboy_hides_crosshair(self.glance.as_deref());
-        let info = reticle && !locks.rollover && self.target.as_ref().and_then(|t| t.0.as_ref()).is_some_and(|t| t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id)));
+        let hide_prompt = self
+            .consumed
+            .as_deref()
+            .is_some_and(|c| c.holds_prompt_off());
+        let target = self.target.as_ref().and_then(|t| t.0.as_ref());
+        let info = reticle
+            && !locks.rollover
+            && !hide_prompt
+            && target.is_some_and(|t| {
+                t.prompted() && !enemy.is_some_and(|e| crate::reticle::under_bar(t, e.form_id))
+            });
         // corner_messages::draw and quest_messages::draw [design].
         let notices = !driven && *self.state.get() != PlayState::Dialogue && !self.panel.as_ref().is_some_and(|p| p.view.is_some());
         let quest = self.quests.as_ref().and_then(|q| q.showing());
@@ -643,13 +655,7 @@ impl HudTiles<'_> {
                 value: p.figures.as_ref().map_or_else(|| "--".into(), |f| f[1].clone()),
                 empty: p.note.is_some(),
                 item: p.figures.is_some(),
-                lock_text: self.target.as_ref().and_then(|t| t.0.as_ref()).map_or_else(|| "Locked".into(), |t| {
-                    match t.action {
-                        crate::activate::outcome::Action::Locked { level } => format!("[Locked - {}]", crate::activate::outcome::lock_text(level)),
-                        crate::activate::outcome::Action::UsePassword => "[Locked - Use Password]".into(),
-                        _ => "Locked".into(),
-                    }
-                }),
+                lock_text: self.target.as_ref().and_then(|t| t.0.as_ref()).and_then(|t| crate::activate::outcome::lock_line(&t.action)).unwrap_or_else(|| "Locked".into()),
                 locked: self
                     .target
                     .as_ref()
@@ -697,7 +703,7 @@ impl HudTiles<'_> {
             sneak: sneak.map(|s| s.word().to_string()),
             sneak_warning: sneak.is_some_and(crate::hud::Sneak::warning),
             prompt_key: prompt.as_ref().map(|p| p.key_text().to_string()),
-            prompt_verb: prompt.map(|p| if frame.prompt.as_ref().is_some_and(|p| p.locked) { "Open".into() } else { p.action }),
+            prompt_verb: prompt.map(|p| p.action),
             // Straight from the target, as the hand-built prompt and crosshair read it
             // (`reticle::Prompt::bound` passes `Targeted::crime` through, and
             // `reticle::draw` reads it whether or not a prompt shows), so both HUDs
@@ -1230,16 +1236,14 @@ fn write_container(
     let mode_changed = st.set_virtualization(fonts.virtualize_lists());
     // What the model shows is read when it changed: an aid's figures run its conditions.
     let due = active.is_changed() || st.needs_snapshot(menu);
-    // The load order's setting over NVForever's label.
-    // With a controller the button that takes all (X, `crate::pad::menu_buttons`) [#1662].
-    let hint = if due { crate::pad::game_hint(&fnv_game::ui_loading::game_string(game, container_menu::TAKE_ALL_HINT), &[KeyCode::KeyR], crate::pad::at_menu(crate::script::MENU_CONTAINER)) } else { String::new() };
+    let hints = if due { container_menu::hints(game) } else { Default::default() };
     let new = due.then(|| {
         if forms.is_none() {
             *forms = play.as_ref().map(|p| crate::pipboy::stats::read::Forms::new(p.lo, p.schema));
         }
         let note = crate::menu::note(m);
         let info = m.selected_row(m.focus).map(|r| crate::pipboy::items::info_of(r, combat.as_deref(), sim.bypass_change_detection(), forms.as_mut(), Some(script.bypass_change_detection())));
-        container_menu::Snapshot::of(m, info.as_ref(), note, hint)
+        container_menu::Snapshot::of(m, info.as_ref(), note, hints)
     });
     let Some(rt) = script.rt.as_mut() else { return };
     let ui = &mut rt.game.ui_tree;
@@ -1410,6 +1414,10 @@ impl Plugin for TilesPlugin {
             .add_systems(Update, projected_ui::draw.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(Update, hud_mod_states::tell.in_set(PlaySet::Ui).after(draw::draw))
             .add_systems(PostUpdate, vanilla::hide_hand_built.before(bevy::camera::visibility::VisibilitySystems::VisibilityPropagate));
+        // A test aid, off unless its times are set.
+        if let Some(at) = key_hints::tell_at() {
+            app.insert_resource(at).add_systems(Update, key_hints::tell.in_set(PlaySet::Ui).after(draw::draw));
+        }
     }
 }
 

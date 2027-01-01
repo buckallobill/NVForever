@@ -101,6 +101,7 @@ pub const BENCHMARK_ABSENT: &[(&str, &str)] = &[
     ("crosshair-outline", "the game's interface, which a benchmark does not draw"),
     ("crosshair-aim-no-sights", "the game's interface, which a benchmark does not draw"),
     ("location-load-screens", "the game's interface, which a benchmark does not draw"),
+    ("native-mcm", "the game's interface, which a benchmark does not draw"),
     ("ui-scale", "the game's interface, which a benchmark does not draw"),
     ("menu-scale", "the game's interface, which a benchmark does not draw"),
     ("hud-colour", "the game's interface, which a benchmark does not draw"),

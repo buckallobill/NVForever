@@ -1210,6 +1210,10 @@ fn cacheui_anh_and_the_small_plugins() {
     assert!(matches!(q(&mut g, "SetFunctionValue (CreateOCLightClone TestLight PlayerREF)"), XVal::Ref(r) if r != 0 && r != LIGHT));
     q(&mut g, "ySISetTrait \"tag\" \"(fba1)\" TestGun\nySISetTrait \"tag\" \"(fba1)\" TestAmmo\nySISetTrait \"icon\" \"Interface\\Icons\\X.dds\" TestGun");
     assert_eq!(q(&mut g, "SetFunctionValue (ySIGetTrait \"icon\" TestAmmo)"), s("Interface\\Icons\\X.dds"));
+    // A form in quotes, by its Editor ID or its FormID as %i writes it.
+    assert_eq!(q(&mut g, "SetFunctionValue (ySIGetTrait \"icon\" \"TestAmmo\")"), s("Interface\\Icons\\X.dds"));
+    assert_eq!(q(&mut g, &format!("SetFunctionValue (ySIGetTrait \"icon\" \"{AMMO:08X}\")")), s("Interface\\Icons\\X.dds"));
+    assert_eq!(q(&mut g, "SetFunctionValue (ySIGetTrait \"icon\" \"NoSuchForm\")"), s(""));
     assert_eq!(q(&mut g, "array_var a\nlet a := GetCellRegions TestOutside\nSetFunctionValue a[0]"), XVal::Ref(REGION));
     assert_eq!(q(&mut g, "array_var a\nlet a := GetCellRegions TestInside\nSetFunctionValue (ar_Size a)"), n(0.0));
     assert_eq!(q(&mut g, "SetFunctionValue (StewieGetValue \"bJumpWhileAiming:Tweaks\")"), n(1.0));

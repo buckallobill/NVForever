@@ -61,6 +61,15 @@ ten masters; the other 181 are leftovers (§3.3). The parts:
 - `<voice type>`: the Editor ID of a voice type record (VTYP). All 130 voice folders
   (81 base game, 6, 14, 24 and 5 in the add-ons; 129 different names) are Editor IDs of
   VTYP records; 24 of the 153 voice types have no folder [observed].
+  A voice type a script gave the base form (`SetActorVoiceType`, `Game::script_voice`) stands
+  for the record's, in the folder and in conditions on the voice type. The files are looked for
+  in that voice alone, and without one there the line is said in silence. One given to the record
+  an actor takes its Traits from is that record's alone; one given to such an actor works as on
+  any other [observed: the original's sound recorded and compared with every voice file of the
+  line, Fallout: New Vegas 1.4 with xNVSE and JIP LN, 2026-12-31, #11119]. Not measured, so
+  [hypothesis]: `GetIsVoiceType` inside a script, lines of a conversation menu, the voice after a
+  save and load. The voice of a line's fixed speaker (ANAM), the radio's and the holotapes' are
+  still the records' [design].
 
 ### 2.2 Quest and topic
 

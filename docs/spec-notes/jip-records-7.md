@@ -32,8 +32,8 @@ snapshots all effective `AMMO` / `AMEF` fields (`Game::snapshot_ammo_traits`) so
 edits carry over while post-clone edits on the original or parent clone remain isolated
 [design]. `fnv-combat` provides `AmmoEffect::from_numeric` and `CombatForms::chain_with_ammo`
 for live overridden `AmmoStats` / `AmmoEffect` evaluation in shot chains, damage, spread,
-and weapon wear [design]. Wiring engine combat (`engine/nvf-play`) to read
-`Game::ammo_traits` at shot creation remains a follow-up.
+and weapon wear [design]. [design] Combat syncs `Game::ammo_traits` before
+attacks and menus (see [ammo-stat-bridge](ammo-stat-bridge.md)).
 
 ## 2. Projectiles and explosions
 

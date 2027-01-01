@@ -1,0 +1,27 @@
+[[scenario]]
+name = "loose-skeletons"
+source = "#9288 (docs/spec-notes/dead-on-spawn.md §5.1): the Goodsprings cave's clutter skeletons lie still until touched; running into one, a shot and a blast move the bones they reach, which stay joined; after a cell change they lie where they were left"
+note = "each of three skeletons gets one kind of touch: run through 0x00153170 at 8 s, shoot 0x00153171 at 16 s, a frag grenade's explosion at 0x001531F5 at 22 s; 0x0017B38F is left alone. Out to the saloon at 34 s and back at 42 s"
+areas = ["world", "ragdoll", "physics"]
+paths = ["engine/nvforever/src/loose_skeletons.rs", "engine/nvf-play/src/clutter_pose.rs", "engine/nvforever/src/wrecks.rs", "crates/fnv-phys/src/ragdoll.rs"]
+env = { NVF_PLAY_TEST_GOD = "1", NVF_PLAY_TEST_NO_SPREAD = "1", NVF_PLAY_TEST_GOTO = "6:1494:8680:240,13:1194:9440:240,20:1560:8400:240,45:1560:8400:240", NVF_PLAY_TEST_LOOK = "6.5:0:-20,20.5:0:-8,45.5:0:-8", NVF_PLAY_TEST_MOVE = "8:1:0,10:0:0", NVF_PLAY_TEST_GIVE = "0008ED03:50", NVF_PLAY_TEST_EQUIP = "000E3778", NVF_PLAY_TEST_CONTROL = "12.5:weapon,15.5:aimref=00153171,16:fire,16.1:fire", NVF_PLAY_TEST_CONSOLE = "22:001531F5.PlaceAtMe GrenadeFragExplosion 1;22.5:close;34:coc GSProspectorSaloonInterior;34.3:close;42:coc SLGoodspringsCaveINT;42.3:close" }
+args = ["--cell", "SLGoodspringsCaveINT", "--play", "--no-voice", "--no-messages"]
+run_seconds = 52
+expect = [
+  { re = 'loose skeletons: (00153170|00153171|001531F5|0017B38F) \S+: 1[67] bodies laid asleep$', count = 5, label = "all four laid as placed; the untouched one again on the way back" },
+  { re = 'loose skeletons: 0017B38F (moves|rests)', count = 0, label = "the one nothing reaches never stirs" },
+  { re = 'loose skeletons: \S+ rests after .* joints apart by at most (?P<gap>[\d.]+) units', range = [0, 1.5], all = true, label = "the joined bones stay joined" },
+  { re = 'loose skeletons: \S+ put back', count = 0 },
+  { re = 'loose skeletons: (00153170|00153171|001531F5) \S+: 1[67] bodies laid asleep, where they were left', count = 3, label = "after the cell change they lie where they were left" },
+]
+order = [[
+  { re = 'test aid: movement keys forward 1 right 0', label = "the player runs at the first" },
+  { re = 'loose skeletons: 00153170 moves', label = "at rest until he touches it" },
+  { re = 'test aid: movement keys forward 0 right 0, feet at \(\d+, 9\d\d\d, ', label = "it does not stop him" },
+  { re = 'loose skeletons: 00153170 rests after \S+ s: [1-9]\d* of 17 bodies moved' },
+  { re = 'combat: shot hits object 0x00153171', label = "the shot" },
+  { re = 'loose skeletons: 00153171 moves' },
+  { re = 'combat: explosion GrenadeFragExplosion at ', label = "the blast" },
+  { re = 'loose skeletons: 001531F5 moves' },
+  { re = 'loose skeletons: 001531F5 rests after \S+ s: 1[0-6] of 16 bodies moved' },
+]]

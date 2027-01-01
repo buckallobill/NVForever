@@ -29,6 +29,8 @@ pub mod outcome;
 pub mod pick;
 pub mod see_through;
 pub mod touch;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -87,10 +89,9 @@ pub struct Targeted {
 }
 
 impl Targeted {
-    /// Whether the crosshair shows it: its prompt is drawn and the crosshair takes its
-    /// "something to use" picture. Not for a living hostile actor ([`Action::Hostile`]),
-    /// which stays the target only so that E does nothing and the HUD knows who is aimed
-    /// at (issue #2536).
+    /// Whether the target qualifies for a prompt and the "something to use" crosshair.
+    /// The HUD can still hide either. A living hostile actor ([`Action::Hostile`]) stays
+    /// targeted only so E does nothing and the HUD knows who is aimed at (issue #2536).
     pub fn prompted(&self) -> bool {
         self.action != Action::Hostile
     }
@@ -162,7 +163,8 @@ pub fn describe(sim: &SimState, index: &fnv_world::WorldIndex, form_id: u32) -> 
     }
     // [design, #2538] Use the same applicable lock as activation, including a load
     // door's partner (`World::lock_of`, docs/spec-notes/cells-refs.md section 6).
-    let lock = sim.world.lock_of(id).filter(|l| l.locked).map(|l| (l.level, l.key));
+    // None on a door standing open in its place: E closes it (`World::activate`, doors.md §3.1).
+    let lock = sim.world.lock_of(id).filter(|l| l.locked && !sim.world.stands_open(id)).map(|l| (l.level, l.key));
     let carried = |k: FormId| {
         sim.world.peek(FormId::PLAYER_REF).and_then(|p| p.inventory.as_ref()).is_some_and(|inv| inv.count(k) > 0)
     };
@@ -434,6 +436,13 @@ pub(crate) fn find_target(
             }
         }
     }
+    // Game scripts keep the native pick. Mod queries include eligible mod targets.
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        let has_prompts =
+            p2c.is_some() || p3b.as_ref().is_some_and(|h| h.0.has_interaction_provider());
+        rt.game.senses.any_prompt_shown =
+            has_prompts.then(|| new.as_ref().is_some_and(Targeted::prompted));
+    }
     // Logged when what this pick finds changes (the reference, its action, owned, empty,
     // seen through), not whenever the target differs: co-op's social targeting
     // (`crate::coop_social`) takes back a target this pick finds again every frame.
@@ -603,6 +612,8 @@ impl TargetPicker<'_,'_,'_>{
             let (mut name, mut action) = describe(sim, play.index, id.0)?;
             if action == Action::Activate && is_bed(&rt.game, sim, id.0) {
                 action = Action::Sleep;
+            } else if action == Action::Activate && is_seat(&rt.game, sim, id.0) {
+                action = Action::Sit;
             }
             if matches!(action, Action::Talk) {
                 if let Some(shown) = sim.ref_shown_name(Some(&rt.game), id.0) {
@@ -622,16 +633,10 @@ impl TargetPicker<'_,'_,'_>{
                 through: None,
             };
             let prompt = crate::reticle::Prompt::bound(&targeted, sim, self.bindings);
-            let locked = matches!(action, Action::Locked { .. } | Action::UsePassword);
-            let lock_text = match action {
-                Action::Locked { level } => format!("[Locked - {}]", outcome::lock_text(level)),
-                Action::UsePassword => "[Locked - Use Password]".into(),
-                _ => "Locked".into(),
-            };
-            let verb = if locked { "Open".into() } else { prompt.action.clone() };
+            let lock_text = outcome::lock_line(&action).unwrap_or_else(|| "Locked".into());
             Some(fnv_game::ui_hud::CrosshairPromptPreview {
                 name: prompt.name.clone(),
-                verb,
+                verb: prompt.action.clone(),
                 key: prompt.key_text().to_string(),
                 lock_text,
                 figures: prompt.figures,
@@ -704,6 +709,7 @@ impl TargetPicker<'_,'_,'_>{
                     // An ash or goo pile is searched as the body was (ash-piles.md §3).
                     Action::Activate if pile => (n, Action::Search),
                     Action::Activate if rt.as_deref().is_some_and(|rt| is_bed(&rt.game, sim, id)) => (n, Action::Sleep),
+                    Action::Activate if rt.as_deref().is_some_and(|rt| is_seat(&rt.game, sim, id)) => (n, Action::Sit),
                     Action::Activate if rt.as_deref().is_some_and(|rt| rt.game.drink_water(FormId(id)).is_some()) => {
                         // The player's tweak: the prompt says the H2O a drink takes off [design: docs/design/tweaks.md].
                         let h2o = rt.as_deref_mut().filter(|rt| rt.game.tweaks.water_shows_h2o).and_then(|rt| {
@@ -836,10 +842,12 @@ impl TargetPicker<'_,'_,'_>{
     };
     if publish_crosshair {
         if let Some(rt) = script.and_then(|s| s.rt.as_mut()) {
-            // [design, #6869] Track whether the HUD actually shows a prompt for the
-            // resolved target (covering promoted targets like door_behind/boxes/beds
+            // [design, #6869] Track prompt eligibility for the resolved native target
+            // (covering promoted targets like door_behind/boxes/beds
             // and excluding refused, culled, interaction-disabled, or hostile targets).
             rt.game.senses.activation_prompt_shown = Some(chosen.as_ref().is_some_and(Targeted::prompted));
+            // Synchronous mod handlers must not prefer the previous frame's final pick.
+            rt.game.senses.any_prompt_shown = None;
             // The events after the flag (see `publish` above).
             if let Some((now, preview)) = publish {
                 rt.game.set_crosshair_ref_with_prompt(now, preview.as_ref());
@@ -1058,9 +1066,10 @@ fn actor_action_in(g: &mut fnv_game::Game, creature: bool, id: u32, talkers: &mu
 }
 
 /// What E does to a terminal: one that must still be hacked (or refuses, or is locked
-/// out) is prompted as a lock of its difficulty, "Locked (Easy)" (the owner,
-/// 2026-10-22; `fnv_game::terminal::still_locked`); one that opens at its menu is
-/// accessed. Without the scripts: Access.
+/// out) is prompted as a lock of its difficulty, "[Locked - Easy]" under its name (the
+/// owner, 2026-10-22; [observed: screen-strings-observed.md, `screens3` q_terminal];
+/// `fnv_game::terminal::still_locked`); one that opens at its menu is accessed. Without
+/// the scripts: Access.
 fn terminal_action(rt: Option<&mut crate::script::Runtime>, sim: &mut SimState, id: u32) -> Action {
     let (Some(rt), Some(base)) = (rt, sim.base_of(id)) else { return Action::Access };
     // The player's tweak: a locked terminal the note opens says so [design: docs/design/tweaks.md].
@@ -1112,6 +1121,13 @@ pub(crate) fn owned_by_other(game: Option<&fnv_game::Game>, sim: &SimState, form
 /// Whether a reference is furniture to sleep in (FURN marker flags).
 fn is_bed(game: &fnv_game::Game, sim: &SimState, form_id: u32) -> bool {
     sim.base_of(form_id).and_then(|b| game.data.furniture.get(&b)).is_some_and(|f| f & fnv_game::package::furniture::SLEEP != 0)
+}
+
+/// Whether a reference is furniture to sit on (FURN marker flags) [observed: "E) Sit" over
+/// a stool; hypothesis: every other seat too].
+fn is_seat(game: &fnv_game::Game, sim: &SimState, form_id: u32) -> bool {
+    use fnv_game::package::furniture::{SIT, SLEEP};
+    sim.base_of(form_id).and_then(|b| game.data.furniture.get(&b)).is_some_and(|f| f & (SIT | SLEEP) == SIT)
 }
 
 /// Whether the target, a container to open or a body (or its ash pile) to search, holds
@@ -1269,7 +1285,7 @@ impl HoldKinds {
         match &t.action {
             Action::Search => self.containers,
             Action::Open => self.containers && matches!(base, Some(BaseData::Container(_))),
-            Action::Activate | Action::Sleep => self.furniture && matches!(base, Some(BaseData::Furniture)),
+            Action::Activate | Action::Sleep | Action::Sit => self.furniture && matches!(base, Some(BaseData::Furniture)),
             Action::Drink => self.water,
             _ => false,
         }
@@ -1360,6 +1376,11 @@ pub(crate) fn activate(
     // A reference queued by a lock just opened, or by the perks' choice list answered
     // with the default action: activated as if E were pressed on it.
     let mut script = script;
+    // Refresh the mod answer after vehicle, social and revive systems have
+    // adjusted the target. Game scripts retain the native pick.
+    if let Some(rt) = script.as_mut().and_then(|s| s.rt.as_mut()) {
+        rt.game.senses.any_prompt_shown = Some(target.0.as_ref().is_some_and(Targeted::prompted));
+    }
     let touched=touched.as_deref_mut().and_then(|t|t.take_ready(&input))
         .filter(|_|!input.just_pressed(crate::bindings::Control::Activate));
     let again = script.as_mut().and_then(|s| s.rt.as_mut()).and_then(|rt| rt.activate_again.take()).map(|f| (f.0, "the perks' choice list chose its default action"));

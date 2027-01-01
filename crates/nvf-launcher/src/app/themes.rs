@@ -9,6 +9,7 @@ use crate::custom_theme::{self as custom, Across, Custom, Down, Fit, Panels, ICO
 use crate::readable::{self, Floor};
 use crate::skin::{BuiltIn, Trouble, STYLES};
 use crate::picture_loader::Slot;
+use crate::skin_anim::GovernorState;
 use crate::skin_paint;
 use crate::theme::{builtin, Field, Palette, Theme, THEMES};
 use crate::theme_picture::Reason;
@@ -19,6 +20,8 @@ const SEEN_KEY: &str = "ThemeUpdateSeen";
 const THEME_LIST_HEIGHT: f32 = 200.0;
 /// The same with the styles under it, so that all of the dropdown fits the smallest window.
 const THEME_LIST_HEIGHT_STYLES: f32 = 130.0;
+/// Reserve one row only when the worn style offers animation controls.
+const THEME_LIST_HEIGHT_ANIMATED: f32 = 104.0;
 /// Why nothing can be switched while the editor is open.
 pub(super) const CLOSE_EDITOR: &str = "Close the theme editor first.";
 /// The editor's standing line.
@@ -246,11 +249,20 @@ impl App {
         for n in [self.themes.note.clone(), self.style_note(), self.picture_note()].into_iter().flatten() {
             hover = format!("{hover}\n{n}");
         }
-        let view = Dropdown { styles: STYLES, style: self.style_named(), trouble: self.skins.trouble(), editing, in_use: &in_use, customs: &customs, editable: current.as_ref().map(|(name, based_on)| (name.as_str(), builtin(based_on))) };
+        let view = Dropdown {
+            styles: STYLES,
+            style: self.style_named(),
+            trouble: self.skins.trouble(),
+            editing,
+            in_use: &in_use,
+            customs: &customs,
+            editable: current.as_ref().map(|(name, based_on)| (name.as_str(), builtin(based_on))),
+        };
+        let animation = self.style_animations().map(|enabled| AnimationControls { enabled, state: self.anim_gov.state() });
         // As wide as the place a style's bar has for it.
         let end = skin_paint::metrics(ui).map_or(0.0, |m| ui.clip_rect().left() + m.theme_box_end);
         let width = (end - ui.cursor().left()).max(130.0);
-        let combo = theme_box(&shown, width).show_ui(ui, |ui| dropdown(ui, &view, &mut lines));
+        let combo = theme_box(&shown, width).show_ui(ui, |ui| dropdown(ui, &view, &mut lines, animation));
         let open = combo.inner.is_some();
         let picked = combo.inner.unwrap_or_default();
         let mut pick = picked.theme;
@@ -284,6 +296,12 @@ impl App {
             self.open_editor(false);
         } else if picked.edit {
             self.open_editor(true);
+        }
+        if let Some(on) = picked.animations {
+            self.set_animations(on);
+        }
+        if picked.anim_reenable {
+            self.anim_gov.re_enable();
         }
         if lines != self.scanlines {
             self.scanlines = lines;
@@ -701,6 +719,13 @@ pub(super) struct Dropdown<'a> {
     pub(super) editable: Option<(&'a str, &'static Theme)>,
 }
 
+/// Only offered for a style with moving parts, even when the player hasn't opted in yet.
+#[derive(Clone, Copy)]
+pub(super) struct AnimationControls {
+    pub(super) enabled: bool,
+    pub(super) state: GovernorState,
+}
+
 /// What was clicked in it.
 #[derive(Default)]
 pub(super) struct Picked {
@@ -709,6 +734,8 @@ pub(super) struct Picked {
     style: Option<Option<&'static str>>,
     customise: bool,
     edit: bool,
+    animations: Option<bool>,
+    anim_reenable: bool,
 }
 
 /// The theme dropdown's closed box. Its list is tall enough for the fixed parts: the themes scroll on
@@ -719,9 +746,15 @@ pub(super) fn theme_box(shown: &str, width: f32) -> egui::ComboBox<'_> {
 
 /// The dropdown's contents: the themes, the styles, the scanlines switch, Customise…, Edit… and the way back to
 /// the built-in a player's theme was made from.
-pub(super) fn dropdown(ui: &mut egui::Ui, v: &Dropdown, lines: &mut theme::Scanlines) -> Picked {
+pub(super) fn dropdown(ui: &mut egui::Ui, v: &Dropdown, lines: &mut theme::Scanlines, animation: Option<AnimationControls>) -> Picked {
     let mut picked = Picked::default();
-    let list_height = if v.styles.is_empty() { THEME_LIST_HEIGHT } else { THEME_LIST_HEIGHT_STYLES };
+    let list_height = if animation.is_some() {
+        THEME_LIST_HEIGHT_ANIMATED
+    } else if v.styles.is_empty() {
+        THEME_LIST_HEIGHT
+    } else {
+        THEME_LIST_HEIGHT_STYLES
+    };
     ui.add_enabled_ui(!v.editing, |ui| {
         egui::ScrollArea::vertical().id_salt("theme-list").max_height(list_height).auto_shrink([false, true]).show(ui, |ui| {
             for t in THEMES {
@@ -751,6 +784,20 @@ pub(super) fn dropdown(ui: &mut egui::Ui, v: &Dropdown, lines: &mut theme::Scanl
             }
         });
     });
+    if let Some(AnimationControls { mut enabled, state }) = animation {
+        ui.horizontal(|ui| {
+            let tip = match state.note().filter(|_| enabled) {
+                Some(note) => format!("Animate decorative style parts (lamps, glow) while focused.\n{note}"),
+                None => "Animate decorative style parts (lamps, glow) while focused. Pauses while the game runs or the window is unfocused.".to_string(),
+            };
+            if ui.checkbox(&mut enabled, "Animations").on_hover_text(tip).clicked() {
+                picked.animations = Some(enabled);
+            }
+            if enabled && state == GovernorState::Paused && ui.add(theme::button(theme::Kind::Regular, "Re-enable").small()).clicked() {
+                picked.anim_reenable = true;
+            }
+        });
+    }
     ui.separator();
     ui.add_enabled_ui(!v.editing, |ui| {
         if ui.add(theme::selectable(theme::Kind::Regular, false, "Customise…")).on_hover_text("Make your own theme from this one: your colours, kept across updates.").on_disabled_hover_text("The theme editor is open.").clicked() {

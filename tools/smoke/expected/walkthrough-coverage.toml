@@ -126,7 +126,11 @@ total = 28896
 # 2557 -> 2559: #10550's new chains veronica-come-back and veronica-cut-off: two of Veronica's
 # lines, INFO 0x0014679D and 0x001467AB, which no other chain says [measured 2026-12-29: fnvtool
 # script cover with and without the two chains; nothing else changes].
-said = 2559
+# 2559 -> 2572: the new chain old-world-blues-refusal (the refusal, the exit and the radar
+# fence) and old-world-blues-emitter-handover and -sink by way of 0x01014325 (dialogue.md
+# 1.2); stages, scripts and quests are the same [measured 2026-12-31: fnvtool script cover on
+# e2e17ae07; which chain says which line was not traced].
+said = 2572
 
 [summary.actors]
 with_lines = 704
@@ -146,7 +150,8 @@ total = 8639
 # runner and walkthrough changes (#5761 the Hoover Dam panel's dead actor, #5479 Crocker's
 # force greet, #5482 Edwards's escort, #5494, #5472 and others); not traced line by line.
 # 1681 -> 1689: #8178, the Think Tank's first talk (under summary.stages).
-run = 1689
+# 1689 -> 1690: the same chains (under summary.lines).
+run = 1690
 
 [summary.results.package]
 total = 558
