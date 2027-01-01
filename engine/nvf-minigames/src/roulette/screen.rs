@@ -261,7 +261,7 @@ mod tests {
             table_ref: None,
             local_speed: Default::default(),
             speed: Default::default(),
-            coop: Some(super::super::Coop { id: 1, seen: Some(1), asked, synced: None, others: Vec::new(), wait_line: None }),
+            coop: Some(super::super::Coop { id: 1, seen: Some(1), watching: false, asked, synced: None, others: Vec::new(), wait_line: None }),
         }
     }
 

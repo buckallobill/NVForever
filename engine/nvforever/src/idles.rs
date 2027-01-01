@@ -3691,6 +3691,56 @@ mod tests {
         &mut app.world_mut().resource_mut::<ScriptState>().into_inner().rt.as_mut().unwrap().game
     }
 
+    #[test]
+    fn mod_stop_idle_drops_an_earlier_pick_but_drive_starts_a_later_request() {
+        use fnv_game::data::IdleDef;
+        use fnv_game::functions::{Args, Ctx};
+
+        let (mut app, _files) = crate::outfits::tests::asset_fixture();
+        let (root, picked, later) = (FormId(900), FormId(901), FormId(902));
+        let script = ScriptState::over_plugins_with(&[], |data| {
+            for (id, model) in [(root, PEOPLE_FOLDER), (picked, "mtidle.kf"), (later, "mtidle.kf")] {
+                data.idles.insert(id, IdleDef {
+                    model: Some(model.into()),
+                    conditions: Some(Vec::new()),
+                    ..Default::default()
+                });
+            }
+            data.idle_children.insert(None, vec![root]);
+            data.idle_children.insert(Some(root), vec![picked]);
+        });
+        // Warm the synthetic clip synchronously so the result never depends on a worker.
+        let warm = |mut parts: ResMut<ActorParts>, mut models: ModelCtx| {
+            let mut ctx = ActorCtx { cache: &mut parts, models: &mut models };
+            ctx.clip(&meshes_path("mtidle.kf")).unwrap();
+        };
+        app.insert_resource(script)
+            .init_resource::<Time>()
+            .init_resource::<Idles>()
+            .init_resource::<PlayerIdles>()
+            .init_resource::<IdleHolds>()
+            .add_systems(Startup, warm)
+            .add_systems(Update, drive);
+
+        let actor = FormId::PLAYER_REF;
+        let ctx = Ctx {
+            unit: "mod".into(), opcode: 0, on: Some(actor), self_ref: None,
+            action_ref: None, quest: None, inst: None, in_condition: false,
+        };
+        let game = game_of(&mut app);
+        fnv_game::idles::pick_idle(game, &ctx, &Args(&[])).unwrap();
+        game.invoke_gameplay_extender("StopIdle", &ctx, &[]).unwrap().unwrap();
+        assert!(game.ask_idle(actor, later, IdleSource::PackageIdles));
+        app.update();
+        assert_eq!(game_of(&mut app).idle_playing(actor), Some(later));
+        assert_eq!(app.world().resource::<Idles>().stats.script, 0);
+
+        // The same pick made after the stop really does resolve and play.
+        fnv_game::idles::pick_idle(game_of(&mut app), &ctx, &Args(&[])).unwrap();
+        app.update();
+        assert_eq!(game_of(&mut app).idle_playing(actor), Some(picked));
+    }
+
     /// #9523: Cannibal's act from first person shows the player in third person, unarmed and
     /// held, turns the view key down, and gives first person back however it ends.
     #[test]

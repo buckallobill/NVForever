@@ -49,6 +49,45 @@ fn wit_roots_keep_frozen_01_copies_identical() {
 }
 
 #[test]
+fn an_older_component_needs_no_explosion_export() {
+    let mut h = host();
+    let wasm = fixture(&import("nvforever:api/mod-scope@0.2.0"), "", "", "", "");
+    h.load(&manifest_v02(), &wasm).unwrap();
+    assert!(h.mods[0].gameplay.as_ref().unwrap().on_explosion.is_none());
+    assert!(h.gameplay_active("hello"));
+}
+
+#[test]
+fn an_unrelated_on_explosion_export_does_not_block_legacy_guests() {
+    let wasm = fixture(
+        r#"
+        (core module $legacy (func (export "other")))
+        (core instance $old (instantiate $legacy))
+        (func (export "on-explosion") (canon lift (core func $old "other")))
+        "#,
+        "",
+        "",
+        "",
+        "",
+    );
+    let mut events = manifest_v02();
+    events.permissions.insert("events".into());
+    for manifest in [Manifest::parse(MANIFEST).unwrap(), manifest_v02(), events] {
+        let mut h = host();
+        h.load(&manifest, &wasm).unwrap();
+        assert!(h.gameplay_active("hello"));
+        let tier = h.mods[0].gameplay.as_mut().unwrap();
+        assert!(tier.on_explosion.is_none());
+        if manifest.permissions.contains("events") {
+            let data = tier.store.data_mut();
+            let err = v02::events_v02::Host::subscribe_explosion(data, true).unwrap_err();
+            assert_eq!(err.code, ErrorCode::InvalidArg);
+            assert_eq!(data.extensions.events_v02_mask, 0);
+        }
+    }
+}
+
+#[test]
 fn manifest_api_version_gates_capability_tokens() {
     let v01 = Manifest::parse(&with_permissions(MANIFEST, "\"game.read\", \"visual.world\"")).unwrap();
     assert_eq!(v01.api_version().unwrap(), ApiVersion::V01);

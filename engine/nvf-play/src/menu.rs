@@ -73,6 +73,7 @@ pub(crate) mod look;
 pub mod model;
 mod test_aid;
 
+use crate::codemod_hooks::CodemodDialogueHooks;
 use crate::sim::RefNames as _;
 use fnv_extender::traits::*;
 use crate::sim::SimState;
@@ -486,7 +487,10 @@ pub fn open_menus(
     mut next: ResMut<NextState<PlayState>>,
     mut active: ResMut<ActiveMenu>,
     mut sim: ResMut<SimState>,
-    script: Option<ResMut<crate::script::ScriptState>>,
+    (script, codemods): (
+        Option<ResMut<crate::script::ScriptState>>,
+        Option<Res<CodemodDialogueHooks>>,
+    ),
     (locks, crossing, idle_hold): crate::seamless::fade::LockSources,
     stats: Option<ResMut<crate::control::LockStats>>,
     wait: Option<Res<crate::wait::WaitMenu>>,
@@ -634,7 +638,17 @@ pub fn open_menus(
             let game = script.as_deref().and_then(|s| s.rt.as_ref()).map(|rt| &rt.game);
             let guest = game.is_some_and(|g| g.coop_guest);
             MenuModel::open_container(&mut sim.world, FormId(c.container)).and_then(|mut m| {
-                m.respawn_warning = container_respawn_warning(&sim.world, FormId(c.container), game.map(|g| &g.mod_files));
+                refresh_container_rules(
+                    &mut m,
+                    &sim.world,
+                    FormId(c.container),
+                    codemods.as_deref(),
+                );
+                m.respawn_warning = container_respawn_warning(
+                    &sim.world,
+                    FormId(c.container),
+                    game.map(|g| &g.mod_files),
+                );
                 m.teammate_capacity = capacity;
                 if guest {
                     m.guest = true;
@@ -800,6 +814,72 @@ fn release_cursor(
             c.visible = true;
             c.grab_mode = CursorGrabMode::None;
         }
+    }
+}
+
+/// A cleared rule permits transfers again. A retired target under an open
+/// prompt must close instead of accepting items into an inaccessible inventory.
+fn refresh_container_rules(
+    m: &mut MenuModel,
+    world: &fnv_sim::World<'_>,
+    c: FormId,
+    hooks: Option<&CodemodDialogueHooks>,
+) -> bool {
+    let Some(hooks) = hooks else {
+        return m.ruled_container.is_none();
+    };
+    let target = world.peek(c);
+    let view = target.and_then(|r| hooks.0.container_view(c.0, r.base.0));
+    if let Some((r, v)) = target.zip(view.as_ref().filter(|v| v.rules.is_some())) {
+        m.ruled_container.get_or_insert((r.base, v.definition));
+    }
+    if let Some((base, definition)) = m.ruled_container {
+        if target.is_none_or(|r| r.deleted() || r.base != base)
+            || view.as_ref().is_none_or(|v| v.definition != definition)
+            // A clone keeps its source's signature even when declared as a container.
+            || world.forms.sig(base).is_some_and(|sig| sig != *b"CONT")
+            || (world.is_transient_reference(c) && hooks.0.resolve_bridge_ref(c.0) == c.0)
+        {
+            return false;
+        }
+    }
+    m.container_rules = view.and_then(|v| v.rules);
+    true
+}
+
+/// Drive menu commands through the real input system in model and bridge tests.
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_input_app(world: fnv_sim::World<'static>, model: MenuModel) -> App {
+    let mut app = App::new();
+    app.add_plugins(bevy::state::app::StatesPlugin)
+        .insert_state(PlayState::Menu)
+        .insert_resource(SimState { forms: world.forms, refs: world.placed, world })
+        .insert_resource(ActiveMenu(Some(model)))
+        .init_resource::<PromptKeys>()
+        .add_message::<MenuInput>()
+        .add_message::<RefChanged>()
+        .add_message::<ItemUsed>()
+        .add_message::<crate::ui_sounds::UiSound>()
+        .add_message::<crate::crime::ItemsTaken>()
+        .add_message::<crate::pickpocket::Pickpocketed>()
+        .add_systems(Update, apply_input);
+    app
+}
+
+#[cfg(feature = "test-support")]
+impl MenuModel {
+    /// Exercise the same refresh as the menu systems with a downstream bridge.
+    pub fn test_refresh_container_rules(
+        &mut self,
+        world: &fnv_sim::World<'_>,
+        hooks: Option<&CodemodDialogueHooks>,
+    ) -> bool {
+        let Mode::Container(c) = self.mode else { panic!("expected a container menu") };
+        refresh_container_rules(self, world, c, hooks)
+    }
+
+    pub fn test_has_container_rules(&self) -> bool {
+        self.container_rules.is_some()
     }
 }
 
@@ -1724,7 +1804,13 @@ fn drop_takes_rounds(cmd: Command, asked: Option<Command>, coop: bool) -> bool {
 /// What [`apply_input`] asks of the rest of the game: the weapon in hand (a drop's loaded
 /// rounds, ammo chosen for it) and whether it is out, the players present and the Keep
 /// Chosen Ammo tweak.
-type InputGame<'w> = (Option<ResMut<'w, crate::combat::Combat>>, Option<Res<'w, crate::lobby::LobbyState>>, Option<Res<'w, crate::tweaks::TweakSettings>>, Option<Res<'w, crate::control::PlayerControl>>);
+type InputGame<'w> = (
+    Option<ResMut<'w, crate::combat::Combat>>,
+    Option<Res<'w, crate::lobby::LobbyState>>,
+    Option<Res<'w, crate::tweaks::TweakSettings>>,
+    Option<Res<'w, crate::control::PlayerControl>>,
+    Option<Res<'w, CodemodDialogueHooks>>,
+);
 
 /// [`apply_input`]: the menus' commands, applied. The Pip-Boy's Ammo tab writes
 /// [`crate::combat::Combat`] there, so what draws from it in `PlaySet::Ui` runs after this
@@ -1746,7 +1832,7 @@ fn apply_input(
     (mut taken, mut stolen): (MessageWriter<crate::crime::ItemsTaken>, MessageWriter<crate::pickpocket::Pickpocketed>),
     mut held: ResMut<PromptKeys>,
     after: Option<Res<crate::after_combat::AfterCombat>>,
-    (mut combat, coop, tweaks, control): InputGame,
+    (mut combat, coop, tweaks, control, codemods): InputGame,
     (mut mobile_barter, mut normal_barter): (barter_touch::Commits, normal_touch::Commits),
     mut physical_meter:Query<&mut PhysicalMeterPaint>,
     tutorial: Option<Res<crate::tutorial_menu::TutorialView>>,
@@ -1803,7 +1889,7 @@ fn apply_input(
             let Some(commands) = normal_barter.resolve(token, m, &mut sim.world, script.as_deref_mut()) else { continue };
             commands
         } else { [Some(cmd), None] };
-        for cmd in commands.into_iter().flatten() {
+        for mut cmd in commands.into_iter().flatten() {
             let Some(m) = active.0.as_mut() else { return };
             // The player's tweak: the quantity to store with a companion stops at what it can
             // carry [design: docs/design/tweaks.md].
@@ -1813,6 +1899,11 @@ fn apply_input(
             // A teammate's Carry Weight, before every command that moves items: what the
             // player gives it stops there, tweak or not (#7067).
             if let (true, Mode::Container(c)) = (moves_items, m.mode) {
+                // Read again on AmountOk. A mod can change the rules under an open prompt.
+                if !refresh_container_rules(m, &sim.world, c, codemods.as_deref()) {
+                    m.quantity = None;
+                    cmd = Command::Close;
+                }
                 let cap = teammate_capacity(script.as_deref_mut(), &mut sim, c);
                 m.teammate_capacity = cap;
                 if matches!(cmd, Command::One | Command::Select(..)) {
@@ -2078,6 +2169,9 @@ pub(crate) fn note(m: &MenuModel) -> Option<String> {
     // A co-op trade: the line its module keeps (where the selected item's trade stands).
     if m.coop {
         return m.status.clone();
+    }
+    if m.refusal.is_some() {
+        return m.refusal.clone();
     }
     let refused = m.status.as_deref().filter(|s| s.ends_with("enough caps.") || s.starts_with("Cannot"));
     if let Some(s) = refused {

@@ -5,7 +5,7 @@ use bevy::prelude::*;
 use fnv_codemod::modifiers::OwnerScope;
 use fnv_codemod::owned_handles::HandleToken;
 use fnv_codemod::phase3a::{
-    EventV03, LobbyStatus, LocalModManifest, ModRateBucket, ModSyncEntry, ModSyncStatus, PeerInfo,
+    EventV03, FriendlyFirePolicy, LobbyStatus, LocalModManifest, ModRateBucket, ModSyncEntry, ModSyncStatus, PeerInfo,
     PeerPose, Phase3aAction, Phase3aCommand, Phase3aHost, ReplicatedEntityKind,
     ReplicatedEntityState, MAX_REPLICATED_ENTITIES_PER_MOD, MAX_REPLICATED_ENTRIES_PER_MOD,
     MAX_UNRELIABLE_PAYLOAD_BYTES,
@@ -73,6 +73,7 @@ impl InterpolatedEntity {
 struct Phase3aInner {
     connected: bool,
     is_host: bool,
+    friendly_fire: FriendlyFirePolicy,
     local_peer_id: u32,
     pose_readers: BTreeSet<OwnerScope>,
     poses: Vec<PeerPose>,
@@ -425,6 +426,10 @@ impl Phase3aBridge {
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Phase3aInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn set_friendly_fire_policy(&self, policy: FriendlyFirePolicy) {
+        self.lock().friendly_fire = policy;
     }
 
     pub fn has_net_sync_mods(&self) -> bool {
@@ -1308,6 +1313,10 @@ impl Phase3aHost for Phase3aBridge {
 
     fn peer_poses(&self) -> Vec<PeerPose> {
         self.lock().poses.clone()
+    }
+
+    fn friendly_fire_policy(&self) -> FriendlyFirePolicy {
+        self.lock().friendly_fire
     }
 
     fn lobby_status(&self) -> LobbyStatus {

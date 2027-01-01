@@ -249,6 +249,7 @@ struct PilotReload;
 pub fn reload_for_pilot(world: &mut World, load: PendingLoad, start: crate::PlayData) -> Result<(), String> {
     let (engine, scripts) = load.into_parts();
     world.resource_mut::<ScriptState>().queue_pilot_reload(scripts)?;
+    crate::codemod_hooks::reset_vehicle_contacts(world);
     // What the console still held for the game being left is dropped before the new one
     // starts, so none of it can run against the loaded game (#8482).
     if let Some(mut c) = world.get_resource_mut::<crate::console::Console>() {
@@ -1734,6 +1735,11 @@ fn keep_solo(world: &mut World) {
     }
 }
 
+/// Whether a loaded save's engine part is still to be put back ([`apply_engine`]).
+pub(crate) fn restoring(world: &World) -> bool {
+    world.contains_resource::<PendingEngine>()
+}
+
 /// Put back the engine's part once the runtime holds the restored game.
 fn apply_engine(world: &mut World) {
     if !world.contains_resource::<PendingEngine>() {
@@ -1759,6 +1765,7 @@ fn apply_engine(world: &mut World) {
         }
         info!("save: god mode off after the load (tweak)");
     }
+    crate::console_carry::switch_again(world);
     // GetLoadOrderChanged (`fnv_extender::nvse_jip12`): the save's plugins moved or are gone
     // [hypothesis: plugins only added after the save's own do not count].
     if let Some(rt) = world.get_resource_mut::<ScriptState>().and_then(|s| s.into_inner().rt.as_mut()) {

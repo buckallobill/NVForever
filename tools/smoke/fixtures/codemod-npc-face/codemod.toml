@@ -1,0 +1,11 @@
+id = "npc-face"
+name = "NPC face smoke test"
+version = "0.1.0"
+api = "0.2"
+runtime = "luau"
+scripts = ["main.luau"]
+authors = ["NVForever"]
+license = "GPL-3.0-or-later"
+description = "Compare a runtime NPC with its appearance donor."
+permissions = ["events", "game.read", "game.write", "content.define"]
+function-prefix = "NpcFace_"

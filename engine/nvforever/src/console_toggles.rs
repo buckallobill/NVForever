@@ -6,7 +6,8 @@
 //!
 //! - Grass, distant land, the navmesh drawing and head tracking switch what the settings
 //!   page switches (`GrassConfig::enabled`, the LOD as `--no-lod`, `NavState::show`,
-//!   `HeadLookSettings::enabled`); emotions `LipState::emotions_off`.
+//!   `HeadLookSettings::enabled`), for this run only: the INI keeps the page's own state
+//!   (`nvf_play::settings::keep_saved`); emotions `LipState::emotions_off`.
 //! - Sky, water and trees have no switch of their own: their meshes are kept hidden
 //!   ([`keep_hidden`]) while the toggle is off, each frame after the systems that show and
 //!   hide them, and given back their visibility when it is on again. Sky: the dome,
@@ -28,6 +29,7 @@ use bevy::ecs::query::QueryFilter;
 use bevy::prelude::*;
 use fnv_game::functions::toggles::Toggle;
 use nvf_play::console::{Console, RenderToggles};
+use nvf_play::settings::keep_saved;
 use std::collections::HashMap;
 
 /// The drawings the console hides (true: hidden).
@@ -60,7 +62,9 @@ fn apply(world: &mut World) {
             Toggle::Grass => {
                 let mut g = world.resource_mut::<GrassConfig>();
                 g.enabled = !g.enabled;
-                format!("Grass {}", state(!g.enabled))
+                let on = g.enabled;
+                keep_saved(world, "grass", !on);
+                format!("Grass {}", state(!on))
             }
             Toggle::Sky => {
                 let mut h = world.resource_mut::<Hidden>();
@@ -89,12 +93,15 @@ fn apply(world: &mut World) {
                 let outdoors = world.resource::<Streamer>().interior.is_none();
                 world.resource_scope(|world, mut lod: Mut<LodState>| lod.set_enabled(&mut world.commands(), on && outdoors));
                 world.flush();
+                keep_saved(world, "distant-lod", !on);
                 format!("Distant land {}", state(!on))
             }
             Toggle::Navmesh => match world.get_resource_mut::<NavState>() {
                 Some(mut n) => {
                     n.show = !n.show;
-                    format!("Navmesh drawing {}", state(!n.show))
+                    let on = n.show;
+                    keep_saved(world, "navmesh", !on);
+                    format!("Navmesh drawing {}", state(!on))
                 }
                 None => "No navmesh is loaded in this run".to_string(),
             },
@@ -102,14 +109,18 @@ fn apply(world: &mut World) {
             Toggle::FootIk => match world.get_resource_mut::<crate::foot_ik::FootIkSettings>() {
                 Some(mut f) => {
                     f.enabled = !f.enabled;
-                    format!("Foot IK {}", state(!f.enabled))
+                    let on = f.enabled;
+                    keep_saved(world, "foot-ik", !on);
+                    format!("Foot IK {}", state(!on))
                 }
                 None => "No foot IK in this run".to_string(),
             },
             Toggle::LookIk => match world.get_resource_mut::<crate::head_look::HeadLookSettings>() {
                 Some(mut h) => {
                     h.enabled = !h.enabled;
-                    format!("Head tracking {}", state(!h.enabled))
+                    let on = h.enabled;
+                    keep_saved(world, "head-tracking", !on);
+                    format!("Head tracking {}", state(!on))
                 }
                 None => "No head tracking in this run".to_string(),
             },
@@ -165,4 +176,39 @@ fn hide_leaves(h: Res<Hidden>, mut saved: Local<HashMap<Entity, Visibility>>, q:
 
 fn hide_trees(h: Res<Hidden>, mut saved: Local<HashMap<Entity, Visibility>>, q: Query<(Entity, &mut Visibility), TreeParts>) {
     keep_hidden(h.trees, &mut saved, q);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::foot_ik::FootIkSettings;
+    use nvf_play::settings::{add_setting, flip, Setting, Settings, SettingsFile, SECTION};
+
+    /// A console toggle that is also a settings row is not written to the INI when another
+    /// row changes.
+    #[test]
+    fn a_toggled_row_is_not_saved_with_another() {
+        #[derive(Resource, Default)]
+        struct Other(bool);
+        let dir = std::env::temp_dir().join(format!("nvf-console-toggles-{}", std::process::id()));
+        let path = dir.join("NVForever.ini");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = App::new();
+        app.init_resource::<Console>().init_resource::<Other>();
+        app.insert_resource(FootIkSettings { enabled: true });
+        app.insert_resource(RenderToggles(vec![Toggle::FootIk]));
+        app.insert_resource(SettingsFile(Some(path.clone())));
+        let row = |key, get, set| Setting { key, group: "Test", label: "Row", note: "On: a row.", switches: "", get, set, slider: None };
+        add_setting(&mut app, row("foot-ik", |w| w.resource::<FootIkSettings>().enabled, |w, on| w.resource_mut::<FootIkSettings>().enabled = on));
+        add_setting(&mut app, row("other", |w| w.resource::<Other>().0, |w, on| w.resource_mut::<Other>().0 = on));
+        let world = app.world_mut();
+        apply(world);
+        assert!(!world.resource::<FootIkSettings>().enabled, "off in this run");
+        let other = world.resource::<Settings>().index("other").unwrap();
+        flip(world, other);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(fnv_install::ini_get(&text, SECTION, "foot-ik").as_deref(), Some("1"));
+        assert_eq!(fnv_install::ini_get(&text, SECTION, "other").as_deref(), Some("1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

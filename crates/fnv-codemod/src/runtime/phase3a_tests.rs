@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
 #[derive(Default)]
-struct RecordingPhase3aHost {
+pub(super) struct RecordingPhase3aHost {
     actions: Mutex<Vec<Phase3aAction>>,
     is_host: AtomicBool,
     connected: AtomicBool,
@@ -30,7 +30,7 @@ impl RecordingPhase3aHost {
         })
     }
 
-    fn client_connected() -> Arc<Self> {
+    pub(super) fn client_connected() -> Arc<Self> {
         Arc::new(Self {
             actions: Mutex::new(Vec::new()),
             is_host: AtomicBool::new(false),

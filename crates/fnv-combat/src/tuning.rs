@@ -394,8 +394,6 @@ pub struct CombatTuning {
     /// Rays across a melee swing, and the swing's half-angle in degrees.
     pub melee_rays: u32,
     pub melee_arc_deg: f32,
-    /// Explosion damage at the edge of the radius as a share of the centre's.
-    pub explosion_edge: f32,
     /// NVForever's Explosion Radius Buff tweak, set by the engine and left out of the
     /// dumps (docs/design/tweaks.md): the inner share of the radius that takes full
     /// damage (0: none) and the edge's share with it on.
@@ -487,7 +485,6 @@ impl Default for CombatTuning {
             melee_window: 0.1,
             melee_rays: 5,
             melee_arc_deg: 35.0,
-            explosion_edge: 0.25,
             explosion_inner: 0.0,
             explosion_inner_edge: 0.2,
             default_bounce: 0.3,

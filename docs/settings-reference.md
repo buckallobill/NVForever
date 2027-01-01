@@ -1974,6 +1974,22 @@ The combat controls are the tab's own rows (above); after Block stands how aimin
 - More: docs/design/graphics-enhanced.md §3.23 ("Cloud height")
 - Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/cloud_height.rs)
 
+### `near-dust`: Dust and smoke near the camera
+
+- On the page: High: the game's. Medium and Low: dust and smoke close to the camera are drawn
+  smaller, which may help a slow graphics card.
+- In full: [design, #9463] A list: High (default, the picture as it is without the row), Medium
+  or Low. What a cloud of dust costs near the camera is the picture its puffs cover, one over
+  another. At Medium a puff's half size is at most 0.35 of its distance from the camera and at
+  Low 0.2, so that it stops growing as it comes near; farther off nothing changes, and no puff
+  is left out. It counts for the particle puffs blended over the picture: dust devils, blowing
+  dust, the dust and smoke of shots and explosions, chimneys and barrels. Fire, sparks and
+  others that add light, solid debris and ribbons stay as they are. It acts at once. In split screen both halves go by the first player's camera.
+  How much faster it makes a slow graphics card has not been measured. Not in the original.
+- Kept in the INI by name (`near-dust=Medium`); no command-line switch.
+- More: docs/design/frame-rate-audit.md §16
+- Registered in `engine/nvforever/src/platform_rows.rs` (engine/nvforever/src/particles.rs)
+
 ### `light-shafts`: Sun shafts
 
 - On the page: On: sunlight streams past what stands in front of the sun, stronger the

@@ -1159,6 +1159,8 @@ struct GameDataRuntimeOverlay {
     full_names: HashMap<FormId, String>,
     actors: HashMap<FormId, ActorDef>,
     template_base: HashMap<FormId, u32>,
+    // A request with neither a valid donor nor a fallback still owns its factions.
+    face_donors: HashMap<FormId, Option<u32>>,
     leveled_actor_injections: HashMap<FormId, Vec<(u64, FormId, u16, u16)>>,
     recipes: HashMap<FormId, crate::crafting::RecipeDef>,
     /// The perks code mods registered (`content.define`'s `define-perk`), by FormID.
@@ -3014,8 +3016,8 @@ impl GameData {
         self.talking_actor_calls.get_or_init(|| crate::talking_activators::talking_actor_calls(self))
     }
 
-    /// The quest weapons' procedures and the quests' supplies (`crate::coop_quest_tools`):
-    /// found once, the first time it is asked.
+    /// The quest weapons' procedures, the quests' supplies and held items' quests
+    /// (`crate::coop_quest_tools`): found once, the first time it is asked.
     pub fn quest_tools(&self) -> &crate::coop_quest_tools::QuestTools {
         self.quest_tools.get_or_init(|| crate::coop_quest_tools::QuestTools::find(self))
     }
@@ -3376,7 +3378,15 @@ impl GameData {
                 ov.full_names.insert(id, n);
             }
             if let Some(a) = actor {
+                // A donor belongs to one definition. Preserve the legacy clone
+                // association when an old caller only updates actor metadata.
+                ov.face_donors.remove(&id);
                 ov.actors.insert(id, a);
+            } else if sig != *b"NPC_" && sig != *b"CREA" {
+                // A mod may reuse its durable key for a different kind of form.
+                ov.actors.remove(&id);
+                ov.face_donors.remove(&id);
+                ov.template_base.remove(&id);
             }
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
@@ -3386,9 +3396,45 @@ impl GameData {
     /// can build its 3D humanoid rig/appearance when spawned via `spawn-world-ref`.
     pub fn set_runtime_template_base(&self, id: FormId, template_base: u32) {
         if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.face_donors.remove(&id);
             ov.template_base.insert(id, template_base);
+            self.has_runtime_overlay
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    /// Replace the previous appearance for an explicit face request. A missing
+    /// donor with no clone must not fall back to an unrelated older definition.
+    pub fn set_runtime_face_donor(&self, id: FormId, donor: Option<u32>) {
+        if let Ok(mut ov) = self.runtime_overlay.write() {
+            ov.template_base.remove(&id);
+            ov.face_donors.insert(id, donor);
             self.has_runtime_overlay.store(true, std::sync::atomic::Ordering::Release);
         }
+    }
+
+    /// The selected NPC for an explicit face request, including a matching clone fallback.
+    pub(crate) fn runtime_face_donor(&self, id: FormId) -> Option<FormId> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        self.runtime_overlay.read().ok()?.face_donors.get(&id).copied().flatten().map(FormId)
+    }
+
+    /// Includes an explicit request for which neither donor nor fallback was available.
+    pub(crate) fn has_runtime_face_request(&self, id: FormId) -> bool {
+        fnv_save::is_codemod_runtime_form(id.0)
+            && self.runtime_overlay.read().is_ok_and(|ov| ov.face_donors.contains_key(&id))
+    }
+
+    /// Only face-enabled definitions replace the clone's faction inheritance.
+    pub(crate) fn runtime_face_factions(&self, id: FormId) -> Option<Vec<(FormId, i8)>> {
+        if !fnv_save::is_codemod_runtime_form(id.0) {
+            return None;
+        }
+        let ov = self.runtime_overlay.read().ok()?;
+        ov.face_donors.get(&id)?;
+        Some(ov.actors.get(&id)?.factions.clone())
     }
 
     /// Return the visual template base FormID for a runtime-defined NPC, if any.
@@ -3396,10 +3442,12 @@ impl GameData {
         if !self.has_runtime_overlay.load(std::sync::atomic::Ordering::Acquire) {
             return None;
         }
-        self.runtime_overlay
-            .read()
-            .ok()
-            .and_then(|ov| ov.template_base.get(&id).copied())
+        self.runtime_overlay.read().ok().and_then(|ov| {
+            ov.face_donors
+                .get(&id)
+                .copied()
+                .unwrap_or_else(|| ov.template_base.get(&id).copied())
+        })
     }
 
     /// Remove a runtime-defined form from `GameData`'s runtime overlay.
@@ -3410,6 +3458,7 @@ impl GameData {
             ov.full_names.remove(&id);
             ov.actors.remove(&id);
             ov.template_base.remove(&id);
+            ov.face_donors.remove(&id);
             ov.perks.remove(&id);
             ov.coop_only_perks.remove(&id);
             ov.edids.retain(|_, v| *v != id);

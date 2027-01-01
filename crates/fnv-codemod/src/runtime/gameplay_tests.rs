@@ -200,6 +200,24 @@ impl WorldFixture {
         }
     }
 
+    pub(super) fn placing(id: u32, base: u32) -> Self {
+        let mut fixture = Self::new();
+        let mut form = fixture.forms.bases[&FormId(ITEM)].clone();
+        form.id = FormId(base);
+        form.sig = *b"CONT";
+        form.data = BaseData::Container(fnv_sim::forms::Container {
+            respawns: false,
+            entries: Vec::new(),
+        });
+        fixture.forms.upsert_runtime_base(form);
+        let mut reference = cold_actor();
+        reference.id = FormId(id);
+        reference.sig = *b"REFR";
+        reference.base = FormId(base);
+        fixture.placed.refs.insert(reference.id, reference);
+        fixture
+    }
+
     pub(super) fn combat() -> Self {
         let mut fixture = Self::new();
         fixture.data.actors.insert(
@@ -422,6 +440,13 @@ fn typed_imports_operate_on_a_real_game_and_enforce_stage_and_budget() {
     );
     assert_eq!(run!(forms::Host::form_type(data, ITEM)).unwrap(), "MISC");
     assert_eq!(run!(forms::Host::value(data, ITEM)), Some(12));
+    data.in_audio_decide = true;
+    let weight = Bridge::without_game(forms::Host::weight(data, ITEM)).unwrap_err();
+    assert!(weight.to_string().contains("no game access during audio callbacks"));
+    let flags = Bridge::without_game(forms::Host::keywords_or_flags(data, ITEM)).unwrap_err();
+    assert!(flags.to_string().contains("no game access during audio callbacks"));
+    data.in_audio_decide = false;
+    assert_eq!(run!(forms::Host::weight(data, ITEM)), Some(2.0));
     assert_eq!(run!(refs::Host::base(data, PLAYER)).unwrap(), ACTOR);
     run!(refs::Host::set_position(
         data,
@@ -1150,6 +1175,112 @@ pub(super) fn hello_vm_round_trip(bytes: &[u8], manifest: &Manifest) {
         next.lock().unwrap().snapshot()["hello"].storage["calls"],
         3_u64.to_le_bytes()
     );
+}
+
+fn item_facts_fixture(quest_item: bool) -> WorldFixture {
+    let mut fixture = WorldFixture::apparel();
+    let mut weapon = fixture.forms.bases[&FormId(ITEM)].clone();
+    weapon.id = FormId(0x120);
+    weapon.sig = *b"WEAP";
+    let BaseData::Item(item) = &mut weapon.data else {
+        unreachable!()
+    };
+    item.kind = ItemKind::Weapon;
+    item.quest_item = quest_item;
+    fixture.forms.sigs.insert(weapon.id, weapon.sig);
+    fixture.data.sigs.insert(weapon.id, weapon.sig);
+    fixture.forms.bases.insert(weapon.id, weapon);
+    fixture
+}
+
+#[test]
+fn legacy_wasm_flags_exclude_item_kinds_on_a_v03_manifest() {
+    // Import just the original function. Trap if either unflagged item's list is nonempty.
+    let wasm = wat::parse_str(r#"
+        (component
+          (import "nvforever:api/forms@0.1.0" (instance $forms
+            (export "keywords-or-flags" (func (param "f" u32) (result (list string))))))
+          (core module $mem
+            (memory (export "mem") 1)
+            (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 128))
+          (core instance $abi (instantiate $mem))
+          (alias core export $abi "mem" (core memory $memory))
+          (alias core export $abi "realloc" (core func $realloc))
+          (core func $lower (canon lower (func $forms "keywords-or-flags")
+            (memory $memory) (realloc $realloc)))
+          (core module $guest
+            (import "abi" "mem" (memory 1))
+            (import "abi" "flags" (func $flags (param i32 i32)))
+            (func $unflagged (param i32)
+              local.get 0 i32.const 32 call $flags
+              i32.const 36 i32.load if unreachable end)
+            (func (export "init") (result i32)
+              i32.const 0x120 call $unflagged
+              i32.const 0x110 call $unflagged
+              i32.const 0)
+            (func (export "shutdown")))
+          (core instance $host (export "mem" (memory $memory)) (export "flags" (func $lower)))
+          (core instance $inst (instantiate $guest (with "abi" (instance $host))))
+          (func (export "init") (result (result (error string)))
+            (canon lift (core func $inst "init") (memory $memory)))
+          (func (export "on-shutdown") (canon lift (core func $inst "shutdown"))))
+    "#).unwrap();
+    let manifest = MANIFEST.replace(r#"api = "0.1""#, r#"api = "0.3""#);
+    let manifest = Manifest::parse(&format!("{manifest}\npermissions = [\"game.read\"]")).unwrap();
+    let world = item_facts_fixture(false);
+    host().load_in_game(&manifest, &wasm, &mut world.game()).unwrap();
+}
+
+/// A Luau mod reads what an item is called, what one of it weighs and whether a quest needs it.
+#[test]
+fn a_luau_mod_asks_what_an_item_is() {
+    for quest_item in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let mod_dir = dir.path().join("CodeMods").join("item-facts");
+        std::fs::create_dir_all(&mod_dir).unwrap();
+        let flags = if quest_item { "Quest Item,Weapon" } else { "Weapon" };
+        std::fs::write(
+            mod_dir.join("mod.luau"),
+            format!(
+                r#"
+function on_init()
+    assert(forms.name({ITEM}) == "Synthetic item")
+    assert(table.concat(forms.keywords_or_flags(0x110), ",") == "Armor")
+    assert(forms.weight({ITEM}) == 2)
+    assert(#forms.keywords_or_flags({ITEM}) == 0)
+    assert(table.concat(forms.keywords_or_flags(0x120), ",") == "{flags}")
+    assert(forms.name(0x7FF) == nil and forms.weight(0x7FF) == nil)
+    assert(#forms.keywords_or_flags(0x7FF) == 0)
+end
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            mod_dir.join("codemod.toml"),
+            r#"
+id = "item-facts"
+name = "Item facts"
+version = "0.3.0"
+api = "0.4"
+runtime = "luau"
+scripts = ["mod.luau"]
+authors = ["Test"]
+license = "MIT"
+description = "Item facts test"
+permissions = ["game.read"]
+function-prefix = "Item_"
+"#,
+        )
+        .unwrap();
+        let pkg = Package::open(&mod_dir).unwrap();
+        let fixture_game = item_facts_fixture(quest_item);
+        let mut game = fixture_game.game();
+        Host::new(None, 7, Duration::ZERO)
+            .unwrap()
+            .load_package_in_game(&pkg, dir.path(), None, &mut game)
+            .unwrap();
+    }
 }
 
 /// Maps one `spawn-world-ref` id to a live reference, as the engine's bridge does once
